@@ -1,0 +1,10 @@
+# mutation: reveal_step keeps a filter that hides the target
+# file: D:\work\plant-code\old\plant-ui-pbs\crates\plant-ui\src\pbs_tree.rs
+# replaced once: self.filter.clear();
+# with: {}
+# cargo test -p plant-ui -- pbs_tree::tests::reveal_fetches ; exit=101
+test pbs_tree::tests::reveal_fetches_the_path_level_by_level_and_selects_the_target ... FAILED
+thread 'pbs_tree::tests::reveal_fetches_the_path_level_by_level_and_selects_the_target' (76280) panicked at crates\plant-ui\src\pbs_tree.rs:1048:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 283 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p plant-ui --lib`
+# restored: True
