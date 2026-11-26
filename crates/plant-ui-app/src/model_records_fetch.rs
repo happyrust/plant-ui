@@ -20,7 +20,7 @@
 //! 对应 plant3d-web 页面地址上的 `gm_records_batch`：`0` / `1` 关掉打包，`N` 改稳态每发个数
 //! （上限仍是后端声明的、且不超过 [`MAX_MODEL_RECORDS_ROOTS`]）。
 //!
-//! 传输抽成 [`RecordsTransport`]：真实现 [`HttpRecordsTransport`] 走 `ehttp`；单测用假应答替掉，
+//! 传输抽成 [`RecordsTransport`]：真实现 [`HttpRecordsTransport`] 经 `crate::http` 发请求；单测用假应答替掉，
 //! 逻辑层对此一无所知。这一层仍是**整次成败**：任一成员读失败整次报错让调用点重来（与改前单根
 //! 失败的口径相同）；逐成员交付是期 2 的事（T3）。
 
@@ -75,7 +75,7 @@ pub(crate) trait RecordsTransport: Sync {
     fn health<'a>(&'a self) -> BoxFut<'a, anyhow::Result<Health>>;
 }
 
-/// 真实现：经 `ehttp` 打模型服务。
+/// 真实现：经 `crate::http` 打模型服务，一发 30 秒的时限是整次请求的（从发出去到收完）。
 pub(crate) struct HttpRecordsTransport {
     base: String,
 }
