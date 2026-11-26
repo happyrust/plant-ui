@@ -77,7 +77,8 @@ debug `rs-plant.exe`（worktree 自己的 `target`）带 `PLANT_MODEL_API_URL=ht
 2. **切回页签与首次拉根联动**：补齐 `synced_selection` 帧同步。实测在「模型树」执行 `=24383/75433` 后切到「PBS 树」页签，自动发 `roots` + `ancestors` + 11 层 `children` 展开定位到 `VALV 1RCV520VP`（`web-04-tab-switch-auto-reveal.png`）。
 3. **高分屏窄面板横向滚动与 `STRU` 行名去重**：`ScrollArea::both()` + `min_content_width` 保留完整房号与分支名，支吊架 `name == noun` 改写为 `STRU 24383/69063`（消除 `STRU STRU`，`web-05-stru-label-dedup.png`）。
 4. **404 精确分型与非 PBS 构件静默**：区分 `ROUTE_MISSING` 与 `not_found`，实测选中土建 `=9304/2` 时 PBS 树 **0 条 `WARN` 日志**（`web-06-non-pbs-silent-404.png`）；后端 `/api/v1/pbs/children` 缺父节点改回 404。
-5. **自动化复跑**：`cargo test -p plant-ui -p rs-plant` **295 passed, 0 failed**（含 doctest 1 passed）；`gen-model` `web_service::pbs` **11 passed, 0 failed**。
+5. **过滤空节点、多选批量右键菜单与整树核对告警**：头部新增「过滤空节点」复选框，勾选后立即隐去 `土建子项`、`1LR` 等 `构件 0` 空分支（`web-09-before-hide-empty.png` → `web-10-after-hide-empty.png`）；在 `ego lite` 中通过 `Shift` 连选 `0层`、`1层`、`2层` 三行后右键，菜单保留 3 行选中并展示 `聚焦 / 隔离 / 显示 / 隐藏 / 加载模型（已选 3 项）`（`web-11-multiselect-batch-menu.png`）；`/api/v1/health.pbs.reinit.integrity` 异常（未挂入构件或悬空边）同步透出到面板头部告警行。
+6. **自动化复跑**：`cargo test -p plant-ui -p rs-plant` 全部通过、0 失败；`cargo clippy -p plant-ui -p rs-plant --all-targets` 在 PBS 相关文件 **0 警告**；`gen-model` `web_service::pbs` **11 passed, 0 failed**（`pbs/rules-0.1.55` **19 passed, 0 failed**）。
 
 ## 4. 复跑要点
 
