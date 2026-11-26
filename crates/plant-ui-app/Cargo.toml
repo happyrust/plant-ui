@@ -48,6 +48,8 @@ rfd.workspace = true
 # 对拍探针（`--read-face-parity`）无头跑，没有 Bevy 替它起运行时，自己起一个。
 # 界面那条路仍由 bevy-wasm-tasks 驱动，这里不另开第二条数据线程。
 tokio.workspace = true
+# 发请求的那一层（`http.rs`）在桌面版直接用它：ehttp 底下就是这个库，可 ehttp 不让设整次请求的总超时（GitHub #25）。
+ureq.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 bevy-wasm-tasks = { workspace = true, features = ["wasm"] }

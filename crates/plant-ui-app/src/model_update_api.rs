@@ -1744,7 +1744,7 @@ pub(crate) fn urlencode(value: &str) -> String {
 pub(crate) async fn get<T: DeserializeOwned>(base: &str, path: &str) -> anyhow::Result<T> {
     let mut req = ehttp::Request::get(format!("{base}{path}"));
     req.timeout = Some(Duration::from_secs(15));
-    let response = ehttp::fetch_async(req)
+    let response = crate::http::fetch(req)
         .await
         .map_err(transport)
         .context("请求模型服务失败")?;
@@ -1773,7 +1773,7 @@ async fn post_text(base: &str, path: &str, body: String, timeout: Duration) -> a
         ("Content-Type", "application/json; charset=utf-8"),
     ]);
     req.timeout = Some(timeout);
-    let response = ehttp::fetch_async(req)
+    let response = crate::http::fetch(req)
         .await
         .map_err(transport)
         .context("请求模型更新服务失败")?;
@@ -1790,7 +1790,7 @@ async fn delete<T: DeserializeOwned>(
     let mut req = ehttp::Request::get(format!("{base}{path}"));
     req.method = ehttp::Method::DELETE;
     req.timeout = Some(timeout);
-    let response = ehttp::fetch_async(req)
+    let response = crate::http::fetch(req)
         .await
         .map_err(transport)
         .context("请求模型服务失败")?;

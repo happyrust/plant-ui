@@ -13,6 +13,7 @@ mod dimension_layer;
 mod focus_bounds;
 #[cfg(not(target_arch = "wasm32"))]
 mod gallery;
+mod http;
 mod load_timing;
 mod logs;
 mod mbd_api;

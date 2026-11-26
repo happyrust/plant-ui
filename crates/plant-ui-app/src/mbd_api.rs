@@ -68,7 +68,7 @@ pub async fn pipe_dimensions(
 ) -> Result<MbdV2PipeData, MbdError> {
     let mut req = ehttp::Request::get(endpoint_url(base, refno));
     req.timeout = Some(TIMEOUT);
-    let response = ehttp::fetch_async(req)
+    let response = crate::http::fetch(req)
         .await
         .map_err(|message| MbdError::Unreachable { message })?;
     classify(

@@ -83,7 +83,7 @@ pub async fn submit(base: &str, request: &PublishRequest) -> anyhow::Result<Subm
     eprintln!("[data_publish] POST {url}\n[data_publish] request: {body}");
     let mut req = http_request(url, body);
     req.timeout = Some(Duration::from_secs(60));
-    let response = ehttp::fetch_async(req)
+    let response = crate::http::fetch(req)
         .await
         .map_err(anyhow::Error::msg)
         .context("请求数据服务失败")?;
@@ -107,7 +107,7 @@ pub async fn lookup_deletions(
     );
     let mut req = http_request(url.clone(), payload.clone());
     req.timeout = Some(Duration::from_secs(60));
-    let response = ehttp::fetch_async(req)
+    let response = crate::http::fetch(req)
         .await
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("POST {url} 请求失败；请求体：{payload}"))?;
@@ -146,7 +146,7 @@ pub async fn submit_room_codes(
     eprintln!("[room_code_publish] POST {url}\n[room_code_publish] request: {body}");
     let mut req = http_request(url, body);
     req.timeout = Some(Duration::from_secs(60));
-    let response = ehttp::fetch_async(req)
+    let response = crate::http::fetch(req)
         .await
         .map_err(anyhow::Error::msg)
         .context("请求数据服务失败")?;
@@ -178,7 +178,7 @@ pub async fn fetch_current_user(base: &str) -> anyhow::Result<Option<crate::star
     }
     let mut req = ehttp::Request::new(ehttp::Method::GET, url.clone(), headers);
     req.timeout = Some(Duration::from_secs(15));
-    let response = ehttp::fetch_async(req)
+    let response = crate::http::fetch(req)
         .await
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("GET {url} 请求失败"))?;
@@ -207,7 +207,7 @@ pub async fn fetch_meta(base: &str) -> anyhow::Result<DataServiceMeta> {
     let url = format!("{}/api/metadata/meta", base.trim_end_matches('/'));
     let mut req = ehttp::Request::new(ehttp::Method::GET, url.clone(), ehttp::Headers::default());
     req.timeout = Some(Duration::from_secs(10));
-    let response = ehttp::fetch_async(req)
+    let response = crate::http::fetch(req)
         .await
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("GET {url} 请求失败"))?;
@@ -284,7 +284,7 @@ pub async fn preview(base: &str, request: &PublishRequest) -> anyhow::Result<Pub
     let create_url = format!("{clean_base}/api/metadata/previews");
     let mut create_req = http_request(create_url.clone(), payload.clone());
     create_req.timeout = Some(Duration::from_secs(30));
-    let create_resp = ehttp::fetch_async(create_req)
+    let create_resp = crate::http::fetch(create_req)
         .await
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("POST {create_url} 请求失败"))?;
@@ -305,7 +305,7 @@ pub async fn preview(base: &str, request: &PublishRequest) -> anyhow::Result<Pub
         }
         let mut poll_req = ehttp::Request::new(ehttp::Method::GET, poll_url.clone(), headers);
         poll_req.timeout = Some(Duration::from_secs(30));
-        let poll_resp = ehttp::fetch_async(poll_req)
+        let poll_resp = crate::http::fetch(poll_req)
             .await
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("GET {poll_url} 轮询失败"))?;
