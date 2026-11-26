@@ -317,7 +317,7 @@ cargo run -p rs-plant
 |---|---|---|
 | 零 落档 | 完成 | ADR-0036；`CONTEXT.md` 四个词；`docs/features/data-publish.md`「新入口」一节；`design/DATA-PUBLISH-FIELD-MAP.md`；`CHANGELOG.md`「未发布」 |
 | 一 检查 | 完成 | 判据 `crates/plant-ui/src/data_publish_check.rs`（纯函数，25 条单测）；请求 `model_update_api::node_model_status`；宿主 `crates/plant-ui-app/src/data_handover.rs`（4 条单测） |
-| 二 窗口与硬拦 | 完成 | 新窗 `crates/plant-ui/src/data_handover.rs`（18 条单测）；菜单项在 `workbench/chrome.rs`；帮助窗入口清单加了一行。旧窗 `data_publish.rs` 我只放开了 4 个函数的可见性 |
+| 二 窗口与硬拦 | 完成 | 新窗 `crates/plant-ui/src/data_handover.rs`（20 条单测）；菜单项在 `workbench/chrome.rs`；帮助窗入口清单加了一行。旧窗 `data_publish.rs` 我只放开了 4 个函数的可见性 |
 | 三 更新到最新 | 完成 | 同上两个文件 + `sim.rs` 的剧本应答；回执那一句由 `receipt_line` 说 |
 | 四 gen-model 契约 | 规格草稿已起草，未进 gen-model | `docs/plans/2026-11-26-gen-model-spec-draft-submission-priority-update.md`；待那边核对背景事实与假设、拍板 8 条待定事项 |
 | 五 优先与按单元放行 | 未开始 | 等阶段四。本端已经按暂定的 `publish_ready` / `applied_sesno_time` 留了读法：服务端不给就走按库档、那一格留空 |
@@ -338,10 +338,12 @@ cargo run -p rs-plant
 - 用户审过整条流程后改定：**房间归属按元素进硬拦**（ADR-0036 D4，证据文档第七节，GitHub #11）。数据追平的元素另问
   `GET /api/v1/element/rooms` 的 `settled`：没算完行上写「房间归属待重算」、不放行，算完自动放行；判不了的（层级容器、房间体制没就绪、
   服务端太老）只提醒；没查成要拦。模拟剧本跟着房间轮答这一格，画廊多一个场景 `s15-rooms`。
+- 「更新到最新」点下去先重新检查一次，执行名单按这一次的结果发；这期间情况变了（已经追平、库文件被换回旧版本、没查成、队列被暂停）
+  就一条执行请求也不发（ADR-0036 D3，GitHub #13，证据文档第八节）。原来名单取自上一次检查，最坏会把刚被换回旧版本的库发去清库重建。
 
 验证过的（记录与截图：`docs/evidence/2026-11-26-data-handover-sim-inspection.md`）：
 
-- `cargo clippy -p plant-ui -p rs-plant --all-targets` 通过；`cargo test -p plant-ui -p rs-plant` 全过（最后一次 22:49：plant-ui 349 条、rs-plant 312 条），
+- `cargo clippy -p plant-ui -p rs-plant --all-targets` 通过；`cargo test -p plant-ui -p rs-plant` 全过（最后一次 23:17：plant-ui 351 条、rs-plant 312 条），
   旧入口的测试一条没改。
 - 模拟模式（`PLANT_UI_SIM=1`）下用验收探针把整条路点了一遍：菜单 → 开窗 → 添加 → 检查 → 硬拦 → 更新到最新（增量 + 首次导入）→
   自动重新检查 → 放行 → 文件又存盘后自己变回落后 → 再更新 → 提交前再查 → 确认删除 → 已提交；另有阻断库、移出元素、收成一条、
@@ -365,7 +367,7 @@ cargo run -p rs-plant
 后续事项已按 to-tickets 建成 GitHub 上的单子（happyrust/plant-ui）：
 
 - #12 网页发行包带上 #10、#11（现在包里是这两项之前的代码，网页版的新入口也还没有人跑过）。
-- #13「更新到最新」发出前先重新检查一次，名单按最新结果发。
+- #13「更新到最新」发出前先重新检查一次，名单按最新结果发——已做（见上）。
 - #14 真服务验收：要人指定环境并授权（会排任务、会提交）。
 - #15 gen-model 规格草稿评审：要 gen-model 维护者核对事实并拍板，之后阶段五再拆单。
 - #16 提资第五类「设备房间位置」：文档说法与代码不一致，要人确认它现在到底交什么。

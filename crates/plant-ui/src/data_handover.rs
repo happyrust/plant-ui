@@ -7,7 +7,7 @@
 //! 也收回。
 //!
 //! 判据不在这里：一行是什么形态、整体是什么判决，都由 [`crate::data_publish_check`] 给。这里只管三件事：
-//! 什么时候去问（打开、提资元素增删、点「重新检查」、队列里这几个库的活变了、更新落定、点「提交」），
+//! 什么时候去问（打开、提资元素增删、点「重新检查」、队列里这几个库的活变了、更新落定、点「更新到最新」、点「提交」），
 //! 一次「更新到最新」跑到哪了，以及把这些画出来。检查只读，不排任何任务；取回工作由宿主在任务落定时
 //! 照旧自动做，这里不另发。
 
@@ -78,6 +78,8 @@ pub struct State {
     last_run: Option<Run>,
     /// 点了「提交」、提交前那次检查还在途。
     submit_pending: bool,
+    /// 点了「更新到最新」、发执行请求之前那次检查还在途。
+    update_pending: bool,
     notice: Option<Notice>,
     /// 提资元素所在的库上一次的状态签名（队列里的活 + 库登记表上的两枚水位），以及它是对着第几份检查结果记的。
     signature: check::QueueSignature,
@@ -382,10 +384,11 @@ impl State {
         self.touched();
     }
 
-    /// 提资元素变了：上一句提示与等着的提交都不再作数。
+    /// 提资元素变了：上一句提示、等着的提交与等着的更新都不再作数。
     fn touched(&mut self) {
         self.notice = None;
         self.submit_pending = false;
+        self.update_pending = false;
     }
 
     fn start_check(&mut self, refnos: Vec<RefU64>, cmds: &mut Vec<Cmd>) {
@@ -451,6 +454,62 @@ impl State {
                 self.start_check(refnos, cmds);
             }
             View::Empty | View::Checking => {}
+        }
+    }
+
+    /// 点「更新到最新」：先重新检查一次，执行名单按这一次的结果发（见 [`Self::resolve_update`]）。
+    ///
+    /// 名单要是照上一次检查的结果发，检查之后、点按钮之前变了卦的库也会被发出去。最坏的是库文件恰好被换回了
+    /// 旧版本：执行接口遇到文件回退会把这个库清库整库重建，那不是这枚按钮该替人做的事（ADR-0036 D5）。
+    fn request_update(&mut self, cmds: &mut Vec<Cmd>) {
+        self.notice = None;
+        self.update_pending = true;
+        let refnos = self.refnos();
+        self.start_check(refnos, cmds);
+    }
+
+    /// 更新前那次检查回来了：还有要更新的库、此刻也发得出去，就按新名单发；否则一条执行请求也不发，照新结果显示并说一声。
+    ///
+    /// 有库变成了「更新不了」时整体判决是「有库更新不了」，主操作换成「移出这 N 个元素」——与平时同一条规矩：先处理它，
+    /// 其余的库也先不发。
+    fn resolve_update(&mut self, view: &View, cmds: &mut Vec<Cmd>) {
+        if !self.update_pending {
+            return;
+        }
+        let report = match view {
+            View::Checking
+            | View::Checked {
+                rechecking: true, ..
+            } => return,
+            View::Checked { report, .. } => report,
+            // 判不了的服务端没有「更新到最新」这回事；元素清空了也一样。
+            View::Unsupported(_) | View::Empty => {
+                self.update_pending = false;
+                return;
+            }
+        };
+        self.update_pending = false;
+        let skipped = |tone: Status, why: &str| Notice {
+            tone,
+            text: format!("更新前又检查了一次：{why}，这次没有发更新"),
+        };
+        match (report.verdict, &report.update_blocked) {
+            (Verdict::NeedsUpdate { .. }, None) if self.run.is_none() => {
+                let cmd = self.begin_update(&report.lagging, &report.needs_init);
+                cmds.push(cmd);
+            }
+            (Verdict::NeedsUpdate { .. }, Some(reason)) => {
+                self.notice = Some(skipped(Status::Warn, reason));
+            }
+            (Verdict::Ready, _) => {
+                self.notice = Some(skipped(Status::Info, "要提资的数据已经是最新"));
+            }
+            (Verdict::Updating, _) => {
+                self.notice = Some(skipped(Status::Info, "这些库已经在更新"));
+            }
+            _ => {
+                self.notice = Some(skipped(Status::Warn, "情况变了，按现在的结果处理"));
+            }
         }
     }
 
@@ -566,6 +625,7 @@ impl State {
             self.check.outcome = None;
             self.check.checked.clear();
             self.submit_pending = false;
+            self.update_pending = false;
             self.run = None;
             self.last_run = None;
             return View::Empty;
@@ -578,6 +638,7 @@ impl State {
             self.run = None;
             let view = View::Unsupported(reason);
             self.resolve_submit(&view, cmds);
+            self.resolve_update(&view, cmds);
             return view;
         }
 
@@ -649,6 +710,7 @@ impl State {
             _ => View::Checking,
         };
         self.resolve_submit(&view, cmds);
+        self.resolve_update(&view, cmds);
         self.recall_confirmation(&view);
         view
     }
@@ -789,6 +851,8 @@ impl State {
             Some("请先处理「确认删除提资」窗口")
         } else if self.submit_pending {
             Some("提交前正在重新检查")
+        } else if self.update_pending {
+            Some("更新前正在重新检查")
         } else {
             None
         };
@@ -796,6 +860,11 @@ impl State {
             footer.submit = Err(reason.to_owned());
             footer.busy = self.form.submitting || self.submit_pending;
             footer.locked = true;
+        }
+        if self.update_pending {
+            footer.tone = Status::Info;
+            footer.icon = ph::HOURGLASS;
+            footer.hint = "更新前正在重新检查 · 名单按这一次的结果发".to_owned();
         }
         if let Some(notice) = &self.notice {
             footer.tone = notice.tone;
@@ -833,6 +902,7 @@ impl State {
         self.check.outcome = None;
         self.check.checked.clear();
         self.submit_pending = false;
+        self.update_pending = false;
         self.run = None;
         self.notice = None;
     }
@@ -2260,10 +2330,9 @@ fn footer_actions(
                     "落后的库先增量更新，需初始化的库随后首次导入；排进任务队列，不打断正在跑的任务",
                 ),
             };
-            if response.clicked()
-                && let View::Checked { report, .. } = view
-            {
-                cmds.push(state.begin_update(&report.lagging, &report.needs_init));
+            // 点下去先重新检查一次，名单按那一次的结果发（`State::request_update`）。
+            if response.clicked() && matches!(view, View::Checked { .. }) {
+                state.request_update(cmds);
             }
         }
         Some(Side::Updating) => {
@@ -2722,6 +2791,19 @@ mod tests {
         }
     }
 
+    /// 这一帧发出的执行名单（落后的库, 需初始化的库）。
+    fn updates(cmds: &[Cmd]) -> Vec<(Vec<u32>, Vec<u32>)> {
+        cmds.iter()
+            .filter_map(|cmd| match cmd {
+                Cmd::DataHandover(Action::Update {
+                    lagging,
+                    needs_init,
+                }) => Some((lagging.clone(), needs_init.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// 这一帧发出的检查请求（纪元, 元素）。
     fn asked(cmds: &[Cmd]) -> Vec<(u64, Vec<RefU64>)> {
         cmds.iter()
@@ -3108,6 +3190,119 @@ mod tests {
         assert!(asked(&cmds).is_empty());
         let footer = state.footer(&view);
         assert_eq!((footer.submit, footer.side), (Ok(()), None));
+    }
+
+    /// 点「更新到最新」先重新检查一次，执行名单按这一次的结果发：这期间已经追平的库不再发。
+    #[test]
+    fn update_checks_again_first_and_sends_the_fresh_lists() {
+        let q = queue();
+        let mut state = opened(&[1, 2]);
+        tick(&mut state, &q);
+        state.adopt_check(
+            1,
+            checked(vec![
+                fact(1, 8000, "latest", 89, 92),
+                fact(2, 8021, "not_generated", 0, 12),
+            ]),
+        );
+        tick(&mut state, &q);
+
+        let mut cmds = Vec::new();
+        state.request_update(&mut cmds);
+        assert_eq!(asked(&cmds), vec![(2, vec![refno(1), refno(2)])]);
+        assert!(updates(&cmds).is_empty(), "检查回来之前不发执行请求");
+        let (view, cmds) = tick(&mut state, &q);
+        assert!(cmds.is_empty(), "{cmds:?}");
+        let footer = state.footer(&view);
+        assert!(footer.submit.is_err() && footer.locked);
+        assert!(footer.hint.contains("更新前"), "{}", footer.hint);
+
+        // 这期间 db8000 已经被别处追平：只发还需要的那一份。
+        state.adopt_check(
+            2,
+            checked(vec![
+                fact(1, 8000, "latest", 92, 92),
+                fact(2, 8021, "not_generated", 0, 12),
+            ]),
+        );
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(updates(&cmds), vec![(vec![], vec![8021])]);
+        assert_eq!(state.footer(&view).side, Some(Side::Updating));
+    }
+
+    /// 更新前那次检查发现情况变了——库文件被换回了旧版本、已经追平、没查成、队列被暂停：一条执行请求也不发。
+    #[test]
+    fn update_is_not_sent_when_the_fresh_check_changes_the_picture() {
+        let q = queue();
+        let clicked = || {
+            let mut state = opened(&[1]);
+            tick(&mut state, &q);
+            state.adopt_check(1, checked(vec![fact(1, 8000, "latest", 89, 92)]));
+            tick(&mut state, &q);
+            state.request_update(&mut Vec::new());
+            state
+        };
+
+        // 库文件被换回了旧版本（数据水位比文件新）：发出去会触发清库重建，所以不发，按「更新不了」显示。
+        let mut state = clicked();
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 80)]));
+        let (view, cmds) = tick(&mut state, &q);
+        assert!(updates(&cmds).is_empty(), "{cmds:?}");
+        let footer = state.footer(&view);
+        assert!(
+            matches!(footer.side, Some(Side::RemoveStuck(_))),
+            "{footer:?}"
+        );
+        assert!(footer.hint.contains("没有发更新"), "{}", footer.hint);
+
+        // 已经被别处追平：不用发，说一声，「提交」可以点。
+        let mut state = clicked();
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (view, cmds) = tick(&mut state, &q);
+        assert!(updates(&cmds).is_empty(), "{cmds:?}");
+        let footer = state.footer(&view);
+        assert_eq!(footer.submit, Ok(()));
+        assert!(footer.hint.contains("已经是最新"), "{}", footer.hint);
+
+        // 没查成：不发，主操作是重新检查。
+        let mut state = clicked();
+        state.adopt_check(
+            2,
+            checked(vec![ElementCheck {
+                refno: refno(1),
+                fact: ElementFact::Failed("timeout".into()),
+            }]),
+        );
+        let (view, cmds) = tick(&mut state, &q);
+        assert!(updates(&cmds).is_empty(), "{cmds:?}");
+        assert_eq!(state.footer(&view).side, Some(Side::Recheck));
+
+        // 这期间队列被人暂停了：不发，理由说出来。
+        let mut paused = queue();
+        paused.queue.paused = true;
+        let mut state = clicked();
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 89, 92)]));
+        let (view, cmds) = tick(&mut state, &paused);
+        assert!(updates(&cmds).is_empty(), "{cmds:?}");
+        let footer = state.footer(&view);
+        assert!(footer.hint.contains("暂停"), "{}", footer.hint);
+
+        // 正等着的时候元素变了：这次更新作废，回包来了也不发。
+        let mut state = clicked();
+        state.add(PublishElement {
+            refno: refno(2),
+            name: "/E2".into(),
+        });
+        tick(&mut state, &q);
+        state.adopt_check(
+            3,
+            checked(vec![
+                fact(1, 8000, "latest", 89, 92),
+                fact(2, 8000, "latest", 89, 92),
+            ]),
+        );
+        let (_, cmds) = tick(&mut state, &q);
+        assert!(updates(&cmds).is_empty(), "{cmds:?}");
     }
 
     /// 回执没点到的库（已被别的任务追平、或被阻断）这次没有活：不等它，直接落定重问。
