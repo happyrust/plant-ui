@@ -2,14 +2,14 @@
 
 ## 它是什么
 
-**提资**（见 `CONTEXT.md`）：把人工挑选元素的三维数据交给数据中心的一次操作，按专业成包提交，经 rs-server 转数据中心。任务窗里的五个类别，前四个（工艺 / 电气 / 仪控 / 通风）是真提资；第五个「房间」实为**管道房间号查询**（见 `CONTEXT.md`），只是寄居在同一扇窗里，概念上不算提资（2026-08-05 拷问定案）。
+**提资**（见 `CONTEXT.md`）：把人工挑选元素的三维数据交给数据中心的一次操作，按类别成包提交，经 rs-server 转数据中心。任务窗里的五个类别都是提资：前四个是专业（工艺 / 电气 / 仪控 / 通风）；第五个是**设备房间位置**（见 `CONTEXT.md`），把所选范围内设备、阀门、仪表、风阀的房间位置交给数据中心。2026-08-05 定案时第五类还是按名称问房间号的查询、不算提资；2026-10-08 起它换成了现在这一条，按参考号，与四个专业走同一个数据中心契约（按 rs-server 源码核对，GitHub #16）。
 
 ## 行为边界
 
 - **只读模型本体**：从模型树或三维视图的当前选中里逐个「添加」元素（按参考号去重），不改动任何模型数据，也不参与增量更新与任务队列。
 - **提交是异步单发**：确认后经宿主发给 rs-server（默认 `127.0.0.1:9099`，可在设置里改，环境变量 `PLANT_DATA_API_URL` 可覆盖），60 秒超时，结果只落日志一行（成功带响应体原文，失败带错误）。**没有进行中 / 成功态的窗内呈现**。
-- **四个专业类别共用一个数据中心契约**：`{refnos[], title, create_rvm_relations: true, b_first_time_design}`；`b_first_time_design` 由设计阶段（初设 / 施设）折算。
-- **房间号查询发的是名称不是参考号**（`[{name, position: []}]`），查询结果目前同样只落日志，没有结构化呈现。
+- **五个类别共用一个数据中心契约**：`{refnos[], title, create_rvm_relations: true, b_first_time_design}`；`b_first_time_design` 由设计阶段（初设 / 施设）折算。四个专业另带待删除清单（`delete_refnos`），设备房间位置不带。
+- **设备房间位置发的也是参考号**：rs-server 在所选范围内只取设备、阀门、仪表、风阀（EQUI / VALV / INST / DAMP）的房间相关数据交给数据中心，不出管件、直管段、材料、待删除与对象关系。按名称发房间号的那一路在「手动提资」窗里，不在这扇窗；按名称问房间号的旧查询本仓已经没有调用方。
 - **预览只是表单回显**：不发请求、不校验服务可达。
 
 ## 入口与状态
@@ -40,14 +40,14 @@
 |---|---|---|
 | 旧入口的表单没有设计阶段选择器 | `design_phase` 字段存在、永远是默认「初设」，只在预览里展示 | 新入口已有「设计阶段」分段选择；旧入口按「保持不变」不补 |
 | 内部端点路径泄漏给用户 | 预览窗「接口」一行与日志成功行都直接印 `/get_gy_bran_data` 之类 | 违反「界面不出现契约标识」校验清单，应移除 |
-| 房间号查询结果无人消费 | 响应原始 JSON 落日志一行 | 结构化呈现待做；界面拆分列为候选（概念已拆，界面暂不动） |
+| ~~房间号查询结果无人消费~~ | 第五类 2026-10-08 起不再是查询，是设备房间位置提资，回执与四个专业同形 | 不再适用（GitHub #16） |
 | 名称不统一 | 旧入口窗口标题「三维数据接口」、菜单项同；模块叫 data_publish | 新入口已叫「三维数据提资」（模块 data_handover）；旧入口按用户要求保持原名，两个入口收敛与否另议 |
 
 ## 出处
 
-- 词汇：`CONTEXT.md` → 三维数据提资（提资、管道房间号查询）
+- 词汇：`CONTEXT.md` → 三维数据提资（提资、设备房间位置、管道房间号查询）
 - 代码：`crates/plant-ui/src/data_publish.rs`（表单与预览）、`crates/plant-ui-app/src/data_publish_api.rs`（契约与提交）、`crates/plant-ui-app/src/main.rs`（`Evt::DataPublish` 日志呈现）
-- 服务端：`rs-server/src/datacenter/`（`/get_gy_bran_data` 等四个专业端点 + `/get_pipe_room_code`），再转数据中心库
+- 服务端：`rs-server/src/datacenter/`（`/get_gy_bran_data` 等四个专业端点 + 设备房间位置 `/get_bran_data_room_code`），再转数据中心库
 - 设置：`crates/plant-ui/src/settings.rs`（`DEFAULT_DATA_API_URL`）
 - 新入口：决策 `docs/adr/0036-data-handover-is-gated-by-a-precheck-of-the-elements-libraries.md`；画板 `design/三维数据提资.pen`（S15 / S15-A / S15-B / S15-C）；字段出处 `design/DATA-PUBLISH-FIELD-MAP.md`；计划 `docs/plans/2026-11-26-data-publish-precheck-plannotator.md`；等 gen-model 的那几条见规格草稿 `docs/plans/2026-11-26-gen-model-spec-draft-submission-priority-update.md`；目检记录 `docs/evidence/2026-11-26-data-handover-sim-inspection.md`
 - 新入口代码：`crates/plant-ui/src/data_handover.rs`（窗口）、`crates/plant-ui/src/data_publish_check.rs`（判据）、`crates/plant-ui-app/src/data_handover.rs`（请求与回包）、`crates/plant-ui-app/src/gallery_handover.rs`（画廊场景）；服务端用的是 gen-model 的 `GET /api/v1/node/model-status` 与 `POST /api/v1/update/execute`
