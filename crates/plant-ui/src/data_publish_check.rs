@@ -6,10 +6,11 @@
 //!
 //! 判据只在 [`judge_lib`] 一处，顺序写死（做法同 `task_queue::early_run`）：范围（够不着 / 排除）→
 //! 阻断 → 已停自动重跑 → 按单元放行 → 队列里已有它的活 → 服务端说排不了 → 需初始化 → 落后 →
-//! 已是最新却缺行 → 节点判不出 → 模型追赶中 / 没追平 → 不挡提交。
+//! 已是最新却缺行 → 节点判不出 → 模型追赶中 / 没追平 → 房间归属算完没有 → 不挡提交。
 //!
 //! 放行分两档（ADR-0036）：**按库档**是今天的服务端——库的数据水位追平文件、该库没有在排或在跑的
-//! 任务、每个提资元素的节点判定是「最新」或「没有生成单元」；**按单元档**要服务端按根回答就绪
+//! 任务、每个提资元素的节点判定是「最新」或「没有生成单元」、房间归属算完了（[`RoomsFact`]，宿主另问
+//! 一条接口；判不了的只提醒）；**按单元档**要服务端按根回答就绪
 //! （[`NodeModelStatus::publish_ready`]），给了才用。数据新不新只认库的数据水位：节点判定的「落后」只看
 //! 几何变化，改名、改描述不算，而提资交的正是属性。
 //!
@@ -48,6 +49,33 @@ pub struct NodeModelStatus {
     /// 缺席就停在按库档。字段名是暂定的，随 gen-model 那一侧的规格定稿（计划阶段四 G3）。
     #[serde(default)]
     pub publish_ready: Option<bool>,
+    /// 这个元素的房间归属算完没有。**不是节点状态接口的格子**：数据水位追平时（[`rooms_matter`]）宿主另问
+    /// `GET /api/v1/element/rooms` 填进来，放行前的最后一关用它（ADR-0036 D4）。
+    #[serde(skip)]
+    pub rooms: RoomsFact,
+}
+
+/// 一个提资元素的房间归属算完没有（gen-model `GET /api/v1/element/rooms` 的 `settled`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RoomsFact {
+    /// 没问。数据没追平时不问：那时候房间算没算完不影响判定。到了放行那一关还是这一档，按没查成算。
+    #[default]
+    NotAsked,
+    /// 算完了。
+    Settled,
+    /// 还没算完，带服务端给的原因（可能为空）。要拦。
+    Pending(String),
+    /// 判不了：层级容器（SITE / ZONE）、房间体制没就绪、服务端没有这条查询或口径不同（老版本）、
+    /// 服务端自己说判不了。只提醒，不拦。
+    Unjudged(String),
+    /// 没查成：连不上、超时、内部错。要拦。
+    Failed(String),
+}
+
+/// 这份节点状态值不值得再问一次房间归属：数据水位正好停在文件最新保存上才问。没追平的库放行不了，
+/// 房间算没算完此刻无关紧要，不为它多打一次服务端。
+pub fn rooms_matter(status: &NodeModelStatus) -> bool {
+    status.library.initialized && status.library.applied_sesno == status.library.file_latest_sesno
 }
 
 /// 所属库的事实，与 `/dbnums` 那一行同源同义。
@@ -310,6 +338,12 @@ pub enum LibForm {
     Refused(String),
     /// 数据已是最新，模型没追平，也没有任务在跑。
     ModelStale,
+    /// 数据与模型都追平了，有提资元素的房间归属还没算完。`auto` = 房间增量开着，它会自己重算；
+    /// 关着就得人来重新生成房间，归「更新不了」。
+    RoomsPending {
+        reason: String,
+        auto: bool,
+    },
     Unknown(String),
 }
 
@@ -345,14 +379,18 @@ impl LibForm {
         match self {
             Self::UpToDate | Self::ScopeCaughtUp { .. } => Class::Clear,
             Self::Lagging { .. } | Self::NeedsInit => Class::NeedsClick,
-            Self::ModelCatchingUp | Self::Queued { .. } | Self::Running { .. } => Class::InProgress,
+            Self::ModelCatchingUp
+            | Self::Queued { .. }
+            | Self::Running { .. }
+            | Self::RoomsPending { auto: true, .. } => Class::InProgress,
             Self::Blocked { .. }
             | Self::Unreachable
             | Self::OutOfScope(_)
             | Self::Parked(_)
             | Self::RowsMissing
             | Self::Refused(_)
-            | Self::ModelStale => Class::Stuck,
+            | Self::ModelStale
+            | Self::RoomsPending { auto: false, .. } => Class::Stuck,
             Self::Unknown(_) => Class::Unknown,
         }
     }
@@ -394,6 +432,7 @@ impl LibForm {
             Self::RowsMissing => "已是最新却缺行".to_owned(),
             Self::Refused(_) => "此刻排不了".to_owned(),
             Self::ModelStale => "模型没追平".to_owned(),
+            Self::RoomsPending { .. } => "房间归属待重算".to_owned(),
             Self::Unknown(_) => "没查成".to_owned(),
         }
     }
@@ -427,6 +466,12 @@ impl LibForm {
             }
             Self::RowsMissing => "数据水位已是文件最新，库里却缺这些元素的行".to_owned(),
             Self::ModelStale => "数据已是最新，模型没追平，也没有任务在跑".to_owned(),
+            Self::RoomsPending { reason, .. } if reason.trim().is_empty() => {
+                "数据与模型已追平，房间归属还没算完".to_owned()
+            }
+            Self::RoomsPending { reason, .. } => {
+                format!("房间归属还没算完：{}", first_line(reason))
+            }
             Self::Unknown(_) => "不当成最新，也不当成落后".to_owned(),
         }
     }
@@ -463,6 +508,10 @@ impl LibForm {
             Self::RowsMissing => "要对这个库重新解析".to_owned(),
             Self::Refused(_) => "按这句处理后重新检查".to_owned(),
             Self::ModelStale => "在模型树上对它「重新生成模型」".to_owned(),
+            Self::RoomsPending { auto: true, .. } => "不用点，算完自动重新检查".to_owned(),
+            Self::RoomsPending { auto: false, .. } => {
+                "房间增量没开：用顶栏「重新生成房间」".to_owned()
+            }
             Self::Unknown(_) => "重新检查".to_owned(),
         }
     }
@@ -475,6 +524,7 @@ impl LibForm {
             | Self::Unknown(reason)
             | Self::OutOfScope(reason)
             | Self::Refused(reason)
+            | Self::RoomsPending { reason, .. }
                 if !reason.trim().is_empty() =>
             {
                 Some(reason.as_str())
@@ -587,8 +637,12 @@ pub struct Report {
     pub needs_init: Vec<u32>,
     /// 此刻为什么点不了「更新到最新」；`None` = 可以点。
     pub update_blocked: Option<String>,
-    /// 房间泳道里还有多少待重算。只提醒、不拦：它跨库，饥饿态下会长期不空。
+    /// 房间泳道里还有多少待重算（跨库的总数，饥饿态下会长期不空）。能按元素判的已经按元素拦了，这个数
+    /// 只在有元素的房间归属判不了时拿来补一句。
     pub rooms_pending: Option<usize>,
+    /// 房间归属判不了的提资元素与原因（层级容器、房间体制没就绪、服务端太老）。只提醒，不拦；只收
+    /// 所在库已经放行的那些。
+    pub rooms_unjudged: Vec<(RefU64, String)>,
     /// 提资元素之外还有几个库落后或需初始化。它们不在这次更新里。
     pub others_behind: usize,
 }
@@ -596,6 +650,17 @@ pub struct Report {
 impl Report {
     pub fn allows_submit(&self) -> bool {
         self.verdict == Verdict::Ready
+    }
+
+    /// 在等的只剩房间归属：数据与模型都追平了。横幅与底栏照实说，不说成「正在更新」。
+    pub fn waiting_on_rooms_only(&self) -> bool {
+        let mut waiting = self
+            .rows
+            .iter()
+            .filter(|row| row.form.class() == Class::InProgress)
+            .peekable();
+        waiting.peek().is_some()
+            && waiting.all(|row| matches!(row.form, LibForm::RoomsPending { .. }))
     }
 
     /// 某个元素在列表里的圆点颜色：跟它所在库的行同色；已删除的是红，没查成的是黄。
@@ -653,8 +718,10 @@ impl Report {
                     .any(|row| matches!(row.form, LibForm::ScopeCaughtUp { .. }));
                 let detail = if background {
                     "提资元素所在的交付单元都已追平文件最新保存；其余单元还在后台生成，不影响这次提资。提交时会再检查一次。"
+                } else if self.rooms_unjudged.is_empty() {
+                    "提资元素所在的库，数据与模型都已追平文件最新保存，房间归属已算完。提交时会再检查一次。"
                 } else {
-                    "提资元素所在的库，数据与模型都已追平文件最新保存。提交时会再检查一次。"
+                    "提资元素所在的库，数据与模型都已追平文件最新保存；有元素的房间归属判不了，只提醒（见下）。提交时会再检查一次。"
                 };
                 (
                     Status::Success,
@@ -683,6 +750,12 @@ impl Report {
                     ),
                 )
             }
+            Verdict::Updating if self.waiting_on_rooms_only() => (
+                Status::Info,
+                "在等房间归属算完".to_owned(),
+                "要提资的数据与模型已经追平，房间归属还在重算。算完自动重新检查，届时可以提交；关闭这扇窗不会中断。"
+                    .to_owned(),
+            ),
             Verdict::Updating => (
                 Status::Info,
                 "正在把要提资的数据更新到最新".to_owned(),
@@ -740,6 +813,12 @@ pub fn judge(elements: &[ElementCheck], queue: &task_queue::Vm, claimed: &BTreeS
     }
 
     let active = active_rows(queue);
+    // 房间增量关着（服务端明说）时房间归属不会自己重算；还没拿到服务端的说法就按开着算。
+    let rooms_auto = !queue
+        .health
+        .as_ref()
+        .is_some_and(|health| !health.room_incremental);
+    let mut rooms_unjudged = Vec::new();
     let mut rows: Vec<LibRow> = by_lib
         .into_iter()
         .map(|(dbnum, members)| {
@@ -749,7 +828,17 @@ pub fn judge(elements: &[ElementCheck], queue: &task_queue::Vm, claimed: &BTreeS
             let waiting = Waiting {
                 active: active.get(&dbnum),
                 claimed: claimed.contains(&dbnum),
+                rooms_auto,
             };
+            let form = judge_lib(&statuses, registry, waiting);
+            // 房间归属判不了的元素，只在它所在的库放行时才值得一提。
+            if form.class() == Class::Clear {
+                for (refno, status) in &members {
+                    if let RoomsFact::Unjudged(reason) = &status.rooms {
+                        rooms_unjudged.push((*refno, reason.clone()));
+                    }
+                }
+            }
             LibRow {
                 dbnum,
                 db_type: registry
@@ -764,7 +853,7 @@ pub fn judge(elements: &[ElementCheck], queue: &task_queue::Vm, claimed: &BTreeS
                 initialized: library.initialized,
                 data_caught_up: library.initialized
                     && library.applied_sesno == library.file_latest_sesno,
-                form: judge_lib(&statuses, registry, waiting),
+                form,
             }
         })
         .collect();
@@ -801,6 +890,7 @@ pub fn judge(elements: &[ElementCheck], queue: &task_queue::Vm, claimed: &BTreeS
         needs_init: pick(|form| matches!(form, LibForm::NeedsInit)),
         update_blocked: update_blocked(queue),
         rooms_pending: queue.rooms_pending().filter(|pending| *pending > 0),
+        rooms_unjudged,
         others_behind: queue
             .dbnums
             .iter()
@@ -848,6 +938,8 @@ struct ActiveRow {
 struct Waiting<'a> {
     active: Option<&'a ActiveRow>,
     claimed: bool,
+    /// 房间归属会不会自己重算（房间增量开着）。
+    rooms_auto: bool,
 }
 
 /// 每个库在队列快照里的活动行。同一个库至多两行（一行运行中、一行排队中），说运行中的那一行。
@@ -1002,6 +1094,17 @@ fn judge_lib(
         }
     }
 
+    // 登记表还没说回退（没轮询到这个库，或它那一拍比这次检查旧），事实自己已经说了：数据水位比库文件的最新保存
+    // 还新。照「追平」判，换回旧版本的文件就被放行了。
+    if library.initialized && library.applied_sesno > library.file_latest_sesno {
+        return LibForm::Blocked {
+            label: "文件回退".to_owned(),
+            detail: "数据水位比库文件的最新保存还新：文件像是被换回了旧版本。若是误换，先换回正确的文件；\
+                     细节到「模型更新」的库状态页看"
+                .to_owned(),
+        };
+    }
+
     // 三、已停自动重跑。
     if let Some(failure) = ingests
         .iter()
@@ -1113,12 +1216,42 @@ fn judge_lib(
     let lib_lagging = library.model_verdict.as_deref().map(str::trim) == Some("lagging");
     let chasing = lib_lagging || library.model_task_running;
     if verdicts.iter().all(|verdict| verdict.settled()) && !chasing {
-        return LibForm::UpToDate;
+        // 十二、房间归属。数据与模型都追平了，最后看每个提资元素的房间归属算完没有。
+        return rooms_gate(statuses, waiting.rooms_auto);
     }
     if chasing || verdicts.contains(&NodeVerdict::Updating) {
         return LibForm::ModelCatchingUp;
     }
     LibForm::ModelStale
+}
+
+/// 放行前的最后一关：这个库里每个提资元素的房间归属算完没有（ADR-0036 D4）。
+///
+/// 没查成比还没算完先说：那一个答案都没有。判不了的不拦，由 [`judge`] 收进提醒。没问到的按没查成算——
+/// 走到这一关的库数据已经追平，宿主本该问过（[`rooms_matter`]），缺答案不能当成算完了。
+fn rooms_gate(statuses: &[&NodeModelStatus], auto: bool) -> LibForm {
+    let mut pending = None;
+    for status in statuses {
+        match &status.rooms {
+            RoomsFact::Settled | RoomsFact::Unjudged(_) => {}
+            RoomsFact::Pending(reason) => {
+                pending.get_or_insert(reason);
+            }
+            RoomsFact::Failed(reason) => {
+                return LibForm::Unknown(format!("房间归属没查成：{reason}"));
+            }
+            RoomsFact::NotAsked => {
+                return LibForm::Unknown("房间归属没有查到答复".to_owned());
+            }
+        }
+    }
+    match pending {
+        Some(reason) => LibForm::RoomsPending {
+            reason: reason.clone(),
+            auto,
+        },
+        None => LibForm::UpToDate,
+    }
 }
 
 // ================================================================ 数与时间
@@ -1163,8 +1296,15 @@ mod tests {
                 initialized: applied > 0,
                 ..Default::default()
             },
+            // 房间归属默认算完了：这一关由专门的测试来换别的答案。
+            rooms: RoomsFact::Settled,
             ..Default::default()
         }
+    }
+
+    fn with_rooms(mut status: NodeModelStatus, rooms: RoomsFact) -> NodeModelStatus {
+        status.rooms = rooms;
+        status
     }
 
     fn checked(n: u64, status: NodeModelStatus) -> ElementCheck {
@@ -1374,6 +1514,34 @@ mod tests {
         assert!(report.lagging.is_empty() && report.needs_init.is_empty());
         // 数据水位比文件新：不算追平，数据水位那一格不借文件的时刻。
         assert!(!report.rows[0].data_caught_up);
+    }
+
+    /// 登记表还没标出回退（没轮询到，或它那一拍比这次检查旧），事实自己已经说了：数据水位比库文件的最新保存
+    /// 还新。不许照「追平」放行。
+    #[test]
+    fn a_watermark_ahead_of_the_file_is_a_rollback_before_the_registry_says_so() {
+        // 登记表里压根没有这个库。
+        let facts = [checked(1, status(8003, "latest", 1005, 812))];
+        let report = judge(&facts, &queue(), &none());
+        let found = &report.rows[0].form;
+        assert!(
+            matches!(found, LibForm::Blocked { label, .. } if label == "文件回退"),
+            "{found:?}"
+        );
+        assert_eq!(found.state_text(), "已阻断 · 文件回退");
+        assert_eq!(report.verdict, Verdict::Stuck);
+        assert!(!report.allows_submit());
+        assert!(report.lagging.is_empty() && report.needs_init.is_empty());
+        assert_eq!(report.stuck_elements(), vec![refno(1)]);
+
+        // 登记表有这一行，但还停在回退之前的那一拍：两枚水位相等、没有异常。
+        let mut q = queue();
+        let mut stale = registry(8003);
+        stale.initialized = true;
+        stale.applied_sesno = 1005;
+        stale.file_latest_sesno = 1005;
+        q.dbnums = vec![stale];
+        assert_eq!(judge(&facts, &q, &none()).verdict, Verdict::Stuck);
     }
 
     #[test]
@@ -1857,6 +2025,109 @@ mod tests {
                 "{word}: {said:?}"
             );
         }
+    }
+
+    /// 数据与模型都追平之后还有一关：每个提资元素的房间归属算完没有（ADR-0036 D4）。
+    #[test]
+    fn rooms_are_the_last_gate_before_release() {
+        let caught = || status(8000, "latest", 92, 92);
+        assert_eq!(form(&[checked(1, caught())], &queue()), LibForm::UpToDate);
+
+        // 有一个元素还没算完：整行不放行。房间增量开着（还没拿到 health 也按开着算）就是等。
+        let pending = with_rooms(
+            caught(),
+            RoomsFact::Pending("库 8000 欠一次房间重算".into()),
+        );
+        let report = judge(
+            &[checked(1, caught()), checked(2, pending.clone())],
+            &queue(),
+            &none(),
+        );
+        assert_eq!(
+            report.rows[0].form,
+            LibForm::RoomsPending {
+                reason: "库 8000 欠一次房间重算".into(),
+                auto: true
+            }
+        );
+        assert_eq!(report.rows[0].form.class(), Class::InProgress);
+        assert_eq!(report.verdict, Verdict::Updating);
+        assert!(!report.allows_submit());
+        assert_eq!(report.rows[0].form.state_text(), "房间归属待重算");
+        // 在等的只剩房间：横幅照实说，不说成「正在更新」。
+        assert!(report.waiting_on_rooms_only());
+        assert_eq!(report.banner().1, "在等房间归属算完");
+        assert_eq!(
+            report.rows[0].detail_line(),
+            "2 个提资元素 · 房间归属还没算完：库 8000 欠一次房间重算"
+        );
+        assert!(report.lagging.is_empty() && report.needs_init.is_empty());
+
+        // 房间增量关着：不会自己重算，归「更新不了」，出路是重新生成房间。
+        let mut q = queue();
+        q.health = Some(task_queue::Health {
+            room_incremental: false,
+            ..Default::default()
+        });
+        let found = form(&[checked(1, pending)], &q);
+        assert_eq!(found.class(), Class::Stuck);
+        assert!(
+            found.way_out().contains("重新生成房间"),
+            "{}",
+            found.way_out()
+        );
+
+        // 没查成、或压根没问到：按没查成拦。
+        for rooms in [RoomsFact::Failed("连不上".into()), RoomsFact::NotAsked] {
+            let report = judge(
+                &[checked(1, with_rooms(caught(), rooms))],
+                &queue(),
+                &none(),
+            );
+            assert!(
+                matches!(report.rows[0].form, LibForm::Unknown(_)),
+                "{:?}",
+                report.rows[0].form
+            );
+            assert_eq!(report.verdict, Verdict::Unknown);
+        }
+    }
+
+    /// 判不了的（层级容器、房间体制没就绪、服务端太老）只提醒，不拦；数据没追平的库不看房间。
+    #[test]
+    fn unjudged_rooms_only_remind_and_libraries_behind_ignore_rooms() {
+        let why = "ZONE 是层级容器，范围太大，不答房间归属";
+        let container = with_rooms(
+            status(8000, "latest", 92, 92),
+            RoomsFact::Unjudged(why.into()),
+        );
+        let report = judge(
+            &[
+                checked(1, container),
+                checked(2, status(8000, "latest", 92, 92)),
+            ],
+            &queue(),
+            &none(),
+        );
+        assert_eq!(report.rows[0].form, LibForm::UpToDate);
+        assert!(report.allows_submit());
+        assert_eq!(report.rooms_unjudged, vec![(refno(1), why.to_owned())]);
+        assert!(
+            report.banner().2.contains("房间归属判不了"),
+            "{}",
+            report.banner().2
+        );
+
+        // 没追平的库：房间没问（宿主不问），照样是「落后」，不变成没查成，也不进提醒。
+        let lagging = with_rooms(status(8000, "latest", 89, 92), RoomsFact::NotAsked);
+        let report = judge(&[checked(1, lagging.clone())], &queue(), &none());
+        assert_eq!(report.rows[0].form, LibForm::Lagging { saves: 3 });
+        assert!(report.rooms_unjudged.is_empty());
+        assert!(!rooms_matter(&lagging));
+        assert!(rooms_matter(&status(8000, "latest", 92, 92)));
+        // 需初始化、文件回退同样不问。
+        assert!(!rooms_matter(&status(8021, "not_generated", 0, 12)));
+        assert!(!rooms_matter(&status(8003, "latest", 1005, 812)));
     }
 
     #[test]

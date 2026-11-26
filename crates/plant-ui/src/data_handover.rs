@@ -3,7 +3,8 @@
 //! 这是与旧入口「三维数据接口」（[`crate::data_publish`]）并排的**新入口**，旧窗一行不动。表单状态、
 //! 预览子窗与确认删除子窗是从旧入口借来的（同一个 `data_publish::State`、同两段绘制）；本窗多出来的是
 //! 右栏的提资前检查、「更新到最新」与底部的硬拦——检查没放行，「提交」就一直灰着，不提供绕过
-//! （`docs/adr/0036`）。
+//! （`docs/adr/0036`）。有检查在途时「提交」先灰着；「确认删除提资」开着的时候新的一次检查不再放行，这次提交
+//! 也收回。
 //!
 //! 判据不在这里：一行是什么形态、整体是什么判决，都由 [`crate::data_publish_check`] 给。这里只管三件事：
 //! 什么时候去问（打开、提资元素增删、点「重新检查」、队列里这几个库的活变了、更新落定、点「提交」），
@@ -132,7 +133,8 @@ enum View {
     /// 这台模型服务判不了：整块检查不画，提资照旧、不拦。
     Unsupported(String),
     Checked {
-        report: Report,
+        /// 装箱：别的变体都很小，判定结果一份有几百字节。
+        report: Box<Report>,
         at: String,
         /// 手上这份事实照画，另有一次检查在途。
         rechecking: bool,
@@ -477,6 +479,34 @@ impl State {
         }
     }
 
+    /// 「确认删除提资」还开着、提交请求还没发出去，新的一次检查却不再放行：把这次提交收回来。
+    ///
+    /// 点「提交」时查过一次，可那扇子窗开多久由人定。这期间文件又存了盘，这扇窗自己已经知道了，就不该还
+    /// 按得下「确认」。在问、还没答的时候先等；提交请求已经发出去的不追——那一步收不回来。
+    fn recall_confirmation(&mut self, view: &View) {
+        if !self.form.delete_confirmation_open || self.form.submitting {
+            return;
+        }
+        let View::Checked {
+            report,
+            rechecking: false,
+            ..
+        } = view
+        else {
+            return;
+        };
+        if report.allows_submit() && self.run.is_none() {
+            return;
+        }
+        self.form.delete_confirmation_open = false;
+        self.form.pending_request = None;
+        self.form.deletion_candidates.clear();
+        self.notice = Some(Notice {
+            tone: Status::Warn,
+            text: "确认之前又检查了一次，没有放行：这次没有提交".to_owned(),
+        });
+    }
+
     /// 本窗刚排上、还没落定的库。队列快照跟上之前，这些库按「已排上」说。
     fn claimed(&self) -> BTreeSet<u32> {
         self.run
@@ -612,13 +642,14 @@ impl State {
         let view = match (&self.check.outcome, report) {
             (Some(Outcome::Unsupported(reason)), _) => View::Unsupported(reason.clone()),
             (Some(Outcome::Checked { at, .. }), Some(report)) => View::Checked {
-                report,
+                report: Box::new(report),
                 at: at.clone(),
                 rechecking: self.check.pending.is_some(),
             },
             _ => View::Checking,
         };
         self.resolve_submit(&view, cmds);
+        self.recall_confirmation(&view);
         view
     }
 
@@ -673,7 +704,17 @@ impl State {
                     updating,
                 )
             },
-            View::Checked { report, .. } => match report.verdict {
+            View::Checked {
+                report, rechecking, ..
+            } => match report.verdict {
+                // 另有一次检查在途（加了元素、库登记表上水位动了、点了「重新检查」）：手上这份「已是最新」是
+                // 上一次的，新的回来之前不放行。
+                Verdict::Ready if *rechecking => plain(
+                    Err("正在重新检查，查完才能提交".to_owned()),
+                    Status::Info,
+                    ph::HOURGLASS,
+                    "正在重新检查 · 查完才知道能不能提交",
+                ),
                 Verdict::Ready => plain(
                     Ok(()),
                     Status::Success,
@@ -702,6 +743,15 @@ impl State {
                         )
                     }
                 }
+                Verdict::Updating if report.waiting_on_rooms_only() => Footer {
+                    side: Some(Side::Updating),
+                    ..plain(
+                        Err("房间归属还没算完，算完才能提交".to_owned()),
+                        Status::Info,
+                        ph::ARROWS_CLOCKWISE,
+                        "在等房间归属算完 · 算完自动重新检查；关闭这扇窗不会中断，进度也在任务队列里",
+                    )
+                },
                 Verdict::Updating => Footer {
                     side: Some(Side::Updating),
                     ..plain(
@@ -1567,18 +1617,34 @@ fn checked_body(
         "只碰提资元素所在的库；整体追新用「模型更新」。".to_owned()
     };
     foot(ui, t, d, ph::INFO, t.text_muted, &scope);
-    if let Some(pending) = report.rooms_pending {
-        foot(
-            ui,
-            t,
-            d,
-            ph::WARNING,
-            t.warn,
-            &format!(
-                "房间归属还有 {pending} 项待重算：房间号可能还不是最终的。这一项只提醒，不拦提交。"
-            ),
-        );
+    // 能按元素判的房间归属已经在库行上拦了；这里只说判不了的那几个。
+    if let Some(note) = rooms_note(state, report) {
+        foot(ui, t, d, ph::WARNING, t.warn, &note);
     }
+}
+
+/// 房间归属判不了的提资元素（层级容器、房间体制没就绪、服务端太老）那一句提醒：只提醒，不拦。没有这样的
+/// 元素就不说。房间泳道的待重算数跨库，只在这时候拿来补半句。
+fn rooms_note(state: &State, report: &Report) -> Option<String> {
+    let (_, reason) = report.rooms_unjudged.first()?;
+    let refnos: Vec<RefU64> = report
+        .rooms_unjudged
+        .iter()
+        .map(|(refno, _)| *refno)
+        .collect();
+    // 「只提醒、不拦」放在句首：服务端给的原因可能很长，要紧的那半句不能落在折行之后。
+    let mut note = format!(
+        "{} 个元素的房间归属判不了，只提醒、不拦提交（{}）：{}。",
+        refnos.len(),
+        names(state, &refnos),
+        reason.trim().trim_end_matches('。')
+    );
+    if let Some(pending) = report.rooms_pending {
+        note.push_str(&format!(
+            "房间泳道里还有 {pending} 项待重算，这些元素的房间号可能还不是最终的。"
+        ));
+    }
+    Some(note)
 }
 
 /// 几个元素的名字，多了只列前三个。
@@ -1957,14 +2023,17 @@ fn plan_card(
         return;
     }
     if report.verdict == Verdict::Updating {
-        strip(
-            ui,
-            t,
-            d,
-            Status::Info,
-            ph::INFO,
-            "这些库的任务不是从这扇窗发起的（自动同步或别处排的），跑完同样会自动重新检查。",
-        );
+        // 在等的只剩房间归属时横幅已经说了；否则是别处排的任务，补一句。
+        if !report.waiting_on_rooms_only() {
+            strip(
+                ui,
+                t,
+                d,
+                Status::Info,
+                ph::INFO,
+                "这些库的任务不是从这扇窗发起的（自动同步或别处排的），跑完同样会自动重新检查。",
+            );
+        }
         return;
     }
     let Some(run) = &state.last_run else {
@@ -2414,22 +2483,28 @@ fn strip(ui: &mut Ui, t: &Tokens, d: Density, tone: Status, icon: &str, text: &s
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(d.px(13.0), d.px(15.0)), Sense::hover());
                 glyph(ui, rect.center(), icon, d.px(12.0), fg);
-                ui.label(
-                    RichText::new(text)
-                        .font(Font::meta(d))
-                        .color(t.text_secondary),
+                // 横排布局里的文字默认不折行，长句会被右缘截掉：明说要折。
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text)
+                            .font(Font::meta(d))
+                            .color(t.text_secondary),
+                    )
+                    .wrap(),
                 );
             });
         });
 }
 
-/// 右栏底下的一句脚注。
+/// 右栏底下的一句脚注。长了就折行（横排布局里的文字默认不折，会被右缘截掉）。
 fn foot(ui: &mut Ui, t: &Tokens, d: Density, icon: &str, color: Color32, text: &str) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = d.px(8.0);
         let (rect, _) = ui.allocate_exact_size(vec2(d.px(13.0), d.px(15.0)), Sense::hover());
         glyph(ui, rect.center(), icon, d.px(12.0), color);
-        ui.label(RichText::new(text).font(Font::meta(d)).color(t.text_muted));
+        ui.add(
+            egui::Label::new(RichText::new(text).font(Font::meta(d)).color(t.text_muted)).wrap(),
+        );
     });
 }
 
@@ -2583,7 +2658,9 @@ fn fill(ui: &Ui, rect: Rect, r: u8, bg: Color32, stroke: Option<Color32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_publish_check::{ElementCheck, ElementFact, NodeLibrary, NodeModelStatus};
+    use crate::data_publish_check::{
+        ElementCheck, ElementFact, NodeLibrary, NodeModelStatus, RoomsFact,
+    };
     use crate::model_update::EnqueuedBatch;
     use crate::task_queue::{DbnumStatus, QueueRow, TaskEntry};
 
@@ -2624,9 +2701,18 @@ mod tests {
                     initialized: applied > 0,
                     ..Default::default()
                 },
+                // 房间归属默认算完了；要别的答案用 `with_rooms` 换。
+                rooms: RoomsFact::Settled,
                 ..Default::default()
             },
         )
+    }
+
+    fn with_rooms(mut check: ElementCheck, rooms: RoomsFact) -> ElementCheck {
+        if let ElementFact::Checked(status) = &mut check.fact {
+            status.rooms = rooms;
+        }
+        check
     }
 
     fn checked(elements: Vec<ElementCheck>) -> Outcome {
@@ -2725,6 +2811,8 @@ mod tests {
                 ..
             }
         ));
+        // 新的一份回来之前，手上那份「已是最新」不再放行。
+        assert!(state.footer(&view).submit.is_err());
         // 同一次变化不连着问。
         let (_, cmds) = tick(&mut state, &q);
         assert!(asked(&cmds).is_empty());
@@ -2786,6 +2874,8 @@ mod tests {
             &view,
             View::Checked { report, rechecking: true, .. } if report.rows.len() == 1
         ));
+        // 剩下的那个元素上一次查是最新的，可新的一次检查还在途：回来之前「提交」灰着。
+        assert!(state.footer(&view).submit.is_err());
     }
 
     #[test]
@@ -2836,6 +2926,91 @@ mod tests {
         let footer = state.footer(&view);
         assert_eq!(footer.tone, Status::Success);
         assert!(footer.hint.contains("已受理"));
+    }
+
+    /// 库登记表上有 db8000、两枚水位追平的队列。
+    fn caught_up_8000() -> task_queue::Vm {
+        let mut q = queue();
+        q.dbnums = vec![DbnumStatus {
+            dbnum: 8000,
+            file_latest_sesno: 92,
+            applied_sesno: 92,
+            initialized: true,
+            ..Default::default()
+        }];
+        q
+    }
+
+    /// 走到「确认删除提资」开着的那一步：检查放行、点了「提交」、待删除查回来了。
+    fn confirming(q: &task_queue::Vm) -> State {
+        let mut state = opened(&[1]);
+        tick(&mut state, q);
+        state.adopt_check(1, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (view, _) = tick(&mut state, q);
+        state.submit(&view, &mut Vec::new());
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (_, cmds) = tick(&mut state, q);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [Cmd::DataHandover(Action::LookupDeletions(_))]
+            ),
+            "{cmds:?}"
+        );
+        state.adopt_deletions(Ok(Vec::new()));
+        state
+    }
+
+    /// 「确认删除提资」开着的时候文件又存了一次：这扇窗自己知道了，就把这次提交收回来，不让人照着上一次的
+    /// 结论按下「确认」。
+    #[test]
+    fn a_confirmation_left_open_is_recalled_when_the_check_stops_releasing() {
+        let mut q = caught_up_8000();
+        let mut state = confirming(&q);
+
+        // 子窗开着、检查仍然放行：不动它。
+        let (_, cmds) = tick(&mut state, &q);
+        assert!(cmds.is_empty(), "{cmds:?}");
+        assert!(state.form.delete_confirmation_open && state.form.pending_request.is_some());
+
+        // 设计人员又存了一次：登记表先知道，去问；回来之前子窗先留着。
+        q.dbnums[0].file_latest_sesno = 93;
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds), vec![(3, vec![refno(1)])]);
+        assert!(state.form.delete_confirmation_open);
+
+        // 回来了，不再放行：收回，说一声，一条提交也不发。
+        state.adopt_check(3, checked(vec![fact(1, 8000, "lagging", 92, 93)]));
+        let (view, cmds) = tick(&mut state, &q);
+        assert!(cmds.is_empty(), "{cmds:?}");
+        assert!(!state.form.delete_confirmation_open && state.form.pending_request.is_none());
+        let footer = state.footer(&view);
+        assert_eq!(footer.tone, Status::Warn);
+        assert!(footer.hint.contains("没有提交"), "{}", footer.hint);
+        assert!(
+            matches!(footer.side, Some(Side::Update { .. })),
+            "{footer:?}"
+        );
+    }
+
+    /// 已经按下「确认」、提交请求在途的不追：那一步收不回来，回包照常落地。
+    #[test]
+    fn a_publish_already_sent_is_not_recalled() {
+        let mut q = caught_up_8000();
+        let mut state = confirming(&q);
+        state.form.submitting = true;
+
+        q.dbnums[0].file_latest_sesno = 93;
+        tick(&mut state, &q);
+        state.adopt_check(3, checked(vec![fact(1, 8000, "lagging", 92, 93)]));
+        tick(&mut state, &q);
+        assert!(state.form.delete_confirmation_open && state.form.pending_request.is_some());
+
+        state.adopt_published(Ok("已受理".into()));
+        let (view, _) = tick(&mut state, &q);
+        let footer = state.footer(&view);
+        assert_eq!(footer.tone, Status::Success);
+        assert!(footer.hint.contains("已受理"), "{}", footer.hint);
     }
 
     #[test]
@@ -2987,6 +3162,65 @@ mod tests {
         let (view, cmds) = tick(&mut state, &q);
         assert_eq!(asked(&cmds).len(), 1);
         assert_eq!(view, View::Checking);
+    }
+
+    /// 数据与模型追平了、房间归属还没算完：「提交」灰着，按「更新中」等，到点自己再问；算完才放行。
+    #[test]
+    fn pending_rooms_keep_submit_shut_until_they_settle() {
+        let q = queue();
+        let mut state = opened(&[1]);
+        tick(&mut state, &q);
+        let waiting = with_rooms(
+            fact(1, 8000, "latest", 92, 92),
+            RoomsFact::Pending("库 8000 欠一次房间重算".into()),
+        );
+        state.adopt_check(1, checked(vec![waiting]));
+        let (view, _) = tick(&mut state, &q);
+        let footer = state.footer(&view);
+        assert!(footer.submit.is_err());
+        assert_eq!(footer.side, Some(Side::Updating));
+        assert!(state.busy(&view), "在等：界面要自己醒来再问");
+
+        // 到点了：自己再问一次，这回算完了。
+        state.check.asked_at = None;
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds), vec![(2, vec![refno(1)])]);
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (view, _) = tick(&mut state, &q);
+        assert_eq!(state.footer(&view).submit, Ok(()));
+    }
+
+    /// 房间归属判不了的元素（层级容器、房间体制没就绪、服务端太老）只提醒、不拦，提醒里点名是谁、为什么。
+    #[test]
+    fn unjudged_rooms_are_named_in_a_reminder_and_do_not_gate() {
+        let q = queue();
+        let mut state = opened(&[1, 2]);
+        tick(&mut state, &q);
+        let container = with_rooms(
+            fact(1, 8000, "latest", 92, 92),
+            RoomsFact::Unjudged("ZONE 是层级容器，范围太大，不答房间归属。".into()),
+        );
+        state.adopt_check(1, checked(vec![container, fact(2, 8000, "latest", 92, 92)]));
+        let (view, _) = tick(&mut state, &q);
+        assert_eq!(state.footer(&view).submit, Ok(()));
+        let View::Checked { report, .. } = &view else {
+            panic!("{view:?}");
+        };
+        let note = rooms_note(&state, report).expect("有判不了的元素就要说");
+        assert_eq!(
+            note,
+            "1 个元素的房间归属判不了，只提醒、不拦提交（/E1）：ZONE 是层级容器，范围太大，不答房间归属。"
+        );
+
+        // 都判得了就不说这一句。
+        let mut plain = opened(&[1]);
+        tick(&mut plain, &q);
+        plain.adopt_check(1, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (view, _) = tick(&mut plain, &q);
+        let View::Checked { report, .. } = &view else {
+            panic!("{view:?}");
+        };
+        assert_eq!(rooms_note(&plain, report), None);
     }
 
     #[test]

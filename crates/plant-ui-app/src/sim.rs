@@ -456,6 +456,10 @@ pub struct Engine {
     batches: Vec<SimBatch>,
     room: Option<SimRoom>,
     room_owed: bool,
+    /// 哪些库欠一次房间重算（批次跑完、带了交付单元的那些），以及正在跑的这一轮房间重算要还的那几个。
+    /// 只给提资前检查的「房间归属算完没有」用：欠着或正在还的库答「还没算完」，那一轮收敛才算完。
+    rooms_owed_dbs: Vec<u32>,
+    rooms_in_round: Vec<u32>,
     paused: bool,
     pending: Vec<PendingModelUnit>,
     /// 已复活、等着自愈消失的死信：(root_refno, 到期时刻)。
@@ -492,6 +496,8 @@ impl Engine {
             batches: Vec::new(),
             room: None,
             room_owed: false,
+            rooms_owed_dbs: Vec::new(),
+            rooms_in_round: Vec::new(),
             paused: false,
             pending: Vec::new(),
             retries_due: Vec::new(),
@@ -1184,10 +1190,12 @@ impl Engine {
 
     /// `GET /api/v1/node/model-status` 的剧本版，只答提资前检查用得上的那几格：节点挂在哪个库上（见
     /// [`sim_check_dbnum`]）、库的两枚水位、此刻有没有它的批次在跑。读透形态不入库，整次检查不适用。
+    /// 数据追平的库顺带答房间归属算完没有（`GET /api/v1/element/rooms` 的 `settled` 的剧本版）：这个库
+    /// 欠着一轮房间重算、或那一轮还没收敛，就是「还没算完」。
     pub fn publish_check(&self, refnos: &[RefU64]) -> plant_ui::data_publish_check::Outcome {
         use plant_ui::data_publish_check::{
             ElementCheck, ElementFact, NodeIngestBlock, NodeIngestLib, NodeLibrary,
-            NodeModelStatus, settle,
+            NodeModelStatus, RoomsFact, rooms_matter, settle,
         };
         let elements = refnos
             .iter()
@@ -1209,7 +1217,7 @@ impl Engine {
                         } else {
                             "not_generated"
                         };
-                        ElementFact::Checked(Box::new(NodeModelStatus {
+                        let mut status = NodeModelStatus {
                             dbnum: db.dbnum,
                             verdict: verdict.to_owned(),
                             library: NodeLibrary {
@@ -1233,7 +1241,18 @@ impl Engine {
                                 }],
                             }),
                             ..Default::default()
-                        }))
+                        };
+                        // 与宿主的问法一致：数据追平了才答房间。
+                        if rooms_matter(&status) {
+                            let owed = self.rooms_owed_dbs.contains(&db.dbnum)
+                                || self.rooms_in_round.contains(&db.dbnum);
+                            status.rooms = if owed {
+                                RoomsFact::Pending(format!("库 {} 欠一次房间重算", db.dbnum))
+                            } else {
+                                RoomsFact::Settled
+                            };
+                        }
+                        ElementFact::Checked(Box::new(status))
                     }
                 };
                 ElementCheck {
@@ -1452,6 +1471,9 @@ impl Engine {
         }
         if had_units {
             self.room_owed = true;
+            if !self.rooms_owed_dbs.contains(&dbnum) {
+                self.rooms_owed_dbs.push(dbnum);
+            }
         }
         // 晚到保存排的那一次任务跑完 = 模型追上了：那根「落后约 N 根」的线随之收掉。
         if self.late_chasing.is_some_and(|(n, _)| n == dbnum) {
@@ -1533,6 +1555,8 @@ impl Engine {
         // 一次性剧本：第一轮房间收敛的同一拍，db7001 / db7002 又各来一次新保存
         // ——跑空刚追平的两条历史行，「提前执行」这才有亮起来（Ready）的那一刻。
         if converged_now {
+            // 这一轮要还的库，房间归属从这一拍起算完了。
+            self.rooms_in_round.clear();
             if self.late_save_pending {
                 self.late_save_pending = false;
                 self.late_saves(out);
@@ -1542,6 +1566,7 @@ impl Engine {
         // 队列收空、且这一轮欠着房间账 → 开一轮房间归属重算。
         if self.room_owed && !self.batches.iter().any(SimBatch::active) {
             self.room_owed = false;
+            self.rooms_in_round.append(&mut self.rooms_owed_dbs);
             self.seq += 1;
             self.room = Some(SimRoom {
                 task_id: format!("sim-room-{}", self.seq),

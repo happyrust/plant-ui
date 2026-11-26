@@ -2,7 +2,8 @@
 //!
 //! 绘制与判据在 `plant_ui::data_handover` / `plant_ui::data_publish_check`，这里只做往返：
 //!
-//! - 提资前检查：逐个元素问模型服务（`GET /api/v1/node/model-status`）。只读，不排任何任务。
+//! - 提资前检查：逐个元素问模型服务（`GET /api/v1/node/model-status`）。只读，不排任何任务。数据已经追平的元素
+//!   再问一次房间归属算完没有（`GET /api/v1/element/rooms` 的 `settled`），同样只读。
 //! - 「更新到最新」：两次执行请求（`POST /api/v1/update/execute`），先发落后的库、回执到了再发需初始化的库
 //!   ——队列先进先出，增量更新就排在首次导入前面。
 //! - 预览 / 查待删除 / 提交：与旧入口「三维数据接口」打同一组 rs-server 接口。
@@ -14,7 +15,7 @@ use plant_ui::RefU64;
 use plant_ui::data_handover::{self as window, Action};
 use plant_ui::data_publish::{DeletionCandidate, PublishPreviewData, PublishRequest};
 use plant_ui::data_publish_check::{
-    self as check, ElementCheck, ElementFact, NodeModelStatus, Outcome,
+    self as check, ElementCheck, ElementFact, NodeModelStatus, Outcome, RoomsFact,
 };
 use plant_ui::model_update::{Enqueued, Failure};
 
@@ -95,6 +96,19 @@ pub async fn handle(req: Req) -> Evt {
                             namespace,
                         )
                         .await;
+                        // 数据追平了才值得再问房间归属：没追平的库放行不了，不为它多打一次服务端。
+                        let result = match result {
+                            Ok(mut status) if check::rooms_matter(&status) => {
+                                status.rooms = rooms_fact(
+                                    model_update_api::element_rooms(
+                                        base, refno, project, mdb, namespace,
+                                    )
+                                    .await,
+                                );
+                                Ok(status)
+                            }
+                            other => other,
+                        };
                         (refno, result)
                     }
                 })
@@ -185,6 +199,52 @@ fn failed_reason(failure: &Failure) -> String {
     match failure.code.as_str() {
         "timeout" => format!("连不上模型服务，或请求超时（{}）", failure.message),
         _ => failure.message.clone(),
+    }
+}
+
+const ROOMS_NO_ROUTE: &str = "这台模型服务没有构件房间归属查询（版本较老）";
+const ROOMS_OLD_CALIBER: &str = "这台模型服务的房间归属口径与本界面不一致（版本较老）";
+
+/// 房间归属的答复收成判据要的那一格（ADR-0036 D4）。只看「算完没有」，不看归属本身。
+///
+/// - 判不了（只提醒）：服务端没有这条查询或口径不同（老版本）、选的是层级容器、房间体制没就绪、服务端自己说判不了。
+/// - 还没算完（拦）：`settled = false`，原因照登。
+/// - 没查成（拦）：其余失败——连不上、超时、内部错、服务端查不到这个构件。
+///
+/// 按错误码与答复结构分，不解析 message。
+fn rooms_fact(result: anyhow::Result<model_update_api::ElementRoomsReply>) -> RoomsFact {
+    let reply = match result {
+        Ok(reply) => reply,
+        Err(error) => {
+            let failure = model_update_api::failure_of(&error);
+            return match failure.code.as_str() {
+                model_update_api::ROUTE_MISSING => RoomsFact::Unjudged(ROOMS_NO_ROUTE.to_owned()),
+                "container" => RoomsFact::Unjudged(failure.message),
+                _ => RoomsFact::Failed(failed_reason(&failure)),
+            };
+        }
+    };
+    if reply.caliber.as_deref() != Some(data::ELEMENT_ROOMS_CALIBER) {
+        return RoomsFact::Unjudged(ROOMS_OLD_CALIBER.to_owned());
+    }
+    let said = |text: Option<String>| {
+        text.map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+    };
+    let status = reply.status.as_deref().unwrap_or_default().trim();
+    if !(status.eq_ignore_ascii_case("ready") || status.eq_ignore_ascii_case("degraded")) {
+        return RoomsFact::Unjudged(match said(reply.reason) {
+            Some(reason) => format!("房间体制未就绪：{reason}"),
+            None => "房间体制未就绪".to_owned(),
+        });
+    }
+    match reply.settled {
+        Some(true) => RoomsFact::Settled,
+        Some(false) => RoomsFact::Pending(said(reply.settled_reason).unwrap_or_default()),
+        None => RoomsFact::Unjudged(
+            said(reply.settled_reason)
+                .unwrap_or_else(|| "模型服务判断不了这个构件的房间归属算完没有".to_owned()),
+        ),
     }
 }
 
@@ -465,6 +525,86 @@ mod tests {
             "12:00:00".into(),
         );
         assert!(matches!(outcome, Outcome::Unsupported(_)));
+    }
+
+    fn rooms_reply(
+        settled: Option<bool>,
+        why: Option<&str>,
+    ) -> model_update_api::ElementRoomsReply {
+        model_update_api::ElementRoomsReply {
+            caliber: Some(data::ELEMENT_ROOMS_CALIBER.to_owned()),
+            status: Some("ready".into()),
+            settled,
+            settled_reason: why.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    /// 房间归属的答复分四种：算完了、还没算完（拦）、判不了（只提醒）、没查成（拦）。按结构与码分。
+    #[test]
+    fn room_answers_are_told_apart_by_structure_and_code() {
+        assert_eq!(
+            rooms_fact(Ok(rooms_reply(Some(true), None))),
+            RoomsFact::Settled
+        );
+        assert_eq!(
+            rooms_fact(Ok(rooms_reply(
+                Some(false),
+                Some(" 库 7997 欠一次房间重算 ")
+            ))),
+            RoomsFact::Pending("库 7997 欠一次房间重算".into())
+        );
+        // 服务端自己说判不了。
+        assert_eq!(
+            rooms_fact(Ok(rooms_reply(
+                None,
+                Some("构件不在任何生成单元里，房间归属无从计算")
+            ))),
+            RoomsFact::Unjudged("构件不在任何生成单元里，房间归属无从计算".into())
+        );
+        // 房间体制没就绪：`settled` 写什么都不作数。
+        let mut not_ready = rooms_reply(Some(true), None);
+        not_ready.status = Some("loading".into());
+        not_ready.reason = Some("常驻房间模型还在装载".into());
+        assert_eq!(
+            rooms_fact(Ok(not_ready)),
+            RoomsFact::Unjudged("房间体制未就绪：常驻房间模型还在装载".into())
+        );
+        // 答复不带口径的老构建：它说的「算完了」不作数。
+        let mut old = rooms_reply(Some(true), None);
+        old.caliber = None;
+        assert_eq!(
+            rooms_fact(Ok(old)),
+            RoomsFact::Unjudged(ROOMS_OLD_CALIBER.into())
+        );
+        // 没有这条查询、选的是层级容器：判不了。
+        assert_eq!(
+            rooms_fact(Err(api_error(
+                model_update_api::ROUTE_MISSING,
+                "HTTP 404: "
+            ))),
+            RoomsFact::Unjudged(ROOMS_NO_ROUTE.into())
+        );
+        assert_eq!(
+            rooms_fact(Err(api_error(
+                "container",
+                "ZONE 是层级容器，范围太大，不答房间归属"
+            ))),
+            RoomsFact::Unjudged("ZONE 是层级容器，范围太大，不答房间归属".into())
+        );
+        // 连不上、服务端查不到这个构件、解不出：没查成。
+        assert_eq!(
+            rooms_fact(Err(api_error("timeout", "io: Connection refused"))),
+            RoomsFact::Failed("连不上模型服务，或请求超时（io: Connection refused）".into())
+        );
+        assert!(matches!(
+            rooms_fact(Err(api_error("not_found", "构件不存在"))),
+            RoomsFact::Failed(_)
+        ));
+        assert!(matches!(
+            rooms_fact(Err(anyhow::anyhow!("解析响应失败"))),
+            RoomsFact::Failed(_)
+        ));
     }
 
     #[test]

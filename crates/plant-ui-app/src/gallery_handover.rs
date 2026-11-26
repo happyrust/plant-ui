@@ -11,6 +11,7 @@
 //! | `s15-a` | 更新中（增量在跑、首次导入在排） | S15-A |
 //! | `s15-import` | 首次导入在跑，带解析保存进度 | S15-C |
 //! | `s15-b` | 更新落定、已是最新，带本次更新结果 | S15-B |
+//! | `s15-rooms` | 数据与模型已追平，有库的房间归属待重算；另有一个元素的房间归属判不了 | — |
 //! | `s15-stuck` | 有库更新不了（文件回退、够不着、上次更新失败、元素已删除） | S15-C |
 //! | `s15-unknown` | 没查成 | S15-C |
 //! | `s15-unsupported` | 这台模型服务不支持提资前检查 | S15-C |
@@ -23,7 +24,7 @@ use plant_ui::data_handover::{self, Action, State};
 use plant_ui::data_publish::{DesignPhase, PublishElement, PublishPreviewData};
 use plant_ui::data_publish_check::{
     ElementCheck, ElementFact, NodeIngestBlock, NodeIngestFailure, NodeIngestLib, NodeLibrary,
-    NodeModelStatus, Outcome, UNSUPPORTED_NO_ROUTE, settle,
+    NodeModelStatus, Outcome, RoomsFact, UNSUPPORTED_NO_ROUTE, settle,
 };
 use plant_ui::model_update::{Enqueued, EnqueuedBatch, FileAnomaly};
 use plant_ui::style::tokens::{Density, Tokens};
@@ -37,6 +38,8 @@ pub enum Scene {
     Updating,
     Importing,
     Ready,
+    /// 数据与模型都追平了，在等房间归属重算。
+    Rooms,
     Stuck,
     Unknown,
     Unsupported,
@@ -46,11 +49,12 @@ pub enum Scene {
 
 impl Scene {
     /// 全部场景名，认不出时列给人看。
-    pub const NAMES: [&'static str; 9] = [
+    pub const NAMES: [&'static str; 10] = [
         "s15",
         "s15-a",
         "s15-import",
         "s15-b",
+        "s15-rooms",
         "s15-stuck",
         "s15-unknown",
         "s15-unsupported",
@@ -64,6 +68,7 @@ impl Scene {
             "s15-a" => Self::Updating,
             "s15-import" => Self::Importing,
             "s15-b" => Self::Ready,
+            "s15-rooms" => Self::Rooms,
             "s15-stuck" => Self::Stuck,
             "s15-unknown" => Self::Unknown,
             "s15-unsupported" => Self::Unsupported,
@@ -260,9 +265,9 @@ impl Demo {
                     refno: *refno,
                     fact: match home {
                         Some(Home::Db(dbnum)) => ElementFact::Checked(Box::new(self.status(dbnum))),
-                        Some(Home::Failed) => {
-                            ElementFact::Failed("请求模型服务失败：连接超时".to_owned())
-                        }
+                        Some(Home::Failed) => ElementFact::Failed(
+                            "连不上模型服务，或请求超时（io: Connection refused）".to_owned(),
+                        ),
                         // 场景之外新加进来的元素也归这一档：剧本里没有它。
                         Some(Home::Gone) | None => ElementFact::Gone,
                     },
@@ -285,12 +290,22 @@ impl Demo {
                 model_verdict: Some(if applied > 0 { "in_sync" } else { "not_judged" }.to_owned()),
                 ..Default::default()
             },
+            // 房间归属默认算完了；`s15-rooms` 换别的答案。
+            rooms: RoomsFact::Settled,
             ..Default::default()
+        };
+        let with_rooms = |mut status: NodeModelStatus, rooms: RoomsFact| {
+            status.rooms = rooms;
+            status
         };
         match dbnum {
             8000 => {
                 let saved_at = "2026-11-26T10:42:00+08:00";
                 match (self.scene, self.stage) {
+                    (Scene::Rooms, _) => with_rooms(
+                        lib("latest", 92, 92, saved_at),
+                        RoomsFact::Pending("库 8000 欠一次房间重算".to_owned()),
+                    ),
                     (Scene::Importing, _) | (_, Stage::After) => lib("latest", 92, 92, saved_at),
                     (_, Stage::Running { .. }) => lib("updating", 92, 92, saved_at),
                     (_, Stage::Before) => lib("latest", 89, 92, saved_at),
@@ -298,8 +313,16 @@ impl Demo {
             }
             8021 => {
                 let saved_at = "2026-11-20T16:08:00+08:00";
-                match self.stage {
-                    Stage::After => lib("latest", 12, 12, saved_at),
+                match (self.scene, self.stage) {
+                    // 这个元素当成一个层级容器：服务端不答它的房间归属，只提醒、不拦。
+                    (Scene::Rooms, _) => with_rooms(
+                        lib("latest", 12, 12, saved_at),
+                        RoomsFact::Unjudged(
+                            "ZONE 是层级容器，范围太大，不答房间归属：请按房间查看，或选它下面的管道 / 设备"
+                                .to_owned(),
+                        ),
+                    ),
+                    (_, Stage::After) => lib("latest", 12, 12, saved_at),
                     _ => lib("not_generated", 0, 12, saved_at),
                 }
             }
@@ -349,10 +372,20 @@ impl Demo {
         let mut unreachable = db(7015, 0, 5);
         unreachable.not_in_project = true;
         unreachable.file_name.clear();
+        // `s15-rooms` 里这两个库已经追平，登记表跟着说追平。
+        let caught_up = self.scene == Scene::Rooms;
         self.queue.dbnums = vec![
             db(7999, 40, 40),
-            db(8000, 89, 92),
-            db(8021, 0, 12),
+            if caught_up {
+                db(8000, 92, 92)
+            } else {
+                db(8000, 89, 92)
+            },
+            if caught_up {
+                db(8021, 12, 12)
+            } else {
+                db(8021, 0, 12)
+            },
             rolled_back,
             unreachable,
             db(8004, 70, 74),
