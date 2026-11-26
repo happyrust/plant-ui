@@ -4,7 +4,7 @@
 //! 预览子窗与确认删除子窗是从旧入口借来的（同一个 `data_publish::State`、同两段绘制）；本窗多出来的是
 //! 右栏的提资前检查、「更新到最新」与底部的硬拦——检查没放行，「提交」就一直灰着，不提供绕过
 //! （`docs/adr/0036`）。有检查在途时「提交」先灰着；「确认删除提资」开着的时候新的一次检查不再放行，这次提交
-//! 也收回。
+//! 也收回；那时候提资内容变了同样收回，检查在途时按下的「确认」先扣着、等它回来仍放行才发。
 //!
 //! 判据不在这里：一行是什么形态、整体是什么判决，都由 [`crate::data_publish_check`] 给。这里只管三件事：
 //! 什么时候去问（打开、提资元素增删、点「重新检查」、队列里这几个库的活变了、更新落定、点「更新到最新」、点「提交」），
@@ -40,6 +40,12 @@ use crate::{Cmd, RefU64};
 const RECHECK_EVERY: Duration = Duration::from_secs(3);
 /// 回执说排上了、队列快照里却一直没见到它的活：等这么久就不等了，按落定去重新检查。
 const SETTLE_GRACE: Duration = Duration::from_secs(20);
+/// 收回一次提交时底栏的两句：检查不再放行；提资内容与点「提交」时不一样了。
+const NOT_RELEASED: &str = "确认之前又检查了一次，没有放行：这次没有提交";
+const CONTENT_CHANGED: &str = "提资内容变了，这次没有提交";
+/// 「确认删除提资」那扇子窗的窗口 id。子窗由旧入口那段绘制来画（`data_publish::show_delete_confirmation`），
+/// 这里要把它提到最前，得用同一个 id（有测试守着两处一致）。
+const CONFIRM_WINDOW_ID: &str = "data-publish-delete-confirmation";
 
 // ================================================================ 动作与状态
 
@@ -80,6 +86,11 @@ pub struct State {
     submit_pending: bool,
     /// 点了「更新到最新」、发执行请求之前那次检查还在途。
     update_pending: bool,
+    /// 「确认删除提资」上按了「确认」，可另一次检查还在途：这份提交先扣着，等那一次回来再定
+    /// （[`Self::resolve_confirm`]）。
+    held_publish: Option<PublishRequest>,
+    /// 队列轮询已经说得出这台模型服务判不了（读透形态）。这时点「提交」不必再问一次。
+    no_ingest: bool,
     notice: Option<Notice>,
     /// 提资元素所在的库上一次的状态签名（队列里的活 + 库登记表上的两枚水位），以及它是对着第几份检查结果记的。
     signature: check::QueueSignature,
@@ -298,6 +309,15 @@ impl State {
     /// 待删除提资的回包：查到了就开确认删除子窗。
     pub fn adopt_deletions(&mut self, result: Result<Vec<DeletionCandidate>, String>) {
         self.form.submitting = false;
+        // 待删除还在查的时候提资内容变了：查回来的是为点「提交」那一刻的那一份查的，子窗不弹，这次不交。
+        if self.content_changed() {
+            self.form.pending_request = None;
+            self.notice = Some(Notice {
+                tone: Status::Warn,
+                text: CONTENT_CHANGED.to_owned(),
+            });
+            return;
+        }
         match result {
             Ok(candidates) => {
                 self.form.deletion_candidates = candidates;
@@ -391,6 +411,48 @@ impl State {
         self.update_pending = false;
     }
 
+    /// 提资内容（标题、提资专业、设计阶段、提资元素）与点「提交」时记下的那一份不一样了。
+    ///
+    /// 「确认」交出去的是点「提交」那一刻的那一份（与旧入口同一个做法），而那之后表单与元素列表都还能动。
+    fn content_changed(&self) -> bool {
+        self.form.pending_request.as_ref().is_some_and(|sent| {
+            let now = &self.form.request;
+            sent.title != now.title
+                || sent.category != now.category
+                || sent.design_phase != now.design_phase
+                || sent.elements != now.elements
+        })
+    }
+
+    /// 把还没发出去的这次提交收回来：关掉「确认删除提资」，底栏说一声。
+    fn withdraw(&mut self, why: &str) {
+        self.form.delete_confirmation_open = false;
+        self.form.pending_request = None;
+        self.form.deletion_candidates.clear();
+        // 扣着没发的那一份不会有回包来把「提交中」放下，在这里放。
+        if self.held_publish.take().is_some() {
+            self.form.submitting = false;
+        }
+        self.notice = Some(Notice {
+            tone: Status::Warn,
+            text: why.to_owned(),
+        });
+    }
+
+    /// 「确认删除提资」开着、提交请求还没发出去，提资内容却变了：把这次提交收回来。
+    ///
+    /// 不收回的话，移出的元素照样被交出去、新加的没有交；这扇窗此后也只检查列表里现有的元素，被移出的那个
+    /// 再有新保存就没人盯了。已经发出去的不追。
+    fn recall_changed_content(&mut self) {
+        if !self.form.delete_confirmation_open || !self.content_changed() {
+            return;
+        }
+        if self.form.submitting && self.held_publish.is_none() {
+            return;
+        }
+        self.withdraw(CONTENT_CHANGED);
+    }
+
     fn start_check(&mut self, refnos: Vec<RefU64>, cmds: &mut Vec<Cmd>) {
         self.check.epoch += 1;
         self.check.asked_at = Some(Instant::now());
@@ -446,9 +508,10 @@ impl State {
     fn submit(&mut self, view: &View, cmds: &mut Vec<Cmd>) {
         self.notice = None;
         match view {
-            // 判不了的服务端不拦：与旧入口同一条路。
-            View::Unsupported(_) => cmds.push(own(self.form.start_lookup())),
-            View::Checked { .. } => {
+            // 队列轮询已经说得出判不了（读透形态）：再问也是同一句，直接走旧入口那条路。
+            View::Unsupported(_) if self.no_ingest => cmds.push(own(self.form.start_lookup())),
+            // 判不了的服务端也先问一次：上一次的「判不了」可能是服务正在重启或升级时得出的。
+            View::Unsupported(_) | View::Checked { .. } => {
                 self.submit_pending = true;
                 let refnos = self.refnos();
                 self.start_check(refnos, cmds);
@@ -519,6 +582,8 @@ impl State {
             return;
         }
         let pass = match view {
+            // 提交前那一次还在问：上一次的「判不了」先不作数。
+            View::Unsupported(_) if self.check.pending.is_some() => return,
             View::Unsupported(_) => true,
             View::Checking
             | View::Checked {
@@ -557,13 +622,35 @@ impl State {
         if report.allows_submit() && self.run.is_none() {
             return;
         }
-        self.form.delete_confirmation_open = false;
-        self.form.pending_request = None;
-        self.form.deletion_candidates.clear();
-        self.notice = Some(Notice {
-            tone: Status::Warn,
-            text: "确认之前又检查了一次，没有放行：这次没有提交".to_owned(),
-        });
+        self.withdraw(NOT_RELEASED);
+    }
+
+    /// 「确认删除提资」上按了「确认」。另有一次检查在途时（文件又存了盘、这扇窗正在重新问）提交请求先不发：
+    /// 手上那份放行是上一次的。扣着等这一次回来，仍放行才发（[`Self::resolve_confirm`]）；没有检查在途就照旧立刻发。
+    fn confirmed(&mut self, cmd: Cmd, cmds: &mut Vec<Cmd>) {
+        match cmd {
+            Cmd::SubmitDataPublish(request) if self.check.pending.is_some() => {
+                self.held_publish = Some(request);
+            }
+            other => cmds.push(own(other)),
+        }
+    }
+
+    /// 扣着的那份提交等的检查回来了：仍放行就发出去，不放行就收回。判不了的服务端不拦，照发。
+    fn resolve_confirm(&mut self, view: &View, cmds: &mut Vec<Cmd>) {
+        if self.held_publish.is_none() || self.check.pending.is_some() {
+            return;
+        }
+        let released = match view {
+            View::Unsupported(_) => true,
+            View::Checked { report, .. } => report.allows_submit() && self.run.is_none(),
+            View::Checking | View::Empty => false,
+        };
+        if !released {
+            self.withdraw(NOT_RELEASED);
+        } else if let Some(request) = self.held_publish.take() {
+            cmds.push(Cmd::DataHandover(Action::Publish(request)));
+        }
     }
 
     /// 本窗刚排上、还没落定的库。队列快照跟上之前，这些库按「已排上」说。
@@ -619,6 +706,8 @@ impl State {
 
     /// 每帧一次：跟一下这次更新、决定要不要重新检查、把提交前那次检查接上。返回这一帧要画的东西。
     fn tick(&mut self, queue: &task_queue::Vm, cmds: &mut Vec<Cmd>) -> View {
+        // 先看提资内容还是不是点「提交」时的那一份：清单清空了下面就提前返回，轮不到别处收回。
+        self.recall_changed_content();
         let refnos = self.refnos();
         if refnos.is_empty() {
             self.check.pending = None;
@@ -631,7 +720,9 @@ impl State {
             return View::Empty;
         }
         // 队列轮询已经说得出这台模型服务判不了（读透形态）：不问，也不拦。
-        if let Some(reason) = check::not_applicable(queue) {
+        let not_applicable = check::not_applicable(queue);
+        self.no_ingest = not_applicable.is_some();
+        if let Some(reason) = not_applicable {
             self.check.pending = None;
             self.check.checked = refnos;
             self.check.outcome = Some(Outcome::Unsupported(reason.clone()));
@@ -639,6 +730,7 @@ impl State {
             let view = View::Unsupported(reason);
             self.resolve_submit(&view, cmds);
             self.resolve_update(&view, cmds);
+            self.resolve_confirm(&view, cmds);
             return view;
         }
 
@@ -711,6 +803,7 @@ impl State {
         };
         self.resolve_submit(&view, cmds);
         self.resolve_update(&view, cmds);
+        self.resolve_confirm(&view, cmds);
         self.recall_confirmation(&view);
         view
     }
@@ -845,7 +938,9 @@ impl State {
             },
         };
         // 表单这一侧的事压在检查之上：一次提交在途时别的都先不让点。
-        let in_flight = if self.form.submitting {
+        let in_flight = if self.held_publish.is_some() {
+            Some("确认前正在重新检查")
+        } else if self.form.submitting {
             Some("正在提交，请稍候")
         } else if self.form.delete_confirmation_open {
             Some("请先处理「确认删除提资」窗口")
@@ -865,6 +960,11 @@ impl State {
             footer.tone = Status::Info;
             footer.icon = ph::HOURGLASS;
             footer.hint = "更新前正在重新检查 · 名单按这一次的结果发".to_owned();
+        }
+        if self.held_publish.is_some() {
+            footer.tone = Status::Info;
+            footer.icon = ph::HOURGLASS;
+            footer.hint = "确认前正在重新检查 · 这一次仍放行才提交".to_owned();
         }
         if let Some(notice) = &self.notice {
             footer.tone = notice.tone;
@@ -903,6 +1003,10 @@ impl State {
         self.check.checked.clear();
         self.submit_pending = false;
         self.update_pending = false;
+        // 扣着没发的那份提交随窗一起作废；它不会有回包来把「提交中」放下。
+        if self.held_publish.take().is_some() {
+            self.form.submitting = false;
+        }
         self.run = None;
         self.notice = None;
     }
@@ -946,8 +1050,11 @@ pub fn show(
         );
     }
 
-    // 与旧入口同一条规矩：确认删除那一步的提交在途时，窗不跟着关。
-    state.open = keep_open || (state.form.submitting && state.form.delete_confirmation_open);
+    // 与旧入口同一条规矩：确认删除那一步的提交在途时，窗不跟着关。扣着没发的那一份不算在途，关窗就作废。
+    state.open = keep_open
+        || (state.form.submitting
+            && state.form.delete_confirmation_open
+            && state.held_publish.is_none());
     if !state.open {
         state.close();
         return cmds;
@@ -960,7 +1067,15 @@ pub fn show(
     if state.form.delete_confirmation_open
         && let Some(cmd) = data_publish::show_delete_confirmation(ctx, t, d, &mut state.form)
     {
-        cmds.push(own(cmd));
+        state.confirmed(cmd, &mut cmds);
+    }
+    // 子窗一直压在最上面。这扇窗比它大得多，点一下这扇窗（去改左栏、拖窗口头）它就整个被盖到后面去，
+    // 而底栏还写着「请先处理「确认删除提资」窗口」。
+    if state.form.delete_confirmation_open {
+        ctx.move_to_top(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new(CONFIRM_WINDOW_ID),
+        ));
     }
     cmds
 }
@@ -3025,12 +3140,23 @@ mod tests {
 
     /// 走到「确认删除提资」开着的那一步：检查放行、点了「提交」、待删除查回来了。
     fn confirming(q: &task_queue::Vm) -> State {
-        let mut state = opened(&[1]);
+        confirming_with(q, &[1])
+    }
+
+    /// 同上，提资元素是 `refnos` 这几个（都在 db8000，都已追平）。
+    fn confirming_with(q: &task_queue::Vm, refnos: &[u64]) -> State {
+        let facts = || -> Vec<ElementCheck> {
+            refnos
+                .iter()
+                .map(|n| fact(*n, 8000, "latest", 92, 92))
+                .collect()
+        };
+        let mut state = opened(refnos);
         tick(&mut state, q);
-        state.adopt_check(1, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        state.adopt_check(1, checked(facts()));
         let (view, _) = tick(&mut state, q);
         state.submit(&view, &mut Vec::new());
-        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        state.adopt_check(2, checked(facts()));
         let (_, cmds) = tick(&mut state, q);
         assert!(
             matches!(
@@ -3093,6 +3219,198 @@ mod tests {
         let footer = state.footer(&view);
         assert_eq!(footer.tone, Status::Success);
         assert!(footer.hint.contains("已受理"), "{}", footer.hint);
+    }
+
+    /// 这一帧发出的提交请求数。
+    fn published(cmds: &[Cmd]) -> usize {
+        cmds.iter()
+            .filter(|cmd| matches!(cmd, Cmd::DataHandover(Action::Publish(_))))
+            .count()
+    }
+
+    /// 这一帧发出的待删除查询数。
+    fn lookups(cmds: &[Cmd]) -> usize {
+        cmds.iter()
+            .filter(|cmd| matches!(cmd, Cmd::DataHandover(Action::LookupDeletions(_))))
+            .count()
+    }
+
+    /// 「确认删除提资」开着的时候提资内容变了：「确认」交的是点「提交」那一刻的那一份，照着按下去就是所见非所交，
+    /// 被移出的元素也没人再检查。每一种改法都把这次提交收回来。
+    #[test]
+    fn changing_the_content_recalls_an_open_confirmation() {
+        /// 对提资内容的一种改法。
+        type Edit = fn(&mut State);
+        let q = caught_up_8000();
+        let edits: [(&str, Edit); 6] = [
+            ("移出一个元素", |state: &mut State| {
+                state.remove(&[refno(2)])
+            }),
+            ("新加一个元素", |state: &mut State| {
+                state.add(PublishElement {
+                    refno: refno(3),
+                    name: "/E3".into(),
+                });
+            }),
+            ("清空", State::clear),
+            ("改标题", |state: &mut State| {
+                state.form.request.title.push('改');
+            }),
+            ("改提资专业", |state: &mut State| {
+                state.form.request.category = PublishCategory::Electrical;
+            }),
+            ("改设计阶段", |state: &mut State| {
+                state.form.request.design_phase = DesignPhase::Preliminary;
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut state = confirming_with(&q, &[1, 2]);
+            edit(&mut state);
+            let (view, cmds) = tick(&mut state, &q);
+            assert_eq!(published(&cmds), 0, "{what}：{cmds:?}");
+            assert!(
+                !state.form.delete_confirmation_open && state.form.pending_request.is_none(),
+                "{what}：子窗该收回"
+            );
+            let footer = state.footer(&view);
+            assert_eq!(footer.tone, Status::Warn, "{what}");
+            assert!(
+                footer.hint.contains("提资内容变了"),
+                "{what}：{}",
+                footer.hint
+            );
+        }
+    }
+
+    /// 待删除还在查的时候提资内容变了：查回来的是为旧的那一份查的，不弹子窗，这次不交。
+    #[test]
+    fn a_lookup_in_flight_is_dropped_when_the_content_changes() {
+        let q = caught_up_8000();
+        let facts = || {
+            vec![
+                fact(1, 8000, "latest", 92, 92),
+                fact(2, 8000, "latest", 92, 92),
+            ]
+        };
+        let mut state = opened(&[1, 2]);
+        tick(&mut state, &q);
+        state.adopt_check(1, checked(facts()));
+        let (view, _) = tick(&mut state, &q);
+        state.submit(&view, &mut Vec::new());
+        state.adopt_check(2, checked(facts()));
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(lookups(&cmds), 1, "{cmds:?}");
+        assert!(state.form.submitting);
+
+        // 查的时候移出了一个元素。
+        state.remove(&[refno(2)]);
+        tick(&mut state, &q);
+        state.adopt_deletions(Ok(Vec::new()));
+        assert!(!state.form.delete_confirmation_open && !state.form.submitting);
+        assert!(state.form.pending_request.is_none());
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(published(&cmds), 0, "{cmds:?}");
+        let footer = state.footer(&view);
+        assert!(footer.hint.contains("提资内容变了"), "{}", footer.hint);
+    }
+
+    /// 已经按下「确认」、提交请求在途时改了提资内容：不追，回包照常落地。
+    #[test]
+    fn a_publish_already_sent_is_not_recalled_by_a_content_change() {
+        let q = caught_up_8000();
+        let mut state = confirming_with(&q, &[1, 2]);
+        state.form.submitting = true;
+
+        state.remove(&[refno(2)]);
+        tick(&mut state, &q);
+        assert!(state.form.delete_confirmation_open && state.form.pending_request.is_some());
+
+        state.adopt_published(Ok("已受理".into()));
+        let (view, _) = tick(&mut state, &q);
+        let footer = state.footer(&view);
+        assert!(footer.hint.contains("已受理"), "{}", footer.hint);
+    }
+
+    /// 「确认」按下去：旧入口那段绘制把「提交中」立起来，交回一条提交命令；这里照样送进 [`State::confirmed`]。
+    fn press_confirm(state: &mut State) -> Vec<Cmd> {
+        let request = state
+            .form
+            .pending_request
+            .clone()
+            .expect("子窗开着就有记下的那一份");
+        state.form.submitting = true;
+        let mut cmds = Vec::new();
+        state.confirmed(Cmd::SubmitDataPublish(request), &mut cmds);
+        cmds
+    }
+
+    /// 「确认删除提资」开着、另一次检查在途时按「确认」：手上那份放行是上一次的，提交先扣着。这一次回来仍放行才发，
+    /// 不放行就收回；没有检查在途时照旧立刻发。
+    #[test]
+    fn confirming_while_a_check_is_in_flight_waits_for_it() {
+        // 没有检查在途：当即发出。
+        let mut q = caught_up_8000();
+        let mut state = confirming(&q);
+        let cmds = press_confirm(&mut state);
+        assert_eq!(published(&cmds), 1, "{cmds:?}");
+        assert!(state.held_publish.is_none());
+
+        // 文件又存了一次，这扇窗正在重新问：这时按「确认」，一条提交也不发。
+        let mut state = confirming(&q);
+        q.dbnums[0].file_latest_sesno = 93;
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds), vec![(3, vec![refno(1)])]);
+        let cmds = press_confirm(&mut state);
+        assert_eq!(published(&cmds), 0, "{cmds:?}");
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(published(&cmds), 0, "{cmds:?}");
+        let footer = state.footer(&view);
+        assert!(footer.submit.is_err() && footer.locked);
+        assert!(
+            footer.hint.contains("确认前正在重新检查"),
+            "{}",
+            footer.hint
+        );
+
+        // 回来了，不再放行：收回，「提交中」放下，一条提交也没发过。
+        state.adopt_check(3, checked(vec![fact(1, 8000, "lagging", 92, 93)]));
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(published(&cmds), 0, "{cmds:?}");
+        assert!(!state.form.delete_confirmation_open && !state.form.submitting);
+        assert!(state.form.pending_request.is_none() && state.held_publish.is_none());
+        let footer = state.footer(&view);
+        assert!(footer.hint.contains("没有放行"), "{}", footer.hint);
+
+        // 回来仍放行（那次保存已经被别处追平）：这时才发，发的是按下「确认」时的那一份。
+        let mut q = caught_up_8000();
+        let mut state = confirming(&q);
+        q.dbnums[0].file_latest_sesno = 93;
+        tick(&mut state, &q);
+        let cmds = press_confirm(&mut state);
+        assert_eq!(published(&cmds), 0, "{cmds:?}");
+        q.dbnums[0].applied_sesno = 93;
+        state.adopt_check(3, checked(vec![fact(1, 8000, "latest", 93, 93)]));
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(published(&cmds), 1, "{cmds:?}");
+        assert!(
+            state.held_publish.is_none() && state.form.submitting,
+            "真发出去了，等回包"
+        );
+    }
+
+    /// 扣着没发的那份提交，关窗就作废：「提交中」要放下，不然再打开时底栏一直锁着。
+    #[test]
+    fn closing_drops_a_held_publish() {
+        let mut q = caught_up_8000();
+        let mut state = confirming(&q);
+        q.dbnums[0].file_latest_sesno = 93;
+        tick(&mut state, &q);
+        press_confirm(&mut state);
+        assert!(state.held_publish.is_some() && state.form.submitting);
+
+        state.close();
+        assert!(state.held_publish.is_none() && !state.form.submitting);
+        assert!(!state.form.delete_confirmation_open && state.form.pending_request.is_none());
     }
 
     #[test]
@@ -3450,6 +3768,55 @@ mod tests {
         assert_eq!(state.footer(&view).submit, Ok(()));
     }
 
+    /// 判不了的服务端点「提交」也先问一次：上一次的「判不了」可能是服务正在重启或升级时得出的。仍判不了就照旧提交；
+    /// 这一次查成了，按查回来的结果放行或拦下。
+    #[test]
+    fn an_unsupported_service_is_asked_again_on_submit() {
+        let q = queue();
+        let unsupported = || Outcome::Unsupported(check::UNSUPPORTED_NO_ROUTE.into());
+        // 认成「不支持」的窗点了「提交」，提交前那一次还没回来。
+        let start = || {
+            let mut state = opened(&[1]);
+            tick(&mut state, &q);
+            state.adopt_check(1, unsupported());
+            let (view, _) = tick(&mut state, &q);
+            let mut cmds = Vec::new();
+            state.submit(&view, &mut cmds);
+            assert_eq!(asked(&cmds), vec![(2, vec![refno(1)])], "先问一次");
+            assert_eq!(lookups(&cmds), 0, "回来之前不碰提交接口");
+            // 回来之前：上一次的「判不了」不作数，等着。
+            let (view, cmds) = tick(&mut state, &q);
+            assert!(cmds.is_empty(), "{cmds:?}");
+            assert!(state.footer(&view).submit.is_err());
+            state
+        };
+
+        // 仍然判不了：照旧提交。
+        let mut state = start();
+        state.adopt_check(2, unsupported());
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(lookups(&cmds), 1, "{cmds:?}");
+
+        // 这一次查成了、数据落后：不提交，照新结果显示。
+        let mut state = start();
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 93)]));
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(lookups(&cmds), 0, "{cmds:?}");
+        assert!(!state.form.submitting);
+        let footer = state.footer(&view);
+        assert!(footer.hint.contains("没有提交"), "{}", footer.hint);
+        assert!(
+            matches!(footer.side, Some(Side::Update { .. })),
+            "{footer:?}"
+        );
+
+        // 这一次查成了、已是最新：接着查待删除。
+        let mut state = start();
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(lookups(&cmds), 1, "{cmds:?}");
+    }
+
     #[test]
     fn stuck_elements_can_be_moved_out_in_one_go() {
         let q = queue();
@@ -3531,6 +3898,16 @@ mod tests {
         assert_eq!(view, View::Empty);
         assert!(cmds.is_empty());
         assert!(state.footer(&view).submit.is_err());
+    }
+
+    /// 把子窗提到最前用的窗口 id，得与旧入口那段绘制给它的 id 是同一个：那边改了这里要跟着改。
+    #[test]
+    fn the_confirmation_window_id_matches_the_borrowed_dialog() {
+        let source = include_str!("data_publish.rs");
+        assert!(
+            source.contains(&format!("egui::Id::new(\"{CONFIRM_WINDOW_ID}\")")),
+            "data_publish.rs 里「确认删除提资」的窗口 id 变了，CONFIRM_WINDOW_ID 要跟着改"
+        );
     }
 
     #[test]
