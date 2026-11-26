@@ -22,9 +22,9 @@ pub mod settings;
 pub mod spooling;
 pub mod style;
 pub mod task_queue;
+pub mod virtual_hole;
 pub mod vm;
 pub mod workbench;
-pub mod virtual_hole;
 
 pub use aios_core::RefU64;
 
@@ -833,7 +833,11 @@ mod tests {
             .split_once("\n}")
             .expect("Cmd ends")
             .0;
-        for required in ["RegenerateModels {", "CleanupModels {", "ModelMutationConfirm {"] {
+        for required in [
+            "RegenerateModels {",
+            "CleanupModels {",
+            "ModelMutationConfirm {",
+        ] {
             assert!(cmd.contains(required), "{required}: {cmd}");
         }
         assert!(
@@ -885,6 +889,48 @@ mod tests {
         let record: super::ModelRecord = serde_json::from_value(legacy).unwrap();
         assert_eq!(record.tube, None);
         assert!(serde_json::to_value(&record).unwrap().get("tube").is_none());
+    }
+
+    /// 非均匀 `insts[].transform.scale`（如增量夹具 BOX 1600×1200×800、`world_trans.scale = [1, 1, 1]`）
+    /// 反序列化后按 `T · R · S` 合成模型矩阵，三轴尺寸严格保持 `1600 : 1200 : 800`（#5）。
+    #[test]
+    fn non_uniform_inst_transform_scale_preserves_trs_world_matrix() {
+        let raw = serde_json::json!({
+            "refno": "24381_100689",
+            "old_refno": null,
+            "owner": "24381_100677",
+            "world_aabb": {"mins": [200.0, 400.0, 600.0], "maxs": [1800.0, 1600.0, 1400.0]},
+            "world_trans": {
+                "translation": [1000.0, 1000.0, 1000.0],
+                "rotation": [0.0, 0.0, 0.0, 1.0],
+                "scale": [1.0, 1.0, 1.0]
+            },
+            "insts": [{
+                "geo_hash": "12296242654610097853",
+                "transform": {
+                    "translation": [0.0, 0.0, 0.0],
+                    "rotation": [0.0, 0.0, 0.0, 1.0],
+                    "scale": [1600.0, 1200.0, 800.0]
+                },
+                "is_tubi": false
+            }],
+            "has_neg": false,
+            "generic": "BOX",
+            "pts": null,
+            "date": null
+        });
+        let record: super::ModelRecord = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            record.insts[0].transform.scale.to_array(),
+            [1600.0, 1200.0, 800.0]
+        );
+        let mat = (record.world_trans * record.insts[0].transform).compute_matrix();
+        let lo = mat.transform_point3(glam::Vec3::new(-0.5, -0.5, -0.5));
+        let hi = mat.transform_point3(glam::Vec3::new(0.5, 0.5, 0.5));
+        let extent = hi - lo;
+        assert!((extent.x - 1600.0).abs() < 1e-3, "{extent:?}");
+        assert!((extent.y - 1200.0).abs() < 1e-3, "{extent:?}");
+        assert!((extent.z - 800.0).abs() < 1e-3, "{extent:?}");
     }
 
     use super::{

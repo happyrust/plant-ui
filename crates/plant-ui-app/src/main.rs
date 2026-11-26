@@ -27,10 +27,10 @@ mod settings_store;
 mod sim;
 mod source_versions;
 mod spatial_api;
+mod startup;
 mod virtual_hole;
 mod virtual_hole_pick;
 mod virtual_hole_session;
-mod startup;
 
 use std::collections::{HashMap, HashSet};
 use web_time::{Duration, Instant};
@@ -66,7 +66,7 @@ use plant_ui::model_update::{
 use plant_ui::project_picker::{self, State as ProjectPickerState};
 use plant_ui::room_browser::{self, State as RoomBrowserState, Vm as RoomBrowserVm};
 use plant_ui::room_tree::{
-    EyeSource, EyeState, ExpandNeed, LARGE_LOAD_CONFIRM_THRESHOLD, LeafSelector, RoomNodeId,
+    ExpandNeed, EyeSource, EyeState, LARGE_LOAD_CONFIRM_THRESHOLD, LeafSelector, RoomNodeId,
     RoomTreeAction, RoomTreeModel, RootsStatus, rooms_status_fallback,
 };
 use plant_ui::settings::{self, State as SettingsState};
@@ -74,16 +74,16 @@ use plant_ui::spooling::{self as spooling_ui, SpoolingAction};
 use plant_ui::style::theme_tokens::{self, set_weight_families_ready};
 use plant_ui::style::tokens::{Density, Tokens};
 use plant_ui::task_queue;
+use plant_ui::virtual_hole::{VirtualHoleOp, VirtualHoleReceipt, VirtualHoleStatus};
 use plant_ui::vm::{
     AccessPointVm, CommandLineKind, CommandLineVm, DimensionLabelVm, DimensionsDataVm,
     DimensionsVm, LogElement, ModelLoadVm, NavEntryVm, NavHistoryVm, PropKind, PropRowVm,
     PropsDataVm, PropsVm, RoomDetailDataVm, RoomDetailVm, RoomMemberVm, RoomRelationVm,
-    RoomTreeConfirmVm, RoomTreeDataVm, RoomTreeVm, RoomViewVm, RoomVm, RoomsDataVm,
-    RowVisibility, SearchHitVm, SearchRunVm, SearchVm, Selection, SpoolingDataVm,
-    SpoolingGroupVm, SpoolingMemberVm, SpoolingMembersVm, SpoolingRowVm, SpoolingVm, SubIndexVm,
-    TreeGroupLink, TreeRowVm, TreeVm, TruncationVm, UserProfileVm, View3dVm, WorkbenchVm,
+    RoomTreeConfirmVm, RoomTreeDataVm, RoomTreeVm, RoomViewVm, RoomVm, RoomsDataVm, RowVisibility,
+    SearchHitVm, SearchRunVm, SearchVm, Selection, SpoolingDataVm, SpoolingGroupVm,
+    SpoolingMemberVm, SpoolingMembersVm, SpoolingRowVm, SpoolingVm, SubIndexVm, TreeGroupLink,
+    TreeRowVm, TreeVm, TruncationVm, UserProfileVm, View3dVm, WorkbenchVm,
 };
-use plant_ui::virtual_hole::{VirtualHoleOp, VirtualHoleReceipt, VirtualHoleStatus};
 use plant_ui::workbench::{self, Pane, WorkbenchState};
 use plant_ui::{CameraPose, Cmd, IsolateMatching, NavStep};
 use plant_ui_data::{EleTreeNode, RefU64};
@@ -211,13 +211,11 @@ fn run_native() -> anyhow::Result<()> {
     if let Some(warning) = tree_source.warning.clone() {
         warnings.push(warning);
     }
-    model_update_api::set_tree_source(
-        if read_face.kind == settings::ReadFaceKind::Service {
-            tree_source.kind
-        } else {
-            settings::TreeSourceKind::Direct
-        },
-    );
+    model_update_api::set_tree_source(if read_face.kind == settings::ReadFaceKind::Service {
+        tree_source.kind
+    } else {
+        settings::TreeSourceKind::Direct
+    });
     let default_mesh_dir =
         settings_store::resolve_mesh_dir("", std::env::var_os(PLANT_MESH_DIR), &asset_root);
     let mesh_dir = settings_store::resolve_mesh_dir(
@@ -555,9 +553,9 @@ fn url_initial_room_tree_requested() -> (bool, Option<RefU64>) {
     let search = location_search();
     let room = query_value(&search, "room").and_then(|v| parse_url_refno(&v));
     let tab_room = room.is_some()
-        || query_value(&search, "tab")
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("room_tree") || t.eq_ignore_ascii_case("rooms"));
+        || query_value(&search, "tab").as_deref().is_some_and(|t| {
+            t.eq_ignore_ascii_case("room_tree") || t.eq_ignore_ascii_case("rooms")
+        });
     (tab_room, room)
 }
 
@@ -1677,6 +1675,9 @@ struct App {
     /// `claim_unloaded_model_refnos` 会把重算过的几何当成「已经有了」。
     /// 清理请求超时的目标也进这里（服务端可能删了一半）：下次点眼睛重查，空了就把残留卸掉。
     regenerate_refresh: HashSet<RefU64>,
+    /// 重新生成或清理超时摘除 `model_scopes` 时暂存的旧范围子构件快照（#17）。
+    /// 下次 `ModelScopes` 回包无论查空还是少了已删除子构件，都靠它把场景里的旧几何彻底卸掉。
+    regenerate_previous_scopes: HashMap<RefU64, Vec<RefU64>>,
     /// 任务队列视图的数据。它不跟着任何一次运行走——队列是常驻的，进程活着它就在。
     queue: task_queue::Vm,
     /// 队列的明细长连接：订阅全部任务，逐条带 task_id 回来。
@@ -1966,8 +1967,10 @@ fn hole_target_verdict(
     actual: &HashMap<RefU64, ModelVisibility>,
 ) -> HoleTargetVerdict {
     if let Some(models) = models.filter(|models| !models.is_empty()) {
-        let states: Vec<Option<ModelVisibility>> =
-            models.iter().map(|model| actual.get(model).copied()).collect();
+        let states: Vec<Option<ModelVisibility>> = models
+            .iter()
+            .map(|model| actual.get(model).copied())
+            .collect();
         if states.iter().flatten().any(|state| state.mesh_loaded > 0) {
             return HoleTargetVerdict::Loaded;
         }
@@ -2187,9 +2190,7 @@ fn cleanup_unload_plan(
     tree_parent: impl Fn(RefU64) -> Option<RefU64>,
     model_owner: &HashMap<RefU64, RefU64>,
 ) -> CleanupUnload {
-    let parent_of = |refno: RefU64| {
-        tree_parent(refno).or_else(|| model_owner.get(&refno).copied())
-    };
+    let parent_of = |refno: RefU64| tree_parent(refno).or_else(|| model_owner.get(&refno).copied());
     let in_range = |refno: RefU64| chain_hits_target(refno, target, &parent_of);
     let mut dropped_scopes: Vec<RefU64> = scopes
         .keys()
@@ -2560,6 +2561,34 @@ fn background_models_settled(
     model_drains_idle: bool,
 ) -> bool {
     pending_known && pending_empty && queue_empty && model_drains_known && model_drains_idle
+}
+
+/// 队列对模型重载屏障是否已静默（#18）：空队列自然静默；若队列已被人工暂停且没有任何正在运行的
+/// 批次（仅剩不会出队的 `queued` 行），后台不会再有新的数据批次落库，不应永久卡死已完成批次的模型重载。
+fn queue_settled_for_refresh(queue: &task_queue::QueueSnapshot) -> bool {
+    queue.rows.is_empty() || (queue.paused && !queue.rows.iter().any(|row| row.state == "running"))
+}
+
+/// 重新生成后的范围回包里需要从场景卸载的旧模型集合（#17）：
+/// - 新回包里的同名构件（要被新几何替换）；
+/// - 旧范围快照里曾存在、但新回包里已消失或整批查空的子构件（避免残留幽灵几何）。
+fn collect_regenerated_stale_models(
+    loaded_models: &mut HashSet<RefU64>,
+    previous_scope: Option<Vec<RefU64>>,
+    fresh_refs: &[RefU64],
+) -> Vec<RefU64> {
+    let mut stale = Vec::new();
+    let mut seen = HashSet::new();
+    for refno in fresh_refs
+        .iter()
+        .copied()
+        .chain(previous_scope.unwrap_or_default())
+    {
+        if seen.insert(refno) && loaded_models.remove(&refno) {
+            stale.push(refno);
+        }
+    }
+    stale
 }
 
 fn model_drains_idle(tasks: &[task_queue::TaskEntry], project: &str) -> bool {
@@ -3013,13 +3042,11 @@ impl App {
         let tree_source = startup
             .map(|startup| startup.tree_source.kind)
             .unwrap_or(adopted.tree_source);
-        model_update_api::set_tree_source(
-            if read_face == settings::ReadFaceKind::Service {
-                tree_source
-            } else {
-                settings::TreeSourceKind::Direct
-            },
-        );
+        model_update_api::set_tree_source(if read_face == settings::ReadFaceKind::Service {
+            tree_source
+        } else {
+            settings::TreeSourceKind::Direct
+        });
         let mut settings_state = SettingsState::default();
         settings_state.mesh_dir_hint = startup
             .map(|startup| startup.default_mesh_dir.clone())
@@ -3096,6 +3123,7 @@ impl App {
             direct_generate_dbnums: HashSet::new(),
             pending_data_ingest: None,
             regenerate_refresh: HashSet::new(),
+            regenerate_previous_scopes: HashMap::new(),
             // 队列面板按它决定库行「模型来源」画不画、轮询失败怎么说（计划 §5.5）。
             queue: task_queue::Vm::new(read_face),
             queue_feed: None,
@@ -3348,6 +3376,12 @@ impl App {
                             None => PropsVm::Ready(self.build_props(refno, kvs)),
                         },
                         Ok(kvs) => PropsVm::Ready(self.build_props(refno, kvs)),
+                        Err(e)
+                            if e.downcast_ref::<plant_ui_data::ElementDeleted>().is_some()
+                                || model_update_api::endpoint_missing(&e) =>
+                        {
+                            PropsVm::Verdict("该元素不存在或已在最新保存中删除".to_owned())
+                        }
                         Err(e) => {
                             let el = self.tree.element(refno);
                             self.logs.error_of(
@@ -3368,7 +3402,13 @@ impl App {
                     refno,
                     seq,
                     outcome,
-                } if accept_rooms_reply(self.vm.selection.primary(), self.rooms_seq, refno, seq) => {
+                } if accept_rooms_reply(
+                    self.vm.selection.primary(),
+                    self.rooms_seq,
+                    refno,
+                    seq,
+                ) =>
+                {
                     self.vm.rooms = match outcome {
                         data::RoomsOutcome::Ready(relations) => {
                             // 答得出了：清掉「同一原因只记一次」的记账，下次再出事还会说。
@@ -3750,7 +3790,8 @@ impl App {
                         }
                         Err(e) => {
                             self.spooling.status = SpoolingStatus::Failed(logs::error_chain(&e));
-                            self.logs.error(&mut self.vm.logs, "管段统计取数失败", &e, None);
+                            self.logs
+                                .error(&mut self.vm.logs, "管段统计取数失败", &e, None);
                         }
                     }
                     self.rebuild_spooling();
@@ -3864,6 +3905,8 @@ impl App {
                             self.latest_mesh_progress = None;
                             self.model_scope_failures = 0;
                             self.model_scopes.clear();
+                            self.regenerate_refresh.clear();
+                            self.regenerate_previous_scopes.clear();
                             self.tree.visibility_unavailable.clear();
                             self.loaded_models.clear();
                             self.model_owner.clear();
@@ -3946,7 +3989,9 @@ impl App {
                 } if epoch == self.model_scope_epoch => {
                     if self.model_scope_pending.contains(&target) {
                         // 装载计时（T0）：拆成员时第一个成员收完 = 记录首页到。
-                        if done >= 1 && let Some(timing) = self.load_timing.as_mut() {
+                        if done >= 1
+                            && let Some(timing) = self.load_timing.as_mut()
+                        {
                             timing.note_records_progress(Instant::now());
                         }
                         self.model_progress_until = None;
@@ -3965,9 +4010,8 @@ impl App {
                     self.model_scope_pending.remove(&target);
                     // 装载计时（T0）：一个目标的记录回包到了；全部目标都回了 = 记录末页到。
                     if let Some(timing) = self.load_timing.as_mut() {
-                        let (requests, bytes, records) = result
-                            .as_ref()
-                            .map_or((0, 0, 0), |loaded| {
+                        let (requests, bytes, records) =
+                            result.as_ref().map_or((0, 0, 0), |loaded| {
                                 (loaded.requests, loaded.bytes, loaded.records.len())
                             });
                         timing.note_scope(
@@ -4033,13 +4077,15 @@ impl App {
                                 // 重新生成之后查空（范围内已无可画几何）：这个目标上一次显示的旧产物
                                 // 也不该再留在场景里。
                                 if self.regenerate_refresh.remove(&target) {
-                                    let stale: Vec<RefU64> = self
-                                        .model_scopes
+                                    let prev = self
+                                        .regenerate_previous_scopes
                                         .remove(&target)
-                                        .unwrap_or_default()
-                                        .into_iter()
-                                        .filter(|refno| self.loaded_models.remove(refno))
-                                        .collect();
+                                        .or_else(|| self.model_scopes.remove(&target));
+                                    let stale = collect_regenerated_stale_models(
+                                        &mut self.loaded_models,
+                                        prev,
+                                        &[],
+                                    );
                                     for refno in &stale {
                                         self.model_owner.remove(refno);
                                     }
@@ -4089,10 +4135,19 @@ impl App {
                             // 产物，场景里同名的旧几何要换掉。先从已装账上摘下来，下面才会把它们
                             // 当新模型认领；卸旧装新交给 `View3d::refresh` 在同一批里做。
                             let stale: Vec<RefU64> = if self.regenerate_refresh.remove(&target) {
-                                refs.iter()
-                                    .copied()
-                                    .filter(|refno| self.loaded_models.remove(refno))
-                                    .collect()
+                                let prev = self.regenerate_previous_scopes.remove(&target);
+                                let fresh_set: HashSet<RefU64> = refs.iter().copied().collect();
+                                let stale = collect_regenerated_stale_models(
+                                    &mut self.loaded_models,
+                                    prev,
+                                    &refs,
+                                );
+                                for refno in &stale {
+                                    if !fresh_set.contains(refno) {
+                                        self.model_owner.remove(refno);
+                                    }
+                                }
+                                stale
                             } else {
                                 Vec::new()
                             };
@@ -4486,12 +4541,10 @@ impl App {
                             Some(run) if run.kind == model_mutation::Kind::RoomRebuild
                         );
                         if !rebuild_pending
-                            && let Some(model_mutation::Vm::WaitingResident {
-                                kind, label, ..
-                            }) = self.mutation.take()
+                            && let Some(model_mutation::Vm::WaitingResident { kind, label, .. }) =
+                                self.mutation.take()
                         {
-                            self.mutation =
-                                Some(model_mutation::Vm::Running { kind, label });
+                            self.mutation = Some(model_mutation::Vm::Running { kind, label });
                             dirty = true;
                         }
                     }
@@ -4852,7 +4905,7 @@ impl App {
                             let models_settled = background_models_settled(
                                 poll.pending_known,
                                 poll.pending.is_empty(),
-                                poll.queue.rows.is_empty(),
+                                queue_settled_for_refresh(&poll.queue),
                                 poll.tasks_error.is_none(),
                                 model_drains_idle(&poll.tasks, &self.vm.project),
                             );
@@ -4882,8 +4935,7 @@ impl App {
                                 Some(_) => {}
                                 None => self.identity_mismatch_said = false,
                             }
-                            let pbs_health =
-                                self.queue.health.as_ref().and_then(|h| h.pbs.clone());
+                            let pbs_health = self.queue.health.as_ref().and_then(|h| h.pbs.clone());
                             self.pbs_tree_observe_health(pbs_health.as_ref());
                             // 取回工作旁那行提示从这份 `/dbnums` 算：队列轮询常驻
                             // （忙 1 s / 闲 5 s），提示随每拍刷新，不再单独打一次水位表。
@@ -4991,7 +5043,8 @@ impl App {
                 }
                 data::Evt::DataPublishPreview(result) => match result {
                     Ok(preview) => {
-                        let first_selected = (!preview.datacenter.instances.is_empty()).then_some(0);
+                        let first_selected =
+                            (!preview.datacenter.instances.is_empty()).then_some(0);
                         self.data_publish_state.preview_layer =
                             data_publish::PreviewLayerChoice::Datacenter;
                         self.data_publish_state.preview_selected_instance = first_selected;
@@ -5360,9 +5413,7 @@ impl App {
                 state.segments.into_iter().collect();
             let settled_all = self.tube_pending.get_mut(&state.bran).map(|pending| {
                 pending.retain(|segment, wanted| {
-                    segments
-                        .get(segment)
-                        .is_some_and(|actual| actual != wanted)
+                    segments.get(segment).is_some_and(|actual| actual != wanted)
                 });
                 pending.is_empty()
             });
@@ -5445,7 +5496,8 @@ impl App {
                         self.hole_session.select(Some(&id));
                     }
                     let selected = self.hole_session.selected().map(str::to_string);
-                    self.pending_hole_ops.push(VirtualHoleOp::SelectHole(selected));
+                    self.pending_hole_ops
+                        .push(VirtualHoleOp::SelectHole(selected));
                     self.sync_hole_vm();
                 }
                 Cmd::MapVirtualHole { hole_id, refno } => {
@@ -5456,7 +5508,9 @@ impl App {
                         self.restore_hole_layer();
                         self.logs.info(
                             &mut self.vm.logs,
-                            format!("虚拟孔洞 {hole_id} 已手动映射到 {refno}，预览已清掉请重新发起"),
+                            format!(
+                                "虚拟孔洞 {hole_id} 已手动映射到 {refno}，预览已清掉请重新发起"
+                            ),
                         );
                     }
                 }
@@ -5535,7 +5589,8 @@ impl App {
                 }
                 Cmd::ShowVirtualHoleOriginal(on) => {
                     self.hole_session.set_show_original(on);
-                    self.pending_hole_ops.push(VirtualHoleOp::SetShowOriginal(on));
+                    self.pending_hole_ops
+                        .push(VirtualHoleOp::SetShowOriginal(on));
                     self.sync_hole_vm();
                 }
                 Cmd::SetVirtualHoleXRay(on) => {
@@ -6278,7 +6333,13 @@ impl App {
             self.auto_generate_attempted.insert(*target);
         }
         let label = regenerate_label(self.tree.label(targets[0]), targets.len());
-        if self.try_begin_data_ingest_preflight(targets.clone(), label.clone(), reason.to_string(), false, true) {
+        if self.try_begin_data_ingest_preflight(
+            targets.clone(),
+            label.clone(),
+            reason.to_string(),
+            false,
+            true,
+        ) {
             return targets;
         }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
@@ -6431,10 +6492,7 @@ impl App {
         let closed = self.mutation.take();
         // 「等房间参照模型」那一档的叉 /「取消等待」走到这里：生成请求还没发，置位开关
         // 让数据线程放弃余下目标（已发出的照常跑完——那一档没有叉，走不到这里）。
-        let waiting_cancelled = matches!(
-            closed,
-            Some(model_mutation::Vm::WaitingResident { .. })
-        );
+        let waiting_cancelled = matches!(closed, Some(model_mutation::Vm::WaitingResident { .. }));
         let Some(model_mutation::Vm::Confirm { .. }) = closed else {
             if waiting_cancelled {
                 if let Some(run) = self.mutation_run.as_ref() {
@@ -6446,10 +6504,9 @@ impl App {
                             "房间重建已在服务端后台继续；再点「重新生成房间」可重新查看进度"
                                 .to_string(),
                         ),
-                        _ => self.logs.info(
-                            &mut self.vm.logs,
-                            "已取消等待房间参照模型".to_string(),
-                        ),
+                        _ => self
+                            .logs
+                            .info(&mut self.vm.logs, "已取消等待房间参照模型".to_string()),
                     }
                 }
                 self.vm.regen_busy = false;
@@ -6484,7 +6541,13 @@ impl App {
         }
         if kind == model_mutation::Kind::Regenerate
             && dbnum.is_none()
-            && self.try_begin_data_ingest_preflight(targets.clone(), label.clone(), String::new(), true, false)
+            && self.try_begin_data_ingest_preflight(
+                targets.clone(),
+                label.clone(),
+                String::new(),
+                true,
+                false,
+            )
         {
             self.mutation_run = None;
             return;
@@ -6665,7 +6728,9 @@ impl App {
         // 自动趟（显示路径的默认重新生成）尊重期间翻成隐藏的方向：生成最长两分钟，
         // 用户中途点掉眼睛 / HideAll 不该被回执掰回显示。显式右键趟照旧一律显示。
         for target in &display {
-            self.model_scopes.remove(target);
+            if let Some(prev) = self.model_scopes.remove(target) {
+                self.regenerate_previous_scopes.insert(*target, prev);
+            }
             self.regenerate_refresh.insert(*target);
         }
         if run.auto {
@@ -6726,13 +6791,17 @@ impl App {
                     // 范围缓存并标成待重查，人点眼睛就会重查一次 records——空了就把残留卸掉，
                     // 还在就照常显示。不动 eye：超时并不知道删没删成，eye 只读渲染回执
                     // （ADR-0016），标成「未加载」会和还画着的三维对不上。
-                    self.model_scopes.remove(refno);
+                    if let Some(prev) = self.model_scopes.remove(refno) {
+                        self.regenerate_previous_scopes.insert(*refno, prev);
+                    }
                     self.regenerate_refresh.insert(*refno);
                     self.logs.warn(
                         &mut self.vm.logs,
                         format!("{label}：清理请求超时，服务端可能已删一部分；点眼睛重查确认"),
                     );
-                    failures.push(format!("{label}：清理请求超时，服务端可能已删一部分；点眼睛重查确认"));
+                    failures.push(format!(
+                        "{label}：清理请求超时，服务端可能已删一部分；点眼睛重查确认"
+                    ));
                 }
                 CleanupOutcome::Failed => {
                     let error = result.as_ref().expect_err("Failed 只来自 Err");
@@ -6807,7 +6876,9 @@ impl App {
                 );
                 if !unloaded.is_empty() {
                     self.view3d_commands
-                        .push(Cmd::Model(plant_ui::ModelAction::Unload { refnos: unloaded }));
+                        .push(Cmd::Model(plant_ui::ModelAction::Unload {
+                            refnos: unloaded,
+                        }));
                 }
                 self.mutation = None;
                 self.poll_queue_now();
@@ -6851,6 +6922,7 @@ impl App {
             self.model_scopes.remove(&key);
             self.scope_targets.remove(&key);
             self.regenerate_refresh.remove(&key);
+            self.regenerate_previous_scopes.remove(&key);
             self.tree.pending_direction.remove(&key);
             self.tree.pending_visibility.remove(&key);
         }
@@ -6887,6 +6959,7 @@ impl App {
             self.model_scopes.remove(key);
             self.scope_targets.remove(key);
             self.regenerate_refresh.remove(key);
+            self.regenerate_previous_scopes.remove(key);
             self.tree.pending_direction.remove(key);
             self.tree.pending_visibility.remove(key);
         }
@@ -7297,12 +7370,8 @@ impl App {
         let report = match result {
             Ok(report) => report,
             Err(error) => {
-                self.logs.error(
-                    &mut self.vm.logs,
-                    "虚拟孔洞表导入失败",
-                    &error,
-                    None,
-                );
+                self.logs
+                    .error(&mut self.vm.logs, "虚拟孔洞表导入失败", &error, None);
                 return;
             }
         };
@@ -7314,7 +7383,8 @@ impl App {
         self.hole_focus_pending = None;
         self.hole_target_retried.clear();
         let holes = self.hole_session.holes().to_vec();
-        self.pending_hole_ops.push(VirtualHoleOp::SetLayer { holes });
+        self.pending_hole_ops
+            .push(VirtualHoleOp::SetLayer { holes });
         self.sync_hole_vm();
         // 自动映射：RelyItemREF 解析出的参考号去库里确认真伪。
         let refnos = self.hole_session.pending_mapping_refnos();
@@ -7363,10 +7433,8 @@ impl App {
                 }
                 VirtualHoleStatus::Failed => {
                     let el = self.tree.element(receipt.refno);
-                    let error = anyhow::anyhow!(
-                        "{}",
-                        receipt.error.as_deref().unwrap_or("未知错误")
-                    );
+                    let error =
+                        anyhow::anyhow!("{}", receipt.error.as_deref().unwrap_or("未知错误"));
                     self.logs
                         .error_of(&mut self.vm.logs, el, "虚拟孔洞布尔失败", &error, None);
                 }
@@ -7464,7 +7532,8 @@ impl App {
             return;
         }
         let holes = self.hole_session.holes().to_vec();
-        self.pending_hole_ops.push(VirtualHoleOp::SetLayer { holes });
+        self.pending_hole_ops
+            .push(VirtualHoleOp::SetLayer { holes });
     }
 
     fn refetch_props(&mut self, refno: RefU64) {
@@ -7499,11 +7568,7 @@ impl App {
     /// 认面板先看在册登记表、再看模型树（`vm.selection_noun`，选中与树重建时同步）：从房间树、
     /// 三维拾取或搜索选中时，模型树多半还没展开到那一行，只看树就认不出来。登记表晚到、
     /// 树重建之后各再看一眼。
-    fn apply_panel_room_registry(
-        &mut self,
-        rooms: HashSet<RefU64>,
-        panels: Vec<(RefU64, RefU64)>,
-    ) {
+    fn apply_panel_room_registry(&mut self, rooms: HashSet<RefU64>, panels: Vec<(RefU64, RefU64)>) {
         self.vm.room_refnos = rooms;
         let mut by_room: HashMap<RefU64, Vec<RefU64>> = HashMap::new();
         for &(panel, room) in &panels {
@@ -7619,7 +7684,10 @@ impl App {
             // 房间体与成员。按信息说一句就走，不升级成警告。
             self.logs.info(
                 &mut self.vm.logs,
-                format!("房间 {} 是空房壳（没有面板也没有成员），无处取景", detail.room_num),
+                format!(
+                    "房间 {} 是空房壳（没有面板也没有成员），无处取景",
+                    detail.room_num
+                ),
             );
             return;
         }
@@ -7697,10 +7765,8 @@ impl App {
             Ok(records) if !records.is_empty() => records,
             Ok(_) => return self.room_volume_fallback("在册面板都还没有模型".to_owned()),
             Err(error) => {
-                return self.room_volume_fallback(format!(
-                    "房间体取不到：{}",
-                    logs::error_chain(&error)
-                ));
+                return self
+                    .room_volume_fallback(format!("房间体取不到：{}", logs::error_chain(&error)));
             }
         };
         let truncate = self.truncate_tubes();
@@ -7721,7 +7787,8 @@ impl App {
             .filter(|panel| !found.contains(panel))
             .count();
         // 缺面板就不截：宁可不截，也不按半个房间截。半透明照样画，看得见缺在哪。
-        let unavailable = (missing > 0).then(|| format!("{missing} 块在册面板没有模型，房间体不全"));
+        let unavailable =
+            (missing > 0).then(|| format!("{missing} 块在册面板没有模型，房间体不全"));
         // 上一次房间体没取到、兜底把面板放进了隔离：这次取到了，按正常口径重新隔离。
         if std::mem::take(&mut ctx.volume_failed) {
             self.view3d_commands.push(Cmd::Model(room_view_isolate(
@@ -7810,7 +7877,8 @@ impl App {
             volume_failed,
         )));
         if !volume_failed {
-            self.pending_room_volume.push(RoomVolumeUpdate::Truncate(on));
+            self.pending_room_volume
+                .push(RoomVolumeUpdate::Truncate(on));
         }
         if let Some(view) = self.vm.room_view.as_mut() {
             view.truncate = on;
@@ -8314,6 +8382,8 @@ impl App {
         self.latest_mesh_progress = None;
         self.model_scope_failures = 0;
         self.model_scopes.clear();
+        self.regenerate_refresh.clear();
+        self.regenerate_previous_scopes.clear();
         self.model_scope_pending.clear();
         // 在途的范围查询说的是清场前那个世界，回包一律作废。库级探针同帧换代，
         // 在途账一并摘掉，不然这一库就再也探不动了；已问出的结论（known）仍有效。
@@ -8592,6 +8662,8 @@ impl App {
         self.focus_bounds_request.cancel();
         self.model_scope_epoch = self.model_scope_epoch.wrapping_add(1);
         self.model_scopes.clear();
+        self.regenerate_refresh.clear();
+        self.regenerate_previous_scopes.clear();
         // 库级结论与「每会话一发」的账都记上一段连接的：换接入点后重新问。
         self.dbnum_model_known.clear();
         self.dbnum_model_probing.clear();
@@ -9653,10 +9725,9 @@ impl App {
         }
         if let Ok(Some(block)) = &result
             && block.enabled
-            && let Some(lib) = block
-                .libraries
-                .iter()
-                .find(|l| l.action == "would_enqueue" && !self.direct_generate_dbnums.contains(&l.dbnum))
+            && let Some(lib) = block.libraries.iter().find(|l| {
+                l.action == "would_enqueue" && !self.direct_generate_dbnums.contains(&l.dbnum)
+            })
         {
             if let Some(pending) = self.pending_data_ingest.as_mut() {
                 pending.dbnum = Some(lib.dbnum);
@@ -9864,18 +9935,17 @@ mod tests {
         AutoRefresh, CleanupOutcome, CleanupUnload, EMPTY_SCOPE_HINT, EleTreeNode, GenerateOutcome,
         ModelVisibility, ModelVisibilityPlan, PanelRoomResolution, RefU64, ReloadSnapshot,
         RowVisibility, TreeModel, TreeRowVm, Window, auto_refresh, background_models_settled,
-        begin_get_work, cache_model_scope, claim_unloaded_model_refnos,         cleanup_outcome,
-        cleanup_unload_plan,
-        dbnum_unload_set, command_reply_is_current, complete_refresh_generation,
-        empty_props_verdict, expand_room_model_targets,
-        finished_after, generate_outcome, generate_summary, group_skip_note, in_mdb_path,
-        is_panel_noun, mark_model_scope_unavailable, model_drains_idle, model_progress_terminal,
+        begin_get_work, cache_model_scope, claim_unloaded_model_refnos, cleanup_outcome,
+        cleanup_unload_plan, command_reply_is_current, complete_refresh_generation,
+        dbnum_unload_set, empty_props_verdict, expand_room_model_targets, finished_after,
+        generate_outcome, generate_summary, group_skip_note, in_mdb_path, is_panel_noun,
+        mark_model_scope_unavailable, model_drains_idle, model_progress_terminal,
         model_source_changed_line, model_visibility_plan, needs_children_query, panel_room_query,
-        read_face_switch,
-        refresh_anchor, regenerate_label, reload_snapshot, resolve_panel_room_reply,
-        restore_model_reload, scope_not_generated, settle_pending_directions,
-        settle_refresh_generation, settled_pending_roots, sync_ime_window, take_hidden_for_replay,
-        task_matches_project, task_queue, tree_label, viewport_fits_window, without_group_targets,
+        read_face_switch, refresh_anchor, regenerate_label, reload_snapshot,
+        resolve_panel_room_reply, restore_model_reload, scope_not_generated,
+        settle_pending_directions, settle_refresh_generation, settled_pending_roots,
+        sync_ime_window, take_hidden_for_replay, task_matches_project, task_queue, tree_label,
+        viewport_fits_window, without_group_targets,
     };
     // 房间视图 · 直段截断（2026-09-29 计划 M4）的纯函数与编排账。
     use super::{
@@ -10013,9 +10083,18 @@ mod tests {
     #[test]
     fn a_deferred_room_tree_action_requests_leaves_before_it_runs() {
         use super::{DeferredStep, deferred_step};
-        assert_eq!(deferred_step(false, true, false, false, false), DeferredStep::Wait);
-        assert_eq!(deferred_step(true, true, true, false, false), DeferredStep::Wait);
-        assert_eq!(deferred_step(false, false, false, false, false), DeferredStep::Abort);
+        assert_eq!(
+            deferred_step(false, true, false, false, false),
+            DeferredStep::Wait
+        );
+        assert_eq!(
+            deferred_step(true, true, true, false, false),
+            DeferredStep::Wait
+        );
+        assert_eq!(
+            deferred_step(false, false, false, false, false),
+            DeferredStep::Abort
+        );
         assert_eq!(
             deferred_step(false, false, true, false, false),
             DeferredStep::RequestLeaves,
@@ -10026,9 +10105,18 @@ mod tests {
             DeferredStep::RequestLeaves,
             "没补过叶子时在途 / 失败都由补那一轮去处理（失败的组会重发）"
         );
-        assert_eq!(deferred_step(true, false, true, true, false), DeferredStep::Wait);
-        assert_eq!(deferred_step(true, false, true, false, true), DeferredStep::Abort);
-        assert_eq!(deferred_step(true, false, true, false, false), DeferredStep::Execute);
+        assert_eq!(
+            deferred_step(true, false, true, true, false),
+            DeferredStep::Wait
+        );
+        assert_eq!(
+            deferred_step(true, false, true, false, true),
+            DeferredStep::Abort
+        );
+        assert_eq!(
+            deferred_step(true, false, true, false, false),
+            DeferredStep::Execute
+        );
     }
 
     /// 虚拟孔洞等目标落地的裁决：范围没解出且在查 → 等；查空 → 作废；解出了但网格还在装 → 等；任一模型画出来 → 做；
@@ -10045,7 +10133,10 @@ mod tests {
             mesh_failed: failed,
         };
         let empty: HashMap<RefU64, ModelVisibility> = HashMap::new();
-        assert_eq!(hole_target_verdict(true, false, None, &empty), HoleTargetVerdict::Waiting);
+        assert_eq!(
+            hole_target_verdict(true, false, None, &empty),
+            HoleTargetVerdict::Waiting
+        );
         assert_eq!(
             hole_target_verdict(false, false, None, &empty),
             HoleTargetVerdict::Waiting,
@@ -10106,10 +10197,7 @@ mod tests {
         let show_at = branch.find(show).expect("显示语句");
         let verdict_at = branch.find("hole_target_verdict(").expect("裁决");
         assert!(show_at < verdict_at, "显示要在裁决之前：{branch}");
-        let else_part = branch
-            .split_once("} else {")
-            .expect("未加载分支")
-            .1;
+        let else_part = branch.split_once("} else {").expect("未加载分支").1;
         assert!(
             !else_part.contains("set_model_visible"),
             "`else` 里不该再显示一次：{else_part}"
@@ -10307,7 +10395,11 @@ mod tests {
         );
     }
 
-    fn room_detail(panels: &[u64], members: &[u64], carriers: &[u64]) -> plant_ui_data::room::RoomDetail {
+    fn room_detail(
+        panels: &[u64],
+        members: &[u64],
+        carriers: &[u64],
+    ) -> plant_ui_data::room::RoomDetail {
         let refnos = |ids: &[u64]| ids.iter().map(|id| RefU64(*id)).collect::<Vec<_>>();
         plant_ui_data::room::RoomDetail {
             room: RefU64(1),
@@ -10585,7 +10677,10 @@ mod tests {
             ..generate_reply(model_update_api::GenerateStatus::Generated)
         };
         let line = generate_summary("GPSET /GS-1", &members);
-        assert!(line.contains("3 个生成根") && !line.contains("分组为空"), "{line}");
+        assert!(
+            line.contains("3 个生成根") && !line.contains("分组为空"),
+            "{line}"
+        );
     }
 
     fn generate_reply(status: model_update_api::GenerateStatus) -> model_update_api::GenerateReply {
@@ -10639,7 +10734,9 @@ mod tests {
 
         let source = include_str!("main.rs");
         let confirm = source
-            .split_once("fn settle_mutation_confirm(&mut self, accepted: bool, purge_meshes: bool) {")
+            .split_once(
+                "fn settle_mutation_confirm(&mut self, accepted: bool, purge_meshes: bool) {",
+            )
             .expect("确认那一步")
             .1
             .split_once("fn settle_models_generated(")
@@ -10688,7 +10785,9 @@ mod tests {
             "只有两个清理档消费它（重新生成那一档丢掉）：{confirm}"
         );
         let begin = source
-            .split_once("fn begin_mutation(&mut self, kind: model_mutation::Kind, targets: Vec<RefU64>) {")
+            .split_once(
+                "fn begin_mutation(&mut self, kind: model_mutation::Kind, targets: Vec<RefU64>) {",
+            )
             .expect("开框那一步")
             .1
             .split_once("fn begin_dbnum_model_cleanup(")
@@ -10807,8 +10906,10 @@ mod tests {
         let mut tree = TreeModel::default();
         tree.roots = vec![node(site_a, "SITE", 2), node(site_b, "SITE", 0)];
         tree.group_roots = vec![node(group, "GPWL", 1)];
-        tree.children
-            .insert(site_a, vec![node(zone, "ZONE", 1), node(nested_site, "SITE", 0)]);
+        tree.children.insert(
+            site_a,
+            vec![node(zone, "ZONE", 1), node(nested_site, "SITE", 0)],
+        );
         assert_eq!(
             tree.top_sites_among(&[zone, site_b, nested_site, group, site_a]),
             vec![site_b, site_a]
@@ -11371,7 +11472,10 @@ mod tests {
             .split_once("fn forget_cleaned_scope(")
             .expect("下一个方法")
             .0;
-        assert!(!settle.contains("data::Req::"), "清理回执不再发请求：{settle}");
+        assert!(
+            !settle.contains("data::Req::"),
+            "清理回执不再发请求：{settle}"
+        );
         assert!(
             !settle.contains("set_model_visible"),
             "清理后不走显示那条路：{settle}"
@@ -11394,7 +11498,10 @@ mod tests {
             .split_once("CleanupOutcome::Unknown => {")
             .expect("超时那一档")
             .0;
-        assert!(!rejected.contains("forget_cleaned_scope("), "409 不卸载：{rejected}");
+        assert!(
+            !rejected.contains("forget_cleaned_scope("),
+            "409 不卸载：{rejected}"
+        );
         assert!(rejected.contains("error("), "409 是 ERROR：{rejected}");
         let unknown = settle
             .split_once("CleanupOutcome::Unknown => {")
@@ -11403,7 +11510,10 @@ mod tests {
             .split_once("CleanupOutcome::Failed => {")
             .expect("失败那一档")
             .0;
-        assert!(!unknown.contains("forget_cleaned_scope("), "超时不卸载：{unknown}");
+        assert!(
+            !unknown.contains("forget_cleaned_scope("),
+            "超时不卸载：{unknown}"
+        );
         assert!(unknown.contains("warn("), "超时是 WARN：{unknown}");
         assert!(
             unknown.contains("regenerate_refresh.insert("),
@@ -12479,6 +12589,52 @@ mod tests {
     }
 
     #[test]
+    fn paused_queue_with_only_queued_rows_does_not_block_refresh_barrier() {
+        let mut snap = plant_ui::task_queue::QueueSnapshot {
+            paused: false,
+            rows: vec![plant_ui::task_queue::QueueRow {
+                task_id: "q-1".into(),
+                dbnum: 7999,
+                state: "queued".into(),
+                ..Default::default()
+            }],
+        };
+        assert!(!super::queue_settled_for_refresh(&snap));
+
+        snap.paused = true;
+        assert!(super::queue_settled_for_refresh(&snap));
+
+        snap.rows.push(plant_ui::task_queue::QueueRow {
+            task_id: "r-1".into(),
+            dbnum: 7999,
+            state: "running".into(),
+            ..Default::default()
+        });
+        assert!(!super::queue_settled_for_refresh(&snap));
+    }
+
+    #[test]
+    fn collect_regenerated_stale_models_unloads_both_empty_and_deleted_children() {
+        let a = RefU64(101);
+        let b = RefU64(102);
+        let c = RefU64(103);
+
+        // 场景 1：重生成后查空，旧范围里的 a、b 都要卸掉。
+        let mut loaded = std::collections::HashSet::from([a, b]);
+        let stale_empty =
+            super::collect_regenerated_stale_models(&mut loaded, Some(vec![a, b]), &[]);
+        assert_eq!(stale_empty, vec![a, b]);
+        assert!(loaded.is_empty());
+
+        // 场景 2：重生成后 b 被删、a 保留、新增 c —— 已装的 a（待替换）和 b（已消失）都进 stale。
+        let mut loaded = std::collections::HashSet::from([a, b]);
+        let stale_partial =
+            super::collect_regenerated_stale_models(&mut loaded, Some(vec![a, b]), &[a, c]);
+        assert_eq!(stale_partial, vec![a, b]);
+        assert!(loaded.is_empty());
+    }
+
+    #[test]
     fn a_running_model_drain_holds_the_ui_refresh_barrier_but_yielded_is_terminal() {
         let mut drain = plant_ui::task_queue::TaskEntry {
             task_id: "model-1".into(),
@@ -13183,7 +13339,9 @@ mod tests {
         );
 
         // `reveal_tree` 是「只滚树」的那一半，选中归 `locate`。
-        let reveal_body = body_of("fn reveal_tree(&mut self, refno: RefU64, from_command: bool, selects: bool) -> Locate {");
+        let reveal_body = body_of(
+            "fn reveal_tree(&mut self, refno: RefU64, from_command: bool, selects: bool) -> Locate {",
+        );
         assert!(
             !reveal_body.contains("self.select("),
             "reveal_tree 不许换选中，那是 locate 的事：{reveal_body}"
@@ -13202,7 +13360,8 @@ mod tests {
         assert!(select < delegate, "先选中、再带树过去：{locate}");
 
         // 树外元素的两条文案各说各的：只滚树的那条来路没换过属性，不能自称「已选中」。
-        let ancestors = body_of("fn apply_ancestors(&mut self, refno: RefU64, chain: Vec<RefU64>) -> bool {");
+        let ancestors =
+            body_of("fn apply_ancestors(&mut self, refno: RefU64, chain: Vec<RefU64>) -> bool {");
         assert!(
             ancestors.contains("树外元素：已选中并显示属性，不切换 MDB")
                 && ancestors.contains("树外元素：不在当前 MDB 的模型树里，树没有跟随"),
@@ -13752,7 +13911,8 @@ impl App {
         // 比对而不是监听设置变更：主题的写入口不止设置窗一处，这里只认结果。
         if self.sent_viewport_grid != Some(t.viewport_grid) {
             self.sent_viewport_grid = Some(t.viewport_grid);
-            self.view3d_commands.push(Cmd::SetViewportGrid(t.viewport_grid));
+            self.view3d_commands
+                .push(Cmd::SetViewportGrid(t.viewport_grid));
         }
         // 同理把三维外观送下去：首帧一次，之后只在已存设置变了时发（设置窗「保存」落到 saved 的那一帧）。
         let look = self.settings_state.saved.look;
@@ -13939,13 +14099,11 @@ impl App {
                 self.settings_state.read_face_lock.is_some(),
             ) {
                 self.tree_source = next_tree_source;
-                model_update_api::set_tree_source(
-                    if kind == settings::ReadFaceKind::Service {
-                        next_tree_source
-                    } else {
-                        settings::TreeSourceKind::Direct
-                    },
-                );
+                model_update_api::set_tree_source(if kind == settings::ReadFaceKind::Service {
+                    next_tree_source
+                } else {
+                    settings::TreeSourceKind::Direct
+                });
                 self.switch_read_face(kind);
             } else if self.read_face == settings::ReadFaceKind::Service
                 && next_tree_source != self.tree_source
@@ -13966,8 +14124,7 @@ impl App {
         }
         // 布尔作业是异步的：计算中有回执没回来时催下一帧，计数别停在旧数字上。
         if self.vm.virtual_holes.calculating > 0 {
-            ui.ctx()
-                .request_repaint_after(Duration::from_millis(200));
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
         self.poll_queue(ui.ctx());
         // PBS 树重建中：面板在前台时隔一会儿再问一次根。

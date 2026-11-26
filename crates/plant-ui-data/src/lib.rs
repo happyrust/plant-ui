@@ -77,10 +77,7 @@ pub async fn site_nodes() -> Result<Vec<EleTreeNode>> {
         return Ok(nodes);
     }
     // 列与 rs-core 的 MDB SITE 查询一致，模型树拿到的是同一种节点。
-    let mut response = SUL_DB
-        .query(EXTRA_SITE_SQL)
-        .bind(("extra", extra))
-        .await?;
+    let mut response = SUL_DB.query(EXTRA_SITE_SQL).bind(("extra", extra)).await?;
     let extra_nodes: Vec<EleTreeNode> = response.take(0)?;
     Ok(merge_site_nodes(nodes, extra_nodes))
 }
@@ -167,7 +164,35 @@ pub async fn child_nodes(refno: RefnoEnum) -> Result<Vec<EleTreeNode>> {
 /// OWNER 链，只能现查一条出来。链长由查询侧的 `fn::ancestor` 定死（见
 /// `resource/surreal/common.surql`），比那个层数更深的元素在这里回不出根，
 /// 定位那边会把它当树外元素——真遇到就得先把那个函数放深。
+/// 库供数下目标元素已在最新保存中被标记为软删除（`pe.deleted = true`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElementDeleted(pub RefU64);
+
+impl std::fmt::Display for ElementDeleted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "元素 {} 已在最新保存中删除", self.0.to_slash_string())
+    }
+}
+
+impl std::error::Error for ElementDeleted {}
+
+async fn is_pe_deleted(refno: RefnoEnum) -> Result<bool> {
+    let mut response = SUL_DB
+        .query(format!(
+            "SELECT VALUE deleted FROM ONLY {};",
+            refno.to_pe_key()
+        ))
+        .await?
+        .check()?;
+    let deleted: Option<bool> = response.take(0)?;
+    Ok(deleted.unwrap_or(false))
+}
+
 pub async fn ancestor_refnos(refno: RefnoEnum) -> Result<Vec<RefU64>> {
+    aios_core::clear_all_caches_batch(&[refno]).await;
+    if is_pe_deleted(refno).await? {
+        return Ok(Vec::new());
+    }
     Ok(aios_core::query_ancestor_refnos(refno)
         .await?
         .into_iter()
@@ -664,6 +689,11 @@ pub struct Attr {
 /// `StringType`，只看它的话「引用」「未设值」「真文本」三者分不开，可编辑判定
 /// 就会把引用错当文本放开。原始版带 `#[cached]`，第二次查同一元素不再打库。
 pub async fn element_props(refno: RefnoEnum) -> Result<Vec<Attr>> {
+    // 每次查属性前驱逐单元素内存缓存，确保外部增量修改或删除后无需重启即可读到最新值（#3）。
+    aios_core::clear_all_caches_batch(&[refno]).await;
+    if is_pe_deleted(refno).await? {
+        return Err(ElementDeleted(refno.refno()).into());
+    }
     let attmap = aios_core::get_ui_named_attmap(refno).await?;
     let mut raw = aios_core::get_named_attmap_with_uda(refno).await.ok();
     // UI 版取类型之前先补了一轮字典默认值，这里不补两张表的键集就对不上：凡是取自
@@ -777,7 +807,12 @@ mod extra_site_tests {
         );
         let names: Vec<_> = merged.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["/A", "/B", "/PIPE_4DK_FWD"]);
-        assert!(merged.iter().enumerate().all(|(i, n)| n.order as usize == i));
+        assert!(
+            merged
+                .iter()
+                .enumerate()
+                .all(|(i, n)| n.order as usize == i)
+        );
     }
 
     /// 没写补充名单就不追加：与引入前逐位相同。
@@ -786,7 +821,10 @@ mod extra_site_tests {
         let merged = merge_site_nodes(vec![site(1, "/A")], Vec::new());
         assert_eq!(merged.len(), 1);
         assert!(normalise_dbnums(None).is_empty());
-        assert_eq!(normalise_dbnums(Some(vec![251095, 251137, 251095])), [251095, 251137]);
+        assert_eq!(
+            normalise_dbnums(Some(vec![251095, 251137, 251095])),
+            [251095, 251137]
+        );
     }
 
     /// 查询只认未软删的 SITE，并按补充名单过滤。
