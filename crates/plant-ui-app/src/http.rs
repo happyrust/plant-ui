@@ -6,7 +6,8 @@
 //!
 //! - 桌面版：直接用 `ureq`（`ehttp` 底下就是它），把超时设成从解析地址到收完响应体的总超时。到点连接断开，
 //!   请求线程退出。
-//! - 网页版：仍经 `ehttp` 发，这里另外掐表，到点不再等。浏览器里那条请求没有被中止，由它自己结束。
+//! - 网页版：直接用浏览器的 `fetch`，带上中止信号，到点把请求中止。光是到点不再等不够：浏览器对同一台服务
+//!   同时只开 6 条连接，挂着的请求不中止就一直占着，占满之后发往这台服务的请求一条也出不去。
 //!
 //! 两端与 `ehttp::fetch_async` 是同一个约定：服务端回了话（哪怕是 404）就是 `Ok`，连不上、超时才是 `Err`。
 
@@ -139,36 +140,149 @@ fn call(request: &ehttp::Request) -> Result<ureq::http::Response<ureq::Body>, ur
     }
 }
 
-/// 发一个请求，等它的应答。请求仍交给 `ehttp`，这里只管掐表：`request.timeout` 到点就按超时回，不再等它；
-/// `None` 就一直等。
+/// 发一个请求，等它的应答。`request.timeout` 是整次请求的时限，到点就把浏览器里的这条请求中止；`None` 就一直等。
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch(request: ehttp::Request) -> ehttp::Result<ehttp::Response> {
-    let Some(limit) = request.timeout else {
-        return ehttp::fetch_async(request).await;
-    };
-    let ask = std::pin::pin!(ehttp::fetch_async(request));
-    let alarm = std::pin::pin!(sleep(limit));
-    match futures::future::select(ask, alarm).await {
-        futures::future::Either::Left((reply, _)) => reply,
-        futures::future::Either::Right(_) => Err(timed_out(limit)),
-    }
+    web::fetch(&request).await
 }
 
-/// 等这么久。拿不到 `window`（不在页面主线程上）或定时器没挂上，就一直等下去：宁可不掐表，
-/// 也不能让每个请求一发出去就算超时。
+/// 网页版发请求的那一半。请求怎么拼、应答怎么读，照 `ehttp` 0.7 的 `web.rs`；多出来的只有中止信号
+/// ——`ehttp` 的请求里没有放它的地方。到点中止的写法与取网格文件那一段（`plant_ui_view3d::mesh_source`）相同。
+///
+/// 有一处中止不到：跨源又带包体的请求，浏览器会先发一次预检；对面连预检都不回时，到点中止的只是这条请求，
+/// 预检那条连接浏览器不取消（Chrome 156 实测），要等对面回应或断开。
 #[cfg(target_arch = "wasm32")]
-async fn sleep(limit: Duration) {
-    let armed = web_sys::window().map(|window| {
-        let ms = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
-        js_sys::Promise::new(&mut |resolve, _reject| {
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
-        })
-    });
-    match armed {
-        Some(promise) => {
-            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+mod web {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use wasm_bindgen::prelude::*;
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{AbortController, AbortSignal, RequestInit, Response};
+
+    #[wasm_bindgen]
+    extern "C" {
+        // 绑的是全局函数：页面主线程和 worker 里都叫这几个名字，不必先分辨全局对象是哪一种。
+        #[wasm_bindgen(catch, js_name = fetch)]
+        fn js_fetch(request: &web_sys::Request) -> Result<js_sys::Promise, JsValue>;
+        #[wasm_bindgen(js_name = setTimeout)]
+        fn set_timeout(handler: &js_sys::Function, millis: i32) -> i32;
+        #[wasm_bindgen(js_name = clearTimeout)]
+        fn clear_timeout(handle: i32);
+    }
+
+    pub async fn fetch(request: &ehttp::Request) -> ehttp::Result<ehttp::Response> {
+        let controller = AbortController::new().map_err(|error| describe(&error))?;
+        let overdue = Rc::new(Cell::new(false));
+        // 到点：记一笔，把请求掐掉。应答先回来的话，定时器随这个函数返回一起取消。
+        let _timer = request.timeout.map(|limit| {
+            Timer::start(limit, {
+                let controller = controller.clone();
+                let overdue = Rc::clone(&overdue);
+                move || {
+                    overdue.set(true);
+                    controller.abort();
+                }
+            })
+        });
+
+        let outcome = exchange(request, &controller.signal()).await;
+        if outcome.is_err() {
+            // 没成的这一次可能还留着一份没读完的应答，掐掉；已经结束的请求掐了也无妨。
+            controller.abort();
         }
-        None => futures::future::pending::<()>().await,
+        match (outcome, request.timeout) {
+            (Err(_), Some(limit)) if overdue.get() => Err(super::timed_out(limit)),
+            (outcome, _) => outcome.map_err(|error| describe(&error)),
+        }
+    }
+
+    /// 发出去、等应答、把响应体读完。哪一步没成（包括被中止）都原样交出去。
+    async fn exchange(
+        request: &ehttp::Request,
+        signal: &AbortSignal,
+    ) -> Result<ehttp::Response, JsValue> {
+        let init = RequestInit::new();
+        init.set_method(request.method.as_str());
+        init.set_mode(request.mode.into());
+        init.set_credentials(request.credentials.into());
+        init.set_signal(Some(signal));
+        if !request.body.is_empty() {
+            let body: js_sys::Uint8Array = request.body.as_slice().into();
+            init.set_body(body.as_ref());
+        }
+        let ask = web_sys::Request::new_with_str_and_init(&request.url, &init)?;
+        for (key, value) in &request.headers {
+            ask.headers().set(key, value)?;
+        }
+
+        let reply: Response = JsFuture::from(js_fetch(&ask)?).await?.dyn_into()?;
+        let body = JsFuture::from(reply.array_buffer()?).await?;
+        let bytes = js_sys::Uint8Array::new(&body).to_vec();
+
+        // 同名的头浏览器已经并成一条了，这里一条一条照收。
+        let mut headers = ehttp::Headers::default();
+        if let Some(entries) = js_sys::try_iter(&reply.headers())? {
+            for entry in entries {
+                let pair: js_sys::Array = entry?.into();
+                let pair = pair.to_vec();
+                let text = |index: usize| {
+                    pair.get(index)
+                        .and_then(JsValue::as_string)
+                        .ok_or_else(|| JsValue::from_str("响应头不是文本"))
+                };
+                headers.insert(text(0)?, text(1)?);
+            }
+        }
+        Ok(ehttp::Response {
+            url: reply.url(),
+            ok: reply.ok(),
+            status: reply.status(),
+            status_text: reply.status_text(),
+            headers,
+            bytes,
+        })
+    }
+
+    /// 把 JS 抛出来的东西说成一句话，说法与 `ehttp` 一致：网络层的失败浏览器只给一个不透明的 `TypeError`，
+    /// 细节在开发者工具的控制台里。
+    fn describe(error: &JsValue) -> String {
+        error.as_string().unwrap_or_else(|| {
+            if error.has_type::<js_sys::TypeError>() {
+                web_sys::console::error_1(error);
+                "Failed to fetch, check the developer console for details".to_owned()
+            } else {
+                format!("{error:#?}")
+            }
+        })
+    }
+
+    fn millis(duration: Duration) -> i32 {
+        i32::try_from(duration.as_millis()).unwrap_or(i32::MAX)
+    }
+
+    /// 到点调一次 `fire` 的定时器；先被丢掉就取消。
+    struct Timer {
+        handle: i32,
+        _fire: Closure<dyn FnMut()>,
+    }
+
+    impl Timer {
+        fn start(after: Duration, fire: impl FnMut() + 'static) -> Self {
+            let fire = Closure::<dyn FnMut()>::new(fire);
+            let handle = set_timeout(fire.as_ref().unchecked_ref(), millis(after));
+            Self {
+                handle,
+                _fire: fire,
+            }
+        }
+    }
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            clear_timeout(self.handle);
+        }
     }
 }
 

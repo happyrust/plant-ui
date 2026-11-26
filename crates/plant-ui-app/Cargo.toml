@@ -59,7 +59,11 @@ wasm-bindgen.workspace = true
 # 虚拟孔洞（ADR-0031）：浏览器端文件上传（隐藏 input + array_buffer）。
 js-sys = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
+# `Abort*`、`Headers`、`Request*`、`Response`：发请求的那一层（`http.rs`）在网页版直接用浏览器的 `fetch`，
+# 到点把请求中止（GitHub #25）。
 web-sys = { workspace = true, features = [
+    "AbortController",
+    "AbortSignal",
     "Blob",
     "Document",
     "Element",
@@ -67,8 +71,14 @@ web-sys = { workspace = true, features = [
     "EventTarget",
     "File",
     "FileList",
+    "Headers",
     "HtmlInputElement",
     "Location",
+    "Request",
+    "RequestCredentials",
+    "RequestInit",
+    "RequestMode",
+    "Response",
     "Window",
     "console",
 ] }
