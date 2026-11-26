@@ -39,6 +39,10 @@ fn fill_rect(ui: &Ui, rect: Rect, r: u8, bg: Color32, stroke: Option<Color32>) {
 
 // ---------------------------------------------------------------- 按钮
 
+/// 按钮左右的内边距，图标到文字的空当（逻辑像素）。
+const BTN_PAD: f32 = 12.0;
+const BTN_GAP: f32 = 6.0;
+
 pub struct Btn<'a> {
     t: &'a Tokens,
     d: Density,
@@ -70,6 +74,19 @@ impl<'a> Btn<'a> {
         self.width = Some(f32::INFINITY);
         self
     }
+
+    /// 这枚按钮画出来多宽。排版要先知道放不放得下的时候用。
+    pub fn desired_width(&self, ui: &Ui) -> f32 {
+        if self.width == Some(f32::INFINITY) {
+            return ui.available_width();
+        }
+        let d = self.d;
+        let mut w = d.px(BTN_PAD) * 2.0 + lay(ui, self.label, Font::strong(d)).size().x;
+        if let Some(icon) = self.icon {
+            w += lay(ui, icon, icon_font(d)).size().x + d.px(BTN_GAP);
+        }
+        w
+    }
 }
 
 pub fn button<'a>(t: &'a Tokens, d: Density, label: &'a str) -> Btn<'a> {
@@ -87,19 +104,11 @@ pub fn button<'a>(t: &'a Tokens, d: Density, label: &'a str) -> Btn<'a> {
 impl Widget for Btn<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let d = self.d;
-        let pad = d.px(12.0);
-        let gap = d.px(6.0);
+        let gap = d.px(BTN_GAP);
+        let w = self.desired_width(ui);
 
         let label = lay(ui, self.label, Font::strong(d));
         let icon = self.icon.map(|i| lay(ui, i, icon_font(d)));
-
-        let mut w = pad * 2.0 + label.size().x;
-        if let Some(g) = &icon {
-            w += g.size().x + gap;
-        }
-        if self.width == Some(f32::INFINITY) {
-            w = ui.available_width();
-        }
 
         let (rect, resp) = ui.allocate_exact_size(vec2(w, d.btn_h()), Sense::click());
         if !ui.is_rect_visible(rect) {

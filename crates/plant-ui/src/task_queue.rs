@@ -2434,26 +2434,41 @@ pub fn show(
 
         let all = rows(vm);
         summary_bar(ui, t, d, vm, &all, cmds);
+        feed_banner(ui, t, d, vm, &all, cmds);
         toolbar(ui, t, d, &all, state);
         // 泳道与「本期不执行」贴底：它们与 dbnum 列表平级，不该跟着列表一起滚走
         // ——一个库默默阻断好几周的时候，滚出视野就等于没说。
-        footer(ui, t, d, vm);
+        let footer_top = footer(ui, t, d, vm);
+        // 列表区到贴底那一格为止还剩多高，以那一格实际开始画的地方为准，不问 `available_height`：
+        // 那一格放不下的时候，egui 按「底边不动」把它的矩形截短，而这条底边是内容溢出之后的底，
+        // 截完顶沿就比它实际开始画的地方低，溢出多少、剩余高度就多报多少（GitHub #29）。
+        let room = |ui: &Ui| match footer_top {
+            Some(top) => top - ui.cursor().top(),
+            None => ui.available_height(),
+        };
         // 「提前执行」的判据材料（09-08 计划 D1 A）：`/dbnums` 按库、行表按「这个库
         // 有没有活」各收一份索引。空表 = 老服务端没给判据，操作列整列不画（D7）。
         let actions = !vm.dbnums.is_empty();
         let dbs: HashMap<u32, &DbnumStatus> =
             vm.dbnums.iter().map(|db| (db.dbnum, db)).collect();
         let active = active_of(&all);
-        header(ui, t, d, actions);
+        // 面板矮到连表头都放不下的时候不画它：硬画会盖住贴底的那一格（GitHub #29）。
+        if room(ui) >= d.px(26.0) {
+            header(ui, t, d, actions);
+        }
 
         let hits = visible(&all, state.filter, &state.search);
+        if hits.is_empty() {
+            // 空的时候不进滚动区：滚动区再矮也要占一截高度，面板矮了它会把这句话画到贴底的那一格上（GitHub #29）。
+            return empty_note(ui, t, d, vm, state, room(ui));
+        }
         ScrollArea::vertical()
             .id_salt("task-queue-rows")
             .auto_shrink([false, false])
+            // 面板矮的时候列表缩到剩下的高度里滚，不压到贴底的那一格上。
+            .min_scrolled_height(0.0)
+            .max_height(room(ui).max(0.0))
             .show(ui, |ui| {
-                if hits.is_empty() {
-                    return empty_note(ui, t, d, vm, state);
-                }
                 for i in hits {
                     let row = &all[i];
                     let open = state.open(row);
@@ -2618,7 +2633,8 @@ fn not_connected(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm) {
     });
 }
 
-fn empty_note(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, state: &State) {
+/// 列表里一行都没有的时候说一句。`room` 是到贴底那一格为止还剩的高度。
+fn empty_note(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, state: &State, room: f32) {
     let text = if !state.search.trim().is_empty() {
         format!("没有 dbnum 含「{}」的批次。", state.search.trim())
     } else if state.filter == Filter::Changed && !vm.queue.rows.is_empty() {
@@ -2626,7 +2642,12 @@ fn empty_note(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, state: &State) {
     } else {
         "队列是空的：没有待应用的会话，也没有排队中的数据批次。".to_owned()
     };
-    ui.add_space(d.px(24.0));
+    // 面板矮的时候上面的留白让出来；连一行字都放不下就不画，免得压到贴底的那一格上。
+    let line = layout(ui, &text, Font::meta(d)).size().y;
+    if room < line {
+        return;
+    }
+    ui.add_space(d.px(24.0).min((room - line) / 2.0));
     ui.vertical_centered(|ui| {
         ui.label(RichText::new(text).font(Font::meta(d)).color(t.text_muted));
     });
@@ -2640,19 +2661,27 @@ fn paused_banner(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, cmds: &mut Vec<Cm
     ui.spacing_mut().item_spacing.x = d.px(8.0);
     let (mark, _) = ui.allocate_exact_size(vec2(d.px(15.0), d.px(15.0)), Sense::hover());
     glyph(&ui, mark.center(), ph::PAUSE_CIRCLE, d.px(15.0), fg);
-    ui.label(
-        RichText::new("队列已暂停 · 不再出队。正在跑的这一批会跑完为止——服务端没有中止接口。")
-            .font(Font::strong(d))
-            .color(fg),
+    // 面板窄的时候这句话让着右边的按钮：放不下的部分截掉、进悬停，不画到按钮上面去（GitHub #29）。
+    let resume = widgets::button(t, d, "恢复队列").icon(ph::PLAY);
+    let room = (ui.available_width() - resume.desired_width(&ui) - d.px(12.0)).max(0.0);
+    ui.allocate_ui_with_layout(
+        vec2(room, rect.height()),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "队列已暂停 · 不再出队。正在跑的这一批会跑完为止——服务端没有中止接口。",
+                    )
+                    .font(Font::strong(d))
+                    .color(fg),
+                )
+                .truncate(),
+            );
+        },
     );
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui
-            .add_enabled(
-                vm.can_mutate(),
-                widgets::button(t, d, "恢复队列").icon(ph::PLAY),
-            )
-            .clicked()
-        {
+        if ui.add_enabled(vm.can_mutate(), resume).clicked() {
             cmds.push(Cmd::SetQueuePaused(false));
         }
     });
@@ -2720,126 +2749,234 @@ fn hint_banner(ui: &mut Ui, t: &Tokens, d: Density, tone: Status, icon: &str, te
     );
 }
 
-/// 顶栏：三个计数 + 断线提示 + 两枚控制按钮。
+/// 顶栏：左边几个计数，右边几枚控制按钮。明细通道断开时的那一句不在这一行，见 [`feed_banner`]。
+///
+/// 一行放不下时不许叠着画（GitHub #29）：先让按钮只留图标、名字进悬停；还放不下，按钮另起一行。
 fn summary_bar(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, all: &[RowVm], cmds: &mut Vec<Cmd>) {
     let running = all.iter().filter(|r| r.phase.running()).count();
     let queued = all.iter().filter(|r| r.phase == Phase::Queued).count();
     let rect = strip_rect(ui, t, d.px(38.0), t.bg_panel);
-    let mut ui = child(ui, rect.shrink2(vec2(d.px(14.0), 0.0)), Align::Center);
-    ui.spacing_mut().item_spacing.x = d.px(6.0);
+    let mut row = child(ui, rect.shrink2(vec2(d.px(14.0), 0.0)), Align::Center);
+    row.spacing_mut().item_spacing.x = d.px(6.0);
 
-    count_dot(&mut ui, t, d, t.accent, &format!("运行 {running}"));
-    ui.add_space(d.px(8.0));
+    count_dot(&mut row, t, d, t.accent, &format!("运行 {running}"));
+    row.add_space(d.px(8.0));
     let (queued_color, queued_label) = if vm.paused() {
         (t.warn, format!("已暂停 {queued}"))
     } else {
         (t.text_muted, format!("排队 {queued}"))
     };
-    count_dot(&mut ui, t, d, queued_color, &queued_label);
+    count_dot(&mut row, t, d, queued_color, &queued_label);
     if let Some(health) = &vm.health {
         let (color, label) = if health.sync_live {
             (t.success, "自动监听中")
         } else {
             (t.warn, "仅手动扫描")
         };
-        ui.add_space(d.px(8.0));
-        count_dot(&mut ui, t, d, color, label);
+        row.add_space(d.px(8.0));
+        count_dot(&mut row, t, d, color, label);
     }
     if let Some(rooms) = vm.rooms_pending() {
-        ui.add_space(d.px(8.0));
-        count_dot(&mut ui, t, d, t.warn, &format!("房间待收敛 {rooms}"));
+        row.add_space(d.px(8.0));
+        count_dot(&mut row, t, d, t.warn, &format!("房间待收敛 {rooms}"));
     }
     // 死信不与「排队」并列：那一格是「等着轮到」，这一格是「不会再轮到了」。
     let dead = dead_letters(vm);
     if dead > 0 {
-        ui.add_space(d.px(8.0));
-        count_dot(&mut ui, t, d, t.danger, &format!("已放弃 {dead}"));
+        row.add_space(d.px(8.0));
+        count_dot(&mut row, t, d, t.danger, &format!("已放弃 {dead}"));
+    }
+    // 浏览器端本来就不收逐单元明细：常驻说一句，原因进悬停。它不是故障，不另占一条提示。
+    if let Feed::NotSubscribed(reason) = &vm.feed {
+        row.add_space(d.px(8.0));
+        count_dot(&mut row, t, d, t.text_muted, "不订阅逐单元明细").on_hover_text(reason.as_str());
     }
 
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if vm.paused() {
-            if ui
-                .add_enabled(
-                    vm.can_mutate(),
-                    widgets::button(t, d, "恢复队列").icon(ph::PLAY),
-                )
-                .clicked()
-            {
-                cmds.push(Cmd::SetQueuePaused(false));
-            }
-        } else if ui
-            .add_enabled(
-                vm.can_mutate(),
-                widgets::button(t, d, "暂停队列").icon(ph::PAUSE),
-            )
-            .on_hover_text("只挡出队；正在跑的那一批会跑完为止")
-            .clicked()
-        {
-            cmds.push(Cmd::SetQueuePaused(true));
+    let buttons = bar_buttons(vm);
+    let labeled = buttons_width(&row, t, d, &buttons, true);
+    let icons = buttons_width(&row, t, d, &buttons, false);
+    // 计数画完之后这一行还剩多宽；留一个空当，别让两边贴上。
+    let room = row.available_width() - d.px(10.0);
+    match buttons_placement(room, labeled, icons) {
+        ButtonsPlacement::SameRow { labels } => {
+            row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                paint_bar_buttons(ui, t, d, buttons, labels, cmds);
+            });
         }
-        if ui
-            .add_enabled(
-                vm.can_execute(),
-                widgets::button(t, d, "立刻扫一遍").icon(ph::ARROWS_CLOCKWISE),
-            )
-            .on_hover_text("不插队，只是别等下一个 30 秒轮询")
-            .on_disabled_hover_text(execution_disabled_hint(vm))
-            .clicked()
-        {
-            cmds.push(Cmd::ScanNow);
+        ButtonsPlacement::NextRow => {
+            let rect = strip_rect(ui, t, d.px(38.0), t.bg_panel);
+            let mut row = child(ui, rect.shrink2(vec2(d.px(14.0), 0.0)), Align::Center);
+            row.spacing_mut().item_spacing.x = d.px(6.0);
+            let labels = labeled <= row.available_width();
+            row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                paint_bar_buttons(ui, t, d, buttons, labels, cmds);
+            });
         }
-        if ui
-            .add_enabled(
-                vm.can_execute(),
-                widgets::button(t, d, "重新生成房间").icon(ph::HOUSE),
-            )
-            .on_hover_text(
+    }
+}
+
+/// 顶栏右边的一枚按钮：名字、图标、点了发什么，悬停时说什么。
+struct BarButton {
+    label: &'static str,
+    icon: &'static str,
+    enabled: bool,
+    hint: Option<&'static str>,
+    disabled_hint: Option<&'static str>,
+    cmd: Cmd,
+}
+
+/// 顶栏的按钮，按从右往左的顺序。
+fn bar_buttons(vm: &Vm) -> Vec<BarButton> {
+    let pause = if vm.paused() {
+        BarButton {
+            label: "恢复队列",
+            icon: ph::PLAY,
+            enabled: vm.can_mutate(),
+            hint: None,
+            disabled_hint: None,
+            cmd: Cmd::SetQueuePaused(false),
+        }
+    } else {
+        BarButton {
+            label: "暂停队列",
+            icon: ph::PAUSE,
+            enabled: vm.can_mutate(),
+            hint: Some("只挡出队；正在跑的那一批会跑完为止"),
+            disabled_hint: None,
+            cmd: Cmd::SetQueuePaused(true),
+        }
+    };
+    vec![
+        pause,
+        BarButton {
+            label: "立刻扫一遍",
+            icon: ph::ARROWS_CLOCKWISE,
+            enabled: vm.can_execute(),
+            hint: Some("不插队，只是别等下一个 30 秒轮询"),
+            disabled_hint: Some(execution_disabled_hint(vm)),
+            cmd: Cmd::ScanNow,
+        },
+        BarButton {
+            label: "重新生成房间",
+            icon: ph::HOUSE,
+            enabled: vm.can_execute(),
+            hint: Some(
                 "清空全库房间归属，重建房间参照模型并逐库重算房间关系；重建期间的生成请求会被拒绝",
-            )
-            .on_disabled_hover_text(execution_disabled_hint(vm))
-            .clicked()
-        {
-            cmds.push(Cmd::RebuildRooms);
+            ),
+            disabled_hint: Some(execution_disabled_hint(vm)),
+            cmd: Cmd::RebuildRooms,
+        },
+    ]
+}
+
+fn bar_button<'a>(t: &'a Tokens, d: Density, button: &BarButton, labels: bool) -> widgets::Btn<'a> {
+    widgets::button(t, d, if labels { button.label } else { "" }).icon(button.icon)
+}
+
+/// 这几枚按钮排成一行要多宽；`labels` = 带不带文字。
+fn buttons_width(ui: &Ui, t: &Tokens, d: Density, buttons: &[BarButton], labels: bool) -> f32 {
+    let each: f32 = buttons
+        .iter()
+        .map(|button| bar_button(t, d, button, labels).desired_width(ui))
+        .sum();
+    each + ui.spacing().item_spacing.x * buttons.len().saturating_sub(1) as f32
+}
+
+/// 顶栏右边那几枚按钮放哪儿。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonsPlacement {
+    /// 与计数同一行；`labels` = 带不带文字。
+    SameRow { labels: bool },
+    /// 只留图标也放不下：另起一行。
+    NextRow,
+}
+
+/// `room` 是画完计数之后这一行还剩的宽度，`labeled` / `icons` 是按钮带文字、只留图标时各要多宽。
+fn buttons_placement(room: f32, labeled: f32, icons: f32) -> ButtonsPlacement {
+    if labeled <= room {
+        ButtonsPlacement::SameRow { labels: true }
+    } else if icons <= room {
+        ButtonsPlacement::SameRow { labels: false }
+    } else {
+        ButtonsPlacement::NextRow
+    }
+}
+
+/// 画顶栏的按钮。只留图标时把名字垫在悬停那句话前面，不然光看图标认不出是哪一枚。
+fn paint_bar_buttons(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    buttons: Vec<BarButton>,
+    labels: bool,
+    cmds: &mut Vec<Cmd>,
+) {
+    for button in buttons {
+        let label = button.label;
+        let named = |text: Option<&str>| match (labels, text) {
+            (true, text) => text.map(str::to_owned),
+            (false, Some(text)) => Some(format!("{label}：{text}")),
+            (false, None) => Some(label.to_owned()),
+        };
+        let mut resp = ui.add_enabled(button.enabled, bar_button(t, d, &button, labels));
+        if let Some(text) = named(button.hint) {
+            resp = resp.on_hover_text(text);
         }
-        // 断线降级的是明细区，不是进度：计数走轮询，连接断了照样准（ADR-0007）。
-        match &vm.feed {
-            Feed::Down(reason) => {
-                let behind: u64 = all.iter().map(|r| r.behind_events).sum();
-                if ui
-                    .add(widgets::button(t, d, "重连明细").icon(ph::PLUGS))
-                    .on_hover_text(reason.as_str())
-                    .clicked()
-                {
-                    cmds.push(Cmd::ReconnectQueueFeed);
-                }
-                ui.label(
+        if let Some(text) = named(button.disabled_hint) {
+            resp = resp.on_disabled_hover_text(text);
+        }
+        if resp.clicked() {
+            cmds.push(button.cmd);
+        }
+    }
+}
+
+/// 明细通道断开时顶栏下面的一条：说断开了、缺多少条，右边是重连。
+///
+/// 断线降级的是明细区，不是进度：计数走轮询，连接断了照样准（ADR-0007）。
+/// 这一句自己占一行，不挤在顶栏里：顶栏放不下的时候，它正是不能看不清的那一句（GitHub #29）。
+fn feed_banner(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, all: &[RowVm], cmds: &mut Vec<Cmd>) {
+    let Feed::Down(reason) = &vm.feed else {
+        return;
+    };
+    let behind: u64 = all.iter().map(|r| r.behind_events).sum();
+    let rect = strip_rect(ui, t, d.px(38.0), t.bg_header);
+    let mut row = child(ui, rect.shrink2(vec2(d.px(14.0), 0.0)), Align::Center);
+    row.spacing_mut().item_spacing.x = d.px(8.0);
+    let (mark, _) = row.allocate_exact_size(vec2(d.px(13.0), d.px(13.0)), Sense::hover());
+    glyph(&row, mark.center(), ph::WARNING, d.px(13.0), t.warn);
+    // 面板再窄，这句话也让着右边的按钮：放不下的部分截掉、进悬停。
+    let reconnect = widgets::button(t, d, "重连明细").icon(ph::PLUGS);
+    let room = (row.available_width() - reconnect.desired_width(&row) - d.px(12.0)).max(0.0);
+    row.allocate_ui_with_layout(
+        vec2(room, rect.height()),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.add(
+                egui::Label::new(
                     RichText::new(format!("实时通道断开 · 本端落后 {behind} 条明细"))
                         .font(Font::meta(d))
                         .color(t.warn),
-                );
-            }
-            // 从来没订过就没有「重连」这回事，也没有「落后多少条」——那个数会等于
-            // 服务端发过的全部，摆出来是把「本来就不收」讲成「丢了」。
-            Feed::NotSubscribed(reason) => {
-                ui.label(
-                    RichText::new(format!("不订阅逐单元明细 · {reason}"))
-                        .font(Font::meta(d))
-                        .color(t.text_muted),
-                );
-            }
-            Feed::Connecting | Feed::Live => {}
+                )
+                .truncate(),
+            );
+        },
+    );
+    row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if ui.add(reconnect).on_hover_text(reason.as_str()).clicked() {
+            cmds.push(Cmd::ReconnectQueueFeed);
         }
     });
 }
 
-fn count_dot(ui: &mut Ui, t: &Tokens, d: Density, color: Color32, text: &str) {
+fn count_dot(ui: &mut Ui, t: &Tokens, d: Density, color: Color32, text: &str) -> egui::Response {
     let (mark, _) = ui.allocate_exact_size(vec2(d.px(8.0), d.px(8.0)), Sense::hover());
     ui.painter().circle_filled(mark.center(), d.px(3.5), color);
     ui.label(
         RichText::new(text)
             .font(Font::meta(d))
             .color(t.text_secondary),
-    );
+    )
 }
 
 /// 工具行：搜索框 + 筛选芯片 + 右侧「显示 N / 共 M」。
@@ -2871,23 +3008,42 @@ fn toolbar(ui: &mut Ui, t: &Tokens, d: Density, all: &[RowVm], state: &mut State
     }
 
     let shown = visible(all, state.filter, &state.search).len();
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.label(
-            RichText::new(format!("显示 {shown} / 队列与历史共 {} 条", all.len()))
-                .font(Font::mono_micro(d))
-                .color(t.text_muted),
-        );
-    });
+    // 右边这句放不下就说短的，短的也放不下就不说：不许画到左边的筛选上面去（GitHub #29）。
+    let full = format!("显示 {shown} / 队列与历史共 {} 条", all.len());
+    let short = format!("{shown} / {}", all.len());
+    let room = ui.available_width() - d.px(8.0);
+    let fits = |text: &str| layout(&ui, text, Font::mono_micro(d)).size().x <= room;
+    let said = if fits(&full) {
+        Some(full.clone())
+    } else if fits(&short) {
+        Some(short)
+    } else {
+        None
+    };
+    if let Some(said) = said {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let resp = ui.label(
+                RichText::new(said.as_str())
+                    .font(Font::mono_micro(d))
+                    .color(t.text_muted),
+            );
+            if said != full {
+                resp.on_hover_text(full);
+            }
+        });
+    }
 }
 
 /// 贴底的两格：房间归属重算泳道 + 本期不执行。都与 dbnum 列表平级。
-fn footer(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm) {
+///
+/// 回它实际画到的最上沿；没有这两格就是 `None`。列表区按这个数留地方。
+fn footer(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm) -> Option<f32> {
     let lane = lane(vm);
     let excluded = not_running(vm);
     if lane.is_none() && excluded.is_empty() {
-        return;
+        return None;
     }
-    egui::Panel::bottom("task-queue-footer")
+    let shown = egui::Panel::bottom("task-queue-footer")
         .frame(egui::Frame::new().fill(t.bg_panel))
         .show_separator_line(false)
         .show(ui, |ui| {
@@ -2898,7 +3054,9 @@ fn footer(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm) {
             if !excluded.is_empty() {
                 excluded_block(ui, t, d, &excluded);
             }
+            ui.min_rect().top()
         });
+    Some(shown.inner)
 }
 
 fn room_lane(ui: &mut Ui, t: &Tokens, d: Density, lane: &Lane) {
@@ -3173,6 +3331,8 @@ fn header(ui: &mut Ui, t: &Tokens, d: Density, actions: bool) {
         .rect_filled(rect, CornerRadius::ZERO, t.bg_panel);
     hairline(ui.painter(), rect, t.border);
     let c = cols(rect, d, actions);
+    let timer = layout(ui, "计时 / 结果", Font::micro(d));
+    let timer_left = c.timer_right - timer.size().x;
     for (x, name) in [
         (c.db, "设计库"),
         (c.ty, "类型"),
@@ -3181,16 +3341,16 @@ fn header(ui: &mut Ui, t: &Tokens, d: Density, actions: bool) {
         (c.note, "进度 / 说明"),
     ] {
         let g = layout(ui, name, Font::micro(d));
+        // 面板窄的时候靠右的列会被挤没（行里的说明另起一行）：放不下的表头不画，不压到「计时 / 结果」上（GitHub #29）。
+        if x + g.size().x + d.px(6.0) > timer_left {
+            continue;
+        }
         ui.painter()
             .galley(pos2(x, rect.center().y - g.size().y / 2.0), g, t.text_muted);
     }
-    let g = layout(ui, "计时 / 结果", Font::micro(d));
     ui.painter().galley(
-        pos2(
-            c.timer_right - g.size().x,
-            rect.center().y - g.size().y / 2.0,
-        ),
-        g,
+        pos2(timer_left, rect.center().y - timer.size().y / 2.0),
+        timer,
         t.text_muted,
     );
     if actions {
@@ -6739,5 +6899,278 @@ mod tests {
         assert_eq!(headline, "上次重建告警 1 条");
         assert!(hover.contains("共 26168 个节点"), "{hover}");
         assert!(hover.contains("24384_26248"), "{hover}");
+    }
+
+    // ------------------------------------------------ 排版取证：面板窄、矮的时候字不许叠在一起（GitHub #29）
+
+    /// 一帧里画出来的每一段字，与它实际露在外面的那一块。
+    fn collect_text_rects(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                // 右对齐、居中的字，`pos` 是锚点不是左上角：以排好的那一块为准。
+                let rect = text
+                    .galley
+                    .rect
+                    .translate(text.pos.to_vec2())
+                    .intersect(clip);
+                if rect.is_positive() && !text.galley.text().trim().is_empty() {
+                    out.push((text.galley.text().to_owned(), rect));
+                }
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_rects(shape, clip, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 排版测试里面板摆在屏幕上的位置。不贴着屏幕左上角，画出面板的字才看得见。
+    fn panel_rect(size: egui::Vec2) -> Rect {
+        Rect::from_min_size(pos2(200.0, 100.0), size)
+    }
+
+    /// 把队列面板按给定的大小真画出来（连画三帧等字体加载），收下每一段字和它占的位置。
+    fn painted_rects(model: &Vm, size: egui::Vec2) -> Vec<(String, Rect)> {
+        let mut state = State::default();
+        let ctx = egui::Context::default();
+        let t = crate::style::theme_tokens::current();
+        let d = Density::Standard;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1000.0));
+        let panel = panel_rect(size);
+        let mut cmds = Vec::new();
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            });
+            egui::Area::new("task-queue-layout-test".into())
+                .fixed_pos(panel.min)
+                .show(&ctx, |ui| {
+                    ui.set_min_size(panel.size());
+                    ui.set_max_size(panel.size());
+                    show(ui, &t, d, model, &mut state, false, &mut cmds);
+                });
+            let output = ctx.end_pass();
+            texts.clear();
+            for clipped in &output.shapes {
+                collect_text_rects(&clipped.shape, clipped.clip_rect, &mut texts);
+            }
+        }
+        texts
+    }
+
+    /// 哪两段字叠在一起了、哪一段画到面板外面去了。一条都没有才算看得清。
+    fn illegible(texts: &[(String, Rect)], panel: Rect) -> Vec<String> {
+        let mut found = Vec::new();
+        for (i, (a, at)) in texts.iter().enumerate() {
+            // 字形的包围盒比看得见的笔画大一圈，贴边的图标会多出一两个像素，不算。
+            if !panel.expand(4.0).contains_rect(*at) {
+                found.push(format!("「{a}」画到面板外面去了：{at:?}，面板 {panel:?}"));
+            }
+            for (b, bt) in &texts[i + 1..] {
+                let shared = at.intersect(*bt);
+                if shared.width() > 0.5 && shared.height() > 0.5 {
+                    found.push(format!("「{a}」与「{b}」叠在一起：{at:?} / {bt:?}"));
+                }
+            }
+        }
+        found
+    }
+
+    /// 计数项多的那种队列：有排队的、房间待收敛、已放弃。
+    fn crowded() -> Vm {
+        let mut room = entry("room-1", 0, "queued");
+        room.kind = KIND_ROOM_RECALC.into();
+        room.total_units = Some(128);
+        let mut model = vm(
+            vec![queued("db-7001-1", 7001, 1, 2)],
+            vec![entry("db-7001-1", 7001, "queued"), room],
+        );
+        model.health = Some(Health {
+            room_incremental: true,
+            ..Default::default()
+        });
+        model.pending = vec![PendingModelUnit {
+            dead: true,
+            ..Default::default()
+        }];
+        model
+    }
+
+    /// 面板窄的时候不许叠字，也不许画到面板外面：通道正常、断开、不订阅三种，计数少的与多的各来一遍。
+    #[test]
+    fn a_narrow_panel_never_paints_text_on_top_of_text() {
+        let size = vec2(550.0, 480.0);
+        let feeds = [
+            Feed::Live,
+            Feed::Down("握手等了 15 秒还没有回音，仍在等".into()),
+            Feed::NotSubscribed("浏览器端进度走轮询，不建实时连接".into()),
+        ];
+        for feed in feeds {
+            let mut paused = crowded();
+            paused.queue.paused = true;
+            for mut model in [vm(Vec::new(), Vec::new()), crowded(), paused] {
+                if model.health.is_none() {
+                    model.health = Some(Health::default());
+                }
+                model.feed = feed.clone();
+                let texts = painted_rects(&model, size);
+                let says = |needle: &str| texts.iter().any(|(text, _)| text.contains(needle));
+                assert!(says("运行 "), "顶栏没画出来：{texts:?}");
+                // 这条测试量的是字占的地方：字体要是没给汉字留宽度，它什么都量不出来。
+                let lane = texts
+                    .iter()
+                    .find(|(text, _)| text == "房间归属重算")
+                    .expect("房间那一格该画出来");
+                assert!(lane.1.width() > 30.0, "汉字没有宽度：{lane:?}");
+                assert_eq!(
+                    says("实时通道断开"),
+                    matches!(feed, Feed::Down(_)),
+                    "{feed:?}"
+                );
+                assert_eq!(says("重连明细"), matches!(feed, Feed::Down(_)), "{feed:?}");
+                assert_eq!(
+                    says("不订阅逐单元明细"),
+                    matches!(feed, Feed::NotSubscribed(_)),
+                    "{feed:?}"
+                );
+                let found = illegible(&texts, panel_rect(size));
+                assert!(
+                    found.is_empty(),
+                    "{feed:?}，任务 {} 条：{found:#?}",
+                    model.tasks.len()
+                );
+            }
+        }
+    }
+
+    /// 面板矮的时候，表头、列表里的行、「队列是空的」那一句都不许画到贴底的房间那一格上；放得下的时候那一句得在。
+    #[test]
+    fn a_short_panel_paints_nothing_on_top_of_the_room_lane() {
+        fn empty() -> Vm {
+            let mut model = vm(Vec::new(), Vec::new());
+            model.health = Some(Health {
+                project: "ProjAMS".into(),
+                mdb: Some("/ALL".into()),
+                namespace: Some("plant".into()),
+                room_incremental: true,
+                ..Default::default()
+            });
+            model
+        }
+        /// 贴底那一格最上面的一句从哪儿起。
+        fn lane_top(texts: &[(String, Rect)]) -> Option<f32> {
+            texts
+                .iter()
+                .find(|(text, _)| text == "房间归属重算")
+                .map(|(_, at)| at.top())
+        }
+        let feeds = [
+            Feed::Live,
+            Feed::Down("握手等了 15 秒还没有回音，仍在等".into()),
+        ];
+        for feed in feeds {
+            for make in [empty as fn() -> Vm, crowded] {
+                let painted = |height: f32| {
+                    let mut model = make();
+                    model.feed = feed.clone();
+                    painted_rects(&model, vec2(550.0, height))
+                };
+                // 面板够高的时候，房间那一句所在的一行和它下面的字，都是贴底那一格自己的。
+                let tall = painted(480.0);
+                let lane = lane_top(&tall).expect("房间那一格该画出来");
+                let pinned: Vec<&str> = tall
+                    .iter()
+                    .filter(|(_, at)| at.bottom() > lane)
+                    .map(|(text, _)| text.as_str())
+                    .collect();
+                // 面板矮到固定的几条都放不全的时候，多出来的那截由外层裁掉：纵向出不出界不在这里管，只看左右。
+                let bounds = panel_rect(vec2(550.0, 480.0));
+                // 从「固定的几条都放不全」到「绰绰有余」，一档 10 像素：那一格被挤掉多少的情形都过一遍。
+                for height in (12..=26).map(|step| step as f32 * 10.0) {
+                    let texts = painted(height);
+                    let found = illegible(&texts, bounds);
+                    assert!(found.is_empty(), "{feed:?}，高 {height}：{found:#?}");
+                    let Some(lane) = lane_top(&texts) else {
+                        // 固定的几条把面板占满的时候，那一格一点都露不出来，没有可压的。
+                        assert!(height < 260.0, "高 {height}：房间那一格没画：{texts:?}");
+                        continue;
+                    };
+                    for (text, at) in &texts {
+                        assert!(
+                            pinned.contains(&text.as_str()) || at.bottom() <= lane + 0.5,
+                            "{feed:?}，高 {height}：「{text}」画到房间那一格上了：{at:?}，那一格的字从 {lane} 起"
+                        );
+                    }
+                }
+            }
+        }
+        let mut model = empty();
+        model.feed = Feed::Live;
+        let texts = painted_rects(&model, vec2(550.0, 480.0));
+        assert!(
+            texts.iter().any(|(text, _)| text.starts_with("队列是空的")),
+            "{texts:?}"
+        );
+    }
+
+    /// 面板很窄的时候，两条横幅里的那句话让着右边的按钮：不画到按钮上，也不把按钮挤出面板。
+    #[test]
+    fn a_banner_sentence_gives_way_to_the_button_beside_it() {
+        let size = vec2(260.0, 480.0);
+        let mut down = vm(Vec::new(), Vec::new());
+        down.health = Some(Health::default());
+        down.feed = Feed::Down("握手等了 15 秒还没有回音，仍在等".into());
+        let mut paused = vm(Vec::new(), Vec::new());
+        paused.health = Some(Health::default());
+        paused.queue.paused = true;
+        for (model, sentence, button) in [
+            (down, "实时通道断开", "重连明细"),
+            (paused, "队列已暂停", "恢复队列"),
+        ] {
+            let texts = painted_rects(&model, size);
+            let find = |needle: &str| {
+                texts
+                    .iter()
+                    .find(|(text, _)| text.starts_with(needle))
+                    .unwrap_or_else(|| panic!("「{needle}」没画：{texts:?}"))
+                    .1
+            };
+            let (sentence_at, button_at) = (find(sentence), find(button));
+            assert!(
+                panel_rect(size).expand(4.0).contains_rect(button_at),
+                "「{button}」被挤出面板了：{button_at:?}"
+            );
+            // 按钮的图标也是一段字：那句话和别的任何一段字都不许相交。
+            for (other, at) in &texts {
+                let shared = sentence_at.intersect(*at);
+                assert!(
+                    other.starts_with(sentence) || shared.width() <= 0.5 || shared.height() <= 0.5,
+                    "「{sentence}」那一句画到「{other}」上了：{sentence_at:?} / {at:?}"
+                );
+            }
+        }
+    }
+
+    /// 顶栏的按钮：放得下就带文字，放不下先只留图标，再放不下另起一行。
+    #[test]
+    fn bar_buttons_shed_their_labels_before_they_move_to_a_second_row() {
+        let (labeled, icons) = (340.0, 140.0);
+        for (room, expected) in [
+            (400.0, ButtonsPlacement::SameRow { labels: true }),
+            (340.0, ButtonsPlacement::SameRow { labels: true }),
+            (339.0, ButtonsPlacement::SameRow { labels: false }),
+            (140.0, ButtonsPlacement::SameRow { labels: false }),
+            (139.0, ButtonsPlacement::NextRow),
+        ] {
+            assert_eq!(
+                buttons_placement(room, labeled, icons),
+                expected,
+                "剩 {room}"
+            );
+        }
     }
 }
