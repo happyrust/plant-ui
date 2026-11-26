@@ -350,6 +350,18 @@ pub struct PbsReinitHealth {
     pub failed_stage: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub integrity: Option<PbsIntegrityHealth>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PbsIntegrityHealth {
+    #[serde(default)]
+    pub elements: u64,
+    #[serde(default)]
+    pub reachable: u64,
+    #[serde(default)]
+    pub dangling_edges: u64,
 }
 
 /// `/health.capabilities` 里本端读的格。别的格（整库能力、网格格式、打包取网格的上限…）这里不认，
@@ -2154,7 +2166,9 @@ pub fn active_of(all: &[RowVm]) -> HashMap<u32, ActiveTask> {
         if r.phase.running() {
             active.insert(r.dbnum, ActiveTask::Running);
         } else if matches!(r.phase, Phase::Queued | Phase::Unknown) {
-            active.entry(r.dbnum).or_insert(ActiveTask::Queued(r.position));
+            active
+                .entry(r.dbnum)
+                .or_insert(ActiveTask::Queued(r.position));
         }
     }
     active
@@ -2638,7 +2652,9 @@ fn summary_bar(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, all: &[RowVm], cmds
                 vm.can_execute(),
                 widgets::button(t, d, "重新生成房间").icon(ph::HOUSE),
             )
-            .on_hover_text("清空全库房间归属，重建房间参照模型并逐库重算房间关系；重建期间的生成请求会被拒绝")
+            .on_hover_text(
+                "清空全库房间归属，重建房间参照模型并逐库重算房间关系；重建期间的生成请求会被拒绝",
+            )
             .on_disabled_hover_text(execution_disabled_hint(vm))
             .clicked()
         {
@@ -5116,7 +5132,10 @@ mod tests {
                                 "mesh_formats":["mesh","glb"]}}"#,
         )
         .unwrap();
-        assert_eq!(declared.capabilities.model_records_batch_max_roots, Some(64));
+        assert_eq!(
+            declared.capabilities.model_records_batch_max_roots,
+            Some(64)
+        );
         assert_eq!(declared.data_read_mode.as_deref(), Some("direct"));
 
         let legacy: Health = serde_json::from_str(r#"{"project":"ProjAMS"}"#).unwrap();
@@ -6351,7 +6370,10 @@ mod tests {
             .0;
         let cleanup = cols.find("let cleanup = ").expect("cleanup 列");
         let rebuild = cols.find("let rebuild = ").expect("rebuild 列");
-        assert!(cleanup < rebuild, "先从右缘留出清理，再往左留出重算：{cols}");
+        assert!(
+            cleanup < rebuild,
+            "先从右缘留出清理，再往左留出重算：{cols}"
+        );
         assert!(cols.contains("cleanup - d.px(4.0) - d.px(44.0)"));
         let button = body
             .split_once("fn model_cleanup_button(")

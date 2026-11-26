@@ -928,6 +928,10 @@ pub struct PbsTreeDataVm {
     pub total_elements: Option<u64>,
     /// 宿主此刻的过滤词（外部选中联动会把挡住目标的过滤词清掉，输入框跟它对齐）。
     pub filter: String,
+    /// 是否隐藏「构件 0」的空房间与空专业 / 空骨架分支。
+    pub hide_empty: bool,
+    /// 当前树内已选中的全部节点（多选时右键菜单整批作用于它们）。
+    pub selected_ids: Vec<crate::pbs_tree::PbsNodeId>,
     /// 取子层 / 问清单失败的节点，逐条列在树上方。
     pub errors: Vec<PbsTreeErrorVm>,
     /// 「把这一行滚进视野」的待办（外部选中联动），由宿主在行出现后收掉。
@@ -936,6 +940,8 @@ pub struct PbsTreeDataVm {
     pub confirm: Option<PbsTreeConfirmVm>,
     /// 树为空且无过滤词时的补充说明（例如最近一次重建失败停在哪一段）。
     pub empty_reason: Option<String>,
+    /// 最近一次重建存在悬空边或未挂接构件时的顶部提示。
+    pub health_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -947,7 +953,7 @@ pub struct PbsTreeErrorVm {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PbsTreeConfirmVm {
-    pub id: crate::pbs_tree::PbsNodeId,
+    pub ids: Vec<crate::pbs_tree::PbsNodeId>,
     pub label: String,
     pub count: usize,
     /// `true` = 右键「加载模型」（装完取景），`false` = 眼睛 / 右键「显示」。

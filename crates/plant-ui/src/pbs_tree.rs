@@ -227,6 +227,8 @@ pub enum PbsTreeAction {
     Refresh,
     /// 顶部搜索框：只按名字过滤已经取过的层。
     SetFilter(String),
+    /// 顶部开关：隐藏「构件 0」的空房间与空专业 / 空骨架节点（同房间树「过滤空房间」）。
+    SetHideEmpty(bool),
     /// 点箭头 / 双击行：第一次展开去取它的子层。
     ToggleExpand(PbsNodeId),
     /// 点行：树内选中，并把构件行的 refno 写进全局选择集。
@@ -234,18 +236,21 @@ pub enum PbsTreeAction {
         id: PbsNodeId,
         modifiers: SelectModifiers,
     },
-    /// 眼睛 / 右键「显示 / 隐藏」：节点下全部构件 → `SetVisible`。显示超过阈值先确认，`confirmed` 是确认框按下来的那一回。
+    /// 眼睛 / 右键「显示 / 隐藏」（单节点或多选整批）。显示超过阈值先确认，`confirmed` 是确认框按下来的那一回。
     SetVisible {
-        id: PbsNodeId,
+        ids: Vec<PbsNodeId>,
         visible: bool,
         confirmed: bool,
     },
-    /// 右键「聚焦」：节点下已加载几何的并集盒（`FocusGroup`）。
-    Focus(PbsNodeId),
-    /// 右键「隔离」：节点下的构件留实体，其余隐藏（`Isolate`）。
-    Isolate(PbsNodeId),
-    /// 右键「加载模型」= 显示节点下全部构件并取景；超过阈值先确认。
-    LoadModels { id: PbsNodeId, confirmed: bool },
+    /// 右键「聚焦」：节点（或多选整批）下已加载几何的并集盒（`FocusGroup`）。
+    Focus(Vec<PbsNodeId>),
+    /// 右键「隔离」：节点（或多选整批）下的构件留实体，其余隐藏（`Isolate`）。
+    Isolate(Vec<PbsNodeId>),
+    /// 右键「加载模型」= 显示节点（或多选整批）下全部构件并取景；超过阈值先确认。
+    LoadModels {
+        ids: Vec<PbsNodeId>,
+        confirmed: bool,
+    },
     /// 确认框上的「取消」/ 关窗。
     CancelConfirm,
 }
@@ -303,6 +308,7 @@ pub struct PbsTreeModel {
     pub loading: HashSet<PbsNodeId>,
     errors: Vec<(PbsNodeId, String)>,
     pub filter: String,
+    pub hide_empty: bool,
     /// 树内选中的行（点选顺序）；最后一次单点 / Ctrl 点的那一行是锚（Shift 区间的另一端）。
     selected: Vec<PbsNodeId>,
     anchor: Option<PbsNodeId>,
@@ -331,11 +337,13 @@ struct Walk<'a> {
 }
 
 impl PbsTreeModel {
-    /// 全部清掉（刷新 / 换项目 / 重连）。过滤词留着：那是用户敲的，不是数据。
+    /// 全部清掉（刷新 / 换项目 / 重连）。过滤词与过滤开关留着：那是用户设的，不是数据。
     pub fn clear(&mut self) {
         let filter = std::mem::take(&mut self.filter);
+        let hide_empty = self.hide_empty;
         *self = Self {
             filter,
+            hide_empty,
             ..Self::default()
         };
     }
@@ -641,6 +649,9 @@ impl PbsTreeModel {
             let Some(node) = self.nodes.get(id) else {
                 continue;
             };
+            if self.hide_empty && !node.is_element() && node.element_count == Some(0) {
+                continue;
+            }
             if searching && !self.subtree_hit(id, walk.needle, &mut walk.hits) {
                 continue;
             }
@@ -827,6 +838,10 @@ impl PbsTreeModel {
         !self.selected.is_empty()
     }
 
+    pub fn selected_ids(&self) -> &[PbsNodeId] {
+        &self.selected
+    }
+
     /// 外部选中联动走一步（计划 D6）。`path` 是 `ancestors` 回来的根 → 目标。路上哪一层没取就回它（顺手标成
     /// 展开），取着就等；全在手了就展开祖先、单选目标，过滤词挡住它就清掉。
     pub fn reveal_step(&mut self, path: &[PbsNodeId]) -> RevealStep {
@@ -863,6 +878,15 @@ impl PbsTreeModel {
         let needle = self.filter.trim().to_lowercase();
         if !needle.is_empty() && !self.subtree_hit(&target, &needle, &mut HashMap::new()) {
             self.filter.clear();
+        }
+        if self.hide_empty
+            && path.iter().any(|id| {
+                self.nodes
+                    .get(id)
+                    .is_some_and(|n| !n.is_element() && n.element_count == Some(0))
+            })
+        {
+            self.hide_empty = false;
         }
         self.selected = vec![target.clone()];
         self.anchor = Some(target.clone());
@@ -1448,6 +1472,28 @@ mod tests {
         assert!(
             rows.iter()
                 .any(|row| row.id == id("pbs:24383_101197") && row.matched)
+        );
+    }
+
+    #[test]
+    fn hide_empty_filters_zero_element_rooms_and_skeleton_but_keeps_leaf_elements() {
+        let mut model = sample();
+        expand_all(&mut model);
+        assert!(
+            model
+                .rows(&unloaded)
+                .iter()
+                .any(|row| row.id == id("pbs:9"))
+        );
+        model.hide_empty = true;
+        let rows = model.rows(&unloaded);
+        assert!(
+            !rows.iter().any(|row| row.id == id("pbs:9")),
+            "构件 0 的「6层」应被过滤掉"
+        );
+        assert!(
+            rows.iter().any(|row| row.id == id("pbs:24383_101197")),
+            "叶子构件 CAP 1 自身虽然 element_cnt=0，但它是构件，不能被过滤掉"
         );
     }
 }

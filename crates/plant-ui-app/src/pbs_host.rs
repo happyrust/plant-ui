@@ -27,7 +27,7 @@ use crate::{App, data};
 
 const PBS_STORE_NOTE: &str = "PBS 树只在服务供数下有：它由 gen-model 服务端建好，库供数没有这一棵。设置 → 供数模式 切回「服务供数」即可";
 
-/// 等 refno 清单到齐再做的动作。
+/// 等 refno 清单到齐再做的动作（单节点或多选整批）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PbsDeferred {
     SetVisible {
@@ -45,7 +45,7 @@ enum PbsDeferred {
 
 #[derive(Debug, Clone)]
 struct Deferred {
-    id: PbsNodeId,
+    ids: Vec<PbsNodeId>,
     action: PbsDeferred,
 }
 
@@ -79,6 +79,8 @@ pub struct PbsHost {
     tree_version: Option<(String, Option<String>)>,
     /// 树为空时从 `/health.pbs.reinit` 取出的上次失败原因说明。
     empty_reason: Option<String>,
+    /// 最近一次重建存在悬空边或不可达构件时的提醒（衔接 `pbs/rules-0.1.55` 收尾核对）。
+    health_note: Option<String>,
 }
 
 fn pbs_stage_label(stage: &str) -> &str {
@@ -107,6 +109,7 @@ impl App {
         self.pbs.readonly_targets.clear();
         self.pbs.tree_version = None;
         self.pbs.empty_reason = None;
+        self.pbs.health_note = None;
         self.vm.pbs_tree = PbsTreeVm::Idle;
     }
 
@@ -166,13 +169,13 @@ impl App {
             PbsTreeAction::Load => self.pbs_tree_load(false),
             PbsTreeAction::Refresh => self.pbs_tree_load(true),
             PbsTreeAction::SetFilter(text) => self.pbs.model.filter = text,
+            PbsTreeAction::SetHideEmpty(hide) => self.pbs.model.hide_empty = hide,
             PbsTreeAction::ToggleExpand(id) => {
                 if let Some(id) = self.pbs.model.toggle_expand(&id) {
                     self.pbs_tree_fetch_children(id);
                 }
             }
             PbsTreeAction::Select { id, modifiers } => {
-                // Shift 区间按此刻的可见行序算，那个序就是上一帧画出去的 rows。
                 let order: Vec<PbsNodeId> = match &self.vm.pbs_tree {
                     PbsTreeVm::Ready(data) => data.rows.iter().map(|row| row.id.clone()).collect(),
                     _ => Vec::new(),
@@ -185,8 +188,6 @@ impl App {
                     .filter(|node| node.is_element())
                     .and_then(|node| node.refno);
                 let mut refnos = self.pbs.model.select(&id, modifiers, &order);
-                // 只选了骨架 / 房间行：树内高亮，全局选中不动（同房间树）；
-                // 但若是 Ctrl 把原本选中的最后一个构件取消掉且树内已无选中，同步清空全局选中。
                 if !refnos.is_empty() {
                     if let Some(clicked) = clicked
                         && let Some(pos) = refnos.iter().position(|refno| *refno == clicked)
@@ -210,23 +211,23 @@ impl App {
                 }
             }
             PbsTreeAction::SetVisible {
-                id,
+                ids,
                 visible,
                 confirmed,
             } => {
                 self.pbs.confirm = None;
-                self.pbs_tree_run(id, PbsDeferred::SetVisible { visible, confirmed });
+                self.pbs_tree_run(ids, PbsDeferred::SetVisible { visible, confirmed });
             }
-            PbsTreeAction::Focus(id) => {
+            PbsTreeAction::Focus(ids) => {
                 self.supersede_camera_intents();
-                self.pbs_tree_run(id, PbsDeferred::Focus);
+                self.pbs_tree_run(ids, PbsDeferred::Focus);
             }
-            PbsTreeAction::Isolate(id) => self.pbs_tree_run(id, PbsDeferred::Isolate),
-            PbsTreeAction::LoadModels { id, confirmed } => {
+            PbsTreeAction::Isolate(ids) => self.pbs_tree_run(ids, PbsDeferred::Isolate),
+            PbsTreeAction::LoadModels { ids, confirmed } => {
                 self.pbs.confirm = None;
                 self.supersede_camera_intents();
                 self.pbs_tree_run(
-                    id,
+                    ids,
                     PbsDeferred::LoadModels {
                         confirmed,
                         frame: true,
@@ -256,59 +257,88 @@ impl App {
         }
     }
 
-    /// PBS 树上的动作要等节点下的 refno 清单（计划 D7）：没问过就先问、挂着，回包落地时由
-    /// `pbs_tree_settle_deferred` 结算；问过了（或是没有子节点的构件）就直接做。
-    fn pbs_tree_run(&mut self, id: PbsNodeId, action: PbsDeferred) {
-        if self.pbs.model.refnos_of(&id).is_some() {
-            self.pbs_tree_execute(id, action);
-            return;
+    fn pbs_batch_label(&self, ids: &[PbsNodeId]) -> String {
+        match ids {
+            [only] => self.pbs.model.label_of(only),
+            many => format!("已选 {} 个节点", many.len()),
         }
-        if self.pbs.model.node(&id).is_none() {
-            self.logs.warn(
-                &mut self.vm.logs,
-                format!("PBS 树：{id} 已不在树里，这一下不做"),
-            );
-            return;
-        }
-        if !self.pbs.model.refnos_loading.contains(&id) {
-            self.pbs.model.begin_refnos(&id);
-            if self
-                .bridge
-                .req
-                .send(data::Req::PbsRefnos {
-                    epoch: self.pbs.epoch,
-                    node: id.clone(),
-                })
-                .is_err()
-            {
-                self.pbs
-                    .model
-                    .fail_refnos(&id, "数据查询线程已停止".to_owned());
-                let label = self.pbs.model.label_of(&id);
-                self.logs.warn(
-                    &mut self.vm.logs,
-                    format!("PBS 树：{label} 上的动作作废——数据查询线程已停止"),
-                );
-                return;
-            }
-        }
-        self.pbs.deferred.push(Deferred { id, action });
     }
 
-    /// refno 清单回包落地后过一遍挂着的动作：到了就做，还在路上的继续挂，失败了就作废并说一声。
+    /// PBS 树上的动作要等各目标节点下的 refno 清单（计划 D7）：没问过就先问、挂着，全部回包落地时由
+    /// `pbs_tree_settle_deferred` 结算；都已就绪就直接做。
+    fn pbs_tree_run(&mut self, ids: Vec<PbsNodeId>, action: PbsDeferred) {
+        let mut live_ids = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::new();
+        for id in ids {
+            if self.pbs.model.node(&id).is_some() && seen.insert(id.clone()) {
+                live_ids.push(id);
+            }
+        }
+        if live_ids.is_empty() {
+            self.logs
+                .warn(&mut self.vm.logs, "PBS 树：目标节点已不在树里，这一下不做");
+            return;
+        }
+        if live_ids
+            .iter()
+            .all(|id| self.pbs.model.refnos_of(id).is_some())
+        {
+            self.pbs_tree_execute(live_ids, action);
+            return;
+        }
+        for id in &live_ids {
+            if self.pbs.model.refnos_of(id).is_none() && !self.pbs.model.refnos_loading.contains(id)
+            {
+                self.pbs.model.begin_refnos(id);
+                if self
+                    .bridge
+                    .req
+                    .send(data::Req::PbsRefnos {
+                        epoch: self.pbs.epoch,
+                        node: id.clone(),
+                    })
+                    .is_err()
+                {
+                    self.pbs
+                        .model
+                        .fail_refnos(id, "数据查询线程已停止".to_owned());
+                    let label = self.pbs_batch_label(&live_ids);
+                    self.logs.warn(
+                        &mut self.vm.logs,
+                        format!("PBS 树：{label} 上的动作作废——数据查询线程已停止"),
+                    );
+                    return;
+                }
+            }
+        }
+        self.pbs.deferred.push(Deferred {
+            ids: live_ids,
+            action,
+        });
+    }
+
+    /// refno 清单回包落地后过一遍挂着的动作：全到了就做，还在路上的继续挂，任一失败就作废并说一声。
     fn pbs_tree_settle_deferred(&mut self) {
         let deferred = std::mem::take(&mut self.pbs.deferred);
         for entry in deferred {
-            if self.pbs.model.refnos_of(&entry.id).is_some() {
-                self.pbs_tree_execute(entry.id, entry.action);
-            } else if self.pbs.model.refnos_loading.contains(&entry.id) {
+            if entry
+                .ids
+                .iter()
+                .all(|id| self.pbs.model.refnos_of(id).is_some())
+            {
+                self.pbs_tree_execute(entry.ids, entry.action);
+            } else if entry
+                .ids
+                .iter()
+                .any(|id| self.pbs.model.refnos_loading.contains(id))
+            {
                 self.pbs.deferred.push(entry);
             } else {
-                let label = self.pbs.model.label_of(&entry.id);
-                let reason = self
-                    .pbs
-                    .model
-                    .error_of(&entry.id)
+                let label = self.pbs_batch_label(&entry.ids);
+                let reason = entry
+                    .ids
+                    .iter()
+                    .find_map(|id| self.pbs.model.error_of(id))
                     .unwrap_or("构件清单没取回来")
                     .to_owned();
                 self.logs.warn(
@@ -362,27 +392,43 @@ impl App {
     }
 
     /// 清单到齐之后真正执行：全部落到既有的 `ModelAction` / `set_model_visible` 上，没有第二套显隐路径。
-    fn pbs_tree_execute(&mut self, id: PbsNodeId, action: PbsDeferred) {
-        let label = self.pbs.model.label_of(&id);
-        let all_refnos = self.pbs.model.refnos_of(&id).unwrap_or_default();
+    fn pbs_tree_execute(&mut self, ids: Vec<PbsNodeId>, action: PbsDeferred) {
+        let label = self.pbs_batch_label(&ids);
+        let mut all_refnos = Vec::new();
+        let mut seen_all = HashSet::new();
+        let mut scope_roots = Vec::new();
+        let mut seen_roots = HashSet::new();
+        for id in &ids {
+            let refs = self.pbs.model.refnos_of(id).unwrap_or_default();
+            let roots = self
+                .pbs
+                .model
+                .scope_roots_of(id)
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| refs.clone());
+            for r in refs {
+                if seen_all.insert(r) {
+                    all_refnos.push(r);
+                }
+            }
+            for r in roots {
+                if seen_roots.insert(r) {
+                    scope_roots.push(r);
+                }
+            }
+        }
         if all_refnos.is_empty() {
             self.logs
                 .info(&mut self.vm.logs, format!("PBS 树：{label} 下没有构件"));
             return;
         }
-        let scope_roots = self
-            .pbs
-            .model
-            .scope_roots_of(&id)
-            .filter(|roots| !roots.is_empty())
-            .unwrap_or_else(|| all_refnos.clone());
 
         match action {
             PbsDeferred::SetVisible { visible, confirmed } => {
                 if visible {
                     if !confirmed && all_refnos.len() > LARGE_LOAD_CONFIRM_THRESHOLD {
                         self.pbs.confirm = Some(PbsTreeConfirmVm {
-                            id,
+                            ids,
                             label,
                             count: all_refnos.len(),
                             load: false,
@@ -428,7 +474,7 @@ impl App {
             PbsDeferred::LoadModels { confirmed, frame } => {
                 if !confirmed && all_refnos.len() > LARGE_LOAD_CONFIRM_THRESHOLD {
                     self.pbs.confirm = Some(PbsTreeConfirmVm {
-                        id,
+                        ids,
                         label,
                         count: all_refnos.len(),
                         load: true,
@@ -569,7 +615,6 @@ impl App {
                 self.pbs.model.enter_rebuilding();
                 self.pbs_tree_drop_pending();
             }
-            // 不在 PBS 树覆盖范围内的构件（土建、建筑、未配专业码的 ZONE 构件）：服务端回 404 not_found，静默不动。
             Ok(response) if response.path.is_empty() => {}
             Err(PbsError::NodeNotFound(_)) => {}
             Ok(response) if !response.complete => self.logs.info(
@@ -624,7 +669,7 @@ impl App {
     }
 
     /// 外部选中联动（计划 D6）：面板在前台且树已就绪，只要当前全局主选中与 PBS 已对齐的不一致，
-    /// 就问服务端祖先链，沿路逐层展开并滚到可见。包含「先在模型树 / 三维选中，再切回 PBS 页签」及「首次拉根完成」两路。
+    /// 就问服务端祖先链，沿路逐层展开并滚到可见。
     pub(crate) fn pbs_tree_follow_selection(&mut self, before: Option<RefU64>) {
         if self.pbs.internal_selection || before == self.vm.selection.primary() {
             return;
@@ -665,7 +710,7 @@ impl App {
     }
 
     /// 观察 `/api/v1/health` 里的 `pbs` 段：跨端触发重建时转入 `Rebuilding`，重建完成换代时自动清缓存重拉，
-    /// 上次重建失败导致树空时透出失败阶段与原因。
+    /// 上次重建失败导致树空时透出失败阶段与原因，悬空边核对异常在顶部提示。
     pub(crate) fn pbs_tree_observe_health(&mut self, pbs: Option<&PbsHealth>) {
         let Some(pbs) = pbs else {
             return;
@@ -685,8 +730,25 @@ impl App {
                 None => Some(format!("上次重建停在「{stage}」阶段")),
             }
         });
-        let reason_changed = self.pbs.empty_reason != next_reason;
+        let next_note = pbs
+            .reinit
+            .as_ref()
+            .and_then(|r| r.integrity.as_ref())
+            .and_then(|integrity| {
+                let unreachable = integrity.elements.saturating_sub(integrity.reachable);
+                if unreachable > 0 || integrity.dangling_edges > 0 {
+                    Some(format!(
+                        "上次 PBS 重建核对提示：{unreachable} 个构件未挂到根，悬空边 {} 条",
+                        integrity.dangling_edges
+                    ))
+                } else {
+                    None
+                }
+            });
+        let meta_changed =
+            self.pbs.empty_reason != next_reason || self.pbs.health_note != next_note;
         self.pbs.empty_reason = next_reason;
+        self.pbs.health_note = next_note;
 
         if pbs.status == "running" {
             if matches!(
@@ -731,7 +793,7 @@ impl App {
                 }
                 return;
             }
-            if reason_changed && self.pbs.model.roots().is_empty() {
+            if meta_changed {
                 self.rebuild_pbs_tree();
             }
         }
@@ -806,10 +868,13 @@ impl App {
                     rows: self.pbs.model.rows_with(&eye),
                     total_elements: self.pbs.model.total_elements(),
                     filter: self.pbs.model.filter.clone(),
+                    hide_empty: self.pbs.model.hide_empty,
+                    selected_ids: self.pbs.model.selected_ids().to_vec(),
                     errors: self.pbs.model.errors_vm(),
                     reveal: self.pbs.reveal.clone(),
                     confirm: self.pbs.confirm.clone(),
                     empty_reason: self.pbs.empty_reason.clone(),
+                    health_note: self.pbs.health_note.clone(),
                 })
             }
         };

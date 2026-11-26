@@ -173,7 +173,27 @@ fn header(
                         .font(Font::micro(d))
                         .color(t.text_muted),
                 );
+                let mut hide_empty = data.hide_empty;
+                if ui
+                    .checkbox(
+                        &mut hide_empty,
+                        RichText::new("过滤空节点")
+                            .font(Font::micro(d))
+                            .color(t.text_secondary),
+                    )
+                    .on_hover_text("隐藏「构件 0」的空房间与空专业分支")
+                    .changed()
+                {
+                    cmds.push(Cmd::PbsTree(PbsTreeAction::SetHideEmpty(hide_empty)));
+                }
             });
+            if let Some(note_line) = data.health_note.as_deref() {
+                ui.add(
+                    egui::Label::new(RichText::new(note_line).font(Font::micro(d)).color(t.warn))
+                        .truncate(),
+                )
+                .on_hover_text(note_line);
+            }
             for error in &data.errors {
                 let line = format!("{}：{}", error.label, error.message);
                 ui.add(
@@ -257,7 +277,7 @@ fn body(
                 ui.set_min_width(row_w);
                 for row in &rows[range] {
                     ui.set_width(row_w);
-                    row_ui(ui, t, d, row, live, cmds);
+                    row_ui(ui, t, d, row, &data.selected_ids, live, cmds);
                 }
             });
         });
@@ -295,6 +315,7 @@ fn row_ui(
     t: &Tokens,
     d: Density,
     row: &PbsTreeRowVm,
+    selected_ids: &[PbsNodeId],
     live: bool,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -368,7 +389,7 @@ fn row_ui(
     if hit(out.eye_rect) {
         if out.response.clicked() {
             cmds.push(Cmd::PbsTree(PbsTreeAction::SetVisible {
-                id: row.id.clone(),
+                ids: vec![row.id.clone()],
                 visible: row.next_visible,
                 confirmed: false,
             }));
@@ -397,7 +418,7 @@ fn row_ui(
         }));
     }
     out.response
-        .context_menu(|ui| row_menu(ui, d, row, live, cmds));
+        .context_menu(|ui| row_menu(ui, d, row, selected_ids, live, cmds));
 }
 
 /// Vm 的四态可见性翻成组件层的画法（同 `tree::eye_of`）。
@@ -411,11 +432,28 @@ fn eye_of(vis: RowVisibility) -> Eye {
 }
 
 /// 行的右键菜单（照 plant3d-web `PbsTreePanel.vue`，计划 D5）：聚焦 · 隔离 · 取消隔离 · 显示 / 隐藏 ·
-/// 加载模型；构件行多「查看关联房间」「查看属性」「复制 REFNO」，房间行多「在房间树查看」「聚焦房间」。
-/// 模型动作吃 `live` 门禁（没有渲染器就不摆），数据类的几项不吃。
-fn row_menu(ui: &mut Ui, d: Density, row: &PbsTreeRowVm, live: bool, cmds: &mut Vec<Cmd>) {
+/// 加载模型；多选集内右键时模型动作整批作用于已选节点；构件行多「查看关联房间」「查看属性」「复制 REFNO」，
+/// 房间行多「在房间树查看」「聚焦房间」。
+fn row_menu(
+    ui: &mut Ui,
+    d: Density,
+    row: &PbsTreeRowVm,
+    selected_ids: &[PbsNodeId],
+    live: bool,
+    cmds: &mut Vec<Cmd>,
+) {
     ui.set_min_width(d.px(200.0));
     let id = row.id.clone();
+    let targets: Vec<PbsNodeId> = if row.selected && selected_ids.len() > 1 {
+        selected_ids.to_vec()
+    } else {
+        vec![id.clone()]
+    };
+    let batch_suffix = if targets.len() > 1 {
+        format!("（已选 {} 项）", targets.len())
+    } else {
+        String::new()
+    };
     let mut grouped = false;
     if let Some(open) = row.expandable {
         let (icon, label) = if open {
@@ -434,14 +472,15 @@ fn row_menu(ui: &mut Ui, d: Density, row: &PbsTreeRowVm, live: bool, cmds: &mut 
             ui.separator();
         }
         if ui
-            .button(format!("{}  聚焦", ph::CROSSHAIR_SIMPLE))
-            .on_hover_text("对准这一支下已加载几何的并集盒；一个都没加载时相机不动，先「加载模型」")
+            .button(format!("{}  聚焦{batch_suffix}", ph::CROSSHAIR_SIMPLE))
+            .on_hover_text("对准已加载几何的并集盒；一个都没加载时相机不动，先「加载模型」")
             .clicked()
         {
-            cmds.push(Cmd::PbsTree(PbsTreeAction::Focus(id.clone())));
+            cmds.push(Cmd::PbsTree(PbsTreeAction::Focus(targets.clone())));
             ui.close();
         }
-        if row.kind == PbsNodeKind::Room
+        if targets.len() == 1
+            && row.kind == PbsNodeKind::Room
             && let Some(room) = row.refno
             && ui
                 .button(format!("{}  聚焦房间（房间视图）", ph::DOOR_OPEN))
@@ -452,11 +491,11 @@ fn row_menu(ui: &mut Ui, d: Density, row: &PbsTreeRowVm, live: bool, cmds: &mut 
             ui.close();
         }
         if ui
-            .button(format!("{}  隔离", ph::SELECTION))
-            .on_hover_text("这一支下的构件留实体，其余隐藏")
+            .button(format!("{}  隔离{batch_suffix}", ph::SELECTION))
+            .on_hover_text("目标下的构件留实体，其余隐藏")
             .clicked()
         {
-            cmds.push(Cmd::PbsTree(PbsTreeAction::Isolate(id.clone())));
+            cmds.push(Cmd::PbsTree(PbsTreeAction::Isolate(targets.clone())));
             ui.close();
         }
         if ui
@@ -467,35 +506,44 @@ fn row_menu(ui: &mut Ui, d: Density, row: &PbsTreeRowVm, live: bool, cmds: &mut 
             ui.close();
         }
         ui.separator();
-        if ui.button(format!("{}  显示", ph::EYE)).clicked() {
+        if ui
+            .button(format!("{}  显示{batch_suffix}", ph::EYE))
+            .clicked()
+        {
             cmds.push(Cmd::PbsTree(PbsTreeAction::SetVisible {
-                id: id.clone(),
+                ids: targets.clone(),
                 visible: true,
                 confirmed: false,
             }));
             ui.close();
         }
-        if ui.button(format!("{}  隐藏", ph::EYE_SLASH)).clicked() {
+        if ui
+            .button(format!("{}  隐藏{batch_suffix}", ph::EYE_SLASH))
+            .clicked()
+        {
             cmds.push(Cmd::PbsTree(PbsTreeAction::SetVisible {
-                id: id.clone(),
+                ids: targets.clone(),
                 visible: false,
                 confirmed: false,
             }));
             ui.close();
         }
-        let count = row
-            .count
-            .map(|count| format!("（{count} 个构件）"))
-            .unwrap_or_default();
+        let load_suffix = if targets.len() > 1 {
+            batch_suffix.clone()
+        } else {
+            row.count
+                .map(|count| format!("（{count} 个构件）"))
+                .unwrap_or_default()
+        };
         if ui
-            .button(format!("{}  加载模型{count}", ph::DOWNLOAD_SIMPLE))
+            .button(format!("{}  加载模型{load_suffix}", ph::DOWNLOAD_SIMPLE))
             .on_hover_text(format!(
-                "显示这一支下全部构件的模型并取景；超过 {LARGE_LOAD_CONFIRM_THRESHOLD} 个先确认"
+                "显示目标下全部构件的模型并取景；超过 {LARGE_LOAD_CONFIRM_THRESHOLD} 个先确认"
             ))
             .clicked()
         {
             cmds.push(Cmd::PbsTree(PbsTreeAction::LoadModels {
-                id: id.clone(),
+                ids: targets,
                 confirmed: false,
             }));
             ui.close();
@@ -603,15 +651,15 @@ pub fn confirm_dialog(
                     )
                     .clicked()
                 {
-                    let id = confirm.id.clone();
+                    let ids = confirm.ids.clone();
                     cmds.push(Cmd::PbsTree(if confirm.load {
                         PbsTreeAction::LoadModels {
-                            id,
+                            ids,
                             confirmed: true,
                         }
                     } else {
                         PbsTreeAction::SetVisible {
-                            id,
+                            ids,
                             visible: true,
                             confirmed: true,
                         }
@@ -713,6 +761,8 @@ mod tests {
                 ],
                 total_elements: Some(18361),
                 filter: String::new(),
+                hide_empty: false,
+                selected_ids: Vec::new(),
                 errors: vec![PbsTreeErrorVm {
                     id: PbsNodeId("pbs:9".into()),
                     label: "6层".into(),
@@ -721,6 +771,7 @@ mod tests {
                 reveal: None,
                 confirm: None,
                 empty_reason: None,
+                health_note: None,
             }),
             ..Default::default()
         };
