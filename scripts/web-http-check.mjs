@@ -87,7 +87,8 @@ const pageUrl = `http://127.0.0.1:${pagePort}/`;
 
 // 要点的几处位置，视口宽高的比例（见文件头）。
 const QUEUE_TAB = [0.5127, 0.7254];
-const PAUSE_QUEUE = [0.7635, 0.765];
+// 这个窗口里顶栏挤不下，「暂停队列」只剩图标、贴着右端；老一点的包里它是带文字的宽按钮，这个位置也在它里面。
+const PAUSE_QUEUE = [0.7803, 0.764];
 const MODEL_UPDATE = [0.962, 0.0695];
 
 fs.mkdirSync(outDir, { recursive: true });
