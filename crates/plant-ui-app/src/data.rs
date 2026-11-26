@@ -1636,7 +1636,14 @@ async fn handle_read(
             let _ = evt_tx.send(Evt::DataPublishPreview(result));
         }
         Req::DataHandover(req) => {
-            let _ = evt_tx.send(Evt::DataHandover(crate::data_handover::handle(req).await));
+            // 检查是一批批问的，问到一半的进度从这里回；被窗口作废的那一次不回包。
+            let report = |evt| {
+                let _ = evt_tx.send(Evt::DataHandover(evt));
+                ctx.request_repaint();
+            };
+            if let Some(evt) = crate::data_handover::handle(req, report).await {
+                let _ = evt_tx.send(Evt::DataHandover(evt));
+            }
         }
         Req::FetchCurrentUser { base } => {
             let result = crate::data_publish_api::fetch_current_user(&base).await;

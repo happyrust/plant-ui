@@ -1630,6 +1630,9 @@ struct App {
     /// 新入口「三维数据提资」（带提资前检查）。旧入口是上面的 `data_publish_state`，两扇窗各用各的状态；
     /// 命令与回包的处置在 `data_handover.rs`。
     data_handover_state: plant_ui::data_handover::State,
+    /// 新入口发出去、还在一批批问的那一次提资前检查：它的纪元，和叫数据线程别再往下问的那个标志。
+    /// 窗口不再等它了就置位（`drop_stale_handover_check`）。
+    data_handover_check: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     manual_data_publish_state: ManualDataPublishState,
     project_picker_state: ProjectPickerState,
     settings_state: SettingsState,
@@ -3104,6 +3107,7 @@ impl App {
             spooling: SpoolingModel::default(),
             data_publish_state: DataPublishState::default(),
             data_handover_state: Default::default(),
+            data_handover_check: None,
             manual_data_publish_state: ManualDataPublishState::default(),
             project_picker_state: ProjectPickerState::new(Vec::new(), false),
             settings_state,
@@ -13968,6 +13972,8 @@ impl App {
             &self.queue,
             &mut self.data_handover_state,
         ));
+        // 增删了元素、关了窗：还在一批批问的那一次检查不用再往下问。
+        self.drop_stale_handover_check();
         cmds.extend(manual_data_publish::show(
             ui.ctx(),
             &t,

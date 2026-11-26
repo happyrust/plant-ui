@@ -55,6 +55,8 @@ pub enum Action {
     /// 菜单「创建 → 三维数据提资」。
     Open,
     /// 提资前检查：逐个元素问模型服务。只读，不排任何任务。`epoch` 原样带回，过期的回包丢弃。
+    /// 元素多的时候宿主分批问，中途报进度（[`State::adopt_progress`]）；这扇窗不再等这一次了（[`State::checking`]），
+    /// 宿主就不再往下问。
     Check {
         epoch: u64,
         refnos: Vec<RefU64>,
@@ -108,6 +110,8 @@ struct CheckState {
     /// `outcome` 是为哪份元素清单查的。
     checked: Vec<RefU64>,
     asked_at: Option<Instant>,
+    /// 在途那次检查问到哪了：已有结局的元素数与总数。元素多、宿主分批问的时候才有（[`State::adopt_progress`]）。
+    progress: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -252,6 +256,26 @@ impl State {
         self.check.checked = asked;
         self.check.outcome = Some(outcome);
         self.check.adopted += 1;
+        self.check.progress = None;
+    }
+
+    /// 在等的那一次检查的纪元；没在等就是 `None`。宿主拿它认出已经作废的检查（增删了元素、关了窗），
+    /// 叫数据线程别再往下问。
+    pub fn checking(&self) -> Option<u64> {
+        self.check.pending.is_some().then_some(self.check.epoch)
+    }
+
+    /// 在途那次检查问到哪了：已有结局的元素数与总数。过期的（又发过一次、或窗已经关了）丢弃。
+    pub fn adopt_progress(&mut self, epoch: u64, done: usize, total: usize) {
+        if self.checking() == Some(epoch) {
+            self.check.progress = Some((done, total));
+        }
+    }
+
+    /// 在途那次检查问到哪了的一句（「已查 16 / 200」）；没在问、或一批就问完（没有中途）时是 `None`。
+    fn progress_line(&self) -> Option<String> {
+        let (done, total) = self.check.pending.as_ref().and(self.check.progress)?;
+        Some(format!("已查 {done} / {total}"))
     }
 
     /// 一份执行回执：记下它点到了哪些库、各是哪条任务。
@@ -457,6 +481,7 @@ impl State {
         self.check.epoch += 1;
         self.check.asked_at = Some(Instant::now());
         self.check.pending = Some(refnos.clone());
+        self.check.progress = None;
         cmds.push(Cmd::DataHandover(Action::Check {
             epoch: self.check.epoch,
             refnos,
@@ -986,7 +1011,10 @@ impl State {
             View::Empty => {
                 return "还没有提资元素 · 在模型树或三维视图里选中后点「添加」".to_owned();
             }
-            View::Checking => "正在检查".to_owned(),
+            View::Checking => match self.progress_line() {
+                Some(progress) => format!("正在检查，{progress}"),
+                None => "正在检查".to_owned(),
+            },
             View::Unsupported(_) => "不检查，提资照旧".to_owned(),
             View::Checked { .. } if self.run.is_some() => "正在更新到最新".to_owned(),
             View::Checked { report, .. } => report.banner().1,
@@ -1649,7 +1677,11 @@ fn right_column(
             t,
             d,
             None,
-            "正在检查…",
+            // 元素多、分批问的时候带上问到哪了。
+            &match state.progress_line() {
+                Some(progress) => format!("正在检查… {progress}"),
+                None => "正在检查…".to_owned(),
+            },
             "只查提资元素所在的库；检查只读，不排任何任务",
         ),
         View::Unsupported(reason) => note_card(
@@ -1714,10 +1746,15 @@ fn check_header(
             state.recheck(cmds);
         }
         if checking {
+            // 旁边有转圈，分批问的时候这里只说问到哪了：手上有旧结果照画的那种重新检查，进度只在这一处。
             ui.label(
-                RichText::new("正在检查…")
-                    .font(Font::meta(d))
-                    .color(t.text_muted),
+                RichText::new(
+                    state
+                        .progress_line()
+                        .unwrap_or_else(|| "正在检查…".to_owned()),
+                )
+                .font(Font::meta(d))
+                .color(t.text_muted),
             );
             ui.add(egui::Spinner::new().size(d.px(13.0)).color(t.accent));
         } else if let View::Checked { at, .. } = view {
@@ -3898,6 +3935,62 @@ mod tests {
         assert_eq!(view, View::Empty);
         assert!(cmds.is_empty());
         assert!(state.footer(&view).submit.is_err());
+    }
+
+    /// 元素多的时候宿主分批问、中途报进度：进度只认在途那一次的，查完、换了一次、关了窗都不再留着。
+    /// 「在等哪一次」也跟着变，宿主靠它叫数据线程别再往下问。
+    #[test]
+    fn progress_belongs_to_the_check_in_flight() {
+        let q = queue();
+        let ids: Vec<u64> = (1..=20).collect();
+        let mut state = opened(&ids);
+        assert_eq!(state.checking(), None, "还没问");
+        tick(&mut state, &q);
+        assert_eq!(state.checking(), Some(1));
+        assert_eq!(state.progress_line(), None, "还没报过进度");
+
+        state.adopt_progress(1, 8, 20);
+        assert_eq!(state.progress_line().as_deref(), Some("已查 8 / 20"));
+        let (view, _) = tick(&mut state, &q);
+        assert_eq!(
+            state.summary(&view),
+            "20 个提资元素 · 正在检查，已查 8 / 20"
+        );
+
+        // 移出一个元素：换了一次检查，上一次的进度不留，晚到的也不收。
+        state.remove(&[refno(20)]);
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds).len(), 1);
+        assert_eq!(state.checking(), Some(2));
+        assert_eq!(state.progress_line(), None);
+        state.adopt_progress(1, 16, 20);
+        assert_eq!(state.progress_line(), None);
+
+        // 查完了：不再在等，进度也没了。
+        state.adopt_progress(2, 8, 19);
+        assert_eq!(state.progress_line().as_deref(), Some("已查 8 / 19"));
+        state.adopt_check(
+            2,
+            checked((1..=19).map(|n| fact(n, 8000, "latest", 92, 92)).collect()),
+        );
+        assert_eq!(state.checking(), None);
+        assert_eq!(state.progress_line(), None);
+
+        // 关窗：在途的那一次作废。
+        state.recheck(&mut Vec::new());
+        assert_eq!(state.checking(), Some(3));
+        state.adopt_progress(3, 8, 19);
+        state.close();
+        assert_eq!(state.checking(), None);
+        assert_eq!(state.progress_line(), None);
+
+        // 清空元素：同样作废。
+        let mut state = opened(&ids);
+        tick(&mut state, &q);
+        assert_eq!(state.checking(), Some(1));
+        state.clear();
+        tick(&mut state, &q);
+        assert_eq!(state.checking(), None);
     }
 
     /// 把子窗提到最前用的窗口 id，得与旧入口那段绘制给它的 id 是同一个：那边改了这里要跟着改。

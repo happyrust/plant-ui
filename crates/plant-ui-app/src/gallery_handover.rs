@@ -15,6 +15,7 @@
 //! | `s15-stuck` | 有库更新不了（文件回退、够不着、上次更新失败、元素已删除） | S15-C |
 //! | `s15-unknown` | 没查成 | S15-C |
 //! | `s15-unsupported` | 这台模型服务不支持提资前检查 | S15-C |
+//! | `s15-checking` | 提资元素多、检查分批问到一半，右栏说已查几个 | — |
 //! | `s15-empty` | 还没有提资元素 | — |
 //! | `s15-bar` | 收成一条 | — |
 
@@ -43,13 +44,15 @@ pub enum Scene {
     Stuck,
     Unknown,
     Unsupported,
+    /// 提资元素多过一批，检查问到一半。
+    Checking,
     Empty,
     Collapsed,
 }
 
 impl Scene {
     /// 全部场景名，认不出时列给人看。
-    pub const NAMES: [&'static str; 10] = [
+    pub const NAMES: [&'static str; 11] = [
         "s15",
         "s15-a",
         "s15-import",
@@ -58,6 +61,7 @@ impl Scene {
         "s15-stuck",
         "s15-unknown",
         "s15-unsupported",
+        "s15-checking",
         "s15-empty",
         "s15-bar",
     ];
@@ -72,6 +76,7 @@ impl Scene {
             "s15-stuck" => Self::Stuck,
             "s15-unknown" => Self::Unknown,
             "s15-unsupported" => Self::Unsupported,
+            "s15-checking" => Self::Checking,
             "s15-empty" => Self::Empty,
             "s15-bar" => Self::Collapsed,
             _ => return None,
@@ -155,6 +160,17 @@ impl Demo {
                 name: (*name).to_owned(),
             })
             .collect();
+        // 「分批检查中」要多过一批的元素才有中途可画：再添十九个，凑成三批。
+        if scene == Scene::Checking {
+            state
+                .form
+                .request
+                .elements
+                .extend((1..=19).map(|n| PublishElement {
+                    refno: refno(24384, 70000 + n),
+                    name: format!("/1WCC0302A/S{n}"),
+                }));
+        }
 
         let mut queue = task_queue::Vm::new(Default::default());
         queue.project = "AMS-8009".to_owned();
@@ -214,6 +230,11 @@ impl Demo {
         match action {
             Action::Open => self.state.request_open(),
             Action::Check { epoch, refnos } => {
+                // 「分批检查中」停在问到一半：只报进度，不给结果。
+                if self.scene == Scene::Checking {
+                    self.state.adopt_progress(epoch, 16, refnos.len());
+                    return;
+                }
                 let outcome = self.outcome(&refnos);
                 self.state.adopt_check(epoch, outcome);
                 self.checks += 1;

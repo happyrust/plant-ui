@@ -4,13 +4,17 @@
 //!
 //! - 提资前检查：逐个元素问模型服务（`GET /api/v1/node/model-status`）。只读，不排任何任务。数据已经追平的元素
 //!   再问一次房间归属算完没有（`GET /api/v1/element/rooms` 的 `settled`），同样只读。
+//!   一批几个一起问，还有下一批时先报一次问到哪了；一批里一个都没问到（连不上、超时），后面的不再发，
+//!   按没查成回；窗口不再等这一次了（增删了元素、关了窗），后面的也不再发。
 //! - 「更新到最新」：两次执行请求（`POST /api/v1/update/execute`），先发落后的库、回执到了再发需初始化的库
 //!   ——队列先进先出，增量更新就排在首次导入前面。
 //! - 预览 / 查待删除 / 提交：与旧入口「三维数据接口」打同一组 rs-server 接口。
 //!
 //! 旧入口的命令与回包一行不动：这里另起一组请求与回包，两边各落各的状态。
 
-use futures::StreamExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use plant_ui::RefU64;
 use plant_ui::data_handover::{self as window, Action};
 use plant_ui::data_publish::{DeletionCandidate, PublishPreviewData, PublishRequest};
@@ -22,12 +26,15 @@ use plant_ui::model_update::{Enqueued, Failure};
 use crate::data_publish_api::{self, SubmitResult};
 use crate::{App, data, logs, model_update_api};
 
-/// 同时在途的检查请求数。一次往返二三十毫秒：元素多时不至于排成一长串，也不把服务端打满。
+/// 一批一起问几个元素（[`ask_in_batches`]）。一次往返二三十毫秒：元素多时不至于排成一长串，也不把服务端打满。
+/// 提资元素不超过这个数就是一批问完，超过了才分批、才有进度可报。
 const CHECK_CONCURRENCY: usize = 8;
 
 pub enum Req {
     Check {
         epoch: u64,
+        /// 窗口不再等这一次检查时由宿主置位（[`App::drop_stale_handover_check`]）：后面的批次不再发。
+        cancel: Arc<AtomicBool>,
         base: String,
         project: String,
         mdb: String,
@@ -64,6 +71,12 @@ pub enum Evt {
         epoch: u64,
         outcome: Outcome,
     },
+    /// 一次检查问到一半：已经有结局的元素数与总数。元素不止一批、后面还有批次要问时才发。
+    CheckProgress {
+        epoch: u64,
+        done: usize,
+        total: usize,
+    },
     /// 「更新到最新」的两份回执。`None` = 那一份没有发（名单是空的，或前一份没发成）。
     Update {
         lagging: Option<Executed>,
@@ -74,51 +87,28 @@ pub enum Evt {
     Published(PublishRequest, anyhow::Result<SubmitResult>),
 }
 
-pub async fn handle(req: Req) -> Evt {
-    match req {
+/// 处理一条请求。`report` 收中途的回音（现在只有检查问到一半时的进度）；回 `None` 的是被作废的检查，不用回包。
+pub async fn handle(req: Req, report: impl Fn(Evt)) -> Option<Evt> {
+    Some(match req {
         Req::Check {
             epoch,
+            cancel,
             base,
             project,
             mdb,
             namespace,
             refnos,
         } => {
-            let facts = futures::stream::iter(refnos)
-                .map(|refno| {
-                    let (base, project, mdb, namespace) = (&base, &project, &mdb, &namespace);
-                    async move {
-                        let result = model_update_api::node_model_status(
-                            base,
-                            &refno.to_string(),
-                            project,
-                            mdb,
-                            namespace,
-                        )
-                        .await;
-                        // 数据追平了才值得再问房间归属：没追平的库放行不了，不为它多打一次服务端。
-                        let mut rooms = RoomsRoute::NotAsked;
-                        let result = match result {
-                            Ok(mut status) if check::rooms_matter(&status) => {
-                                let reply = model_update_api::element_rooms(
-                                    base, refno, project, mdb, namespace,
-                                )
-                                .await;
-                                rooms = RoomsRoute::of(&reply);
-                                status.rooms = rooms_fact(reply);
-                                Ok(status)
-                            }
-                            other => other,
-                        };
-                        (refno, result, rooms)
-                    }
-                })
-                .buffered(CHECK_CONCURRENCY)
-                .collect::<Vec<_>>()
-                .await;
+            let asked = ask_in_batches(
+                &refnos,
+                |refno| ask_one(&base, &project, &mdb, &namespace, refno),
+                &cancel,
+                |done, total| report(Evt::CheckProgress { epoch, done, total }),
+            )
+            .await?;
             Evt::Check {
                 epoch,
-                outcome: outcome_of(settle_rooms_route(facts), clock()),
+                outcome: outcome_of(settle_rooms_route(asked), clock()),
             }
         }
         Req::Update {
@@ -161,7 +151,86 @@ pub async fn handle(req: Req) -> Evt {
             let result = data_publish_api::submit(&base, &request).await;
             Evt::Published(request, result)
         }
+    })
+}
+
+/// 一个元素问回来的东西：节点状态，外加房间归属那一问落在哪一档。
+type Asked = (RefU64, anyhow::Result<NodeModelStatus>, RoomsRoute);
+
+/// 问一个元素：节点状态；数据已经追平的再问一次房间归属。
+async fn ask_one(base: &str, project: &str, mdb: &str, namespace: &str, refno: RefU64) -> Asked {
+    let result =
+        model_update_api::node_model_status(base, &refno.to_string(), project, mdb, namespace)
+            .await;
+    // 数据追平了才值得再问房间归属：没追平的库放行不了，不为它多打一次服务端。
+    let mut rooms = RoomsRoute::NotAsked;
+    let result = match result {
+        Ok(mut status) if check::rooms_matter(&status) => {
+            let reply = model_update_api::element_rooms(base, refno, project, mdb, namespace).await;
+            rooms = RoomsRoute::of(&reply);
+            status.rooms = rooms_fact(reply);
+            Ok(status)
+        }
+        other => other,
+    };
+    (refno, result, rooms)
+}
+
+/// 一批 [`CHECK_CONCURRENCY`] 个一起问，按问的顺序回。还有下一批要问时，先把问到哪了报给 `progress`（已问数、总数）。
+///
+/// - 一批里一个都没问到（全是连不上或超时），模型服务此刻就是够不着：剩下的不再一批批去碰，直接按没查成回。
+///   模型服务没开时一个请求约 2 秒才失败，200 个元素原来要碰 25 轮（GitHub #21）。
+///   服务端接了连接却不回话的那种不在此列：请求标的超时没有生效（GitHub #25），这一批回不来，轮不到这里判。
+/// - `cancel` 置位了（窗口不再等这一次）：后面的批次不再发，回 `None`。已经发出去的那一批等它回来，结果不要。
+async fn ask_in_batches<F, Fut>(
+    refnos: &[RefU64],
+    ask: F,
+    cancel: &AtomicBool,
+    progress: impl Fn(usize, usize),
+) -> Option<Vec<Asked>>
+where
+    F: Fn(RefU64) -> Fut,
+    Fut: Future<Output = Asked>,
+{
+    let mut asked = Vec::with_capacity(refnos.len());
+    for batch in refnos.chunks(CHECK_CONCURRENCY) {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if !asked.is_empty() {
+            progress(asked.len(), refnos.len());
+        }
+        let answers = futures::future::join_all(batch.iter().map(|refno| ask(*refno))).await;
+        let unreachable = batch_unreachable(&answers);
+        asked.extend(answers);
+        if unreachable {
+            let rest = &refnos[asked.len()..];
+            asked.extend(
+                rest.iter()
+                    .map(|refno| (*refno, Err(not_asked()), RoomsRoute::NotAsked)),
+            );
+            break;
+        }
     }
+    Some(asked)
+}
+
+/// 这一批一个都没问到：每个元素的节点状态都是连不上或超时。有一个得到了答复（哪怕是带错误码的拒绝）就不算。
+fn batch_unreachable(batch: &[Asked]) -> bool {
+    !batch.is_empty()
+        && batch.iter().all(|(_, result, _)| {
+            result
+                .as_ref()
+                .is_err_and(|error| model_update_api::failure_of(error).code == "timeout")
+        })
+}
+
+/// 前一批一个都没问到之后，没有再发的那些元素的结局：同样是没查成。
+fn not_asked() -> anyhow::Error {
+    anyhow::Error::new(model_update_api::ApiError(Failure::new(
+        "timeout",
+        "前一批一个都没问到，这一个没有再发",
+    )))
 }
 
 /// 「检查于 HH:MM:SS」的那个钟点。
@@ -252,9 +321,7 @@ impl RoomsRoute {
 
 /// 同一次检查里别的元素的房间归属问到了，这台服务就有这条查询：个别元素得到的「没有这条路由」不是版本老，
 /// 按没查成算（要拦）。全都没有这条路由才是判不了、只提醒（[`rooms_fact`]）。
-fn settle_rooms_route(
-    facts: Vec<(RefU64, anyhow::Result<NodeModelStatus>, RoomsRoute)>,
-) -> Vec<(RefU64, anyhow::Result<NodeModelStatus>)> {
+fn settle_rooms_route(facts: Vec<Asked>) -> Vec<(RefU64, anyhow::Result<NodeModelStatus>)> {
     let answered = facts
         .iter()
         .any(|(_, _, rooms)| *rooms == RoomsRoute::Answered);
@@ -349,11 +416,17 @@ impl App {
                 self.data_handover_state.request_open();
             }
             Action::Check { epoch, refnos } => {
+                // 新的一次顶掉上一次：上一次要是还在一批批问，后面的不用再发了。
+                if let Some((_, cancel)) = self.data_handover_check.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                let cancel = Arc::<AtomicBool>::default();
                 let sent = self
                     .bridge
                     .req
                     .send(data::Req::DataHandover(Req::Check {
                         epoch,
+                        cancel: cancel.clone(),
                         base: self.model_api_url.clone(),
                         project: self.vm.project.clone(),
                         mdb: self.mdb.clone(),
@@ -361,7 +434,9 @@ impl App {
                         refnos: refnos.clone(),
                     }))
                     .is_ok();
-                if !sent {
+                if sent {
+                    self.data_handover_check = Some((epoch, cancel));
+                } else {
                     self.data_handover_state
                         .adopt_check(epoch, unsent(refnos, WORKER_DOWN));
                 }
@@ -445,10 +520,24 @@ impl App {
         }
     }
 
+    /// 窗口不再等的那一次检查（增删了元素、关了窗，或结果已经收下）：叫数据线程别再发后面的批次。
+    /// 每帧画完这扇窗之后对一次。
+    pub(crate) fn drop_stale_handover_check(&mut self) {
+        if let Some((epoch, cancel)) = &self.data_handover_check
+            && self.data_handover_state.checking() != Some(*epoch)
+        {
+            cancel.store(true, Ordering::Relaxed);
+            self.data_handover_check = None;
+        }
+    }
+
     /// `Evt::DataHandover` 的处置。
     pub(crate) fn settle_data_handover(&mut self, ctx: &egui::Context, evt: Evt) {
         match evt {
             Evt::Check { epoch, outcome } => self.data_handover_state.adopt_check(epoch, outcome),
+            Evt::CheckProgress { epoch, done, total } => {
+                self.data_handover_state.adopt_progress(epoch, done, total)
+            }
             Evt::Update {
                 lagging,
                 needs_init,
@@ -775,11 +864,255 @@ mod tests {
         }
     }
 
+    fn refused(refno: RefU64) -> Asked {
+        (
+            refno,
+            Err(api_error("timeout", "io: Connection refused")),
+            RoomsRoute::NotAsked,
+        )
+    }
+
+    fn reached(refno: RefU64) -> Asked {
+        (refno, Ok(status(8000)), RoomsRoute::NotAsked)
+    }
+
+    /// 跑一次分批检查，每个元素由 `answer` 作答。回：结果、一共问了几个元素、报过哪些进度。
+    /// tokio 只在非 wasm 目标下是依赖，用到它的这几条跟着只在非 wasm 下编。
+    #[cfg(not(target_arch = "wasm32"))]
+    fn batches(
+        refnos: &[RefU64],
+        cancel: &AtomicBool,
+        answer: impl Fn(RefU64) -> Asked,
+    ) -> (Option<Vec<Asked>>, usize, Vec<(usize, usize)>) {
+        let sent = std::cell::Cell::new(0_usize);
+        let progress = std::cell::RefCell::new(Vec::new());
+        let asked = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio 当前线程运行时")
+            .block_on(ask_in_batches(
+                refnos,
+                |refno| {
+                    sent.set(sent.get() + 1);
+                    let answer = answer(refno);
+                    async move { answer }
+                },
+                cancel,
+                |done, total| progress.borrow_mut().push((done, total)),
+            ));
+        (asked, sent.get(), progress.into_inner())
+    }
+
+    /// 一批里一个都没问到才算够不着：有一个得到了答复（哪怕是带错误码的拒绝）就不算。
+    #[test]
+    fn a_batch_is_unreachable_only_when_nothing_was_reached() {
+        let one = RefU64::from(1);
+        let two = RefU64::from(2);
+        assert!(batch_unreachable(&[refused(one), refused(two)]));
+        assert!(!batch_unreachable(&[
+            refused(one),
+            (two, Ok(status(8000)), RoomsRoute::NotAsked)
+        ]));
+        assert!(!batch_unreachable(&[
+            refused(one),
+            (
+                two,
+                Err(api_error("REFNO_NOT_FOUND", "元素不存在")),
+                RoomsRoute::NotAsked
+            )
+        ]));
+        assert!(!batch_unreachable(&[]));
+    }
+
+    /// 元素不止一批时一批接一批问完，每问完一批、后面还有时报一次问到哪了；一批就问得完的没有进度可报。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn checking_asks_batch_by_batch_and_reports_how_far_it_got() {
+        let total = CHECK_CONCURRENCY * 3 + 2;
+        let refnos: Vec<RefU64> = (1..=total as u64).map(RefU64).collect();
+        let (asked, sent, progress) = batches(&refnos, &AtomicBool::new(false), reached);
+        let asked = asked.expect("没人作废这一次");
+        assert_eq!(sent, total);
+        assert_eq!(
+            asked.iter().map(|(refno, _, _)| *refno).collect::<Vec<_>>(),
+            refnos,
+            "一个不少，顺序与问的顺序一致"
+        );
+        assert!(asked.iter().all(|(_, result, _)| result.is_ok()));
+        assert_eq!(
+            progress,
+            [
+                (CHECK_CONCURRENCY, total),
+                (CHECK_CONCURRENCY * 2, total),
+                (CHECK_CONCURRENCY * 3, total)
+            ]
+        );
+
+        let (asked, sent, progress) = batches(
+            &refnos[..CHECK_CONCURRENCY],
+            &AtomicBool::new(false),
+            reached,
+        );
+        assert_eq!(asked.map(|asked| asked.len()), Some(CHECK_CONCURRENCY));
+        assert_eq!(sent, CHECK_CONCURRENCY);
+        assert!(progress.is_empty(), "一批问完，没有中途");
+    }
+
+    /// 模型服务够不着时不一批批去等超时：第一批一个都没问到，后面的批次就不再发，没问的按没查成回。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn checking_stops_asking_after_a_batch_that_reached_nothing() {
+        let total = CHECK_CONCURRENCY * 3 + 2;
+        let refnos: Vec<RefU64> = (1..=total as u64).map(RefU64).collect();
+        let (asked, sent, progress) = batches(&refnos, &AtomicBool::new(false), refused);
+        let asked = asked.expect("够不着也要回一份结果");
+        assert_eq!(sent, CHECK_CONCURRENCY, "第一批之后不再发");
+        assert!(progress.is_empty());
+        assert_eq!(
+            asked.iter().map(|(refno, _, _)| *refno).collect::<Vec<_>>(),
+            refnos,
+            "一个不少，顺序与问的顺序一致"
+        );
+        let Outcome::Checked { elements, .. } =
+            outcome_of(settle_rooms_route(asked), "12:00:00".into())
+        else {
+            panic!("够不着是没查成，不是不支持");
+        };
+        assert!(
+            elements
+                .iter()
+                .all(|element| matches!(element.fact, ElementFact::Failed(_)))
+        );
+        assert!(
+            matches!(&elements[total - 1].fact, ElementFact::Failed(reason) if reason.contains("没有再发")),
+            "{:?}",
+            elements[total - 1].fact
+        );
+
+        // 问到一半才够不着：前面问到的照算，那一批之后不再发。
+        let (asked, sent, _) = batches(&refnos, &AtomicBool::new(false), |refno| {
+            if refnos[..CHECK_CONCURRENCY].contains(&refno) {
+                reached(refno)
+            } else {
+                refused(refno)
+            }
+        });
+        let asked = asked.expect("够不着也要回一份结果");
+        assert_eq!(sent, CHECK_CONCURRENCY * 2);
+        assert_eq!(asked.len(), total);
+        assert_eq!(
+            asked.iter().filter(|(_, result, _)| result.is_ok()).count(),
+            CHECK_CONCURRENCY
+        );
+    }
+
+    /// 窗口不再等这一次检查（增删了元素、关了窗）：已经发出去的那一批问完为止，后面的不再发，也不回结果。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_dropped_check_stops_asking() {
+        let total = CHECK_CONCURRENCY * 3 + 2;
+        let refnos: Vec<RefU64> = (1..=total as u64).map(RefU64).collect();
+
+        // 第二批发出去的时候被作废。
+        let cancel = AtomicBool::new(false);
+        let (asked, sent, progress) = batches(&refnos, &cancel, |refno| {
+            if refno == refnos[CHECK_CONCURRENCY] {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            reached(refno)
+        });
+        assert!(asked.is_none());
+        assert_eq!(
+            sent,
+            CHECK_CONCURRENCY * 2,
+            "在途的那一批问完，第三批不再发"
+        );
+        assert_eq!(progress, [(CHECK_CONCURRENCY, total)]);
+
+        // 还没开始问就已经作废：一个都不发。
+        let (asked, sent, _) = batches(&refnos, &AtomicBool::new(true), reached);
+        assert!(asked.is_none());
+        assert_eq!(sent, 0);
+    }
+
     #[test]
     fn an_unsent_check_still_answers() {
         let Outcome::Checked { elements, .. } = unsent(vec![RefU64::from(7)], WORKER_DOWN) else {
             panic!("该是一次有回音的检查");
         };
         assert!(matches!(&elements[0].fact, ElementFact::Failed(reason) if reason == WORKER_DOWN));
+    }
+
+    /// 手动实测：对一台模型服务把一份参考号清单查一遍，量一次检查要多久（GitHub #21）。走的是界面用的同一段请求代码，
+    /// 只发只读的 GET，不排任务。
+    ///
+    /// - `PLANT_TEST_CHECK_BASE`：模型服务地址，如 `http://127.0.0.1:8422`。
+    /// - `PLANT_TEST_CHECK_REFNOS`：一个文本文件，一行一个参考号。
+    /// - `PLANT_TEST_CHECK_PROJECT` / `_MDB` / `_NAMESPACE`：身份三格，不给就不带。
+    ///
+    /// `cargo test -p rs-plant check_timing_live -- --ignored --nocapture`
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "手动实测：要一台模型服务与 PLANT_TEST_CHECK_* 环境变量，用 --ignored --nocapture 显式跑"]
+    fn check_timing_live() {
+        let env = |key: &str| std::env::var(key).unwrap_or_default();
+        let base = env("PLANT_TEST_CHECK_BASE");
+        let list = env("PLANT_TEST_CHECK_REFNOS");
+        assert!(
+            !base.is_empty() && !list.is_empty(),
+            "先设 PLANT_TEST_CHECK_BASE 与 PLANT_TEST_CHECK_REFNOS"
+        );
+        let refnos: Vec<RefU64> = std::fs::read_to_string(&list)
+            .expect("读参考号清单")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                line.parse()
+                    .unwrap_or_else(|_| panic!("`{line}` 不是参考号"))
+            })
+            .collect();
+
+        let progress = std::cell::Cell::new(0_usize);
+        let started = std::time::Instant::now();
+        let evt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio 当前线程运行时")
+            .block_on(handle(
+                Req::Check {
+                    epoch: 1,
+                    cancel: Arc::default(),
+                    base: base.trim_end_matches('/').to_owned(),
+                    project: env("PLANT_TEST_CHECK_PROJECT"),
+                    mdb: env("PLANT_TEST_CHECK_MDB"),
+                    namespace: env("PLANT_TEST_CHECK_NAMESPACE"),
+                    refnos: refnos.clone(),
+                },
+                |_| progress.set(progress.get() + 1),
+            ));
+        let elapsed = started.elapsed();
+
+        let Some(Evt::Check { outcome, .. }) = evt else {
+            panic!("没人作废这一次，该有一份结果");
+        };
+        let summary = match outcome {
+            Outcome::Unsupported(reason) => format!("判不了（{reason}）"),
+            Outcome::Checked { elements, .. } => {
+                let (mut checked, mut gone, mut failed) = (0, 0, 0);
+                for element in &elements {
+                    match element.fact {
+                        ElementFact::Checked(_) => checked += 1,
+                        ElementFact::Gone => gone += 1,
+                        ElementFact::Failed(_) => failed += 1,
+                    }
+                }
+                format!("查到 {checked} 个、文件里已没有 {gone} 个、没查成 {failed} 个")
+            }
+        };
+        println!(
+            "{} 个元素：{:.2} 秒，中途报了 {} 次进度；{summary}",
+            refnos.len(),
+            elapsed.as_secs_f64(),
+            progress.get()
+        );
     }
 }
