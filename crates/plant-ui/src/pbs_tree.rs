@@ -88,6 +88,15 @@ pub struct PbsRefnosResponse {
     pub rebuilding: bool,
 }
 
+/// `POST /api/v1/pbs/rebuild`（HTTP 202）的回包。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PbsRebuildAccepted {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub phase: Option<String>,
+}
+
 /// 单个目标 refno 在三维里的可见性快照。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PbsTargetEye {
@@ -253,6 +262,12 @@ pub enum PbsTreeAction {
     },
     /// 确认框上的「取消」/ 关窗。
     CancelConfirm,
+    /// 点顶栏或空态上的「重建 PBS 树」：先打开重建确认框。
+    RequestRebuild,
+    /// 在重建确认框里点「确认重建」：发 `POST /api/v1/pbs/rebuild`。
+    ConfirmRebuild,
+    /// 在重建确认框里点「取消」或关窗。
+    CancelRebuild,
 }
 
 // ---------------------------------------------------------------- 状态机（不做 IO）

@@ -61,7 +61,7 @@ pub fn show(
                 false,
             );
         }
-        PbsTreeVm::Rebuilding => {
+        PbsTreeVm::Rebuilding { detail } => {
             if note(
                 ui,
                 t,
@@ -69,7 +69,11 @@ pub fn show(
                 PaneState::Loading,
                 ph::SPINNER,
                 "PBS 树正在重建",
-                Some("服务端先清后建，完成后自动取回；也可以点「重试」现在就问一次"),
+                Some(
+                    detail
+                        .as_deref()
+                        .unwrap_or("服务端先清后建，完成后自动取回；也可以点「重试」现在就问一次"),
+                ),
                 true,
             ) {
                 cmds.push(Cmd::PbsTree(PbsTreeAction::Load));
@@ -125,7 +129,7 @@ fn header(
             ui.spacing_mut().item_spacing = egui::vec2(d.px(4.0), space::S1);
             ui.horizontal(|ui| {
                 let tool_w = d.px(26.0);
-                let tools = if state.draft.is_empty() { 1.0 } else { 2.0 };
+                let tools = if state.draft.is_empty() { 2.0 } else { 3.0 };
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.draft)
                         .id(Id::new("pbs-tree-search"))
@@ -155,6 +159,13 @@ fn header(
                     .clicked()
                 {
                     cmds.push(Cmd::PbsTree(PbsTreeAction::Refresh));
+                }
+                if ui
+                    .add(widgets::tool_btn(t, d, ph::TREE_STRUCTURE, false))
+                    .on_hover_text("重建 PBS 树（先确认，再通知服务端整树重建）")
+                    .clicked()
+                {
+                    cmds.push(Cmd::PbsTree(PbsTreeAction::RequestRebuild));
                 }
             });
             let status = match data.total_elements {
@@ -188,11 +199,20 @@ fn header(
                 }
             });
             if let Some(note_line) = data.health_note.as_deref() {
+                let hover = data.health_hover.as_deref().unwrap_or(note_line);
                 ui.add(
                     egui::Label::new(RichText::new(note_line).font(Font::micro(d)).color(t.warn))
                         .truncate(),
                 )
-                .on_hover_text(note_line);
+                .on_hover_text(hover);
+            }
+            if let Some(rebuild_err) = data.rebuild_error.as_deref() {
+                let line = format!("重建未启动：{rebuild_err}");
+                ui.add(
+                    egui::Label::new(RichText::new(&line).font(Font::micro(d)).color(t.danger))
+                        .truncate(),
+                )
+                .on_hover_text(line);
             }
             for error in &data.errors {
                 let line = format!("{}：{}", error.label, error.message);
@@ -226,28 +246,46 @@ fn body(
                 None,
                 false,
             );
-        } else if let Some(reason) = data.empty_reason.as_deref() {
-            note(
-                ui,
-                t,
-                d,
-                PaneState::Error,
-                ph::WARNING,
-                "PBS 树是空的",
-                Some(reason),
-                false,
-            );
         } else {
-            note(
-                ui,
-                t,
-                d,
-                PaneState::Empty,
-                ph::TREE,
-                "服务端还没有生成 PBS 树",
-                None,
-                false,
-            );
+            ui.vertical_centered(|ui| {
+                ui.add_space(d.px(24.0));
+                if let Some(reason) = data.empty_reason.as_deref() {
+                    ui.label(
+                        RichText::new(format!("{}  PBS 树是空的", ph::WARNING))
+                            .font(Font::meta_strong(d))
+                            .color(t.danger),
+                    );
+                    ui.add_space(d.px(4.0));
+                    ui.label(
+                        RichText::new(reason)
+                            .font(Font::micro(d))
+                            .color(t.text_muted),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("{}  服务端还没有生成 PBS 树", ph::TREE))
+                            .font(Font::meta_strong(d))
+                            .color(t.text_secondary),
+                    );
+                    ui.add_space(d.px(4.0));
+                    ui.label(
+                        RichText::new("点下方按钮通知服务端按配置表建树，建完自动展示")
+                            .font(Font::micro(d))
+                            .color(t.text_muted),
+                    );
+                }
+                ui.add_space(d.px(10.0));
+                if ui
+                    .add(
+                        widgets::button(t, d, "重建 PBS 树")
+                            .icon(ph::PLAY)
+                            .primary(),
+                    )
+                    .clicked()
+                {
+                    cmds.push(Cmd::PbsTree(PbsTreeAction::RequestRebuild));
+                }
+            });
         }
         return;
     }
@@ -610,6 +648,50 @@ pub fn confirm_dialog(
     let PbsTreeVm::Ready(data) = &vm.pbs_tree else {
         return;
     };
+    if data.rebuild_confirm {
+        let mut open = true;
+        egui::Window::new("确认重建 PBS 树")
+            .id(Id::new("plant-pbs-rebuild-confirm"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "服务端将先清空现有 PBS 树，再按六段顺序重新构建（清理旧表 → 专业码 → 固定骨架 → 房间节点 → 房间专业 → 构件挂接）。确认开始吗？",
+                    )
+                    .color(t.text_primary),
+                );
+                ui.add_space(d.px(6.0));
+                ui.label(
+                    RichText::new(
+                        "样例工程约需数分钟；重建期间 PBS 树暂不可读，面板会实时显示当前阶段并在完成后自动刷新。",
+                    )
+                    .small()
+                    .color(t.text_muted),
+                );
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            widgets::button(t, d, "确认重建")
+                                .icon(ph::PLAY)
+                                .primary(),
+                        )
+                        .clicked()
+                    {
+                        cmds.push(Cmd::PbsTree(PbsTreeAction::ConfirmRebuild));
+                    }
+                    if ui.add(widgets::button(t, d, "取消")).clicked() {
+                        cmds.push(Cmd::PbsTree(PbsTreeAction::CancelRebuild));
+                    }
+                });
+            });
+        if !open {
+            cmds.push(Cmd::PbsTree(PbsTreeAction::CancelRebuild));
+        }
+    }
     let Some(confirm) = &data.confirm else {
         return;
     };
@@ -772,6 +854,9 @@ mod tests {
                 confirm: None,
                 empty_reason: None,
                 health_note: None,
+                health_hover: None,
+                rebuild_confirm: false,
+                rebuild_error: None,
             }),
             ..Default::default()
         };
@@ -803,7 +888,11 @@ mod tests {
         super::super::painted_text(|ui| show(ui, &t, d, &idle, &mut State::default(), &mut cmds));
         assert!(cmds.contains(&Cmd::PbsTree(PbsTreeAction::Load)));
         let rebuilding = WorkbenchVm {
-            pbs_tree: PbsTreeVm::Rebuilding,
+            pbs_tree: PbsTreeVm::Rebuilding {
+                detail: Some(
+                    "当前阶段：构件挂接（第 6/6 段）\n已完成：专业码 +59 · 房间节点 +229".into(),
+                ),
+            },
             ..Default::default()
         };
         let text = super::super::painted_text(|ui| {
@@ -817,6 +906,7 @@ mod tests {
             )
         });
         assert!(text.contains("PBS 树正在重建"), "{text}");
+        assert!(text.contains("构件挂接（第 6/6 段）"), "{text}");
         let store = WorkbenchVm {
             pbs_tree: PbsTreeVm::Unavailable("PBS 树只在服务供数下有".into()),
             ..Default::default()
@@ -825,5 +915,29 @@ mod tests {
             show(ui, &t, d, &store, &mut State::default(), &mut Vec::new())
         });
         assert!(text.contains("PBS 树只在服务供数下有"), "{text}");
+
+        let confirm_vm = WorkbenchVm {
+            pbs_tree: PbsTreeVm::Ready(PbsTreeDataVm {
+                rebuild_confirm: true,
+                health_note: Some("上次重建告警 1 条".into()),
+                health_hover: Some("• 在册房间读不到 FRMW 名字".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let modal_text = super::super::painted_text(|ui| {
+            show(
+                ui,
+                &t,
+                d,
+                &confirm_vm,
+                &mut State::default(),
+                &mut Vec::new(),
+            );
+            confirm_dialog(ui.ctx(), &t, d, &confirm_vm, &mut Vec::new());
+        });
+        assert!(modal_text.contains("重建 PBS 树"), "{modal_text}");
+        assert!(modal_text.contains("确认重建"), "{modal_text}");
+        assert!(modal_text.contains("上次重建告警 1 条"), "{modal_text}");
     }
 }

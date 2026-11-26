@@ -1751,7 +1751,7 @@ pub(crate) async fn get<T: DeserializeOwned>(base: &str, path: &str) -> anyhow::
     request(response)
 }
 
-async fn post<T: DeserializeOwned>(
+pub(crate) async fn post<T: DeserializeOwned>(
     base: &str,
     path: &str,
     body: String,

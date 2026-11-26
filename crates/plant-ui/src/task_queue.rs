@@ -362,6 +362,26 @@ pub struct PbsHealth {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PbsTableCounts {
+    #[serde(default)]
+    pub pbs: Option<u64>,
+    #[serde(default)]
+    pub edges: Option<u64>,
+    #[serde(default)]
+    pub major: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PbsStageCount {
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub added: PbsTableCounts,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct PbsReinitHealth {
     #[serde(default)]
     pub status: String,
@@ -372,11 +392,107 @@ pub struct PbsReinitHealth {
     #[serde(default)]
     pub finished_at: Option<String>,
     #[serde(default)]
+    pub counts: Option<PbsTableCounts>,
+    #[serde(default)]
+    pub stage_counts: Vec<PbsStageCount>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
     pub failed_stage: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub integrity: Option<PbsIntegrityHealth>,
+}
+
+impl PbsReinitHealth {
+    pub fn stage_label(stage: &str) -> &str {
+        match stage {
+            "clear" => "清理旧表",
+            "major-code" => "专业码",
+            "fixed-node" => "固定骨架",
+            "room-node" => "房间节点",
+            "room-major-node" => "房间专业",
+            "element-node" => "构件挂接",
+            "done" => "完成",
+            other => other,
+        }
+    }
+
+    pub fn stage_ordinal(stage: &str) -> Option<(u8, u8)> {
+        match stage {
+            "clear" => Some((1, 6)),
+            "major-code" => Some((2, 6)),
+            "fixed-node" => Some((3, 6)),
+            "room-node" => Some((4, 6)),
+            "room-major-node" => Some((5, 6)),
+            "element-node" => Some((6, 6)),
+            _ => None,
+        }
+    }
+
+    /// 重建进行中的实时阶段与已落定段计数摘要。
+    pub fn running_progress_detail(&self) -> String {
+        let mut lines = Vec::new();
+        let stage = self.stage.trim();
+        if !stage.is_empty() {
+            let label = Self::stage_label(stage);
+            match Self::stage_ordinal(stage) {
+                Some((idx, total)) => {
+                    lines.push(format!("当前阶段：{label}（第 {idx}/{total} 段）"))
+                }
+                None => lines.push(format!("当前阶段：{label}")),
+            }
+        }
+        let settled: Vec<String> = self
+            .stage_counts
+            .iter()
+            .filter_map(|sc| {
+                let label = Self::stage_label(&sc.stage);
+                let count = if sc.stage == "major-code" {
+                    sc.added.major
+                } else {
+                    sc.added.pbs
+                };
+                count.map(|n| format!("{label} +{n}"))
+            })
+            .collect();
+        if !settled.is_empty() {
+            lines.push(format!("已完成：{}", settled.join(" · ")));
+        }
+        lines.push("服务端先清后建，完成后自动取回；也可以点「重试」现在就问一次".to_owned());
+        lines.join("\n")
+    }
+
+    /// 就绪态顶部的回执告警摘要与完整悬停说明（整树核对异常 + 重建回执 `warnings`）。
+    pub fn health_banner(&self) -> Option<(String, String)> {
+        let mut headlines = Vec::new();
+        let mut details = Vec::new();
+        if let Some(integrity) = &self.integrity {
+            let unreachable = integrity.elements.saturating_sub(integrity.reachable);
+            if unreachable > 0 || integrity.dangling_edges > 0 {
+                let msg = format!(
+                    "整树核对：{unreachable} 个构件未挂到根，悬空边 {} 条",
+                    integrity.dangling_edges
+                );
+                headlines.push(msg.clone());
+                details.push(msg);
+            }
+        }
+        if !self.warnings.is_empty() {
+            headlines.push(format!("上次重建告警 {} 条", self.warnings.len()));
+            for warning in &self.warnings {
+                details.push(format!("• {warning}"));
+            }
+        }
+        if headlines.is_empty() {
+            return None;
+        }
+        if let Some(nodes) = self.counts.as_ref().and_then(|c| c.pbs) {
+            details.insert(0, format!("最近一次重建回执：共 {nodes} 个节点"));
+        }
+        Some((headlines.join(" · "), details.join("\n")))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -6582,5 +6698,46 @@ mod tests {
         let model = vm(Vec::new(), vec![theirs]);
         assert_eq!(malformed(&model), 0);
         assert_eq!(filtered_out(&model), 1);
+    }
+
+    #[test]
+    fn pbs_reinit_health_formats_running_stages_and_warning_banner() {
+        let running: PbsReinitHealth = serde_json::from_str(
+            r#"{
+                "status": "running",
+                "stage": "element-node",
+                "started_at": "2026-11-26T21:00:00+08:00",
+                "stage_counts": [
+                    {"stage": "major-code", "added": {"pbs": 0, "edges": 0, "major": 59}, "duration_ms": 120},
+                    {"stage": "room-node", "added": {"pbs": 229, "edges": 229, "major": 0}, "duration_ms": 450}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let progress = running.running_progress_detail();
+        assert!(
+            progress.contains("当前阶段：构件挂接（第 6/6 段）"),
+            "{progress}"
+        );
+        assert!(
+            progress.contains("专业码 +59 · 房间节点 +229"),
+            "{progress}"
+        );
+
+        let done: PbsReinitHealth = serde_json::from_str(
+            r#"{
+                "status": "done",
+                "stage": "done",
+                "started_at": "2026-11-26T21:00:00+08:00",
+                "finished_at": "2026-11-26T21:03:52+08:00",
+                "counts": {"pbs": 26168, "edges": 26167, "major": 59},
+                "warnings": ["在册房间 1 间在库里读不到 FRMW 名字：24384_26248"]
+            }"#,
+        )
+        .unwrap();
+        let (headline, hover) = done.health_banner().expect("有 warning 时给出提示");
+        assert_eq!(headline, "上次重建告警 1 条");
+        assert!(hover.contains("共 26168 个节点"), "{hover}");
+        assert!(hover.contains("24384_26248"), "{hover}");
     }
 }

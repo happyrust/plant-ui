@@ -3596,7 +3596,19 @@ impl App {
                 // 房间树（plant3d-web「房间」页签移植）：根清单回包。帧号对不上 = 刷新 / 重连之后的旧回包，丢。
                 data::Evt::SpatialRooms { epoch, result } if epoch == self.room_tree_epoch => {
                     match result {
-                        Ok(response) => self.room_tree.set_roots(response),
+                        Ok(response) => {
+                            if matches!(
+                                response.status.as_str(),
+                                plant_ui::room_tree::STATUS_READY
+                                    | plant_ui::room_tree::STATUS_DEGRADED
+                            ) && self.vm.room_refnos.is_empty()
+                            {
+                                let (rooms, panels) =
+                                    plant_ui::room_tree::panel_room_registry(&response);
+                                self.apply_panel_room_registry(rooms, panels);
+                            }
+                            self.room_tree.set_roots(response);
+                        }
                         // 老服务端没有这条路由：与服务端自己说 `unsupported` 是同一句注释，不当故障。
                         Err(spatial_api::SpatialError::Unsupported(_)) => self
                             .room_tree
@@ -3681,6 +3693,7 @@ impl App {
                     node,
                     result,
                 } => self.pbs_tree_on_refnos(epoch, node, result),
+                data::Evt::PbsRebuild { epoch, result } => self.pbs_tree_on_rebuild(epoch, result),
                 data::Evt::RoomsOverview(result) => {
                     self.rooms_overview = match result {
                         Ok(rows) => {
@@ -3699,12 +3712,8 @@ impl App {
                 // 在册房间表：右键菜单靠它认出「这一行是房间」，选中时靠它认出房间面板。
                 // 取一次就够，失败只是少一项菜单，不打扰用户——房间树那条路自己会说查询失败。
                 data::Evt::PanelRooms(result) => {
-                    if let Ok(rows) = result {
-                        // `all_panel_rooms` 给的是 `(面板, 房间)`；树上判房间用 `in` 那一头。
-                        self.vm.room_refnos = rows.iter().map(|&(_, room)| room).collect();
-                        self.panel_rooms = rows.into_iter().collect();
-                        // 表比选中晚到：已经选着的那块面板此刻才认得出来。
-                        self.ask_panel_room();
+                    if let Ok((rooms, panels)) = result {
+                        self.apply_panel_room_registry(rooms, panels);
                     }
                 }
                 // Spooling：六类分组统计回包。
@@ -7490,6 +7499,23 @@ impl App {
     /// 认面板先看在册登记表、再看模型树（`vm.selection_noun`，选中与树重建时同步）：从房间树、
     /// 三维拾取或搜索选中时，模型树多半还没展开到那一行，只看树就认不出来。登记表晚到、
     /// 树重建之后各再看一眼。
+    fn apply_panel_room_registry(
+        &mut self,
+        rooms: HashSet<RefU64>,
+        panels: Vec<(RefU64, RefU64)>,
+    ) {
+        self.vm.room_refnos = rooms;
+        let mut by_room: HashMap<RefU64, Vec<RefU64>> = HashMap::new();
+        for &(panel, room) in &panels {
+            by_room.entry(room).or_default().push(panel);
+        }
+        for (room, list) in by_room {
+            self.room_panel_cache.entry(room).or_insert(list);
+        }
+        self.panel_rooms = panels.into_iter().collect();
+        self.ask_panel_room();
+    }
+
     fn ask_panel_room(&mut self) {
         let target = panel_room_query(
             self.vm.selection.primary(),

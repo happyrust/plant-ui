@@ -10,12 +10,12 @@ use std::collections::HashSet;
 use eframe::egui;
 use plant_ui::pbs_tree::{
     Fed, LARGE_LOAD_CONFIRM_THRESHOLD, PbsNodeId, PbsNodesResponse, PbsPathResponse,
-    PbsRefnosResponse, PbsRootsStatus, PbsTargetEye, PbsTreeAction, PbsTreeModel, REBUILD_POLL_MS,
-    RevealStep,
+    PbsRebuildAccepted, PbsRefnosResponse, PbsRootsStatus, PbsTargetEye, PbsTreeAction,
+    PbsTreeModel, REBUILD_POLL_MS, RevealStep,
 };
 use plant_ui::room_tree::EyeState;
 use plant_ui::settings::ReadFaceKind;
-use plant_ui::task_queue::PbsHealth;
+use plant_ui::task_queue::{PbsHealth, PbsReinitHealth};
 use plant_ui::vm::{PbsTreeConfirmVm, PbsTreeDataVm, PbsTreeVm, RowVisibility, Selection};
 use plant_ui::workbench::Pane;
 use plant_ui::{Cmd, IsolateMatching, ModelAction};
@@ -79,21 +79,15 @@ pub struct PbsHost {
     tree_version: Option<(String, Option<String>)>,
     /// 树为空时从 `/health.pbs.reinit` 取出的上次失败原因说明。
     empty_reason: Option<String>,
-    /// 最近一次重建存在悬空边或不可达构件时的提醒（衔接 `pbs/rules-0.1.55` 收尾核对）。
+    /// 最近一次重建存在悬空边、不可达构件或 `warnings` 时的提醒与完整悬停说明。
     health_note: Option<String>,
-}
-
-fn pbs_stage_label(stage: &str) -> &str {
-    match stage {
-        "clear" => "清理旧表",
-        "major-code" => "专业码",
-        "fixed-node" => "固定骨架",
-        "room-node" => "房间节点",
-        "room-major-node" => "房间专业",
-        "element-node" => "构件挂接",
-        "done" => "完成",
-        other => other,
-    }
+    health_hover: Option<String>,
+    /// 重建进行中从 `/health.pbs.reinit` 拼出的当前阶段与已落定计数摘要。
+    rebuilding_detail: Option<String>,
+    /// 「确认重建 PBS 树」弹窗是否打开。
+    rebuild_confirm: bool,
+    /// 触发重建失败（如缺少配置表、非持久化模式）时的提示。
+    rebuild_error: Option<String>,
 }
 
 impl App {
@@ -110,6 +104,10 @@ impl App {
         self.pbs.tree_version = None;
         self.pbs.empty_reason = None;
         self.pbs.health_note = None;
+        self.pbs.health_hover = None;
+        self.pbs.rebuilding_detail = None;
+        self.pbs.rebuild_confirm = false;
+        self.pbs.rebuild_error = None;
         self.vm.pbs_tree = PbsTreeVm::Idle;
     }
 
@@ -124,6 +122,7 @@ impl App {
         }
         self.pbs.deferred.clear();
         self.pbs.confirm = None;
+        self.pbs.rebuild_confirm = false;
         self.pbs.reveal_path = None;
         self.pbs.frame = None;
     }
@@ -235,6 +234,33 @@ impl App {
                 );
             }
             PbsTreeAction::CancelConfirm => self.pbs.confirm = None,
+            PbsTreeAction::RequestRebuild => {
+                if self.read_face != ReadFaceKind::Service {
+                    return;
+                }
+                self.pbs.rebuild_error = None;
+                self.pbs.rebuild_confirm = true;
+            }
+            PbsTreeAction::CancelRebuild => {
+                self.pbs.rebuild_confirm = false;
+            }
+            PbsTreeAction::ConfirmRebuild => {
+                self.pbs.rebuild_confirm = false;
+                self.pbs.rebuild_error = None;
+                if self.read_face != ReadFaceKind::Service {
+                    return;
+                }
+                if self
+                    .bridge
+                    .req
+                    .send(data::Req::PbsRebuild {
+                        epoch: self.pbs.epoch,
+                    })
+                    .is_err()
+                {
+                    self.pbs.rebuild_error = Some("数据查询线程已停止".to_owned());
+                }
+            }
         }
         self.rebuild_pbs_tree();
     }
@@ -709,8 +735,52 @@ impl App {
         }
     }
 
+    pub(crate) fn pbs_tree_on_rebuild(
+        &mut self,
+        epoch: u64,
+        result: Result<PbsRebuildAccepted, PbsError>,
+    ) {
+        if epoch != self.pbs.epoch {
+            return;
+        }
+        match result {
+            Ok(accepted) => {
+                self.pbs.rebuild_error = None;
+                let stage = accepted.phase.as_deref().unwrap_or("clear");
+                let label = PbsReinitHealth::stage_label(stage);
+                self.pbs.rebuilding_detail = Some(format!(
+                    "当前阶段：{label}（第 1/6 段）\n服务端先清后建，完成后自动取回；也可以点「重试」现在就问一次"
+                ));
+                self.pbs.model.enter_rebuilding();
+                self.pbs_tree_drop_pending();
+                self.pbs.synced_selection = None;
+                self.pbs.last_poll = Some(Instant::now());
+                self.logs.info(
+                    &mut self.vm.logs,
+                    "PBS 树：已触发服务端整树重建，完成后自动刷新",
+                );
+            }
+            Err(PbsError::Service { ref code, .. }) if code == "updating" => {
+                self.pbs.rebuild_error = None;
+                self.pbs.model.enter_rebuilding();
+                self.pbs_tree_drop_pending();
+                self.pbs.synced_selection = None;
+                self.pbs.last_poll = Some(Instant::now());
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.logs.warn(
+                    &mut self.vm.logs,
+                    format!("PBS 树：触发重建未成功——{message}"),
+                );
+                self.pbs.rebuild_error = Some(message);
+            }
+        }
+        self.rebuild_pbs_tree();
+    }
+
     /// 观察 `/api/v1/health` 里的 `pbs` 段：跨端触发重建时转入 `Rebuilding`，重建完成换代时自动清缓存重拉，
-    /// 上次重建失败导致树空时透出失败阶段与原因，悬空边核对异常在顶部提示。
+    /// 上次重建失败导致树空时透出失败阶段与原因，悬空边核对异常与 `warnings` 在顶部提示。
     pub(crate) fn pbs_tree_observe_health(&mut self, pbs: Option<&PbsHealth>) {
         let Some(pbs) = pbs else {
             return;
@@ -724,31 +794,32 @@ impl App {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(reinit.stage.as_str());
-            let stage = pbs_stage_label(raw_stage);
+            let stage = PbsReinitHealth::stage_label(raw_stage);
             match reinit.error.as_deref().filter(|e| !e.is_empty()) {
                 Some(err) => Some(format!("上次重建停在「{stage}」阶段：{err}")),
                 None => Some(format!("上次重建停在「{stage}」阶段")),
             }
         });
-        let next_note = pbs
+        let (next_note, next_hover) = pbs
             .reinit
             .as_ref()
-            .and_then(|r| r.integrity.as_ref())
-            .and_then(|integrity| {
-                let unreachable = integrity.elements.saturating_sub(integrity.reachable);
-                if unreachable > 0 || integrity.dangling_edges > 0 {
-                    Some(format!(
-                        "上次 PBS 重建核对提示：{unreachable} 个构件未挂到根，悬空边 {} 条",
-                        integrity.dangling_edges
-                    ))
-                } else {
-                    None
-                }
-            });
-        let meta_changed =
-            self.pbs.empty_reason != next_reason || self.pbs.health_note != next_note;
+            .and_then(PbsReinitHealth::health_banner)
+            .map_or((None, None), |(n, h)| (Some(n), Some(h)));
+        let next_rebuilding_detail = if pbs.status == "running" {
+            pbs.reinit
+                .as_ref()
+                .map(PbsReinitHealth::running_progress_detail)
+        } else {
+            None
+        };
+        let meta_changed = self.pbs.empty_reason != next_reason
+            || self.pbs.health_note != next_note
+            || self.pbs.health_hover != next_hover
+            || self.pbs.rebuilding_detail != next_rebuilding_detail;
         self.pbs.empty_reason = next_reason;
         self.pbs.health_note = next_note;
+        self.pbs.health_hover = next_hover;
+        self.pbs.rebuilding_detail = next_rebuilding_detail;
 
         if pbs.status == "running" {
             if matches!(
@@ -758,6 +829,8 @@ impl App {
                 self.pbs.model.enter_rebuilding();
                 self.pbs_tree_drop_pending();
                 self.pbs.synced_selection = None;
+                self.rebuild_pbs_tree();
+            } else if meta_changed && self.pbs.model.status == PbsRootsStatus::Rebuilding {
                 self.rebuild_pbs_tree();
             }
             return;
@@ -832,7 +905,9 @@ impl App {
         let next = match self.pbs.model.status.clone() {
             PbsRootsStatus::Idle => PbsTreeVm::Idle,
             PbsRootsStatus::Loading => PbsTreeVm::Loading,
-            PbsRootsStatus::Rebuilding => PbsTreeVm::Rebuilding,
+            PbsRootsStatus::Rebuilding => PbsTreeVm::Rebuilding {
+                detail: self.pbs.rebuilding_detail.clone(),
+            },
             PbsRootsStatus::Unavailable(reason) => PbsTreeVm::Unavailable(reason),
             PbsRootsStatus::Failed(reason) => PbsTreeVm::Failed(reason),
             PbsRootsStatus::Ready => {
@@ -875,6 +950,9 @@ impl App {
                     confirm: self.pbs.confirm.clone(),
                     empty_reason: self.pbs.empty_reason.clone(),
                     health_note: self.pbs.health_note.clone(),
+                    health_hover: self.pbs.health_hover.clone(),
+                    rebuild_confirm: self.pbs.rebuild_confirm,
+                    rebuild_error: self.pbs.rebuild_error.clone(),
                 })
             }
         };

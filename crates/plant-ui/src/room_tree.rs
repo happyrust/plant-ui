@@ -65,6 +65,28 @@ pub struct RoomsResponse {
     pub rooms: Vec<RoomListItem>,
 }
 
+/// 从 `GET /api/v1/spatial/rooms` 抽出在册房间登记集与 `(面板, 房间)` 映射（与库供数 `room_panel_relate` 同口径）：
+/// 有边界面板（`panel_count > 0` 或 `panel_refnos` 非空）的房间进 `rooms`，供模型树右键菜单认出房间节点；
+/// 面板列表逐项展开为 `(panel, room)`，供选中面板时开启房间 X-Ray。
+pub fn panel_room_registry(response: &RoomsResponse) -> (HashSet<RefU64>, Vec<(RefU64, RefU64)>) {
+    let mut rooms = HashSet::new();
+    let mut panels = Vec::new();
+    for item in &response.rooms {
+        let Ok(room) = item.refno.parse::<RefU64>() else {
+            continue;
+        };
+        if item.panel_count > 0 || !item.panel_refnos.is_empty() {
+            rooms.insert(room);
+        }
+        for raw_panel in &item.panel_refnos {
+            if let Ok(panel) = raw_panel.parse::<RefU64>() {
+                panels.push((panel, room));
+            }
+        }
+    }
+    (rooms, panels)
+}
+
 /// 树里的一个构件（叶子）；`shared_rooms` 只在它属于 ≥ 2 间在册房间时出现。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TreeLeaf {
@@ -1690,7 +1712,10 @@ mod tests {
             vec![unit]
         );
         assert!(model.leaves_in_flight(room, &LeafSelector::Unit(r(9001, 1010))));
-        assert_eq!(model.loading_nodes_for(room, None), vec![RoomNodeId::Room(room)]);
+        assert_eq!(
+            model.loading_nodes_for(room, None),
+            vec![RoomNodeId::Room(room)]
+        );
         assert!(
             model
                 .loading_nodes_for(room, Some(&LeafSelector::OtherNoun("SCTN".into())))
@@ -2370,5 +2395,60 @@ mod tests {
         let root = flatten_room_tree(r(24384, 12), &tree, None).unwrap();
         assert_eq!(root.meta, "1 个构件");
         assert_eq!(root.children[0].children[0].label, "其他构件");
+    }
+
+    #[test]
+    fn panel_room_registry_extracts_registered_rooms_and_panel_pairs_without_empty_shells() {
+        let resp = RoomsResponse {
+            status: "ready".into(),
+            reason: None,
+            definition_version: None,
+            rooms: vec![
+                RoomListItem {
+                    refno: "24381_35842".into(),
+                    room_num: "R512".into(),
+                    name: None,
+                    dbnum: Some(7997),
+                    panel_count: 2,
+                    panel_refnos: vec!["24381_35843".into(), "24381_35844".into()],
+                    member_count: Some(485),
+                },
+                RoomListItem {
+                    refno: "24381_36000".into(),
+                    room_num: "R599".into(),
+                    name: None,
+                    dbnum: Some(7997),
+                    panel_count: 1,
+                    panel_refnos: Vec::new(),
+                    member_count: None,
+                },
+                RoomListItem {
+                    refno: "24381_36001".into(),
+                    room_num: "R000".into(),
+                    name: None,
+                    dbnum: Some(7997),
+                    panel_count: 0,
+                    panel_refnos: Vec::new(),
+                    member_count: Some(0),
+                },
+            ],
+        };
+        let (rooms, panels) = panel_room_registry(&resp);
+        assert!(rooms.contains(&r(24381, 35842)));
+        assert!(
+            rooms.contains(&r(24381, 36000)),
+            "旧服务端只给 panel_count 也认"
+        );
+        assert!(
+            !rooms.contains(&r(24381, 36001)),
+            "0 面板空壳不进房间几何登记集"
+        );
+        assert_eq!(
+            panels,
+            vec![
+                (r(24381, 35843), r(24381, 35842)),
+                (r(24381, 35844), r(24381, 35842)),
+            ]
+        );
     }
 }

@@ -7,8 +7,12 @@
 //! 不走读面：PBS 树是 gen-model 建的（`pbs` / `pbs_owner` 两张表 + 构件数缓存），库供数没有第二条路
 //! （计划 D2）；库供数下宿主根本不调这里，面板显一句注释。
 
+use std::time::Duration;
+
 use aios_core::RefU64;
-use plant_ui::pbs_tree::{PbsNodeId, PbsNodesResponse, PbsPathResponse, PbsRefnosResponse};
+use plant_ui::pbs_tree::{
+    PbsNodeId, PbsNodesResponse, PbsPathResponse, PbsRebuildAccepted, PbsRefnosResponse,
+};
 
 use crate::model_update_api;
 
@@ -42,6 +46,10 @@ impl std::error::Error for PbsError {}
 
 pub fn roots_path() -> String {
     "/api/v1/pbs/roots".to_owned()
+}
+
+pub fn rebuild_path() -> String {
+    "/api/v1/pbs/rebuild".to_owned()
 }
 
 pub fn children_path(parent: &PbsNodeId) -> String {
@@ -87,6 +95,17 @@ pub async fn refnos(base: &str, node: &PbsNodeId) -> Result<PbsRefnosResponse, P
         .map_err(|error| classify(&error, false))
 }
 
+pub async fn rebuild(base: &str) -> Result<PbsRebuildAccepted, PbsError> {
+    model_update_api::post::<PbsRebuildAccepted>(
+        base,
+        &rebuild_path(),
+        "{}".to_owned(),
+        Duration::from_secs(15),
+    )
+    .await
+    .map_err(|error| classify(&error, true))
+}
+
 /// 把 `model_update_api` 的包封分型：
 /// - 裸 404 / 405（`ROUTE_MISSING`）一律是服务端没有挂这条路由（含老服务端缺 `/pbs/roots`，或 r1~r3 缺 `/pbs/refnos`）；
 /// - 带错误包封的 404（`not_found`）在非 `roots` 路由上是业务级「节点 / 构件不在 PBS 树里」。
@@ -116,7 +135,8 @@ fn classify(error: &anyhow::Error, listing: bool) -> PbsError {
 pub mod sim {
     use aios_core::RefU64;
     use plant_ui::pbs_tree::{
-        PbsNodeDto, PbsNodeId, PbsNodeKind, PbsNodesResponse, PbsPathResponse, PbsRefnosResponse,
+        PbsNodeDto, PbsNodeId, PbsNodeKind, PbsNodesResponse, PbsPathResponse, PbsRebuildAccepted,
+        PbsRefnosResponse,
     };
 
     use super::PbsError;
@@ -328,6 +348,13 @@ pub mod sim {
             rebuilding: false,
         })
     }
+
+    pub fn rebuild() -> Result<PbsRebuildAccepted, PbsError> {
+        Ok(PbsRebuildAccepted {
+            status: "accepted".into(),
+            phase: Some("clear".into()),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -342,6 +369,7 @@ mod tests {
     #[test]
     fn the_paths_encode_node_ids_and_use_underscore_refnos() {
         assert_eq!(roots_path(), "/api/v1/pbs/roots");
+        assert_eq!(rebuild_path(), "/api/v1/pbs/rebuild");
         let node = PbsNodeId("pbs:6476594494353329609".into());
         assert_eq!(
             children_path(&node),

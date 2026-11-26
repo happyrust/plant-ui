@@ -497,6 +497,7 @@ pub enum Req {
     },
     /// 根 → 构件的整条路（`GET /api/v1/pbs/ancestors?refno=`），外部选中联动用。
     PbsAncestors { epoch: u64, refno: RefU64 },
+    PbsRebuild { epoch: u64 },
     /// 节点下全部构件的 refno（`GET /api/v1/pbs/refnos?node=`），眼睛 / 隔离 / 聚焦 / 加载用。
     PbsRefnos {
         epoch: u64,
@@ -569,7 +570,7 @@ pub enum Evt {
     /// 房间浏览器全表。
     RoomsOverview(anyhow::Result<Vec<plant_ui_data::room::RoomOverviewRow>>),
     /// 全部在册 PANEL → 所属房间。
-    PanelRooms(anyhow::Result<Vec<(RefU64, RefU64)>>),
+    PanelRooms(anyhow::Result<(std::collections::HashSet<RefU64>, Vec<(RefU64, RefU64)>)>),
     /// Spooling 六类分组统计。
     SpoolingOverview(anyhow::Result<Vec<plant_ui_data::spooling::SpoolGroup>>),
     /// 某一类 spool 元素的行。`noun` 原样带回，晚到的旧分组结果要认得出来才好丢。
@@ -762,6 +763,10 @@ pub enum Evt {
         refno: RefU64,
         result: Result<plant_ui::pbs_tree::PbsPathResponse, crate::pbs_api::PbsError>,
     },
+    PbsRebuild {
+        epoch: u64,
+        result: Result<plant_ui::pbs_tree::PbsRebuildAccepted, crate::pbs_api::PbsError>,
+    },
     /// 节点下全部构件的 refno 回包。
     PbsRefnos {
         epoch: u64,
@@ -953,6 +958,31 @@ fn boxed_query(fut: impl Future<Output = ()> + Send + 'static) -> InflightQuery 
 #[cfg(target_arch = "wasm32")]
 fn boxed_query(fut: impl Future<Output = ()> + 'static) -> InflightQuery {
     Box::pin(fut)
+}
+
+/// 服务供数下从模型服务 `GET /api/v1/spatial/rooms` 取得在册房间与房间面板登记表（不依赖直连 SurrealDB）。
+async fn service_room_registry(
+    scope: &Scope,
+) -> anyhow::Result<(std::collections::HashSet<RefU64>, Vec<(RefU64, RefU64)>)> {
+    let identity = crate::spatial_api::Identity {
+        project: scope.project.clone(),
+        mdb: scope.mdb.clone(),
+        namespace: scope.ns.clone(),
+    };
+    let response =
+        crate::spatial_api::rooms(&crate::model_update_api::base_url(), &identity)
+            .await
+            .map_err(anyhow::Error::new)?;
+    if !matches!(
+        response.status.as_str(),
+        plant_ui::room_tree::STATUS_READY | plant_ui::room_tree::STATUS_DEGRADED
+    ) {
+        anyhow::bail!(
+            "房间模型尚未就绪（status={}）",
+            response.status
+        );
+    }
+    Ok(plant_ui::room_tree::panel_room_registry(&response))
 }
 
 /// 房间体的取材与眼睛显示同一条只读路径（ADR-0030）：查询房间范围内已生成的几何，
@@ -1173,16 +1203,33 @@ async fn handle_read(
             });
         }
         Req::PanelRoom(refno) => {
-            let r = match require_mirror_feature("房间").await {
-                Ok(()) => plant_ui_data::room::panel_room(refno.into()).await,
-                Err(error) => Err(error),
+            let r = if face.kind() == plant_ui::settings::ReadFaceKind::Service {
+                service_room_registry(&scope).await.map(|(_, panels)| {
+                    panels
+                        .into_iter()
+                        .find_map(|(p, room)| (p == refno).then_some(room))
+                })
+            } else {
+                match require_mirror_feature("房间").await {
+                    Ok(()) => plant_ui_data::room::panel_room(refno.into()).await,
+                    Err(error) => Err(error),
+                }
             };
             let _ = evt_tx.send(Evt::PanelRoom(refno, r));
         }
         Req::RoomPanels(refno) => {
-            let r = match require_mirror_feature("房间").await {
-                Ok(()) => plant_ui_data::room::room_panels(refno.into()).await,
-                Err(error) => Err(error),
+            let r = if face.kind() == plant_ui::settings::ReadFaceKind::Service {
+                service_room_registry(&scope).await.map(|(_, panels)| {
+                    panels
+                        .into_iter()
+                        .filter_map(|(panel, room)| (room == refno).then_some(panel))
+                        .collect()
+                })
+            } else {
+                match require_mirror_feature("房间").await {
+                    Ok(()) => plant_ui_data::room::room_panels(refno.into()).await,
+                    Err(error) => Err(error),
+                }
             };
             let _ = evt_tx.send(Evt::RoomPanels(refno, r));
         }
@@ -1215,9 +1262,16 @@ async fn handle_read(
             let _ = evt_tx.send(Evt::RoomsOverview(r));
         }
         Req::PanelRooms => {
-            let r = match require_mirror_feature("房间").await {
-                Ok(()) => plant_ui_data::room::all_panel_rooms().await,
-                Err(error) => Err(error),
+            let r = if face.kind() == plant_ui::settings::ReadFaceKind::Service {
+                service_room_registry(&scope).await
+            } else {
+                match require_mirror_feature("房间").await {
+                    Ok(()) => plant_ui_data::room::all_panel_rooms().await.map(|rows| {
+                        let rooms = rows.iter().map(|&(_, room)| room).collect();
+                        (rooms, rows)
+                    }),
+                    Err(error) => Err(error),
+                }
             };
             let _ = evt_tx.send(Evt::PanelRooms(r));
         }
@@ -1685,6 +1739,10 @@ async fn handle_read(
                 refno,
                 result,
             });
+        }
+        Req::PbsRebuild { epoch } => {
+            let result = crate::pbs_api::rebuild(&crate::model_update_api::base_url()).await;
+            let _ = evt_tx.send(Evt::PbsRebuild { epoch, result });
         }
         Req::PbsRefnos { epoch, node } => {
             let result = crate::pbs_api::refnos(&crate::model_update_api::base_url(), &node).await;

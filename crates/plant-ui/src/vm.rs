@@ -1032,7 +1032,9 @@ pub enum PbsTreeVm {
     #[default]
     Idle,
     Loading,
-    Rebuilding,
+    Rebuilding {
+        detail: Option<String>,
+    },
     Unavailable(String),
     Ready(PbsTreeDataVm),
     Failed(String),
@@ -1057,8 +1059,13 @@ pub struct PbsTreeDataVm {
     pub confirm: Option<PbsTreeConfirmVm>,
     /// 树为空且无过滤词时的补充说明（例如最近一次重建失败停在哪一段）。
     pub empty_reason: Option<String>,
-    /// 最近一次重建存在悬空边或未挂接构件时的顶部提示。
+    /// 最近一次重建存在悬空边、未挂接构件或回执 `warnings` 时的顶部提示与完整悬停说明。
     pub health_note: Option<String>,
+    pub health_hover: Option<String>,
+    /// 「确认重建 PBS 树」弹窗是否打开。
+    pub rebuild_confirm: bool,
+    /// 触发重建被服务端拒绝时的原因（如缺少配置表、非持久化模式）。
+    pub rebuild_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
