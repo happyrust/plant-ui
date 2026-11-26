@@ -106,4 +106,5 @@ D1–D10 按推荐项实施；评审页未操作）。施工分支 `feat/pbs-tre
 - **网格目录**：worktree 里没有 `web/public/assets/meshes`，实机验收时加了一个指向 `gen-model/assets/meshes` 的 junction（与主目录同一处，
   只读、不入库）；少数构件的网格不在里面，日志报「mesh 文件加载失败」，与 PBS 无关。
 - **没验到的**：Ctrl / Shift 多选（探针注不进修饰键，单测覆盖）；「重建中」在站点上的实机画面（没去动站点触发重建，单测覆盖）。
-- **第 10 条 Web 端**：另记（见证据文件后续一节）。
+- **第 10 条 Web 端**：已做（证据 §3）。本机没有 zig、VS 自带 clang 不带 wasm32，ring 改用 `D:/LLVM` 的 clang 18；产物放草稿目录，
+  没动 `web/public/pkg`。临时服务只供页面与 wasm，其余请求转给新站点后端，与站点自己提供网页版同一份配置。

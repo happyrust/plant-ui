@@ -1,0 +1,14 @@
+2026-11-26T07:13:04.221Z serving D:/work/plant-code/old/_scratch/pbs-ui-web on http://127.0.0.1:8791, everything else -> 127.0.0.1:8422
+2026-11-26T07:13:06.114Z GET /api/v1/pbs/roots -> 200
+2026-11-26T07:14:48.579Z GET /api/v1/pbs/roots -> 200
+2026-11-26T07:16:00.794Z GET /api/v1/pbs/children?parent=pbs%3A6476594494353329609 -> 200
+2026-11-26T07:16:02.594Z GET /api/v1/pbs/children?parent=pbs%3A3553295523295008233 -> 200
+2026-11-26T07:16:04.394Z GET /api/v1/pbs/children?parent=pbs%3A12285038395094129555 -> 200
+2026-11-26T07:16:06.211Z GET /api/v1/pbs/children?parent=pbs%3A1754541467848962796 -> 200
+2026-11-26T07:16:07.993Z GET /api/v1/pbs/children?parent=pbs%3A8655228033869665439 -> 200
+2026-11-26T07:16:09.813Z GET /api/v1/pbs/children?parent=pbs%3A1836333163688209631 -> 200
+2026-11-26T07:16:11.617Z GET /api/v1/pbs/children?parent=pbs%3A1670162937568818265 -> 200
+2026-11-26T07:16:13.463Z GET /api/v1/pbs/children?parent=pbs%3A14849382922785465957 -> 200
+2026-11-26T07:16:15.277Z GET /api/v1/pbs/children?parent=pbs%3A8009897464100249990 -> 200
+2026-11-26T07:16:17.127Z GET /api/v1/pbs/children?parent=pbs%3A16487594680445613441 -> 200
+2026-11-26T07:16:18.977Z GET /api/v1/pbs/children?parent=pbs%3A24383_101196 -> 200

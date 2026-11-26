@@ -54,7 +54,22 @@ debug `rs-plant.exe`（worktree 自己的 `target`）带 `PLANT_MODEL_API_URL=ht
 - 显示链路对「范围里没有已生成模型」的构件走了既有的「默认重新生成」（日志「生成完成，1 个生成根（重算 0、命中 1）」），
   那是 plant-ui 原有的显示行为，PBS 树没有另开路径。
 
-## 3. 复跑要点
+## 3. Web 端（release wasm，ego lite）
+
+做法：与 `scripts/build-wasm.ps1` 同一套工具链，ring 用 `D:/LLVM/bin/clang.exe`（clang 18.1.8，带 wasm32；VS 自带的 clang 没有 wasm32，本机没有 zig），
+`cargo build -p rs-plant --target wasm32-unknown-unknown --release`（7 分 49 秒）+ `wasm-bindgen 0.2.126 --target web`，产物放草稿目录
+（**没动仓里的 `web/public/pkg`**）。一个临时 node 服务只供 `index.html` / `pkg/*` / 字体贴图，其余请求（`config.json`、`/api/*`、
+`/assets/*`）原样转给新站点后端 8422——与站点自己提供 plant-ui 网页版同一份配置（`model_api_url` 空 = 同源）。ego lite 驱动，
+视口 2772×1114 CSS 像素，ppp = 1，行与箭头的逻辑坐标与桌面版同一套。
+
+- 点「PBS 树」页签后浏览器发出 `GET /api/v1/pbs/roots -> 200`；按箭头逐层点开 11 层，发出 11 条
+  `GET /api/v1/pbs/children?parent=pbs%3A… -> 200`，节点与桌面版同一条路（`web-pbs-requests.log`）。
+- `web-01-expanded-to-cap1.png`：根「构件 18361」→ … → 5层 4482 → R512（房间，485）→ 工艺支架 157 → BRAN Copy-of-1WCC1135/B1 → CAP 1，
+  与桌面版逐行相同；页面宽，深层行名完整。
+- `web-02-cap1-context-menu.png`：单击 CAP 1 选中、右键弹出 聚焦 · 隔离 · 取消隔离 ｜ 显示 · 隐藏 · 加载模型（1 个构件）｜ 查看关联房间 …。
+- 没做：网页版里的三维显示与外部选中（与桌面版同一份宿主代码，桌面版 §2 已验）；把新 wasm 发到站点（计划 D9）。
+
+## 4. 复跑要点
 
 - 本机的 cargo 是定制版：忽略 `CARGO_TARGET_DIR`，最终产物固定在 `./target`，中间产物在 `D:/Rust/.cargo/targets/plant-ui-557ea2cb`
   （与主目录共用，工作区 crate 路径不同不互相覆盖）。只编 `-p plant-ui` 会因 feature 组合不同重编一大批依赖，测试与变异都用
