@@ -20,6 +20,10 @@ use crate::data::Evt;
 const PING_EVERY: Duration = Duration::from_secs(30);
 #[cfg(not(target_arch = "wasm32"))]
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+/// 握手等这么久还没成，就按「没连上」说一次。连接照旧等着，不丢：`ewebsock` 的握手没有时限，
+/// 丢掉它给的句柄也打断不了正在握手的那条线程，丢了再连只会越积越多（GitHub #28）。
+#[cfg(not(target_arch = "wasm32"))]
+const HANDSHAKE_PATIENCE: Duration = Duration::from_secs(15);
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Feed {
@@ -29,6 +33,16 @@ pub struct Feed {
     socket: Option<(WsSender, WsReceiver)>,
     reconnect_at: Instant,
     last_ping: Instant,
+    /// 还没成的那一次握手。握手成了、连接断了就清掉。
+    handshake: Option<Handshake>,
+    handshake_patience: Duration,
+}
+
+/// 一次还没成的握手：从什么时候等起的，说没说过「没连上」。
+#[cfg(not(target_arch = "wasm32"))]
+struct Handshake {
+    since: Instant,
+    reported: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,6 +55,8 @@ impl Feed {
             socket: None,
             reconnect_at: Instant::now(),
             last_ping: Instant::now(),
+            handshake: None,
+            handshake_patience: HANDSHAKE_PATIENCE,
         };
         feed.reconnect();
         feed
@@ -56,6 +72,7 @@ impl Feed {
             while let Some(event) = receiver.try_recv() {
                 match event {
                     WsEvent::Opened => {
+                        self.handshake = None;
                         sender.send(WsMessage::Text(
                             r#"{"type":"subscribe","topics":["tasks"]}"#.into(),
                         ));
@@ -85,8 +102,20 @@ impl Feed {
 
         if let Some(reason) = disconnected {
             self.socket = None;
+            self.handshake = None;
             self.reconnect_at = Instant::now() + RECONNECT_DELAY;
             let _ = self.tx.send(Evt::QueueFeedDown(reason));
+        }
+        // 握手迟迟不成：说一次，接着等。成了自会说「连上了」，断了走上面那一支。
+        if let Some(handshake) = &mut self.handshake
+            && !handshake.reported
+            && handshake.since.elapsed() >= self.handshake_patience
+        {
+            handshake.reported = true;
+            let _ = self.tx.send(Evt::QueueFeedDown(format!(
+                "握手等了 {} 秒还没有回音，仍在等",
+                self.handshake_patience.as_secs_f32()
+            )));
         }
         self.ctx.request_repaint_after(Duration::from_secs(1));
     }
@@ -96,7 +125,13 @@ impl Feed {
             let ctx = self.ctx.clone();
             move || ctx.request_repaint()
         }) {
-            Ok(socket) => self.socket = Some(socket),
+            Ok(socket) => {
+                self.socket = Some(socket);
+                self.handshake = Some(Handshake {
+                    since: Instant::now(),
+                    reported: false,
+                });
+            }
             Err(error) => {
                 let _ = self.tx.send(Evt::QueueFeedDown(error));
                 self.reconnect_at = Instant::now() + RECONNECT_DELAY;
@@ -184,6 +219,12 @@ fn decode_model_source_changed(text: &str) -> Option<(u32, plant_ui::task_queue:
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
     use super::*;
 
     #[test]
@@ -223,6 +264,99 @@ mod tests {
         assert_eq!(
             decode_model_source_changed(r#"{"type":"task_finished","task_id":"db-1"}"#),
             None
+        );
+    }
+
+    /// 转 `poll` 这么久，把通道这期间说的话收下来：说了几次「连上了」，哪一刻说了什么样的「没连上」。
+    fn listen(
+        feed: &mut Feed,
+        said: &mpsc::Receiver<Evt>,
+        wait: Duration,
+    ) -> (usize, Vec<(Duration, String)>) {
+        let started = Instant::now();
+        let mut live = 0;
+        let mut down = Vec::new();
+        while started.elapsed() < wait {
+            feed.poll();
+            while let Ok(evt) = said.try_recv() {
+                match evt {
+                    Evt::QueueFeedLive => live += 1,
+                    Evt::QueueFeedDown(reason) => down.push((started.elapsed(), reason)),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (live, down)
+    }
+
+    /// 服务端接了连接却不回握手：到点按「没连上」说一次，只说一次；连接照旧等着，不另起一条。
+    #[test]
+    fn a_handshake_that_never_answers_is_reported_once_and_keeps_waiting() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑本机端口");
+        let base = format!("http://{}", listener.local_addr().expect("本机地址"));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn({
+            let accepted = Arc::clone(&accepted);
+            move || {
+                for mut stream in listener.incoming().flatten() {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    // 收下握手请求，一个字都不回，只等对面挂断。
+                    std::thread::spawn(move || {
+                        let mut sink = [0_u8; 1024];
+                        while matches!(stream.read(&mut sink), Ok(read) if read > 0) {}
+                    });
+                }
+            }
+        });
+
+        let (tx, said) = mpsc::channel();
+        let mut feed = Feed::open(&base, tx, egui::Context::default());
+        feed.handshake_patience = Duration::from_millis(300);
+        let (live, down) = listen(&mut feed, &said, Duration::from_millis(1500));
+
+        assert_eq!(live, 0, "没握上手，不该说连上了");
+        assert_eq!(down.len(), 1, "{down:?}");
+        let (at, reason) = &down[0];
+        assert!(*at >= Duration::from_millis(250), "{down:?}");
+        assert!(reason.contains("握手"), "{reason}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "等着的时候不该另起连接");
+    }
+
+    /// 握得上手的服务端：说「连上了」，订阅照发；过了那个时限也不说「没连上」。
+    #[test]
+    fn a_handshake_that_completes_is_not_reported_as_down() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑本机端口");
+        let base = format!("http://{}", listener.local_addr().expect("本机地址"));
+        let (heard, first_message) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let heard = heard.clone();
+                std::thread::spawn(move || {
+                    let Ok(mut socket) = tungstenite::accept(stream) else {
+                        return;
+                    };
+                    while let Ok(message) = socket.read() {
+                        if message.is_text() {
+                            let _ = heard.send(message.into_text().unwrap_or_default());
+                        }
+                    }
+                });
+            }
+        });
+
+        let (tx, said) = mpsc::channel();
+        let mut feed = Feed::open(&base, tx, egui::Context::default());
+        feed.handshake_patience = Duration::from_millis(300);
+        let (live, down) = listen(&mut feed, &said, Duration::from_millis(1200));
+
+        assert_eq!(live, 1);
+        assert!(down.is_empty(), "{down:?}");
+        assert_eq!(
+            first_message
+                .recv_timeout(Duration::from_secs(2))
+                .expect("服务端该收到订阅"),
+            r#"{"type":"subscribe","topics":["tasks"]}"#
         );
     }
 }

@@ -7401,6 +7401,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tungstenite",
  "ureq",
  "url",
  "wasm-bindgen",
