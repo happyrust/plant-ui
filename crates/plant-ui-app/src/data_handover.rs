@@ -1098,14 +1098,32 @@ mod tests {
             Outcome::Unsupported(reason) => format!("判不了（{reason}）"),
             Outcome::Checked { elements, .. } => {
                 let (mut checked, mut gone, mut failed) = (0, 0, 0);
+                // 数据追平的元素多问了一次房间归属（一个元素两次往返），按答复分四档数。
+                let mut rooms = [0_usize; 4];
                 for element in &elements {
-                    match element.fact {
-                        ElementFact::Checked(_) => checked += 1,
+                    match &element.fact {
+                        ElementFact::Checked(status) => {
+                            checked += 1;
+                            match status.rooms {
+                                RoomsFact::NotAsked => {}
+                                RoomsFact::Settled => rooms[0] += 1,
+                                RoomsFact::Pending(_) => rooms[1] += 1,
+                                RoomsFact::Unjudged(_) => rooms[2] += 1,
+                                RoomsFact::Failed(_) => rooms[3] += 1,
+                            }
+                        }
                         ElementFact::Gone => gone += 1,
                         ElementFact::Failed(_) => failed += 1,
                     }
                 }
-                format!("查到 {checked} 个、文件里已没有 {gone} 个、没查成 {failed} 个")
+                format!(
+                    "查到 {checked} 个、文件里已没有 {gone} 个、没查成 {failed} 个；房间归属另问了 {} 个（算完 {}、没算完 {}、判不了 {}、没查成 {}）",
+                    rooms.iter().sum::<usize>(),
+                    rooms[0],
+                    rooms[1],
+                    rooms[2],
+                    rooms[3]
+                )
             }
         };
         println!(
