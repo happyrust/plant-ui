@@ -18,6 +18,8 @@ mod mbd_api;
 mod model_update_api;
 mod model_update_ws;
 mod nav_history;
+mod pbs_api;
+mod pbs_host;
 mod read_face;
 mod search_index;
 mod settings_store;
@@ -1546,6 +1548,9 @@ struct App {
     /// 树内点选正在写全局选中：`set_selection` 里的联动看到它就不再反过来展开 / 滚动
     /// （plant3d-web 的 `internalSelection` 同法）。
     room_tree_internal_selection: bool,
+    /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0036）的宿主状态：状态机、帧号、挂着的动作、确认框、
+    /// 外部选中联动在追的路。方法都在 `pbs_host.rs`。
+    pbs: pbs_host::PbsHost,
     /// 直段的逐段实际可见性（ADR-0033 阶段四）：View3d 按 BRAN 整份回执、这里整份替换；BRAN → 直段身份 → 可见。
     /// 只有带身份进场景的直段在账上；房间树直段行的眼睛照它画。
     tube_visibility: HashMap<RefU64, HashMap<plant_ui::TubeSegment, bool>>,
@@ -2932,6 +2937,7 @@ impl App {
             room_tree_reveal_room: None,
             room_tree_frame: None,
             room_tree_internal_selection: false,
+            pbs: pbs_host::PbsHost::default(),
             tube_visibility: HashMap::new(),
             tube_pending: HashMap::new(),
             spooling: SpoolingModel::default(),
@@ -3501,6 +3507,23 @@ impl App {
                     self.rebuild_room_tree();
                 }
                 data::Evt::SpatialRoomTree { .. } => {}
+                // PBS 树（ADR-0036）：回包一律交给 `pbs_host`，帧号对不上的旧回包在那边丢。
+                data::Evt::PbsRoots { epoch, result } => self.pbs_tree_on_roots(epoch, result),
+                data::Evt::PbsChildren {
+                    epoch,
+                    parent,
+                    result,
+                } => self.pbs_tree_on_children(epoch, parent, result),
+                data::Evt::PbsAncestors {
+                    epoch,
+                    refno,
+                    result,
+                } => self.pbs_tree_on_ancestors(epoch, refno, result),
+                data::Evt::PbsRefnos {
+                    epoch,
+                    node,
+                    result,
+                } => self.pbs_tree_on_refnos(epoch, node, result),
                 data::Evt::RoomsOverview(result) => {
                     self.rooms_overview = match result {
                         Ok(rows) => {
@@ -5567,6 +5590,7 @@ impl App {
                     }
                 }
                 Cmd::RoomTree(action) => self.room_tree_action(action),
+                Cmd::PbsTree(action) => self.pbs_tree_action(action),
                 // 定位要走 `LocateElement` 与 `Model(Focus)` 两条既有入口，它们都要 ctx，
                 // 所以在这里展开，而不是进 `spooling_action`。
                 Cmd::Spooling(SpoolingAction::Locate(refno)) => {
@@ -6914,6 +6938,8 @@ impl App {
             self.room_tree_reveal = Some(id);
             self.rebuild_room_tree();
         }
+        // PBS 树的外部选中联动（ADR-0036 计划 D6）：面板在前台就问服务端祖先链，回来沿路逐层展开。
+        self.pbs_tree_follow_selection(before);
         // Spooling 行的选中态跟着全局选择集走（与房间树同一条：绘制层只读）。
         // 这里无条件重展平——别处选中了一个 spool 元素时，那一行也该亮起来。
         self.rebuild_spooling();
@@ -8346,6 +8372,8 @@ impl App {
         self.room_tree_reveal_room = None;
         self.room_tree_frame = None;
         self.vm.room_tree = RoomTreeVm::Idle;
+        // PBS 树同理：旧接入点的整份丢掉。
+        self.pbs_tree_reset();
         // 换库了，旧库的房间总览不作数。窗口开着就顺手重拉，关着就等下次打开。
         if self.room_browser_state.open {
             self.rooms_overview.begin_query();
@@ -8465,6 +8493,9 @@ impl App {
         // 房间树的 eye 读的是同一份实际可见性账，跟着一起重新展平；「加载模型」的取景也在这里等范围回包。
         self.settle_room_tree_frame();
         self.rebuild_room_tree();
+        // PBS 树的 eye 读同一份实际可见性账，「加载模型」的取景也在这里等范围回包。
+        self.pbs_tree_settle_frame();
+        self.rebuild_pbs_tree();
         // 虚拟孔洞在等的目标（重试预览 / 定位目标）同理：范围回包与渲染回执都从这里过，查空也在这里销账。
         self.settle_hole_waits();
     }
@@ -9224,6 +9255,8 @@ impl App {
                 *frame = false;
             }
         }
+        // PBS 树挂着的取景同理（ADR-0036）。
+        self.pbs_tree_supersede_camera();
     }
 }
 
@@ -13251,6 +13284,7 @@ impl App {
         // 绘制层只读、消费不掉自己的滚动请求，所以由这里判断它落地没有。
         self.settle_tree_reveal();
         self.settle_room_tree_reveal();
+        self.settle_pbs_tree_reveal();
         self.handle_cmds(ui.ctx(), cmds);
         // 这一帧的命令可能刚把那一格空出来（取消确认框 / 关掉失败框）：排着队的接着发，并催
         // 下一帧把进度框画出来。
@@ -13263,6 +13297,8 @@ impl App {
                 .request_repaint_after(Duration::from_millis(200));
         }
         self.poll_queue(ui.ctx());
+        // PBS 树重建中：面板在前台时隔一会儿再问一次根。
+        self.poll_pbs_tree(ui.ctx());
         // 这一帧才展开出来的行要等下一帧才画得到，别让界面停在这儿等下一次输入。
         // 子层还在路上的那种不在这里空转——祖先链和子层回来时数据线程会叫醒它。
         if self.tree_reveal_row_ready() {

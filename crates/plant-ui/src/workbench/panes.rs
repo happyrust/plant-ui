@@ -24,6 +24,8 @@ pub enum Pane {
     /// 房间树（plant3d-web「房间」页签移植）：与模型树同一侧、同一组页签。单立一个 dock 页签而不是
     /// 模型树里自画子页签：plant-ui 的面板本身就是页签，再套一层是两套页签样式（计划 D1）。
     RoomTree,
+    /// PBS 树（plant3d-web「PBS」页签移植，ADR-0036）：与模型树、房间树同一侧、同一组页签，理由同房间树（计划 D1）。
+    PbsTree,
     /// Spooling（卷管 / 管段）：`SPLDRG` / `SPOOL` / `PSPOOL` / `HSPOOL` / `FIELD` / `PPIECE`
     /// 六类平铺。与模型树同侧同组，但**不是**模型树的子层：spool 的 owner 链不经过 `SITE`。
     Spooling,
@@ -42,6 +44,7 @@ impl Pane {
         match self {
             Pane::ModelTree => (ph::TREE_STRUCTURE, "模型树"),
             Pane::RoomTree => (ph::TREE_VIEW, "房间树"),
+            Pane::PbsTree => (ph::TREE, "PBS 树"),
             Pane::Spooling => (ph::PACKAGE, "管段"),
             Pane::View3d => (ph::CUBE, "三维视图"),
             Pane::CommandLine => (ph::TERMINAL_WINDOW, "命令行"),
@@ -113,6 +116,7 @@ pub struct Viewer<'a> {
     pub queue: &'a crate::task_queue::Vm,
     pub command: &'a mut super::command_line::State,
     pub room_tree: &'a mut super::room_tree::State,
+    pub pbs_tree: &'a mut super::pbs_tree::State,
     pub queue_state: &'a mut crate::task_queue::State,
     pub records_state: &'a mut crate::increment_records::State,
     pub cmds: &'a mut Vec<Cmd>,
@@ -131,6 +135,9 @@ impl TabViewer for Viewer<'_> {
             Pane::ModelTree => super::tree::show(ui, self.t, self.d, self.vm, self.cmds),
             Pane::RoomTree => {
                 super::room_tree::show(ui, self.t, self.d, self.vm, self.room_tree, self.cmds)
+            }
+            Pane::PbsTree => {
+                super::pbs_tree::show(ui, self.t, self.d, self.vm, self.pbs_tree, self.cmds)
             }
             Pane::Spooling => super::spooling::show(ui, self.t, self.d, self.vm, self.cmds),
             Pane::Properties => super::props::show(ui, self.t, self.d, self.vm, self.cmds),

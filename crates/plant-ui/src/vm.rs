@@ -58,6 +58,9 @@ pub struct WorkbenchVm {
     /// 「房间树」面板（plant3d-web「房间」页签移植）：在册房间平铺一层，展开一间房是服务端聚合的
     /// 房间 → 专业 → 最小交付单元类型 → 单元 → 构件。行由宿主按展开状态展平，绘制层逐帧只读。
     pub room_tree: RoomTreeVm,
+    /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0036）：gen-model 服务端建好的 PBS 树，逐层懒加载。
+    /// 行由宿主按展开状态展平，绘制层逐帧只读。
+    pub pbs_tree: PbsTreeVm,
     /// 「Spooling」面板（卷管 / 管段）：`SPLDRG` / `SPOOL` / `PSPOOL` / `HSPOOL` / `FIELD` / `PPIECE`
     /// 六类平铺。不挂在模型树下——spool 的 owner 链不经过 `SITE`，从 SITE 根出发的树
     /// 永远看不到它。数据面见 `plant_ui_data::spooling`。
@@ -900,6 +903,81 @@ pub struct RoomTreeRowVm {
     pub refno: Option<RefU64>,
     /// 节点下的构件数（右键「加载模型（N 个构件）」）；房间根在树取回前为 `None`。
     pub count: Option<usize>,
+}
+
+/// 「PBS 树」面板的数据状态（plant3d-web「PBS」页签移植，ADR-0036）。
+///
+/// 树是 gen-model 服务端建的，只在服务供数下有：库供数 / 老服务端都是 `Unavailable` 一句明白的注释
+/// （ADR-0026）；服务端正在重建是 `Rebuilding`，宿主在面板前台时隔一会儿再问。
+#[derive(Debug, Clone, Default)]
+pub enum PbsTreeVm {
+    /// 还没拉过根：面板第一次成为活动页签才发 `PbsTreeAction::Load`。
+    #[default]
+    Idle,
+    Loading,
+    Rebuilding,
+    Unavailable(String),
+    Ready(PbsTreeDataVm),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PbsTreeDataVm {
+    pub rows: Vec<PbsTreeRowVm>,
+    /// 根下一共多少构件（状态行）；旧版服务端没给构件数为 `None`。
+    pub total_elements: Option<u64>,
+    /// 宿主此刻的过滤词（外部选中联动会把挡住目标的过滤词清掉，输入框跟它对齐）。
+    pub filter: String,
+    /// 取子层 / 问清单失败的节点，逐条列在树上方。
+    pub errors: Vec<PbsTreeErrorVm>,
+    /// 「把这一行滚进视野」的待办（外部选中联动），由宿主在行出现后收掉。
+    pub reveal: Option<crate::pbs_tree::PbsNodeId>,
+    /// 显示 / 加载超过阈值时开着的确认框。
+    pub confirm: Option<PbsTreeConfirmVm>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PbsTreeErrorVm {
+    pub id: crate::pbs_tree::PbsNodeId,
+    pub label: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PbsTreeConfirmVm {
+    pub id: crate::pbs_tree::PbsNodeId,
+    pub label: String,
+    pub count: usize,
+    /// `true` = 右键「加载模型」（装完取景），`false` = 眼睛 / 右键「显示」。
+    pub load: bool,
+}
+
+/// PBS 树的一个可见行。展平由宿主在结构 / 可见性变化时做，绘制层逐帧只读。
+#[derive(Debug, Clone)]
+pub struct PbsTreeRowVm {
+    pub id: crate::pbs_tree::PbsNodeId,
+    pub kind: crate::pbs_tree::PbsNodeKind,
+    pub depth: u16,
+    /// 构件行「类型 名字」，房间 / 骨架行只写名字。
+    pub label: String,
+    /// 行尾：能展开的行是「构件 N」，叶子为空。
+    pub meta: String,
+    /// 图标用的类型（构件的 noun；房间是 `FRMW`；骨架多半为空）。
+    pub noun: String,
+    pub expandable: Option<bool>,
+    pub loading: bool,
+    /// 读的是三维的实际可见性（计划 D4）：构件按 refno，其余按 refno 清单或已取到的子行聚合。
+    pub visibility: Option<RowVisibility>,
+    /// 点眼睛时 `SetVisible` 该带的方向（与 [`TreeRowVm::next_visible`] 同一条理由）。
+    pub next_visible: bool,
+    pub selected: bool,
+    pub primary: bool,
+    /// 构件 / 房间行的 refno；骨架行没有。
+    pub refno: Option<RefU64>,
+    /// 节点下的构件数（构件节点连它自己；右键「加载模型（N 个构件）」）。
+    pub count: Option<u64>,
+    /// 搜索时名字命中的那几行（祖先是陪着留下的，不算）。
+    pub matched: bool,
 }
 
 /// 「Spooling」面板的数据状态。

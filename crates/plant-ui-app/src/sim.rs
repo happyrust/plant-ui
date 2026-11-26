@@ -2084,6 +2084,33 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
                 result,
             }
         }
+        // PBS 树（plant3d-web「PBS」页签移植，ADR-0036）：剧本里摆一棵小树（`pbs_api::sim`）供独立壳截图——
+        // 逐层展开到构件、一个过 200 的大节点、一个取子层必失败的节点。
+        Req::PbsRoots { epoch } => Evt::PbsRoots {
+            epoch,
+            result: Ok(crate::pbs_api::sim::roots()),
+        },
+        Req::PbsChildren { epoch, parent } => {
+            let result = crate::pbs_api::sim::children(&parent);
+            Evt::PbsChildren {
+                epoch,
+                parent,
+                result,
+            }
+        }
+        Req::PbsAncestors { epoch, refno } => Evt::PbsAncestors {
+            epoch,
+            refno,
+            result: Ok(crate::pbs_api::sim::ancestors(refno)),
+        },
+        Req::PbsRefnos { epoch, node } => {
+            let result = crate::pbs_api::sim::refnos(&node);
+            Evt::PbsRefnos {
+                epoch,
+                node,
+                result,
+            }
+        }
         Req::Models { .. } | Req::ModelScopes { .. } => {
             unreachable!("模型请求已在桥上路由到专用通道")
         }

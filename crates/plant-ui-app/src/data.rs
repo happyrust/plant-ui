@@ -452,6 +452,22 @@ pub enum Req {
         room: RefU64,
         only: Option<plant_ui::room_tree::LeafSelector>,
     },
+    /// PBS 树的根（`GET /api/v1/pbs/roots`，plant3d-web「PBS」页签移植，ADR-0036）。
+    ///
+    /// 不走读面：PBS 树是 gen-model 服务端建的，库供数没有第二条路（计划 D2）。`epoch` 认帧：刷新 / 重连之后晚到的旧回包丢。
+    PbsRoots { epoch: u64 },
+    /// 一层子节点（`GET /api/v1/pbs/children?parent=`）。
+    PbsChildren {
+        epoch: u64,
+        parent: plant_ui::pbs_tree::PbsNodeId,
+    },
+    /// 根 → 构件的整条路（`GET /api/v1/pbs/ancestors?refno=`），外部选中联动用。
+    PbsAncestors { epoch: u64, refno: RefU64 },
+    /// 节点下全部构件的 refno（`GET /api/v1/pbs/refnos?node=`），眼睛 / 隔离 / 聚焦 / 加载用。
+    PbsRefnos {
+        epoch: u64,
+        node: plant_ui::pbs_tree::PbsNodeId,
+    },
 }
 
 /// 一次取回工作重新查回来的那部分树。
@@ -676,6 +692,29 @@ pub enum Evt {
         room: RefU64,
         only: Option<plant_ui::room_tree::LeafSelector>,
         result: Result<plant_ui::room_tree::TreeResponse, crate::spatial_api::SpatialError>,
+    },
+    /// PBS 树的根回包。错误是分好型的 [`crate::pbs_api::PbsError`]。
+    PbsRoots {
+        epoch: u64,
+        result: Result<plant_ui::pbs_tree::PbsNodesResponse, crate::pbs_api::PbsError>,
+    },
+    /// 一层子节点回包。`parent` 原样带回：宿主按它找到是哪个节点在等。
+    PbsChildren {
+        epoch: u64,
+        parent: plant_ui::pbs_tree::PbsNodeId,
+        result: Result<plant_ui::pbs_tree::PbsNodesResponse, crate::pbs_api::PbsError>,
+    },
+    /// 根 → 构件的路回包；`refno` 原样带回：只认最近一次外部选中的那一个。
+    PbsAncestors {
+        epoch: u64,
+        refno: RefU64,
+        result: Result<plant_ui::pbs_tree::PbsPathResponse, crate::pbs_api::PbsError>,
+    },
+    /// 节点下全部构件的 refno 回包。
+    PbsRefnos {
+        epoch: u64,
+        node: plant_ui::pbs_tree::PbsNodeId,
+        result: Result<plant_ui::pbs_tree::PbsRefnosResponse, crate::pbs_api::PbsError>,
     },
     /// 队列视图的逐单元明细，带发生在哪个任务上。
     ///
@@ -1507,6 +1546,37 @@ async fn handle_read(
                 epoch,
                 room,
                 only,
+                result,
+            });
+        }
+        // PBS 树的四条路由与房间树同一条纪律：直打模型服务，不进读面（树是服务端建的，ADR-0036）。
+        Req::PbsRoots { epoch } => {
+            let result = crate::pbs_api::roots(&crate::model_update_api::base_url()).await;
+            let _ = evt_tx.send(Evt::PbsRoots { epoch, result });
+        }
+        Req::PbsChildren { epoch, parent } => {
+            let result =
+                crate::pbs_api::children(&crate::model_update_api::base_url(), &parent).await;
+            let _ = evt_tx.send(Evt::PbsChildren {
+                epoch,
+                parent,
+                result,
+            });
+        }
+        Req::PbsAncestors { epoch, refno } => {
+            let result =
+                crate::pbs_api::ancestors(&crate::model_update_api::base_url(), refno).await;
+            let _ = evt_tx.send(Evt::PbsAncestors {
+                epoch,
+                refno,
+                result,
+            });
+        }
+        Req::PbsRefnos { epoch, node } => {
+            let result = crate::pbs_api::refnos(&crate::model_update_api::base_url(), &node).await;
+            let _ = evt_tx.send(Evt::PbsRefnos {
+                epoch,
+                node,
                 result,
             });
         }

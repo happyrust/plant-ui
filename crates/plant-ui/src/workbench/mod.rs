@@ -7,6 +7,7 @@ pub mod chrome;
 pub mod command_line;
 pub mod logs;
 pub mod panes;
+pub mod pbs_tree;
 pub mod props;
 pub mod room;
 pub mod room_tree;
@@ -66,7 +67,7 @@ impl DockVisibility {
 /// 常驻视图归在哪一侧 dock；三维视图在中央，不归任何一侧。
 fn dock_side_of(pane: Pane) -> Option<DockSide> {
     match pane {
-        Pane::ModelTree | Pane::RoomTree | Pane::Spooling => Some(DockSide::Left),
+        Pane::ModelTree | Pane::RoomTree | Pane::PbsTree | Pane::Spooling => Some(DockSide::Left),
         // 虚拟孔洞与属性 / 房间同一格页签：都是「选中一条记录看详情」的右侧面板。
         Pane::Properties | Pane::Room | Pane::VirtualHoles => Some(DockSide::Right),
         Pane::CommandLine | Pane::Logs | Pane::TaskQueue | Pane::IncrementRecords => {
@@ -121,6 +122,7 @@ pub struct WorkbenchState {
     vis: DockVisibility,
     command: command_line::State,
     room_tree: room_tree::State,
+    pbs_tree: pbs_tree::State,
     queue: crate::task_queue::State,
     records: crate::increment_records::State,
     search: search::State,
@@ -134,6 +136,7 @@ impl Default for WorkbenchState {
             vis,
             command: command_line::State::default(),
             room_tree: room_tree::State::default(),
+            pbs_tree: pbs_tree::State::default(),
             queue: crate::task_queue::State::default(),
             records: crate::increment_records::State::default(),
             search: search::State::default(),
@@ -159,7 +162,12 @@ fn build_dock(vis: DockVisibility) -> DockState<Pane> {
             let [c, _left] = surface.split_left(
                 center,
                 0.19,
-                vec![Pane::ModelTree, Pane::RoomTree, Pane::Spooling],
+                vec![
+                    Pane::ModelTree,
+                    Pane::RoomTree,
+                    Pane::PbsTree,
+                    Pane::Spooling,
+                ],
             );
             center = c;
         }
@@ -288,6 +296,7 @@ pub fn show(
                 vis: _,
                 command,
                 room_tree: room_tree_state,
+                pbs_tree: pbs_tree_state,
                 queue: queue_state,
                 records: records_state,
                 search: _,
@@ -299,6 +308,7 @@ pub fn show(
                 queue,
                 command,
                 room_tree: room_tree_state,
+                pbs_tree: pbs_tree_state,
                 queue_state,
                 records_state,
                 cmds: &mut cmds,
@@ -312,6 +322,7 @@ pub fn show(
         });
     // 房间树「加载模型」超过阈值的确认框是窗口级的：页签切走了它也得在，不能跟着面板画。
     room_tree::confirm_dialog(ui.ctx(), t, d, vm, &mut cmds);
+    pbs_tree::confirm_dialog(ui.ctx(), t, d, vm, &mut cmds);
 
     cmds
 }
