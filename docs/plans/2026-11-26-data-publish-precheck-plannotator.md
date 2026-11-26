@@ -317,7 +317,7 @@ cargo run -p rs-plant
 |---|---|---|
 | 零 落档 | 完成 | ADR-0036；`CONTEXT.md` 四个词；`docs/features/data-publish.md`「新入口」一节；`design/DATA-PUBLISH-FIELD-MAP.md`；`CHANGELOG.md`「未发布」 |
 | 一 检查 | 完成 | 判据 `crates/plant-ui/src/data_publish_check.rs`（纯函数，25 条单测）；请求 `model_update_api::node_model_status`；宿主 `crates/plant-ui-app/src/data_handover.rs`（11 条单测，另有 1 条默认不跑的手动实测） |
-| 二 窗口与硬拦 | 完成 | 新窗 `crates/plant-ui/src/data_handover.rs`（28 条单测）；菜单项在 `workbench/chrome.rs`；帮助窗入口清单加了一行。旧窗 `data_publish.rs` 我只放开了 4 个函数的可见性 |
+| 二 窗口与硬拦 | 完成 | 新窗 `crates/plant-ui/src/data_handover.rs`（33 条单测）；菜单项在 `workbench/chrome.rs`；帮助窗入口清单加了一行。旧窗 `data_publish.rs` 我只放开了 4 个函数的可见性 |
 | 三 更新到最新 | 完成 | 同上两个文件 + `sim.rs` 的剧本应答；回执那一句由 `receipt_line` 说 |
 | 四 gen-model 契约 | 规格草稿已起草，未进 gen-model | `docs/plans/2026-11-26-gen-model-spec-draft-submission-priority-update.md`；待那边核对背景事实与假设、拍板 8 条待定事项 |
 | 五 优先与按单元放行 | 未开始 | 等阶段四。本端已经按暂定的 `publish_ready` / `applied_sesno_time` 留了读法：服务端不给就走按库档、那一格留空 |
@@ -350,10 +350,12 @@ cargo run -p rs-plant
 - 请求标的超时到点就结束（GitHub #25，证据文档第十三节）：新加 `crates/plant-ui-app/src/http.rs` 这一层，模型服务、rs-server、尺寸标注的请求
   都经它发。桌面版直接用 ureq 设整次请求的总超时，到点连接断开；网页版仍经 ehttp 发、另外掐表，到点不再等。原先 ehttp
   只把超时用在桌面版收响应体那一段。修完之后，模型服务不回话时 200 个元素的检查 15 秒回「没查成」。
+- 有库在等的时候，自动重新检查只重问那几个库的元素，间隔从上一份结果收下算起（ADR-0036 D2，证据文档第十四节，GitHub #27）。
+  原先每 3 秒把全部提资元素重问一遍，500 个元素就是每 3 秒 1000 个查询，而且 3 秒是从发出那一刻算的。
 
 验证过的（记录与截图：`docs/evidence/2026-11-26-data-handover-sim-inspection.md`）：
 
-- `cargo clippy -p plant-ui -p rs-plant --all-targets` 通过；`cargo test -p plant-ui -p rs-plant` 全过（最后一次 2026-11-27 03:09，并入 v0.1.19 之后：plant-ui 360 条、rs-plant 324 条，另有 1 条手动实测默认不跑），
+- `cargo clippy -p plant-ui -p rs-plant --all-targets` 通过；`cargo test -p plant-ui -p rs-plant` 全过（最后一次 2026-11-27 03:27，并入 v0.1.19 之后：plant-ui 365 条、rs-plant 324 条，另有 1 条手动实测默认不跑），
   旧入口的测试一条没改。
 - 模拟模式（`PLANT_UI_SIM=1`）下用验收探针把整条路点了一遍：菜单 → 开窗 → 添加 → 检查 → 硬拦 → 更新到最新（增量 + 首次导入）→
   自动重新检查 → 放行 → 文件又存盘后自己变回落后 → 再更新 → 提交前再查 → 确认删除 → 已提交；另有阻断库、移出元素、收成一条、
@@ -396,5 +398,5 @@ cargo run -p rs-plant
 - #19「确认删除提资」这一步的两处缝、#20「不支持」认得太松、#22 子窗被本窗盖住——已做（见上）。
 - #21 提资元素很多时的检查（分批、报进度、够不着时不再往下问）——已做（见上），不在 v0.1.19 的网页包里。
 - #25 请求超时没有生效——桌面版已修（见上）；网页版到点不再等，但请求没有被中止，也没有在浏览器里验过，单子留着。不在 v0.1.19 的网页包里。
-- #26 网页发行包带上 #21、#25，并在浏览器里验 #25 在网页版的那一半：留给发版流程。
-- #27 提资元素很多、又有库在更新时自动重新检查太密（每 3 秒把全部元素重问一遍，间隔还是从发出那一刻算的）：还没做。
+- #26 网页发行包带上 #21、#25、#27，并在浏览器里验 #25 在网页版的那一半：留给发版流程。
+- #27 提资元素很多、又有库在更新时自动重新检查太密——已做（见上），不在 v0.1.19 的网页包里。

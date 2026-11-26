@@ -36,7 +36,8 @@ use crate::vm::WorkbenchVm;
 use crate::workbench::Pane;
 use crate::{Cmd, RefU64};
 
-/// 有库在排、在跑或模型在追赶时，隔这么久再问一次：模型追平那一刻没有队列行可看。
+/// 有库在排、在跑、模型在追赶或房间归属待重算时，上一份结果收下之后隔这么久再问一次：模型追平那一刻没有队列行可看。
+/// 只重问这几个库的元素（[`waiting_elements`]），别的库一有动静会另外触发整份重问。
 const RECHECK_EVERY: Duration = Duration::from_secs(3);
 /// 回执说排上了、队列快照里却一直没见到它的活：等这么久就不等了，按落定去重新检查。
 const SETTLE_GRACE: Duration = Duration::from_secs(20);
@@ -109,7 +110,10 @@ struct CheckState {
     outcome: Option<Outcome>,
     /// `outcome` 是为哪份元素清单查的。
     checked: Vec<RefU64>,
-    asked_at: Option<Instant>,
+    /// 上一份结果是什么时候收下的。有库在等的时候，自动重新检查的间隔从它算起。
+    answered_at: Option<Instant>,
+    /// 在途那次只重问了一部分元素（还在等的那几个库的）：回来的事实并进手上那一份，别的元素照旧。
+    refreshing: bool,
     /// 在途那次检查问到哪了：已有结局的元素数与总数。元素多、宿主分批问的时候才有（[`State::adopt_progress`]）。
     progress: Option<(usize, usize)>,
 }
@@ -187,6 +191,30 @@ struct Footer {
     hint: String,
 }
 
+/// 自动重新检查时要重问的元素：所在的库还在等的（在排、在跑、模型在追赶、房间归属待重算），外加上一次没查成的
+/// （顺带再试一次），按清单里的顺序。没有库在等就一个都不问。
+///
+/// 别的元素手上的事实照旧用：它们的库一有动静（队列里的活、库登记表上的水位）会另外触发整份重问，点「提交」
+/// 时也会整份再查一次。每次都把全部元素重问一遍的话，元素一多，更新期间就是每三秒上千个查询（GitHub #27）。
+fn waiting_elements(report: &Report, refnos: &[RefU64]) -> Vec<RefU64> {
+    let waiting: Vec<&LibRow> = report
+        .rows
+        .iter()
+        .filter(|row| row.form.class() == Class::InProgress)
+        .collect();
+    if waiting.is_empty() {
+        return Vec::new();
+    }
+    refnos
+        .iter()
+        .copied()
+        .filter(|refno| {
+            waiting.iter().any(|row| row.elements.contains(refno))
+                || report.failed.iter().any(|(failed, _)| failed == refno)
+        })
+        .collect()
+}
+
 /// 表单、预览与确认删除是从旧入口借来的，它们发出的是旧入口的命令；换成本窗的，回包才落得回本窗。
 fn own(cmd: Cmd) -> Cmd {
     match cmd {
@@ -253,10 +281,42 @@ impl State {
         let Some(asked) = self.check.pending.take() else {
             return;
         };
+        self.check.progress = None;
+        self.check.answered_at = Some(Instant::now());
+        if std::mem::take(&mut self.check.refreshing) {
+            self.merge_refresh(outcome);
+            return;
+        }
         self.check.checked = asked;
         self.check.outcome = Some(outcome);
         self.check.adopted += 1;
-        self.check.progress = None;
+    }
+
+    /// 只重问了一部分元素的那一次回来了：把这几个元素的新事实换进手上那一份，检查时刻跟着更新。
+    ///
+    /// 不记成「又收下一份」：库状态签名的基线要留在上一次整份检查那一刻，没重问的库这期间有了动静才不会被盖过去。
+    ///
+    /// 并不了就整份重问：手上那一份已经不在了，或这一次没有逐个元素的事实（这几个元素都说没有检查接口、或所在的库
+    /// 不入库）——「判不了」得整次检查都这么答才算，由整份的那一次定夺。
+    fn merge_refresh(&mut self, outcome: Outcome) {
+        if let (
+            Some(Outcome::Checked { elements, at }),
+            Outcome::Checked {
+                elements: fresh,
+                at: fresh_at,
+            },
+        ) = (self.check.outcome.as_mut(), outcome)
+        {
+            for element in fresh {
+                if let Some(slot) = elements.iter_mut().find(|slot| slot.refno == element.refno) {
+                    *slot = element;
+                }
+            }
+            *at = fresh_at;
+        } else {
+            // 清掉「查的是哪份清单」，下一帧就当没查过，整份重问。
+            self.check.checked.clear();
+        }
     }
 
     /// 在等的那一次检查的纪元；没在等就是 `None`。宿主拿它认出已经作废的检查（增删了元素、关了窗），
@@ -478,10 +538,19 @@ impl State {
     }
 
     fn start_check(&mut self, refnos: Vec<RefU64>, cmds: &mut Vec<Cmd>) {
+        self.send_check(refnos, false, cmds);
+    }
+
+    /// 只重问 `refnos` 这几个元素；回来的事实并进手上那一份（[`Self::merge_refresh`]）。
+    fn start_refresh(&mut self, refnos: Vec<RefU64>, cmds: &mut Vec<Cmd>) {
+        self.send_check(refnos, true, cmds);
+    }
+
+    fn send_check(&mut self, refnos: Vec<RefU64>, refreshing: bool, cmds: &mut Vec<Cmd>) {
         self.check.epoch += 1;
-        self.check.asked_at = Some(Instant::now());
         self.check.pending = Some(refnos.clone());
         self.check.progress = None;
+        self.check.refreshing = refreshing;
         cmds.push(Cmd::DataHandover(Action::Check {
             epoch: self.check.epoch,
             refnos,
@@ -798,23 +867,22 @@ impl State {
             }
         }
 
-        let in_progress = report.as_ref().is_some_and(|report| {
-            report
-                .rows
-                .iter()
-                .any(|row| row.form.class() == Class::InProgress)
-        });
-        if in_progress
-            && self.check.pending.is_none()
+        // 有库在等的时候到点自己再问一次。间隔从上一份结果收下算起：元素多、一次检查要问几秒时，不至于上一轮刚回来
+        // 下一轮就发（GitHub #27）。
+        let due = self.check.pending.is_none()
             && self
                 .check
-                .asked_at
-                .is_none_or(|at| at.elapsed() >= RECHECK_EVERY)
-        {
-            ask = true;
-        }
-        if ask {
+                .answered_at
+                .is_none_or(|at| at.elapsed() >= RECHECK_EVERY);
+        let waiting = match &report {
+            Some(report) if due && !ask => waiting_elements(report, &refnos),
+            _ => Vec::new(),
+        };
+        if ask || (!waiting.is_empty() && waiting.len() == refnos.len()) {
             self.start_check(refnos, cmds);
+        } else if !waiting.is_empty() {
+            // 只重问还在等的那几个库的元素：别的库一有动静，上面的签名会另外触发整份重问。
+            self.start_refresh(waiting, cmds);
         }
 
         let view = match (&self.check.outcome, report) {
@@ -3732,12 +3800,259 @@ mod tests {
         assert!(state.busy(&view), "在等：界面要自己醒来再问");
 
         // 到点了：自己再问一次，这回算完了。
-        state.check.asked_at = None;
+        let_the_interval_pass(&mut state);
         let (_, cmds) = tick(&mut state, &q);
         assert_eq!(asked(&cmds), vec![(2, vec![refno(1)])]);
         state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
         let (view, _) = tick(&mut state, &q);
         assert_eq!(state.footer(&view).submit, Ok(()));
+    }
+
+    /// 把「上一份结果收下的时刻」往前拨一个间隔：等于到了该自动重新检查的时候。
+    fn let_the_interval_pass(state: &mut State) {
+        state.check.answered_at = Instant::now().checked_sub(RECHECK_EVERY);
+    }
+
+    /// 数据与模型追平了、房间归属还没算完的一个元素：它的库算「还在等」。
+    fn rooms_pending(n: u64, dbnum: u32) -> ElementCheck {
+        with_rooms(
+            fact(n, dbnum, "latest", 12, 12),
+            RoomsFact::Pending(format!("库 {dbnum} 欠一次房间重算")),
+        )
+    }
+
+    /// 有库在等的时候到点自己再问，间隔从上一份结果收下算起：刚收下不问，在途的时候不发第二次，
+    /// 回来之后重新计时（GitHub #27）。
+    #[test]
+    fn an_automatic_recheck_waits_from_the_last_answer() {
+        let q = queue();
+        let mut state = opened(&[1]);
+        tick(&mut state, &q);
+        state.adopt_check(1, checked(vec![rooms_pending(1, 8000)]));
+        let (_, cmds) = tick(&mut state, &q);
+        assert!(asked(&cmds).is_empty(), "刚收下，还没到点");
+
+        let_the_interval_pass(&mut state);
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds).len(), 1);
+        // 这一次还没回来：哪怕又过了一个间隔也不再发。
+        let_the_interval_pass(&mut state);
+        let (_, cmds) = tick(&mut state, &q);
+        assert!(asked(&cmds).is_empty());
+
+        // 回来了：间隔从这一刻重新算，不马上再发。
+        state.adopt_check(2, checked(vec![rooms_pending(1, 8000)]));
+        let (_, cmds) = tick(&mut state, &q);
+        assert!(
+            asked(&cmds).is_empty(),
+            "刚回来就再发，元素多的时候就成了一轮接一轮"
+        );
+    }
+
+    /// 自动重新检查只重问还在等的那几个库的元素（外加上一次没查成的），回来的事实并进手上那一份；
+    /// 已经追平的库不重问（GitHub #27）。
+    #[test]
+    fn an_automatic_recheck_only_asks_the_libraries_still_waiting() {
+        let q = queue();
+        let mut state = opened(&[1, 2, 3, 4]);
+        tick(&mut state, &q);
+        state.adopt_check(
+            1,
+            checked(vec![
+                fact(1, 8000, "latest", 92, 92),
+                fact(2, 8000, "latest", 92, 92),
+                rooms_pending(3, 8021),
+                ElementCheck {
+                    refno: refno(4),
+                    fact: ElementFact::Failed("连不上模型服务".into()),
+                },
+            ]),
+        );
+        let (_, cmds) = tick(&mut state, &q);
+        assert!(asked(&cmds).is_empty());
+
+        let_the_interval_pass(&mut state);
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(
+            asked(&cmds),
+            vec![(2, vec![refno(3), refno(4)])],
+            "已经追平的那个库不重问"
+        );
+        assert!(
+            matches!(
+                &view,
+                View::Checked {
+                    rechecking: true,
+                    ..
+                }
+            ),
+            "手上那一份照画"
+        );
+
+        // 回来：房间算完了，没查成的那个这回查成了。并进去之后四个元素都有事实，可以提交。
+        state.adopt_check(
+            2,
+            Outcome::Checked {
+                elements: vec![
+                    fact(3, 8021, "latest", 12, 12),
+                    fact(4, 8000, "latest", 92, 92),
+                ],
+                at: "12:31:11".into(),
+            },
+        );
+        let (view, cmds) = tick(&mut state, &q);
+        assert!(asked(&cmds).is_empty(), "并进去就完了，不为它再问一次");
+        let View::Checked {
+            report,
+            at,
+            rechecking,
+        } = &view
+        else {
+            panic!("{view:?}");
+        };
+        assert!(!*rechecking);
+        assert_eq!(at, "12:31:11", "检查时刻跟着这一次走");
+        assert_eq!(
+            report
+                .rows
+                .iter()
+                .map(|row| (row.dbnum, row.elements.len()))
+                .collect::<Vec<_>>(),
+            vec![(8000, 3), (8021, 1)],
+            "没重问的两个元素还在"
+        );
+        assert!(report.failed.is_empty());
+        assert_eq!(state.footer(&view).submit, Ok(()));
+    }
+
+    /// 只重问一部分的那一次还在途，别的由头（点「重新检查」、增删元素）照旧立刻整份问，顶掉它；整份的回来是整份换掉，不是并。
+    #[test]
+    fn other_triggers_still_ask_for_everything_while_a_partial_recheck_is_in_flight() {
+        let q = queue();
+        let mut state = opened(&[1, 2]);
+        tick(&mut state, &q);
+        state.adopt_check(
+            1,
+            checked(vec![
+                fact(1, 8000, "latest", 92, 92),
+                rooms_pending(2, 8021),
+            ]),
+        );
+        tick(&mut state, &q);
+        let_the_interval_pass(&mut state);
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds), vec![(2, vec![refno(2)])]);
+
+        let mut cmds = Vec::new();
+        state.recheck(&mut cmds);
+        assert_eq!(asked(&cmds), vec![(3, vec![refno(1), refno(2)])]);
+        // 被顶掉的那一次晚到：不收。
+        state.adopt_check(2, checked(vec![fact(2, 8021, "latest", 12, 12)]));
+        let (view, _) = tick(&mut state, &q);
+        assert!(matches!(
+            &view,
+            View::Checked {
+                rechecking: true,
+                ..
+            }
+        ));
+        state.adopt_check(
+            3,
+            checked(vec![
+                fact(1, 8000, "lagging", 92, 93),
+                fact(2, 8021, "latest", 12, 12),
+            ]),
+        );
+        let (view, _) = tick(&mut state, &q);
+        assert!(
+            matches!(state.footer(&view).side, Some(Side::Update { libs: 1, .. })),
+            "没重问过的那个库也按这一次的结果说"
+        );
+
+        // 加一个元素同样是整份问。
+        let mut state = opened(&[1, 2]);
+        tick(&mut state, &q);
+        state.adopt_check(
+            1,
+            checked(vec![
+                fact(1, 8000, "latest", 92, 92),
+                rooms_pending(2, 8021),
+            ]),
+        );
+        tick(&mut state, &q);
+        let_the_interval_pass(&mut state);
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds), vec![(2, vec![refno(2)])]);
+        state.add(PublishElement {
+            refno: refno(3),
+            name: "/E3".into(),
+        });
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds), vec![(3, vec![refno(1), refno(2), refno(3)])]);
+    }
+
+    /// 只重问一部分的那一次要是没查出逐个元素的事实（这几个元素都说没有检查接口），不并，也不因此把整块检查关掉：
+    /// 下一帧整份重问，由那一次定夺。
+    #[test]
+    fn a_partial_recheck_that_cannot_be_merged_asks_for_everything() {
+        let q = queue();
+        let mut state = opened(&[1, 2]);
+        tick(&mut state, &q);
+        state.adopt_check(
+            1,
+            checked(vec![
+                fact(1, 8000, "latest", 92, 92),
+                rooms_pending(2, 8021),
+            ]),
+        );
+        tick(&mut state, &q);
+        let_the_interval_pass(&mut state);
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds), vec![(2, vec![refno(2)])]);
+
+        state.adopt_check(2, Outcome::Unsupported("没有检查用的接口".into()));
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds), vec![(3, vec![refno(1), refno(2)])]);
+        assert!(
+            matches!(
+                &view,
+                View::Checked {
+                    rechecking: true,
+                    ..
+                }
+            ),
+            "手上那一份照画：{view:?}"
+        );
+    }
+
+    /// 元素很多、只有一个库在等的时候，自动重新检查问的是那个库的 20 个元素；改之前是全部 500 个（GitHub #27）。
+    #[test]
+    fn with_many_elements_an_automatic_recheck_asks_only_the_waiting_library() {
+        let q = queue();
+        let ids: Vec<u64> = (1..=500).collect();
+        let mut state = opened(&ids);
+        tick(&mut state, &q);
+        state.adopt_check(
+            1,
+            checked(
+                ids.iter()
+                    .map(|n| {
+                        if *n <= 480 {
+                            fact(*n, 8000, "latest", 92, 92)
+                        } else {
+                            rooms_pending(*n, 8021)
+                        }
+                    })
+                    .collect(),
+            ),
+        );
+        tick(&mut state, &q);
+        let_the_interval_pass(&mut state);
+        let (_, cmds) = tick(&mut state, &q);
+        let asked = asked(&cmds);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].1.len(), 20);
+        assert_eq!(asked[0].1[0], refno(481));
     }
 
     /// 房间归属判不了的元素（层级容器、房间体制没就绪、服务端太老）只提醒、不拦，提醒里点名是谁、为什么。
