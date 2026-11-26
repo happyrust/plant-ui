@@ -97,19 +97,20 @@ pub async fn handle(req: Req) -> Evt {
                         )
                         .await;
                         // 数据追平了才值得再问房间归属：没追平的库放行不了，不为它多打一次服务端。
+                        let mut rooms = RoomsRoute::NotAsked;
                         let result = match result {
                             Ok(mut status) if check::rooms_matter(&status) => {
-                                status.rooms = rooms_fact(
-                                    model_update_api::element_rooms(
-                                        base, refno, project, mdb, namespace,
-                                    )
-                                    .await,
-                                );
+                                let reply = model_update_api::element_rooms(
+                                    base, refno, project, mdb, namespace,
+                                )
+                                .await;
+                                rooms = RoomsRoute::of(&reply);
+                                status.rooms = rooms_fact(reply);
                                 Ok(status)
                             }
                             other => other,
                         };
-                        (refno, result)
+                        (refno, result, rooms)
                     }
                 })
                 .buffered(CHECK_CONCURRENCY)
@@ -117,7 +118,7 @@ pub async fn handle(req: Req) -> Evt {
                 .await;
             Evt::Check {
                 epoch,
-                outcome: outcome_of(facts, clock()),
+                outcome: outcome_of(settle_rooms_route(facts), clock()),
             }
         }
         Req::Update {
@@ -168,11 +169,27 @@ pub fn clock() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
+/// 个别元素得到「没有这条路由」、整次检查却不是「不支持」时，那几个元素没查成的理由。
+const NO_ROUTE_THIS_TIME: &str =
+    "模型服务这一次回的是「没有检查用的接口」，而它并不是每一问都这么答：多半是临时的，请重新检查";
+
 /// 把逐个元素的往返结果收成一次检查的结果。
 ///
-/// 失败按服务端给的码分三种，不解析 message：没有这条路由（老服务端）→ 整次检查不适用，提资照旧；
-/// 文件里没有这个元素 → 这个元素已删除；其余（连不上、超时、内部错）→ 没查成，既不当最新也不当落后。
+/// 失败按服务端给的码分，不解析 message：
+/// - 每个元素都得到「没有这条路由」→ 老服务端，整次检查不适用，提资照旧；
+/// - 只有个别元素得到「没有这条路由」→ 别的元素问到了（或只是连不上），这台服务不是没有这个接口：多半是网关
+///   临时回的，或滚动升级时落到了老实例上。那几个按没查成算，不把整扇窗的检查关掉；
+/// - 文件里没有这个元素 → 这个元素已删除；
+/// - 其余（连不上、超时、内部错）→ 没查成，既不当最新也不当落后。
 fn outcome_of(facts: Vec<(RefU64, anyhow::Result<NodeModelStatus>)>, at: String) -> Outcome {
+    let no_route = |result: &anyhow::Result<NodeModelStatus>| {
+        result.as_ref().is_err_and(|error| {
+            model_update_api::failure_of(error).code == model_update_api::ROUTE_MISSING
+        })
+    };
+    if !facts.is_empty() && facts.iter().all(|(_, result)| no_route(result)) {
+        return Outcome::Unsupported(check::UNSUPPORTED_NO_ROUTE.to_owned());
+    }
     let mut elements = Vec::with_capacity(facts.len());
     for (refno, result) in facts {
         let fact = match result {
@@ -180,8 +197,9 @@ fn outcome_of(facts: Vec<(RefU64, anyhow::Result<NodeModelStatus>)>, at: String)
             Err(error) => {
                 let failure = model_update_api::failure_of(&error);
                 match failure.code.as_str() {
+                    // 走到这里就不是「每个元素都没有这条路由」。
                     model_update_api::ROUTE_MISSING => {
-                        return Outcome::Unsupported(check::UNSUPPORTED_NO_ROUTE.to_owned());
+                        ElementFact::Failed(NO_ROUTE_THIS_TIME.to_owned())
                     }
                     "REFNO_NOT_FOUND" => ElementFact::Gone,
                     _ => ElementFact::Failed(failed_reason(&failure)),
@@ -204,6 +222,55 @@ fn failed_reason(failure: &Failure) -> String {
 
 const ROOMS_NO_ROUTE: &str = "这台模型服务没有构件房间归属查询（版本较老）";
 const ROOMS_OLD_CALIBER: &str = "这台模型服务的房间归属口径与本界面不一致（版本较老）";
+const ROOMS_NO_ROUTE_THIS_TIME: &str = "模型服务这一次回的是「没有房间归属查询」，同一次检查里别的元素却问到了：多半是临时的，请重新检查";
+
+/// 一个元素的房间归属那一问落在哪一档。只用来回答「这台服务有没有这条查询」（[`settle_rooms_route`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomsRoute {
+    /// 没问：数据没追平，或节点状态没查成。
+    NotAsked,
+    /// 这条查询答了——不管答的是算完了、判不了，还是一个带错误码的拒绝。
+    Answered,
+    /// 回的是「没有这条路由」。
+    Missing,
+    /// 没问成：连不上、超时、解不出。说明不了有没有这条查询。
+    Failed,
+}
+
+impl RoomsRoute {
+    fn of(reply: &anyhow::Result<model_update_api::ElementRoomsReply>) -> Self {
+        match reply {
+            Ok(_) => Self::Answered,
+            Err(error) => match model_update_api::failure_of(error).code.as_str() {
+                model_update_api::ROUTE_MISSING => Self::Missing,
+                "timeout" | "internal" => Self::Failed,
+                _ => Self::Answered,
+            },
+        }
+    }
+}
+
+/// 同一次检查里别的元素的房间归属问到了，这台服务就有这条查询：个别元素得到的「没有这条路由」不是版本老，
+/// 按没查成算（要拦）。全都没有这条路由才是判不了、只提醒（[`rooms_fact`]）。
+fn settle_rooms_route(
+    facts: Vec<(RefU64, anyhow::Result<NodeModelStatus>, RoomsRoute)>,
+) -> Vec<(RefU64, anyhow::Result<NodeModelStatus>)> {
+    let answered = facts
+        .iter()
+        .any(|(_, _, rooms)| *rooms == RoomsRoute::Answered);
+    facts
+        .into_iter()
+        .map(|(refno, mut result, rooms)| {
+            if answered
+                && rooms == RoomsRoute::Missing
+                && let Ok(status) = &mut result
+            {
+                status.rooms = RoomsFact::Failed(ROOMS_NO_ROUTE_THIS_TIME.to_owned());
+            }
+            (refno, result)
+        })
+        .collect()
+}
 
 /// 房间归属的答复收成判据要的那一格（ADR-0036 D4）。只看「算完没有」，不看归属本身。
 ///
@@ -511,20 +578,44 @@ mod tests {
         );
     }
 
-    /// 老服务端没有这条路由：整次检查不适用，提资照旧、不拦。带包封的 404（元素不存在）不算。
+    fn no_route() -> anyhow::Result<NodeModelStatus> {
+        Err(api_error(model_update_api::ROUTE_MISSING, "HTTP 404: "))
+    }
+
+    /// 老服务端没有这条路由：每个元素都得到「没有这条路由」，整次检查不适用，提资照旧、不拦。
+    /// 带包封的 404（元素不存在）不算。
     #[test]
     fn a_missing_route_makes_the_whole_check_unsupported() {
         let outcome = outcome_of(
-            vec![
-                (RefU64::from(1), Ok(status(8000))),
-                (
-                    RefU64::from(2),
-                    Err(api_error(model_update_api::ROUTE_MISSING, "HTTP 404: ")),
-                ),
-            ],
+            vec![(RefU64::from(1), no_route()), (RefU64::from(2), no_route())],
             "12:00:00".into(),
         );
         assert!(matches!(outcome, Outcome::Unsupported(_)));
+    }
+
+    /// 同一次检查里别的元素问到了，这台服务就有这个接口：个别元素得到的「没有这条路由」按没查成算（要拦），
+    /// 不把整扇窗的检查关掉。别的元素只是连不上时同样不算「不支持」：真正的老服务端不会一半连不上。
+    #[test]
+    fn a_missing_route_among_other_answers_is_a_failed_query() {
+        let others: [anyhow::Result<NodeModelStatus>; 3] = [
+            Ok(status(8000)),
+            Err(api_error("REFNO_NOT_FOUND", "元素不存在")),
+            Err(api_error("timeout", "io: Connection refused")),
+        ];
+        for other in others {
+            let outcome = outcome_of(
+                vec![(RefU64::from(1), other), (RefU64::from(2), no_route())],
+                "12:00:00".into(),
+            );
+            let Outcome::Checked { elements, .. } = outcome else {
+                panic!("有元素问到了（或只是连不上），不该判成不支持");
+            };
+            assert!(
+                matches!(&elements[1].fact, ElementFact::Failed(reason) if reason == NO_ROUTE_THIS_TIME),
+                "{:?}",
+                elements[1].fact
+            );
+        }
     }
 
     fn rooms_reply(
@@ -605,6 +696,83 @@ mod tests {
             rooms_fact(Err(anyhow::anyhow!("解析响应失败"))),
             RoomsFact::Failed(_)
         ));
+    }
+
+    /// 房间那一问落在哪一档：答了（含带错误码的拒绝）、没有这条路由、没问成。
+    #[test]
+    fn rooms_route_is_read_off_the_reply() {
+        assert_eq!(
+            RoomsRoute::of(&Ok(rooms_reply(Some(true), None))),
+            RoomsRoute::Answered
+        );
+        assert_eq!(
+            RoomsRoute::of(&Err(api_error("container", "ZONE 是层级容器"))),
+            RoomsRoute::Answered
+        );
+        assert_eq!(
+            RoomsRoute::of(&Err(api_error(
+                model_update_api::ROUTE_MISSING,
+                "HTTP 404: "
+            ))),
+            RoomsRoute::Missing
+        );
+        assert_eq!(
+            RoomsRoute::of(&Err(api_error("timeout", "io: Connection refused"))),
+            RoomsRoute::Failed
+        );
+        assert_eq!(
+            RoomsRoute::of(&Err(anyhow::anyhow!("解析响应失败"))),
+            RoomsRoute::Failed
+        );
+    }
+
+    /// 房间归属那一问同理：同一次检查里别的元素问到了，个别元素得到的「没有这条查询」按没查成算（要拦）；
+    /// 全都没有才是判不了、只提醒。
+    #[test]
+    fn a_missing_rooms_route_among_other_answers_is_a_failed_query() {
+        let unjudged = || RoomsFact::Unjudged(ROOMS_NO_ROUTE.into());
+        let with = |rooms: RoomsFact| -> anyhow::Result<NodeModelStatus> {
+            Ok(NodeModelStatus {
+                rooms,
+                ..status(8000)
+            })
+        };
+        let rooms_of = |facts: Vec<(RefU64, anyhow::Result<NodeModelStatus>)>| -> Vec<RoomsFact> {
+            facts
+                .into_iter()
+                .map(|(_, result)| result.expect("节点状态查成了").rooms)
+                .collect()
+        };
+
+        // 别的元素问到了：那一个「没有这条查询」按没查成算。
+        let settled = settle_rooms_route(vec![
+            (
+                RefU64::from(1),
+                with(RoomsFact::Settled),
+                RoomsRoute::Answered,
+            ),
+            (RefU64::from(2), with(unjudged()), RoomsRoute::Missing),
+        ]);
+        assert_eq!(
+            rooms_of(settled),
+            vec![
+                RoomsFact::Settled,
+                RoomsFact::Failed(ROOMS_NO_ROUTE_THIS_TIME.into())
+            ]
+        );
+
+        // 全都没有这条查询（老服务端），或别的元素只是没问成、没问：照旧判不了，只提醒。
+        for other in [
+            RoomsRoute::Missing,
+            RoomsRoute::Failed,
+            RoomsRoute::NotAsked,
+        ] {
+            let settled = settle_rooms_route(vec![
+                (RefU64::from(1), with(unjudged()), other),
+                (RefU64::from(2), with(unjudged()), RoomsRoute::Missing),
+            ]);
+            assert_eq!(rooms_of(settled)[1], unjudged(), "{other:?}");
+        }
     }
 
     #[test]
