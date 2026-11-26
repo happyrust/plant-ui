@@ -116,7 +116,13 @@ impl ServiceReadFace {
     }
 
     pub async fn ancestors(&self, refno: RefU64) -> anyhow::Result<Vec<RefU64>> {
-        model_update_api::tree_ancestors(&self.base(), refno).await
+        match model_update_api::tree_ancestors(&self.base(), refno).await {
+            Ok(chain) => Ok(chain),
+            // 业务级 `not_found` 表示该参考号不在当前索引中（不存在或已在最新保存中删除），
+            // 与库供数返回空链同口径收口；真正的路由缺失（HTTP 404 纯文本）、5xx 或超时仍按 Err 上报（#23）。
+            Err(error) if is_ancestor_target_not_found(&error) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn props(&self, refno: RefU64, scope: &Scope) -> anyhow::Result<Vec<Attr>> {
@@ -230,6 +236,10 @@ fn desi_dbnums(report: &DbnumReport) -> (Vec<u32>, Vec<(u32, u64, u64)>) {
     (db_nums, cache_versions)
 }
 
+fn is_ancestor_target_not_found(error: &anyhow::Error) -> bool {
+    model_update_api::failure_of(error).code == "not_found"
+}
+
 #[cfg(test)]
 mod tests {
     use plant_ui::task_queue::{DbnumReport, DbnumStatus};
@@ -302,5 +312,25 @@ mod tests {
         ] {
             assert!(!body.contains(forbidden), "service.rs 打了库：{forbidden}");
         }
+    }
+
+    /// 业务级 `not_found`（元素不存在或已删除）按空链收口；缺路由（`route_missing`）与 5xx 仍作故障上报（#23）。
+    #[test]
+    fn ancestor_not_found_distinguishes_missing_element_from_missing_route_or_fault() {
+        use crate::model_update_api::{ApiError, ROUTE_MISSING};
+        use plant_ui::model_update::Failure;
+
+        let missing_el = anyhow::Error::new(ApiError(Failure::new(
+            "not_found",
+            "dbnum 8000 的索引里没有 24384/999999",
+        )));
+        assert!(super::is_ancestor_target_not_found(&missing_el));
+
+        let missing_route =
+            anyhow::Error::new(ApiError(Failure::new(ROUTE_MISSING, "HTTP 404: Not Found")));
+        assert!(!super::is_ancestor_target_not_found(&missing_route));
+
+        let timeout = anyhow::Error::new(ApiError(Failure::new("timeout", "请求超时")));
+        assert!(!super::is_ancestor_target_not_found(&timeout));
     }
 }

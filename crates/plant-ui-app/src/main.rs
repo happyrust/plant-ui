@@ -7060,6 +7060,23 @@ impl App {
         if self.pending_locate.as_ref().map(|p| p.target) != Some(refno) {
             return false;
         }
+        if chain.is_empty() {
+            // 空链说明目标既不在当前 MDB，也不是别的库里的真实元素，而是根本不存在或已在最新保存中删除（#23）。
+            let pending = self.pending_locate.take();
+            let el = self.tree.element(refno);
+            self.logs.warn_of(
+                &mut self.vm.logs,
+                el.clone(),
+                "该元素不存在或已在最新保存中删除，树没有展开",
+            );
+            if pending.is_some_and(|p| p.from_command) {
+                self.command_output(format!(
+                    "{}：该元素不存在或已在最新保存中删除",
+                    el.label
+                ));
+            }
+            return false;
+        }
         let in_mdb = in_mdb_path(&chain, |ancestor| self.tree.is_root(ancestor));
         let Some(path) = in_mdb else {
             // 根层里找不到落脚点：目标在模型本体里，但不在当前 MDB 的树根范围内。
@@ -13364,8 +13381,9 @@ mod tests {
             body_of("fn apply_ancestors(&mut self, refno: RefU64, chain: Vec<RefU64>) -> bool {");
         assert!(
             ancestors.contains("树外元素：已选中并显示属性，不切换 MDB")
-                && ancestors.contains("树外元素：不在当前 MDB 的模型树里，树没有跟随"),
-            "树外元素要按这次定位有没有换选中分别说：{ancestors}"
+                && ancestors.contains("树外元素：不在当前 MDB 的模型树里，树没有跟随")
+                && ancestors.contains("该元素不存在或已在最新保存中删除，树没有展开"),
+            "空链（已删除/不存在）与非空树外元素要分别说清：{ancestors}"
         );
     }
 
