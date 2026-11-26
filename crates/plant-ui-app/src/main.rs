@@ -1548,7 +1548,7 @@ struct App {
     /// 树内点选正在写全局选中：`set_selection` 里的联动看到它就不再反过来展开 / 滚动
     /// （plant3d-web 的 `internalSelection` 同法）。
     room_tree_internal_selection: bool,
-    /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0036）的宿主状态：状态机、帧号、挂着的动作、确认框、
+    /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0037）的宿主状态：状态机、帧号、挂着的动作、确认框、
     /// 外部选中联动在追的路。方法都在 `pbs_host.rs`。
     pbs: pbs_host::PbsHost,
     /// 直段的逐段实际可见性（ADR-0033 阶段四）：View3d 按 BRAN 整份回执、这里整份替换；BRAN → 直段身份 → 可见。
@@ -3507,7 +3507,7 @@ impl App {
                     self.rebuild_room_tree();
                 }
                 data::Evt::SpatialRoomTree { .. } => {}
-                // PBS 树（ADR-0036）：回包一律交给 `pbs_host`，帧号对不上的旧回包在那边丢。
+                // PBS 树（ADR-0037）：回包一律交给 `pbs_host`，帧号对不上的旧回包在那边丢。
                 data::Evt::PbsRoots { epoch, result } => self.pbs_tree_on_roots(epoch, result),
                 data::Evt::PbsChildren {
                     epoch,
@@ -3826,7 +3826,9 @@ impl App {
                             // 发不出去 / 已经试过的照旧收「未加载」，见 `mark_model_scope_unavailable`）。
                             let wants_show =
                                 self.tree.pending_direction.get(&target).copied() == Some(true);
+                            let readonly_show = self.pbs.readonly_targets.remove(&target);
                             let auto = wants_show
+                                && !readonly_show
                                 && !self.auto_generate_attempted.contains(&target)
                                 && !self
                                     .begin_auto_generate(
@@ -3896,6 +3898,7 @@ impl App {
                         Ok(loaded) => {
                             let memory_note = loaded.memory_note().unwrap_or_default();
                             let models = loaded.records;
+                            self.pbs.readonly_targets.remove(&target);
                             self.tree.visibility_unavailable.remove(&target);
                             // 真有记录就不必再生成：排着队等默认重新生成的这一个摘掉（留着的话轮到时
                             // 会把刚显示出来的范围再生成、再重载一遍）。
@@ -4047,6 +4050,7 @@ impl App {
                             dirty = true;
                         }
                         Err(error) => {
+                            self.pbs.readonly_targets.remove(&target);
                             mark_model_scope_unavailable(
                                 &mut self.tree.pending_direction,
                                 &mut self.tree.visibility_unavailable,
@@ -4704,6 +4708,9 @@ impl App {
                                 Some(_) => {}
                                 None => self.identity_mismatch_said = false,
                             }
+                            let pbs_health =
+                                self.queue.health.as_ref().and_then(|h| h.pbs.clone());
+                            self.pbs_tree_observe_health(pbs_health.as_ref());
                             // 取回工作旁那行提示从这份 `/dbnums` 算：队列轮询常驻
                             // （忙 1 s / 闲 5 s），提示随每拍刷新，不再单独打一次水位表。
                             self.vm.watermark_lag = Some(self.queue.watermark_lag());
@@ -6938,7 +6945,7 @@ impl App {
             self.room_tree_reveal = Some(id);
             self.rebuild_room_tree();
         }
-        // PBS 树的外部选中联动（ADR-0036 计划 D6）：面板在前台就问服务端祖先链，回来沿路逐层展开。
+        // PBS 树的外部选中联动（ADR-0037 计划 D6）：面板在前台就问服务端祖先链，回来沿路逐层展开。
         self.pbs_tree_follow_selection(before);
         // Spooling 行的选中态跟着全局选择集走（与房间树同一条：绘制层只读）。
         // 这里无条件重展平——别处选中了一个 spool 元素时，那一行也该亮起来。
@@ -9255,7 +9262,7 @@ impl App {
                 *frame = false;
             }
         }
-        // PBS 树挂着的取景同理（ADR-0036）。
+        // PBS 树挂着的取景同理（ADR-0037）。
         self.pbs_tree_supersede_camera();
     }
 }
@@ -13250,8 +13257,15 @@ impl App {
         if let Some(saved) = saved {
             theme_tokens::apply(ui.ctx(), &saved.theme.tokens(), saved.density);
             let moved = self.model_api_url != saved.model_api_url;
+            let data_moved = self.data_api_url != saved.data_api_url;
             self.model_api_url = saved.model_api_url.clone();
             self.data_api_url = saved.data_api_url.clone();
+            if moved {
+                model_update_api::update_base_url(self.model_api_url.clone());
+            }
+            if data_moved {
+                data_publish_api::update_base_url(self.data_api_url.clone());
+            }
             // 接入点面板报的必须是这一刻真正在用的地址，而不是启动时解出来那份。
             self.vm.access_point.model_api_url = self.model_api_url.clone();
             self.vm.access_point.data_api_url = self.data_api_url.clone();
@@ -13260,6 +13274,15 @@ impl App {
             if moved {
                 self.reopen_queue_feed(ui.ctx());
                 self.poll_queue_now();
+                self.pbs_tree_reset();
+                self.room_tree.clear();
+                self.room_tree_epoch = self.room_tree_epoch.wrapping_add(1);
+                self.room_tree_deferred.clear();
+                self.room_tree_confirm = None;
+                self.room_tree_reveal = None;
+                self.room_tree_reveal_room = None;
+                self.room_tree_frame = None;
+                self.vm.room_tree = RoomTreeVm::Idle;
             }
             self.persist_settings(&saved);
             // 无名元素短名 / 全称只是同一份数据换个展平口径，重新展平就够，不重查。
@@ -13301,7 +13324,7 @@ impl App {
         self.poll_pbs_tree(ui.ctx());
         // 这一帧才展开出来的行要等下一帧才画得到，别让界面停在这儿等下一次输入。
         // 子层还在路上的那种不在这里空转——祖先链和子层回来时数据线程会叫醒它。
-        if self.tree_reveal_row_ready() {
+        if self.tree_reveal_row_ready() || self.pbs_reveal_row_ready() {
             ui.ctx().request_repaint();
         }
     }

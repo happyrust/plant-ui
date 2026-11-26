@@ -2,15 +2,16 @@ use aios_core::data_center::{ThreeDDatacenterRequest, ThreeDDatacenterResponse};
 use anyhow::Context;
 use plant_ui::data_publish::{DeletionCandidate, PublishCategory, PublishRequest};
 use plant_ui::manual_data_publish::RoomCodePublishRequest;
-use std::sync::OnceLock;
+use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
-static BASE_URL: OnceLock<String> = OnceLock::new();
+static BASE_URL: RwLock<Option<String>> = RwLock::new(None);
 
 pub fn base_url() -> String {
     BASE_URL
-        .get()
-        .cloned()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
         .or_else(|| std::env::var("PLANT_DATA_API_URL").ok())
         .unwrap_or_else(|| plant_ui::settings::DEFAULT_DATA_API_URL.into())
         .trim()
@@ -19,9 +20,17 @@ pub fn base_url() -> String {
 }
 
 pub fn set_base_url(base: String) -> anyhow::Result<()> {
-    BASE_URL
-        .set(base.trim_end_matches('/').to_owned())
-        .map_err(|_| anyhow::anyhow!("数据服务地址已初始化，不能重复覆盖"))
+    let mut slot = BASE_URL.write().unwrap_or_else(PoisonError::into_inner);
+    if slot.is_some() {
+        anyhow::bail!("数据服务地址已初始化，不能重复覆盖");
+    }
+    *slot = Some(base.trim_end_matches('/').to_owned());
+    Ok(())
+}
+
+pub fn update_base_url(base: String) {
+    *BASE_URL.write().unwrap_or_else(PoisonError::into_inner) =
+        Some(base.trim_end_matches('/').to_owned());
 }
 
 /// 一次成功提交的服务端回执。

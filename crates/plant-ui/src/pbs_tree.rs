@@ -1,4 +1,4 @@
-//! PBS 树（plant3d-web 模型树「PBS」页签的移植；计划 `docs/plans/2026-11-26-pbs-tree-port-plannotator.md`，ADR-0036）：
+//! PBS 树（plant3d-web 模型树「PBS」页签的移植；计划 `docs/plans/2026-11-26-pbs-tree-port-plannotator.md`，ADR-0037）：
 //! gen-model 服务端建好的 PBS 树（项目 → 厂房 → … → 房间 → 专业 → … → 构件），逐层懒加载。
 //!
 //! 契约照 plant3d-web `src/api/genModelV1PbsApi.ts`，一字不增减；状态语义照 `src/composables/usePbsTree.ts`：点开才取一层、
@@ -79,10 +79,23 @@ pub struct PbsRefnosResponse {
     pub node: String,
     #[serde(default)]
     pub refnos: Vec<String>,
+    /// 节点下顶层构件根的 refno（不再向其子构件展开），供 `ModelScopes` 按祖先查范围用；老服务端缺省为空时退回 `refnos`。
+    #[serde(default)]
+    pub root_refnos: Vec<String>,
     #[serde(default)]
     pub count: Option<u64>,
     #[serde(default)]
     pub rebuilding: bool,
+}
+
+/// 单个目标 refno 在三维里的可见性快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PbsTargetEye {
+    pub state: EyeState,
+    /// 已查过范围但没有任何可画几何（例如 ATTA 或空容器）：父层还有别的几何构件时，不把它当「未加载」拖成半可见。
+    pub empty_geometry: bool,
+    /// 已装上屏且范围内没有任何「已隐藏」几何（即使个别网格缺文件呈 Partial）：再点眼睛应切换为隐藏。
+    pub can_hide_directly: bool,
 }
 
 /// 节点身份：服务端的 `pbs:<n>` 原样。
@@ -167,10 +180,15 @@ impl PbsTreeNode {
         if !self.is_element() || noun.is_empty() || noun == "WORL" {
             return name.to_owned();
         }
-        if name
-            .to_uppercase()
-            .starts_with(&format!("{} ", noun.to_uppercase()))
-        {
+        let name_upper = name.to_uppercase();
+        let noun_upper = noun.to_uppercase();
+        if name_upper == noun_upper {
+            return match self.refno {
+                Some(refno) => format!("{noun} {}", refno.to_slash_string()),
+                None => noun.to_owned(),
+            };
+        }
+        if name_upper.starts_with(&format!("{noun_upper} ")) {
             return name.to_owned();
         }
         format!("{noun} {name}")
@@ -290,16 +308,25 @@ pub struct PbsTreeModel {
     anchor: Option<PbsNodeId>,
     /// 问过 `refnos` 的节点 → 节点下全部构件。
     refnos: HashMap<PbsNodeId, Vec<RefU64>>,
+    /// 问过 `refnos` 的节点 → 按祖先查模型范围时要用的顶层构件根。
+    scope_roots: HashMap<PbsNodeId, Vec<RefU64>>,
     /// 正在问 `refnos` 的节点。
     pub refnos_loading: HashSet<PbsNodeId>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PbsEyeSummary {
+    state: EyeState,
+    empty_geometry: bool,
+    can_hide_directly: bool,
 }
 
 /// 展平一遍时共用的草稿：搜索命中与眼睛都按节点记一笔，同一个节点不算两次。
 struct Walk<'a> {
     needle: &'a str,
-    eye: &'a dyn Fn(RefU64) -> EyeState,
+    eye: &'a dyn Fn(RefU64) -> PbsTargetEye,
     hits: HashMap<PbsNodeId, bool>,
-    eyes: HashMap<PbsNodeId, EyeState>,
+    eyes: HashMap<PbsNodeId, PbsEyeSummary>,
     rows: Vec<PbsTreeRowVm>,
 }
 
@@ -443,6 +470,17 @@ impl PbsTreeModel {
         self.refnos.get(id).cloned()
     }
 
+    /// 节点下用于查模型范围（`ModelScopes`）与聚合眼睛的顶层构件根：
+    /// - 构件节点自身就是它的查询根（`/model/records` 按 PDMS 祖先回答整枝几何）；
+    /// - 房间 / 骨架节点优先用服务端给的 `root_refnos`，老服务端未给时从 `refnos` 里剔除已知子构件。
+    pub fn scope_roots_of(&self, id: &PbsNodeId) -> Option<Vec<RefU64>> {
+        let node = self.nodes.get(id)?;
+        if node.is_element() && !node.has_children() {
+            return Some(node.refno.into_iter().collect());
+        }
+        self.scope_roots.get(id).cloned()
+    }
+
     /// 这个节点还要去问 `refnos`（在树里、没问过、也不在途）。
     pub fn needs_refnos(&self, id: &PbsNodeId) -> bool {
         self.nodes.contains_key(id)
@@ -462,16 +500,78 @@ impl PbsTreeModel {
             self.enter_rebuilding();
             return Fed::Rebuilding;
         }
-        let mut seen = HashSet::new();
-        let refnos = response
-            .refnos
-            .iter()
-            .filter_map(|raw| parse_refno(raw))
-            .filter(|refno| seen.insert(*refno))
-            .collect();
+        let parse_dedup = |raws: &[String]| -> Vec<RefU64> {
+            let mut seen = HashSet::new();
+            raws.iter()
+                .filter_map(|raw| parse_refno(raw))
+                .filter(|refno| seen.insert(*refno))
+                .collect()
+        };
+        let refnos = parse_dedup(&response.refnos);
+        let parsed_roots = parse_dedup(&response.root_refnos);
+        let roots = if !parsed_roots.is_empty() {
+            parsed_roots
+        } else if let Some(node) = self.nodes.get(id)
+            && node.is_element()
+            && !refnos.is_empty()
+            && let Some(self_refno) = node.refno
+        {
+            vec![self_refno]
+        } else {
+            self.prune_descendant_elements(&refnos)
+        };
         self.refnos.insert(id.clone(), refnos);
+        self.scope_roots.insert(id.clone(), roots);
         self.clear_error(id);
         Fed::Applied
+    }
+
+    /// 老服务端未给 `root_refnos` 时的本地收敛：利用已取到的父子边剔除其祖先构件已在清单里的子构件。
+    fn prune_descendant_elements(&self, refnos: &[RefU64]) -> Vec<RefU64> {
+        if refnos.len() <= 1 {
+            return refnos.to_vec();
+        }
+        let set: HashSet<RefU64> = refnos.iter().copied().collect();
+        let mut parent_of: HashMap<&PbsNodeId, &PbsNodeId> = HashMap::new();
+        for (parent, kids) in &self.children {
+            for kid in kids {
+                parent_of.insert(kid, parent);
+            }
+        }
+        let mut refno_to_id: HashMap<RefU64, &PbsNodeId> = HashMap::new();
+        for (id, node) in &self.nodes {
+            if node.is_element()
+                && let Some(refno) = node.refno
+            {
+                refno_to_id.insert(refno, id);
+            }
+        }
+        refnos
+            .iter()
+            .copied()
+            .filter(|refno| {
+                let Some(mut cur) = refno_to_id.get(refno).copied() else {
+                    return true;
+                };
+                let mut hops = 0usize;
+                while let Some(parent) = parent_of.get(cur).copied() {
+                    hops += 1;
+                    if hops > usize::from(MAX_DEPTH) {
+                        break;
+                    }
+                    if let Some(pnode) = self.nodes.get(parent)
+                        && pnode.is_element()
+                        && let Some(pref) = pnode.refno
+                        && pref != *refno
+                        && set.contains(&pref)
+                    {
+                        return false;
+                    }
+                    cur = parent;
+                }
+                true
+            })
+            .collect()
     }
 
     pub fn fail_refnos(&mut self, id: &PbsNodeId, message: String) {
@@ -511,6 +611,18 @@ impl PbsTreeModel {
     /// 没问过的按它自己与已取到的子行聚合（都没有就是未加载）。搜索时只看取过的层：命中节点连同祖先留下，
     /// 祖先自动展开。
     pub fn rows(&self, eye: &dyn Fn(RefU64) -> EyeState) -> Vec<PbsTreeRowVm> {
+        self.rows_with(&|refno| {
+            let state = eye(refno);
+            PbsTargetEye {
+                state,
+                empty_geometry: false,
+                can_hide_directly: state.visibility == crate::vm::RowVisibility::Shown,
+            }
+        })
+    }
+
+    /// 同 [`Self::rows`]，额外携带「已查空无几何」与「无隐藏可直接切隐藏」标记，避免无几何子件把房间行拖成死循环半可见。
+    pub fn rows_with(&self, eye: &dyn Fn(RefU64) -> PbsTargetEye) -> Vec<PbsTreeRowVm> {
         let needle = self.filter.trim().to_lowercase();
         let mut walk = Walk {
             needle: &needle,
@@ -540,7 +652,17 @@ impl PbsTreeModel {
                             kids.iter()
                                 .any(|kid| self.subtree_hit(kid, walk.needle, &mut walk.hits))
                         })));
-            let state = self.eye_of(id, walk.eye, &mut walk.eyes);
+            let summary = self.eye_of(id, walk.eye, &mut walk.eyes);
+            let next_visible = summary.state.pending.map_or_else(
+                || {
+                    if summary.can_hide_directly {
+                        false
+                    } else {
+                        summary.state.visibility.on_click()
+                    }
+                },
+                |pending| !pending,
+            );
             walk.rows.push(PbsTreeRowVm {
                 id: id.clone(),
                 kind: node.kind,
@@ -550,10 +672,8 @@ impl PbsTreeModel {
                 noun: node.noun.clone(),
                 expandable: node.has_children().then_some(open),
                 loading: self.loading.contains(id),
-                visibility: Some(state.visibility),
-                next_visible: state
-                    .pending
-                    .map_or_else(|| state.visibility.on_click(), |pending| !pending),
+                visibility: Some(summary.state.visibility),
+                next_visible,
                 selected: self.selected.contains(id),
                 primary: self.anchor.as_ref() == Some(id),
                 refno: node.refno,
@@ -596,33 +716,54 @@ impl PbsTreeModel {
     fn eye_of(
         &self,
         id: &PbsNodeId,
-        eye: &dyn Fn(RefU64) -> EyeState,
-        memo: &mut HashMap<PbsNodeId, EyeState>,
-    ) -> EyeState {
-        if let Some(state) = memo.get(id) {
-            return *state;
+        eye: &dyn Fn(RefU64) -> PbsTargetEye,
+        memo: &mut HashMap<PbsNodeId, PbsEyeSummary>,
+    ) -> PbsEyeSummary {
+        if let Some(summary) = memo.get(id) {
+            return *summary;
         }
-        memo.insert(id.clone(), EyeState::default());
-        let state = match self.refnos.get(id) {
-            Some(refnos) => aggregate(&refnos.iter().map(|refno| eye(*refno)).collect::<Vec<_>>()),
+        memo.insert(id.clone(), PbsEyeSummary::default());
+        let summary = match self.scope_roots.get(id) {
+            Some(roots) => {
+                let root_set: HashSet<RefU64> = roots.iter().copied().collect();
+                let mut items: Vec<PbsEyeSummary> = roots
+                    .iter()
+                    .map(|refno| summary_from_target(eye(*refno)))
+                    .collect();
+                // 若用户曾单独加载过该节点下的某个子构件（而未整根加载父容器），把已脱离 Unloaded 的子件也纳入聚合，
+                // 让父节点准确显示「半可见」并允许继续点击加载整枝。
+                if let Some(all) = self.refnos.get(id) {
+                    for refno in all {
+                        if !root_set.contains(refno) {
+                            let target = eye(*refno);
+                            if !target.empty_geometry
+                                && target.state.visibility != crate::vm::RowVisibility::Unloaded
+                            {
+                                items.push(summary_from_target(target));
+                            }
+                        }
+                    }
+                }
+                summarize_eyes(&items)
+            }
             None => {
-                let mut states = Vec::new();
+                let mut items = Vec::new();
                 if let Some(node) = self.nodes.get(id)
                     && node.is_element()
                     && let Some(refno) = node.refno
                 {
-                    states.push(eye(refno));
+                    items.push(summary_from_target(eye(refno)));
                 }
                 if let Some(kids) = self.children.get(id) {
                     for kid in kids {
-                        states.push(self.eye_of(kid, eye, memo));
+                        items.push(self.eye_of(kid, eye, memo));
                     }
                 }
-                aggregate(&states)
+                summarize_eyes(&items)
             }
         };
-        memo.insert(id.clone(), state);
-        state
+        memo.insert(id.clone(), summary);
+        summary
     }
 
     /// 行选中（单击 / Ctrl 多选 / Shift 连选，与模型树、房间树同手势；`order` 是此刻的可见行序）。
@@ -682,6 +823,10 @@ impl PbsTreeModel {
         self.selected.contains(id)
     }
 
+    pub fn has_selection(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
     /// 外部选中联动走一步（计划 D6）。`path` 是 `ancestors` 回来的根 → 目标。路上哪一层没取就回它（顺手标成
     /// 展开），取着就等；全在手了就展开祖先、单选目标，过滤词挡住它就清掉。
     pub fn reveal_step(&mut self, path: &[PbsNodeId]) -> RevealStep {
@@ -725,8 +870,42 @@ impl PbsTreeModel {
     }
 }
 
+fn summary_from_target(target: PbsTargetEye) -> PbsEyeSummary {
+    PbsEyeSummary {
+        state: target.state,
+        empty_geometry: target.empty_geometry,
+        can_hide_directly: !target.empty_geometry && target.can_hide_directly,
+    }
+}
+
+fn summarize_eyes(items: &[PbsEyeSummary]) -> PbsEyeSummary {
+    if items.is_empty() {
+        return PbsEyeSummary::default();
+    }
+    let active: Vec<&PbsEyeSummary> = items.iter().filter(|item| !item.empty_geometry).collect();
+    if active.is_empty() {
+        return PbsEyeSummary {
+            state: EyeState::default(),
+            empty_geometry: true,
+            can_hide_directly: false,
+        };
+    }
+    let states: Vec<EyeState> = active.iter().map(|item| item.state).collect();
+    let state = aggregate(&states);
+    let can_hide_directly = active.iter().all(|item| item.can_hide_directly);
+    PbsEyeSummary {
+        state,
+        empty_geometry: false,
+        can_hide_directly,
+    }
+}
+
 fn name_hits(node: &PbsTreeNode, needle: &str) -> bool {
     node.name.to_lowercase().contains(needle)
+        || node.label().to_lowercase().contains(needle)
+        || node.refno.is_some_and(|refno| {
+            refno.to_string().contains(needle) || refno.to_slash_string().contains(needle)
+        })
 }
 
 #[cfg(test)]
@@ -875,6 +1054,12 @@ mod tests {
         assert_eq!(unnamed.label(), "24383/5", "没名字退回 refno");
         let named_by_refno = PbsTreeNode::from_dto(&element("24383_5", "ELBO", "24383/5", 0, 0));
         assert_eq!(named_by_refno.label(), "24383/5");
+        let stru = PbsTreeNode::from_dto(&element("24383_69063", "STRU", "STRU", 1, 3));
+        assert_eq!(
+            stru.label(),
+            "STRU 24383/69063",
+            "支吊架 STRU/REST 名字等于 noun 时不重复成 STRU STRU，附 refno 区分"
+        );
     }
 
     #[test]
@@ -1030,6 +1215,7 @@ mod tests {
             PbsRefnosResponse {
                 node: "pbs:1".into(),
                 refnos: vec!["24383_101196".into(), "24383_101197".into(), "bad".into()],
+                root_refnos: Vec::new(),
                 count: Some(3),
                 rebuilding: false,
             },
@@ -1165,5 +1351,103 @@ mod tests {
             "路对不上这棵树（重建过）"
         );
         assert_eq!(model.reveal_step(&[id("pbs:不是根")]), RevealStep::Lost);
+    }
+
+    #[test]
+    fn empty_geometry_targets_do_not_trap_parent_eye_in_partial_show_loop() {
+        let mut model = sample();
+        expand_all(&mut model);
+        let bran = r("24383_101196");
+        let atta = r("24383_999999");
+        model.set_refnos(
+            &id("pbs:3"),
+            PbsRefnosResponse {
+                node: "pbs:3".into(),
+                refnos: vec![
+                    "24383_101196".into(),
+                    "24383_101197".into(),
+                    "24383_999999".into(),
+                ],
+                root_refnos: vec!["24383_101196".into(), "24383_999999".into()],
+                count: Some(3),
+                rebuilding: false,
+            },
+        );
+        assert_eq!(
+            model.scope_roots_of(&id("pbs:3")),
+            Some(vec![bran, atta]),
+            "优先用 root_refnos 收敛查询根，保留 refnos_of 的总构件数"
+        );
+        assert_eq!(model.refnos_of(&id("pbs:3")).unwrap().len(), 3);
+
+        // BRAN 已全显示，ATTA 查空无几何：房间 R512 应为 Shown，且再点眼睛应为隐藏（false）。
+        let rows = model.rows_with(&|refno| {
+            if refno == atta {
+                PbsTargetEye {
+                    state: EyeState::default(),
+                    empty_geometry: true,
+                    can_hide_directly: false,
+                }
+            } else {
+                PbsTargetEye {
+                    state: EyeState {
+                        visibility: RowVisibility::Shown,
+                        pending: None,
+                    },
+                    empty_geometry: false,
+                    can_hide_directly: true,
+                }
+            }
+        });
+        let room_row = rows.iter().find(|row| row.id == id("pbs:3")).unwrap();
+        assert_eq!(room_row.visibility, Some(RowVisibility::Shown));
+        assert!(!room_row.next_visible, "已显示的房间再点眼睛应是隐藏");
+
+        // 即使因个别 .mesh 文件缺失导致 BRAN 呈 Partial（但无隐藏模型），再点眼睛也应隐藏而非死循环弹确认框。
+        let partial_mesh_rows = model.rows_with(&|refno| {
+            if refno == atta {
+                PbsTargetEye {
+                    state: EyeState::default(),
+                    empty_geometry: true,
+                    can_hide_directly: false,
+                }
+            } else {
+                PbsTargetEye {
+                    state: EyeState {
+                        visibility: RowVisibility::Partial,
+                        pending: None,
+                    },
+                    empty_geometry: false,
+                    can_hide_directly: true,
+                }
+            }
+        });
+        let room_partial = partial_mesh_rows
+            .iter()
+            .find(|row| row.id == id("pbs:3"))
+            .unwrap();
+        assert_eq!(room_partial.visibility, Some(RowVisibility::Partial));
+        assert!(
+            !room_partial.next_visible,
+            "全已装且无隐藏几何时，再点眼睛直接隐藏，不重复弹显示确认框"
+        );
+    }
+
+    #[test]
+    fn search_matches_displayed_label_and_refno() {
+        let mut model = sample();
+        model.filter = "bran copy".into();
+        let rows = model.rows(&unloaded);
+        assert!(
+            rows.iter()
+                .any(|row| row.id == id("pbs:24383_101196") && row.matched)
+        );
+
+        model.filter = "24383/101197".into();
+        let rows = model.rows(&unloaded);
+        assert!(
+            rows.iter()
+                .any(|row| row.id == id("pbs:24383_101197") && row.matched)
+        );
     }
 }

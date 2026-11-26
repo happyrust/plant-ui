@@ -1,4 +1,4 @@
-//! PBS 树视图（plant3d-web 模型树「PBS」页签的移植，ADR-0036）：顶部搜索框 + 刷新 + 状态行，
+//! PBS 树视图（plant3d-web 模型树「PBS」页签的移植，ADR-0037）：顶部搜索框 + 刷新 + 状态行，
 //! 取数失败的节点逐条列在树上方，下面是虚拟滚动的 `tree_row_ui` 行。
 //!
 //! 行的手势与模型树、房间树一致：点箭头展开 / 折叠、点眼睛只切可见性、点行选中（Ctrl / Shift）、双击展开、
@@ -195,12 +195,40 @@ fn body(
 ) {
     let rows = &data.rows;
     if rows.is_empty() {
-        let text = if data.filter.trim().is_empty() {
-            "服务端还没有生成 PBS 树"
+        if !data.filter.trim().is_empty() {
+            note(
+                ui,
+                t,
+                d,
+                PaneState::Empty,
+                ph::TREE,
+                "没有匹配的节点（搜索只看已展开的层）",
+                None,
+                false,
+            );
+        } else if let Some(reason) = data.empty_reason.as_deref() {
+            note(
+                ui,
+                t,
+                d,
+                PaneState::Error,
+                ph::WARNING,
+                "PBS 树是空的",
+                Some(reason),
+                false,
+            );
         } else {
-            "没有匹配的节点（搜索只看已展开的层）"
-        };
-        note(ui, t, d, PaneState::Empty, ph::TREE, text, None, false);
+            note(
+                ui,
+                t,
+                d,
+                PaneState::Empty,
+                ph::TREE,
+                "服务端还没有生成 PBS 树",
+                None,
+                false,
+            );
+        }
         return;
     }
     egui::Frame::new()
@@ -215,7 +243,9 @@ fn body(
             ui.set_min_size(ui.available_size());
             // 同模型树：`show_rows` 拿外层 ui 的 item_spacing.y 折算每行占位，设在闭包里就晚了。
             ui.spacing_mut().item_spacing.y = 0.0;
-            let mut area = ScrollArea::vertical()
+            let avail_w = ui.available_width();
+            let row_w = min_content_width(d, rows).max(avail_w);
+            let mut area = ScrollArea::both()
                 .id_salt("pbs-tree-rows")
                 .auto_shrink([false, false]);
             if let Some(y) = reveal_offset(ui, d, rows, data.reveal.as_ref()) {
@@ -224,11 +254,32 @@ fn body(
             // 模型动作要有真的渲染器才做得成，独立壳里不摆这几项（与模型树同一条房规）。
             let live = vm.view3d.as_ref().is_some_and(|v| v.live);
             area.show_rows(ui, d.row_h(), rows.len(), |ui, range| {
+                ui.set_min_width(row_w);
                 for row in &rows[range] {
+                    ui.set_width(row_w);
                     row_ui(ui, t, d, row, live, cmds);
                 }
             });
         });
+}
+
+/// 按当前可见行的缩进与文字长度给足最小行宽（PBS 最深 12 层，窄面板下横向滚动，不把房号与分支名挤没）。
+fn min_content_width(d: Density, rows: &[PbsTreeRowVm]) -> f32 {
+    rows.iter()
+        .map(|row| {
+            let text_w: f32 = row
+                .label
+                .chars()
+                .map(|c| if c.is_ascii() { d.px(7.2) } else { d.px(12.5) })
+                .sum();
+            let tag_w = if row.kind == PbsNodeKind::Room {
+                d.px(48.0)
+            } else {
+                0.0
+            };
+            row.depth as f32 * d.px(13.0) + text_w + tag_w + d.px(145.0)
+        })
+        .fold(0.0_f32, f32::max)
 }
 
 fn row_icon(row: &PbsTreeRowVm) -> &'static str {
@@ -669,6 +720,7 @@ mod tests {
                 }],
                 reveal: None,
                 confirm: None,
+                empty_reason: None,
             }),
             ..Default::default()
         };

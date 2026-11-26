@@ -322,6 +322,34 @@ pub struct Health {
     /// → 每格 `None`，按「没声明」处理。
     #[serde(default)]
     pub capabilities: HealthCapabilities,
+    /// gen-model `/health.pbs`：PBS 树的重建状态与最近一次回执（ADR-0037）。老服务端没有整块 → `None`。
+    #[serde(default, deserialize_with = "lenient")]
+    pub pbs: Option<PbsHealth>,
+}
+
+/// `/health.pbs`：PBS 树当前是否在重建，以及最近一次重建回执的抬头（用于跨端感知重建、缓存版本失效与空树原因说明）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PbsHealth {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub reinit: Option<PbsReinitHealth>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PbsReinitHealth {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub failed_stage: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// `/health.capabilities` 里本端读的格。别的格（整库能力、网格格式、打包取网格的上限…）这里不认，
@@ -5106,6 +5134,26 @@ mod tests {
             );
             assert_eq!(health.project, "ProjAMS");
         }
+    }
+
+    #[test]
+    fn health_decodes_pbs_section_and_tolerates_absence() {
+        let health: Health = serde_json::from_str(
+            r#"{"project":"ProjAMS","pbs":{"status":"done","reinit":{
+                "status":"done","stage":"done","started_at":"2026-11-26T11:40:02+08:00",
+                "finished_at":"2026-11-26T11:43:54+08:00","failed_stage":null,"error":null
+            }}}"#,
+        )
+        .unwrap();
+        let pbs = health.pbs.expect("pbs section");
+        assert_eq!(pbs.status, "done");
+        assert_eq!(
+            pbs.reinit.as_ref().and_then(|r| r.finished_at.as_deref()),
+            Some("2026-11-26T11:43:54+08:00")
+        );
+
+        let legacy: Health = serde_json::from_str(r#"{"project":"ProjAMS"}"#).unwrap();
+        assert_eq!(legacy.pbs, None);
     }
 
     /// 契约形状对不上是最贵的一类错：终态摘要的 `batch` 是**单数**，

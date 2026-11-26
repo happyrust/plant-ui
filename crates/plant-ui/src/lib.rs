@@ -520,7 +520,7 @@ pub enum Cmd {
     /// （专业 / 单元类型 / 其他构件）没有 refno，模型树那套按 refno 的命令套不上。宿主把节点下的
     /// refno 收齐（单元级及以上连所属 BRAN）再转成既有的 [`ModelAction`]，没有第二套显隐路径。
     RoomTree(room_tree::RoomTreeAction),
-    /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0036）的动作：取根 / 取一层、展开、过滤、点选、
+    /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0037）的动作：取根 / 取一层、展开、过滤、点选、
     /// 显隐 / 聚焦 / 隔离 / 加载。节点身份是服务端的 [`pbs_tree::PbsNodeId`]（骨架节点没有 refno）；宿主问服务端
     /// 要到节点下的构件 refno 再转成既有的 [`ModelAction`]，没有第二套显隐路径。
     PbsTree(pbs_tree::PbsTreeAction),

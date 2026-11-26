@@ -1,6 +1,6 @@
-# PBS 树（plant3d-web「PBS」页签移植）· 验证记录（ADR-0036）
+# PBS 树（plant3d-web「PBS」页签移植）· 验证记录（ADR-0037）
 
-计划：`docs/plans/2026-11-26-pbs-tree-port-plannotator.md`。决策：`docs/adr/0036-pbs-tree-is-server-built-lazy-and-service-face-only.md`。
+计划：`docs/plans/2026-11-26-pbs-tree-port-plannotator.md`。决策：`docs/adr/0037-pbs-tree-is-server-built-lazy-and-service-face-only.md`。
 来源：plant3d-web `src/api/genModelV1PbsApi.ts` / `src/composables/usePbsTree.ts` / `src/components/model-tree/PbsTreePanel.vue`（一字不改）。
 工作树：`D:/work/plant-code/old/plant-ui-pbs`（分支 `feat/pbs-tree`，从 master `7f0e7d261` 拉），2026-11-26 14:20–15:00（UTC+8）。
 

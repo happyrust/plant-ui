@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 #[path = "model_record_union.rs"]
@@ -59,23 +59,31 @@ pub fn failure_of(error: &anyhow::Error) -> Failure {
 /// 这里负责后两级，设置项由 `settings::State::adopt` 之后的保存覆盖。
 pub fn base_url() -> String {
     BASE_URL
-        .get()
-        .cloned()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
         .or_else(|| std::env::var("PLANT_MODEL_API_URL").ok())
         .unwrap_or_else(|| plant_ui::settings::DEFAULT_MODEL_API_URL.into())
         .trim_end_matches('/')
         .to_owned()
 }
 
-static BASE_URL: OnceLock<String> = OnceLock::new();
+static BASE_URL: RwLock<Option<String>> = RwLock::new(None);
 
-/// 只有 wasm 的 `start()` 会调它——地址由宿主页面注入，钉死一次不再变。原生端
-/// 不设这一格，让 [`base_url`] 保持「设置项 > 环境变量 > 出厂默认」那条优先级。
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub fn set_base_url(base: String) -> anyhow::Result<()> {
-    BASE_URL
-        .set(base.trim_end_matches('/').to_owned())
-        .map_err(|_| anyhow::anyhow!("模型服务地址已初始化，不能重复覆盖"))
+    let mut slot = BASE_URL.write().unwrap_or_else(PoisonError::into_inner);
+    if slot.is_some() {
+        anyhow::bail!("模型服务地址已初始化，不能重复覆盖");
+    }
+    *slot = Some(base.trim_end_matches('/').to_owned());
+    Ok(())
+}
+
+/// 设置窗修改了模型服务地址后同步更新全局读取地址，使数据线程上的直打路由（PBS / 房间树 / MBD / 服务读面）立即切过去。
+pub fn update_base_url(base: String) {
+    *BASE_URL.write().unwrap_or_else(PoisonError::into_inner) =
+        Some(base.trim_end_matches('/').to_owned());
 }
 
 /// 预览。`mdb` 决定本期执行范围——服务端照它解出「当前 MDB 声明的 DESI 库号」

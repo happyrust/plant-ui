@@ -452,7 +452,7 @@ pub enum Req {
         room: RefU64,
         only: Option<plant_ui::room_tree::LeafSelector>,
     },
-    /// PBS 树的根（`GET /api/v1/pbs/roots`，plant3d-web「PBS」页签移植，ADR-0036）。
+    /// PBS 树的根（`GET /api/v1/pbs/roots`，plant3d-web「PBS」页签移植，ADR-0037）。
     ///
     /// 不走读面：PBS 树是 gen-model 服务端建的，库供数没有第二条路（计划 D2）。`epoch` 认帧：刷新 / 重连之后晚到的旧回包丢。
     PbsRoots { epoch: u64 },
@@ -1549,7 +1549,7 @@ async fn handle_read(
                 result,
             });
         }
-        // PBS 树的四条路由与房间树同一条纪律：直打模型服务，不进读面（树是服务端建的，ADR-0036）。
+        // PBS 树的四条路由与房间树同一条纪律：直打模型服务，不进读面（树是服务端建的，ADR-0037）。
         Req::PbsRoots { epoch } => {
             let result = crate::pbs_api::roots(&crate::model_update_api::base_url()).await;
             let _ = evt_tx.send(Evt::PbsRoots { epoch, result });

@@ -1,4 +1,4 @@
-//! PBS 树取数（plant3d-web「PBS」页签移植，ADR-0036；计划 `docs/plans/2026-11-26-pbs-tree-port-plannotator.md`
+//! PBS 树取数（plant3d-web「PBS」页签移植，ADR-0037；计划 `docs/plans/2026-11-26-pbs-tree-port-plannotator.md`
 //! 阶段一）：gen-model `GET /api/v1/pbs/roots`、`/children?parent=`、`/ancestors?refno=`、`/refnos?node=`。
 //!
 //! 契约类型在 [`plant_ui::pbs_tree`]——状态机要拿它展平成行；这里只做取数、路径拼接与错误分型，走与
@@ -17,7 +17,7 @@ use crate::model_update_api;
 pub enum PbsError {
     /// 连不上、超时：服务够不着，直接重试即可。
     Unreachable(String),
-    /// 老服务端没有 PBS 路由（`roots` 404 / 405）：整面板注释，不当故障。
+    /// 老服务端没有这条 PBS 路由（裸 404 / 405 `route_missing`，或 `roots` 404）：提示升级服务端。
     Unsupported(String),
     /// 节点不在 PBS 树里（`children` / `refnos` / `ancestors` 404）：树多半刚重建过。
     NodeNotFound(String),
@@ -29,7 +29,9 @@ impl std::fmt::Display for PbsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreachable(message) => write!(f, "模型服务够不着（可直接重试）：{message}"),
-            Self::Unsupported(_) => f.write_str("当前服务端没有 PBS 接口（/api/v1/pbs/roots）"),
+            Self::Unsupported(_) => {
+                f.write_str("当前服务端缺少该 PBS 接口（请升级 gen-model 至 ≥ 0.1.55 最新版）")
+            }
             Self::NodeNotFound(_) => f.write_str("这个节点已不在 PBS 树里（树可能重建过，点刷新）"),
             Self::Service { code, message } => write!(f, "{code}：{message}"),
         }
@@ -85,12 +87,16 @@ pub async fn refnos(base: &str, node: &PbsNodeId) -> Result<PbsRefnosResponse, P
         .map_err(|error| classify(&error, false))
 }
 
-/// 把 `model_update_api` 的包封分型。`listing` = 是取根那条路由：它的 404 是「老服务端没有这条路由」，
-/// 其余路由的 404 是「节点不在树里」（路由在、节点不在）。
+/// 把 `model_update_api` 的包封分型：
+/// - 裸 404 / 405（`ROUTE_MISSING`）一律是服务端没有挂这条路由（含老服务端缺 `/pbs/roots`，或 r1~r3 缺 `/pbs/refnos`）；
+/// - 带错误包封的 404（`not_found`）在非 `roots` 路由上是业务级「节点 / 构件不在 PBS 树里」。
 fn classify(error: &anyhow::Error, listing: bool) -> PbsError {
     let failure = model_update_api::failure_of(error);
     if failure.code == "timeout" {
         return PbsError::Unreachable(failure.message);
+    }
+    if failure.code == model_update_api::ROUTE_MISSING {
+        return PbsError::Unsupported(failure.message);
     }
     if model_update_api::endpoint_missing(error) {
         return if listing {
@@ -257,6 +263,18 @@ pub mod sim {
         }
     }
 
+    fn collect_roots(node: &Node, out: &mut Vec<String>) {
+        if node.kind == PbsNodeKind::Element {
+            if let Some(refno) = &node.refno {
+                out.push(refno.clone());
+            }
+            return;
+        }
+        for child in &node.children {
+            collect_roots(child, out);
+        }
+    }
+
     pub fn roots() -> PbsNodesResponse {
         PbsNodesResponse {
             nodes: vec![dto(&tree())],
@@ -280,19 +298,18 @@ pub mod sim {
         })
     }
 
-    pub fn ancestors(refno: RefU64) -> PbsPathResponse {
+    pub fn ancestors(refno: RefU64) -> Result<PbsPathResponse, PbsError> {
         let tree = tree();
         let mut trail = Vec::new();
-        let complete = path_to(&tree, &refno.to_string(), &mut trail);
-        PbsPathResponse {
-            path: if complete {
-                trail.into_iter().map(dto).collect()
-            } else {
-                Vec::new()
-            },
-            complete,
-            rebuilding: false,
+        let raw = refno.to_string();
+        if !path_to(&tree, &raw, &mut trail) {
+            return Err(PbsError::NodeNotFound(format!("构件 {raw} 不在 PBS 树里")));
         }
+        Ok(PbsPathResponse {
+            path: trail.into_iter().map(dto).collect(),
+            complete: true,
+            rebuilding: false,
+        })
     }
 
     pub fn refnos(node: &PbsNodeId) -> Result<PbsRefnosResponse, PbsError> {
@@ -301,10 +318,13 @@ pub mod sim {
             find(&tree, node.as_str()).ok_or_else(|| PbsError::NodeNotFound(node.to_string()))?;
         let mut refnos = Vec::new();
         collect(found, &mut refnos);
+        let mut root_refnos = Vec::new();
+        collect_roots(found, &mut root_refnos);
         Ok(PbsRefnosResponse {
             node: node.to_string(),
             count: Some(refnos.len() as u64),
             refnos,
+            root_refnos,
             rebuilding: false,
         })
     }
@@ -339,10 +359,18 @@ mod tests {
 
     #[test]
     fn a_missing_roots_route_is_unsupported_but_a_missing_node_is_not() {
-        let missing = failure("not_found", "HTTP 404");
-        assert!(matches!(classify(&missing, true), PbsError::Unsupported(_)));
+        let route_missing = failure(model_update_api::ROUTE_MISSING, "HTTP 404: ");
         assert!(matches!(
-            classify(&missing, false),
+            classify(&route_missing, true),
+            PbsError::Unsupported(_)
+        ));
+        assert!(
+            matches!(classify(&route_missing, false), PbsError::Unsupported(_)),
+            "r1~r3 老服务端缺 /pbs/refnos 回裸 404 时应识别为缺少接口，不谎报节点丢失"
+        );
+        let not_found = failure("not_found", "节点不在 PBS 树里");
+        assert!(matches!(
+            classify(&not_found, false),
             PbsError::NodeNotFound(_)
         ));
         assert!(matches!(
@@ -365,10 +393,11 @@ mod tests {
         let root = &roots.nodes[0];
         let all = sim::refnos(&PbsNodeId(root.id.clone())).unwrap();
         assert_eq!(root.element_cnt, Some(all.refnos.len() as u64));
+        assert!(all.root_refnos.len() < all.refnos.len());
         let bulk = sim::refnos(&PbsNodeId("pbs:1010".into())).unwrap();
         assert!(bulk.refnos.len() > plant_ui::pbs_tree::LARGE_LOAD_CONFIRM_THRESHOLD);
         assert!(sim::children(&PbsNodeId("pbs:11".into())).is_err());
-        let path = sim::ancestors(RefU64::from_two_nums(9001, 1012));
+        let path = sim::ancestors(RefU64::from_two_nums(9001, 1012)).unwrap();
         assert!(path.complete);
         let names: Vec<&str> = path.path.iter().map(|node| node.name.as_str()).collect();
         assert_eq!(
@@ -383,6 +412,9 @@ mod tests {
                 "VALV 1"
             ]
         );
-        assert!(!sim::ancestors(RefU64::from_two_nums(9001, 9999)).complete);
+        assert!(matches!(
+            sim::ancestors(RefU64::from_two_nums(9001, 9999)),
+            Err(PbsError::NodeNotFound(_))
+        ));
     }
 }

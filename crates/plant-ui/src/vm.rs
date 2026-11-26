@@ -58,7 +58,7 @@ pub struct WorkbenchVm {
     /// 「房间树」面板（plant3d-web「房间」页签移植）：在册房间平铺一层，展开一间房是服务端聚合的
     /// 房间 → 专业 → 最小交付单元类型 → 单元 → 构件。行由宿主按展开状态展平，绘制层逐帧只读。
     pub room_tree: RoomTreeVm,
-    /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0036）：gen-model 服务端建好的 PBS 树，逐层懒加载。
+    /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0037）：gen-model 服务端建好的 PBS 树，逐层懒加载。
     /// 行由宿主按展开状态展平，绘制层逐帧只读。
     pub pbs_tree: PbsTreeVm,
     /// 「Spooling」面板（卷管 / 管段）：`SPLDRG` / `SPOOL` / `PSPOOL` / `HSPOOL` / `FIELD` / `PPIECE`
@@ -905,7 +905,7 @@ pub struct RoomTreeRowVm {
     pub count: Option<usize>,
 }
 
-/// 「PBS 树」面板的数据状态（plant3d-web「PBS」页签移植，ADR-0036）。
+/// 「PBS 树」面板的数据状态（plant3d-web「PBS」页签移植，ADR-0037）。
 ///
 /// 树是 gen-model 服务端建的，只在服务供数下有：库供数 / 老服务端都是 `Unavailable` 一句明白的注释
 /// （ADR-0026）；服务端正在重建是 `Rebuilding`，宿主在面板前台时隔一会儿再问。
@@ -934,6 +934,8 @@ pub struct PbsTreeDataVm {
     pub reveal: Option<crate::pbs_tree::PbsNodeId>,
     /// 显示 / 加载超过阈值时开着的确认框。
     pub confirm: Option<PbsTreeConfirmVm>,
+    /// 树为空且无过滤词时的补充说明（例如最近一次重建失败停在哪一段）。
+    pub empty_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

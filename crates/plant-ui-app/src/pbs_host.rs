@@ -1,6 +1,6 @@
-//! 「PBS 树」面板的宿主一侧（plant3d-web「PBS」页签移植，ADR-0036；计划
+//! 「PBS 树」面板的宿主一侧（plant3d-web「PBS」页签移植，ADR-0037；计划
 //! `docs/plans/2026-11-26-pbs-tree-port-plannotator.md` 阶段二）：取数与缓存、等 refno 清单到齐再执行的动作、
-//! 显隐 / 聚焦 / 隔离 / 加载落到既有的 `ModelAction` / `set_model_visible`、外部选中联动、重建中轮询。
+//! 显隐 / 聚焦 / 隔离 / 加载落到既有的 `ModelAction` / `set_model_visible`、外部选中联动、重建中轮询与 `/health.pbs` 感知。
 //! 状态机是 [`plant_ui::pbs_tree::PbsTreeModel`]（不做 IO）。
 //!
 //! `main.rs` 只留挂钩（字段、回包分派、命令分派、选中联动、帧末结算），这一组方法都在这里。
@@ -10,11 +10,13 @@ use std::collections::HashSet;
 use eframe::egui;
 use plant_ui::pbs_tree::{
     Fed, LARGE_LOAD_CONFIRM_THRESHOLD, PbsNodeId, PbsNodesResponse, PbsPathResponse,
-    PbsRefnosResponse, PbsRootsStatus, PbsTreeAction, PbsTreeModel, REBUILD_POLL_MS, RevealStep,
+    PbsRefnosResponse, PbsRootsStatus, PbsTargetEye, PbsTreeAction, PbsTreeModel, REBUILD_POLL_MS,
+    RevealStep,
 };
 use plant_ui::room_tree::EyeState;
 use plant_ui::settings::ReadFaceKind;
-use plant_ui::vm::{PbsTreeConfirmVm, PbsTreeDataVm, PbsTreeVm, Selection};
+use plant_ui::task_queue::PbsHealth;
+use plant_ui::vm::{PbsTreeConfirmVm, PbsTreeDataVm, PbsTreeVm, RowVisibility, Selection};
 use plant_ui::workbench::Pane;
 use plant_ui::{Cmd, IsolateMatching, ModelAction};
 use plant_ui_data::RefU64;
@@ -57,29 +59,54 @@ pub struct PbsHost {
     deferred: Vec<Deferred>,
     /// 显示 / 加载超过阈值时开着的确认框。
     confirm: Option<PbsTreeConfirmVm>,
-    /// 待滚动的行，行画出来了就收掉（同 `tree_reveal`）。
+    /// 待滚动的行，行真正在前台画出来了才收掉（同 `tree_reveal`）。
     reveal: Option<PbsNodeId>,
     /// 外部选中联动正在追的路（`ancestors` 回来的根 → 构件），逐层取到了就收掉。
     reveal_path: Option<Vec<PbsNodeId>>,
     /// 外部选中联动问 `ancestors` 问的是哪个构件：回包只认最近这一个。
     reveal_refno: Option<RefU64>,
+    /// PBS 树最近一次已对齐或已发起定位的全局主选中：切页签回前台或首次拉根就绪时据此补做一次联动。
+    synced_selection: Option<RefU64>,
     /// 「加载模型」落地后要取景的目标：全部目标的范围查询都回来了才 `FocusGroup`（同房间树）。
     frame: Option<Vec<RefU64>>,
     /// 树内点选正在写全局选中：`set_selection` 里的联动看到它就不再反过来展开。
     internal_selection: bool,
     /// 「重建中」上一次问根的时刻。
     last_poll: Option<Instant>,
+    /// PBS 显示只读已生成的产物（ADR-0030）：这批目标范围查空时不触发默认重新生成。
+    pub(crate) readonly_targets: HashSet<RefU64>,
+    /// 当前缓存的树对应的服务端回执版本 `(started_at, finished_at)`：`/health.pbs` 变了就自动失效重取。
+    tree_version: Option<(String, Option<String>)>,
+    /// 树为空时从 `/health.pbs.reinit` 取出的上次失败原因说明。
+    empty_reason: Option<String>,
+}
+
+fn pbs_stage_label(stage: &str) -> &str {
+    match stage {
+        "clear" => "清理旧表",
+        "major-code" => "专业码",
+        "fixed-node" => "固定骨架",
+        "room-node" => "房间节点",
+        "room-major-node" => "房间专业",
+        "element-node" => "构件挂接",
+        "done" => "完成",
+        other => other,
+    }
 }
 
 impl App {
-    /// 换接入点 / 重连：PBS 树整份丢掉，面板回到 Idle，下次画出来再拉；在途的回包凭帧号作废。
+    /// 换接入点 / 重连 / 换服务地址：PBS 树整份丢掉，面板回到 Idle，下次画出来再拉；在途的回包凭帧号作废。
     pub(crate) fn pbs_tree_reset(&mut self) {
         self.pbs.model.clear();
         self.pbs.epoch = self.pbs.epoch.wrapping_add(1);
         self.pbs_tree_drop_pending();
         self.pbs.reveal = None;
         self.pbs.reveal_refno = None;
+        self.pbs.synced_selection = None;
         self.pbs.last_poll = None;
+        self.pbs.readonly_targets.clear();
+        self.pbs.tree_version = None;
+        self.pbs.empty_reason = None;
         self.vm.pbs_tree = PbsTreeVm::Idle;
     }
 
@@ -105,6 +132,8 @@ impl App {
             self.pbs.model.clear();
             self.pbs_tree_drop_pending();
             self.pbs.reveal = None;
+            self.pbs.reveal_refno = None;
+            self.pbs.synced_selection = None;
         } else if matches!(
             self.pbs.model.status,
             PbsRootsStatus::Loading | PbsRootsStatus::Ready
@@ -148,6 +177,7 @@ impl App {
                     PbsTreeVm::Ready(data) => data.rows.iter().map(|row| row.id.clone()).collect(),
                     _ => Vec::new(),
                 };
+                let had_elements = !self.pbs.model.selected_refnos().is_empty();
                 let clicked = self
                     .pbs
                     .model
@@ -155,9 +185,9 @@ impl App {
                     .filter(|node| node.is_element())
                     .and_then(|node| node.refno);
                 let mut refnos = self.pbs.model.select(&id, modifiers, &order);
-                // 只选了骨架 / 房间行：树内高亮，全局选中不动（同房间树）。
+                // 只选了骨架 / 房间行：树内高亮，全局选中不动（同房间树）；
+                // 但若是 Ctrl 把原本选中的最后一个构件取消掉且树内已无选中，同步清空全局选中。
                 if !refnos.is_empty() {
-                    // 主选中 = 刚点的那一行，摆到末位让 `toggle` 把光标落到它身上。
                     if let Some(clicked) = clicked
                         && let Some(pos) = refnos.iter().position(|refno| *refno == clicked)
                     {
@@ -171,6 +201,12 @@ impl App {
                     self.pbs.internal_selection = true;
                     self.set_selection(selection);
                     self.pbs.internal_selection = false;
+                    self.pbs.synced_selection = self.vm.selection.primary();
+                } else if had_elements && !self.pbs.model.has_selection() {
+                    self.pbs.internal_selection = true;
+                    self.set_selection(Selection::default());
+                    self.pbs.internal_selection = false;
+                    self.pbs.synced_selection = None;
                 }
             }
             PbsTreeAction::SetVisible {
@@ -182,14 +218,12 @@ impl App {
                 self.pbs_tree_run(id, PbsDeferred::SetVisible { visible, confirmed });
             }
             PbsTreeAction::Focus(id) => {
-                // PBS 树上的聚焦也是一次取景意图：撤掉更早挂着的账，再挂这一次的。
                 self.supersede_camera_intents();
                 self.pbs_tree_run(id, PbsDeferred::Focus);
             }
             PbsTreeAction::Isolate(id) => self.pbs_tree_run(id, PbsDeferred::Isolate),
             PbsTreeAction::LoadModels { id, confirmed } => {
                 self.pbs.confirm = None;
-                // 「加载模型」落地后要取景，所以它也算取景意图。
                 self.supersede_camera_intents();
                 self.pbs_tree_run(
                     id,
@@ -285,39 +319,99 @@ impl App {
         }
     }
 
+    /// 把一组 PBS 目标连同它们已在 `model_scopes` 中解析出的几何叶子展开去重（供聚焦、隔离与隐藏覆盖深层几何）。
+    fn pbs_expand_scene_models(&self, targets: &[RefU64]) -> Vec<RefU64> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for target in targets {
+            if seen.insert(*target) {
+                out.push(*target);
+            }
+            for model in self.model_scopes.get(target).into_iter().flatten() {
+                if seen.insert(*model) {
+                    out.push(*model);
+                }
+            }
+        }
+        out
+    }
+
+    /// 隐藏方向只作用于已经装进场景、已有范围缓存或正在查询范围的目标，不为尚未加载的构件发网络查询。
+    fn pbs_targets_to_hide(&self, scope_roots: &[RefU64], all_refnos: &[RefU64]) -> Vec<RefU64> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for candidate in scope_roots.iter().chain(all_refnos.iter()) {
+            let active = self.model_scopes.contains_key(candidate)
+                || self.loaded_models.contains(candidate)
+                || self.model_scope_pending.contains(candidate);
+            if active && seen.insert(*candidate) {
+                out.push(*candidate);
+            }
+        }
+        out
+    }
+
+    /// 显示方向按顶层构件根（`scope_roots`）发 `set_model_visible`，并登记只读门禁（ADR-0030：不触发自动生成）。
+    fn pbs_show_targets(&mut self, scope_roots: Vec<RefU64>) {
+        for target in &scope_roots {
+            if !self.model_scopes.contains_key(target) {
+                self.pbs.readonly_targets.insert(*target);
+            }
+        }
+        self.set_model_visible(scope_roots, true);
+    }
+
     /// 清单到齐之后真正执行：全部落到既有的 `ModelAction` / `set_model_visible` 上，没有第二套显隐路径。
     fn pbs_tree_execute(&mut self, id: PbsNodeId, action: PbsDeferred) {
         let label = self.pbs.model.label_of(&id);
-        let refnos = self.pbs.model.refnos_of(&id).unwrap_or_default();
-        if refnos.is_empty() {
+        let all_refnos = self.pbs.model.refnos_of(&id).unwrap_or_default();
+        if all_refnos.is_empty() {
             self.logs
                 .info(&mut self.vm.logs, format!("PBS 树：{label} 下没有构件"));
             return;
         }
+        let scope_roots = self
+            .pbs
+            .model
+            .scope_roots_of(&id)
+            .filter(|roots| !roots.is_empty())
+            .unwrap_or_else(|| all_refnos.clone());
+
         match action {
             PbsDeferred::SetVisible { visible, confirmed } => {
-                // 显示会把没装进场景的一并装进来：超过阈值先问（plant3d-web 同口径）；隐藏不问。
-                if visible && !confirmed && refnos.len() > LARGE_LOAD_CONFIRM_THRESHOLD {
-                    self.pbs.confirm = Some(PbsTreeConfirmVm {
-                        id,
-                        label,
-                        count: refnos.len(),
-                        load: false,
-                    });
-                    return;
+                if visible {
+                    if !confirmed && all_refnos.len() > LARGE_LOAD_CONFIRM_THRESHOLD {
+                        self.pbs.confirm = Some(PbsTreeConfirmVm {
+                            id,
+                            label,
+                            count: all_refnos.len(),
+                            load: false,
+                        });
+                        return;
+                    }
+                    self.pbs_show_targets(scope_roots);
+                } else {
+                    let targets = self.pbs_targets_to_hide(&scope_roots, &all_refnos);
+                    if !targets.is_empty() {
+                        self.set_model_visible(targets, false);
+                    }
                 }
-                self.set_model_visible(refnos, visible);
             }
             PbsDeferred::Isolate => {
-                // 正在房间视图里就先摘徽章 / 撤房间体，隔离换成这一支（同房间树）。
                 self.leave_room_view();
+                let mut combined = scope_roots;
+                combined.extend(all_refnos);
+                let refnos = self.pbs_expand_scene_models(&combined);
                 self.view3d_commands.push(Cmd::Model(ModelAction::Isolate {
                     refnos,
                     matching: IsolateMatching::RefnoOrOwner,
                 }));
             }
             PbsDeferred::Focus => {
-                let loaded: Vec<RefU64> = refnos
+                let mut combined = scope_roots;
+                combined.extend(all_refnos);
+                let loaded: Vec<RefU64> = self
+                    .pbs_expand_scene_models(&combined)
                     .into_iter()
                     .filter(|refno| self.loaded_models.contains(refno))
                     .collect();
@@ -332,24 +426,23 @@ impl App {
                     .push(Cmd::Model(ModelAction::FocusGroup { refnos: loaded }));
             }
             PbsDeferred::LoadModels { confirmed, frame } => {
-                if !confirmed && refnos.len() > LARGE_LOAD_CONFIRM_THRESHOLD {
+                if !confirmed && all_refnos.len() > LARGE_LOAD_CONFIRM_THRESHOLD {
                     self.pbs.confirm = Some(PbsTreeConfirmVm {
                         id,
                         label,
-                        count: refnos.len(),
+                        count: all_refnos.len(),
                         load: true,
                     });
                     return;
                 }
                 self.logs.info(
                     &mut self.vm.logs,
-                    format!("PBS 树：加载 {label} 下 {} 个构件的模型", refnos.len()),
+                    format!("PBS 树：加载 {label} 下 {} 个构件的模型", all_refnos.len()),
                 );
-                // 只许写、不许清：`frame=false` 时 `frame` 里可能正躺着更新那次「加载模型」登记的账。
                 if frame {
-                    self.pbs.frame = Some(refnos.clone());
+                    self.pbs.frame = Some(scope_roots.clone());
                 }
-                self.set_model_visible(refnos, true);
+                self.pbs_show_targets(scope_roots);
                 self.pbs_tree_settle_frame();
             }
         }
@@ -368,15 +461,11 @@ impl App {
             return;
         }
         let targets = self.pbs.frame.take().unwrap_or_default();
-        let mut refnos: Vec<RefU64> = Vec::new();
-        let mut seen: HashSet<RefU64> = HashSet::new();
-        for target in targets {
-            for model in self.model_scopes.get(&target).into_iter().flatten() {
-                if seen.insert(*model) {
-                    refnos.push(*model);
-                }
-            }
-        }
+        let refnos: Vec<RefU64> = self
+            .pbs_expand_scene_models(&targets)
+            .into_iter()
+            .filter(|refno| self.loaded_models.contains(refno))
+            .collect();
         if !refnos.is_empty() {
             self.view3d_commands
                 .push(Cmd::Model(ModelAction::FocusGroup { refnos }));
@@ -409,9 +498,13 @@ impl App {
             Ok(response) => {
                 if self.pbs.model.set_roots(response) == Fed::Rebuilding {
                     self.pbs_tree_drop_pending();
+                } else if let Some(pbs) = self.queue.health.as_ref().and_then(|h| h.pbs.as_ref())
+                    && let Some(reinit) = &pbs.reinit
+                {
+                    self.pbs.tree_version =
+                        Some((reinit.started_at.clone(), reinit.finished_at.clone()));
                 }
             }
-            // 老服务端没有这条路由：一句注释，不当故障。
             Err(error @ PbsError::Unsupported(_)) => {
                 self.pbs.model.set_unavailable(error.to_string());
             }
@@ -426,6 +519,7 @@ impl App {
                 self.pbs.model.fail_roots(reason);
             }
         }
+        self.pbs_tree_sync_active_selection();
         self.pbs_tree_continue_reveal();
         self.rebuild_pbs_tree();
     }
@@ -475,9 +569,9 @@ impl App {
                 self.pbs.model.enter_rebuilding();
                 self.pbs_tree_drop_pending();
             }
-            Ok(response) if response.path.is_empty() => self
-                .logs
-                .info(&mut self.vm.logs, format!("PBS 树：{slash} 不在 PBS 树里")),
+            // 不在 PBS 树覆盖范围内的构件（土建、建筑、未配专业码的 ZONE 构件）：服务端回 404 not_found，静默不动。
+            Ok(response) if response.path.is_empty() => {}
+            Err(PbsError::NodeNotFound(_)) => {}
             Ok(response) if !response.complete => self.logs.info(
                 &mut self.vm.logs,
                 format!("PBS 树：{slash} 的祖先链回不到根，没法在树上定位"),
@@ -529,22 +623,32 @@ impl App {
         self.rebuild_pbs_tree();
     }
 
-    /// 外部选中联动（计划 D6）：别处选中了一个构件、面板在前台且树已就绪，就问服务端它的祖先链，回来沿路逐层展开。
-    /// 树内自己点的不再反过来动。
+    /// 外部选中联动（计划 D6）：面板在前台且树已就绪，只要当前全局主选中与 PBS 已对齐的不一致，
+    /// 就问服务端祖先链，沿路逐层展开并滚到可见。包含「先在模型树 / 三维选中，再切回 PBS 页签」及「首次拉根完成」两路。
     pub(crate) fn pbs_tree_follow_selection(&mut self, before: Option<RefU64>) {
-        if self.pbs.internal_selection {
+        if self.pbs.internal_selection || before == self.vm.selection.primary() {
             return;
         }
-        let primary = self.vm.selection.primary();
-        let Some(refno) = primary else {
-            return;
-        };
-        if before == primary
+        self.pbs_tree_sync_active_selection();
+    }
+
+    pub(crate) fn pbs_tree_sync_active_selection(&mut self) {
+        if self.pbs.internal_selection
             || !self.state.is_pane_active(Pane::PbsTree)
             || !self.pbs.model.is_ready()
         {
             return;
         }
+        let primary = self.vm.selection.primary();
+        if primary == self.pbs.synced_selection {
+            return;
+        }
+        self.pbs.synced_selection = primary;
+        let Some(refno) = primary else {
+            self.pbs.reveal_refno = None;
+            self.pbs.reveal_path = None;
+            return;
+        };
         self.pbs.reveal_refno = Some(refno);
         self.pbs.reveal_path = None;
         if self
@@ -557,6 +661,79 @@ impl App {
             .is_err()
         {
             self.pbs.reveal_refno = None;
+        }
+    }
+
+    /// 观察 `/api/v1/health` 里的 `pbs` 段：跨端触发重建时转入 `Rebuilding`，重建完成换代时自动清缓存重拉，
+    /// 上次重建失败导致树空时透出失败阶段与原因。
+    pub(crate) fn pbs_tree_observe_health(&mut self, pbs: Option<&PbsHealth>) {
+        let Some(pbs) = pbs else {
+            return;
+        };
+        let next_reason = pbs.reinit.as_ref().and_then(|reinit| {
+            if reinit.status != "failed" {
+                return None;
+            }
+            let raw_stage = reinit
+                .failed_stage
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(reinit.stage.as_str());
+            let stage = pbs_stage_label(raw_stage);
+            match reinit.error.as_deref().filter(|e| !e.is_empty()) {
+                Some(err) => Some(format!("上次重建停在「{stage}」阶段：{err}")),
+                None => Some(format!("上次重建停在「{stage}」阶段")),
+            }
+        });
+        let reason_changed = self.pbs.empty_reason != next_reason;
+        self.pbs.empty_reason = next_reason;
+
+        if pbs.status == "running" {
+            if matches!(
+                self.pbs.model.status,
+                PbsRootsStatus::Ready | PbsRootsStatus::Failed(_)
+            ) {
+                self.pbs.model.enter_rebuilding();
+                self.pbs_tree_drop_pending();
+                self.pbs.synced_selection = None;
+                self.rebuild_pbs_tree();
+            }
+            return;
+        }
+
+        let version = pbs
+            .reinit
+            .as_ref()
+            .filter(|r| !r.started_at.is_empty())
+            .map(|r| (r.started_at.clone(), r.finished_at.clone()));
+
+        if self.pbs.model.status == PbsRootsStatus::Rebuilding {
+            self.pbs.tree_version = version;
+            if self.state.is_pane_active(Pane::PbsTree) {
+                self.pbs_tree_load(false);
+                self.rebuild_pbs_tree();
+            } else {
+                self.pbs_tree_reset();
+            }
+            return;
+        }
+
+        if self.pbs.model.is_ready() {
+            if self.pbs.tree_version.is_none() {
+                self.pbs.tree_version = version;
+            } else if version.is_some() && self.pbs.tree_version != version {
+                self.pbs.tree_version = version;
+                if self.state.is_pane_active(Pane::PbsTree) {
+                    self.pbs_tree_load(true);
+                    self.rebuild_pbs_tree();
+                } else {
+                    self.pbs_tree_reset();
+                }
+                return;
+            }
+            if reason_changed && self.pbs.model.roots().is_empty() {
+                self.rebuild_pbs_tree();
+            }
         }
     }
 
@@ -588,7 +765,7 @@ impl App {
     }
 
     /// 把状态机展平成绘制层的 `vm.pbs_tree`。行的 eye 与模型树同一份账：按 refno 读 View3d 的实际可见性与
-    /// 在途方向（`TreeModel::visibility_for` / `pending_direction`），其余行由状态机聚合。
+    /// 在途方向（`TreeModel::visibility_for` / `pending_direction`），已查证无几何的空构件不拖累父节点。
     pub(crate) fn rebuild_pbs_tree(&mut self) {
         let next = match self.pbs.model.status.clone() {
             PbsRootsStatus::Idle => PbsTreeVm::Idle,
@@ -599,37 +776,71 @@ impl App {
             PbsRootsStatus::Ready => {
                 let tree = &self.tree;
                 let scopes = &self.model_scopes;
-                let eye = |refno: RefU64| EyeState {
-                    visibility: tree.visibility_for(refno, scopes),
-                    pending: tree.pending_direction.get(&refno).copied(),
+                let scope_pending = &self.model_scope_pending;
+                let eye = |refno: RefU64| {
+                    let visibility = tree.visibility_for(refno, scopes);
+                    let pending = tree.pending_direction.get(&refno).copied();
+                    let empty_geometry = tree.visibility_unavailable.contains(&refno)
+                        && !scopes.contains_key(&refno)
+                        && !scope_pending.contains(&refno);
+                    let has_hidden = scopes.get(&refno).is_some_and(|models| {
+                        models.iter().any(|model| {
+                            tree.visibility
+                                .get(model)
+                                .is_some_and(|state| !state.nothing_rendered() && !state.visible)
+                        })
+                    });
+                    let can_hide_directly = !empty_geometry
+                        && !has_hidden
+                        && matches!(visibility, RowVisibility::Shown | RowVisibility::Partial);
+                    PbsTargetEye {
+                        state: EyeState {
+                            visibility,
+                            pending,
+                        },
+                        empty_geometry,
+                        can_hide_directly,
+                    }
                 };
                 PbsTreeVm::Ready(PbsTreeDataVm {
-                    rows: self.pbs.model.rows(&eye),
+                    rows: self.pbs.model.rows_with(&eye),
                     total_elements: self.pbs.model.total_elements(),
                     filter: self.pbs.model.filter.clone(),
                     errors: self.pbs.model.errors_vm(),
                     reveal: self.pbs.reveal.clone(),
                     confirm: self.pbs.confirm.clone(),
+                    empty_reason: self.pbs.empty_reason.clone(),
                 })
             }
         };
         self.vm.pbs_tree = next;
     }
 
-    /// 每帧末尾结算 PBS 树的待滚动：行已经画出来了就把请求收掉，还没有就留着（同 `settle_tree_reveal`）。
-    pub(crate) fn settle_pbs_tree_reveal(&mut self) {
+    pub(crate) fn pbs_reveal_row_ready(&self) -> bool {
         let Some(id) = &self.pbs.reveal else {
-            return;
+            return false;
         };
-        let shown = matches!(&self.vm.pbs_tree, PbsTreeVm::Ready(data) if data.rows.iter().any(|row| &row.id == id));
-        if shown {
+        self.state.is_pane_active(Pane::PbsTree)
+            && matches!(&self.vm.pbs_tree, PbsTreeVm::Ready(data) if data.rows.iter().any(|row| &row.id == id))
+    }
+
+    /// 每帧末尾结算 PBS 树的待滚动：面板在前台且目标行画出来了才把请求收掉，否则留到切回前台那帧再滚。
+    pub(crate) fn settle_pbs_tree_reveal(&mut self) {
+        if self.pbs_reveal_row_ready() {
             self.pbs.reveal = None;
             self.rebuild_pbs_tree();
         }
     }
 
-    /// 重建中轮询：面板在前台时隔 5 秒再问一次根（plant3d-web 同口径），重建完就自动取回。
+    /// 每帧末尾同步切回前台时的外部选中，并在「重建中」时隔 5 秒轮询一次根。
     pub(crate) fn poll_pbs_tree(&mut self, ctx: &egui::Context) {
+        if self.state.is_pane_active(Pane::PbsTree) && self.pbs.model.is_ready() {
+            let before = self.pbs.synced_selection;
+            self.pbs_tree_sync_active_selection();
+            if self.pbs.synced_selection != before {
+                self.rebuild_pbs_tree();
+            }
+        }
         if self.pbs.model.status != PbsRootsStatus::Rebuilding {
             return;
         }

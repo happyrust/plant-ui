@@ -24,7 +24,7 @@ pub enum Pane {
     /// 房间树（plant3d-web「房间」页签移植）：与模型树同一侧、同一组页签。单立一个 dock 页签而不是
     /// 模型树里自画子页签：plant-ui 的面板本身就是页签，再套一层是两套页签样式（计划 D1）。
     RoomTree,
-    /// PBS 树（plant3d-web「PBS」页签移植，ADR-0036）：与模型树、房间树同一侧、同一组页签，理由同房间树（计划 D1）。
+    /// PBS 树（plant3d-web「PBS」页签移植，ADR-0037）：与模型树、房间树同一侧、同一组页签，理由同房间树（计划 D1）。
     PbsTree,
     /// Spooling（卷管 / 管段）：`SPLDRG` / `SPOOL` / `PSPOOL` / `HSPOOL` / `FIELD` / `PPIECE`
     /// 六类平铺。与模型树同侧同组，但**不是**模型树的子层：spool 的 owner 链不经过 `SITE`。

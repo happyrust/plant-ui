@@ -80,7 +80,7 @@ D1–D10 按推荐项实施；评审页未操作）。施工分支 `feat/pbs-tre
    1RX / 5层 / R512 / 工艺支架 / CAP 1 与 plant3d-web 逐行一致；眼睛显示 / 隐藏、隔离、聚焦、加载模型在三维里的结果截图；三维点选一个构件，PBS 树沿路展开到它。
    探针注不进修饰键（房间树同样），Ctrl / Shift 多选只有单测证据。
 10. Web 端：release wasm 本地起页面，在 ego lite 里同一条路走一遍（只留证据，不发到站点）。
-11. 证据 `docs/evidence/2026-11-26-pbs-tree-port.md`；ADR-0036（「PBS 树是服务端建的、逐层懒加载、只在服务供数下有」）；`CONTEXT.md` 补词条「PBS 树」；
+11. 证据 `docs/evidence/2026-11-26-pbs-tree-port.md`；ADR-0037（「PBS 树是服务端建的、逐层懒加载、只在服务供数下有」）；`CONTEXT.md` 补词条「PBS 树」；
     `CHANGELOG.md` 一条。
 
 ## 风险
