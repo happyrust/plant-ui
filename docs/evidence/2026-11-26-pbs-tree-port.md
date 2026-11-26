@@ -69,6 +69,16 @@ debug `rs-plant.exe`（worktree 自己的 `target`）带 `PLANT_MODEL_API_URL=ht
 - `web-02-cap1-context-menu.png`：单击 CAP 1 选中、右键弹出 聚焦 · 隔离 · 取消隔离 ｜ 显示 · 隐藏 · 加载模型（1 个构件）｜ 查看关联房间 …。
 - 没做：网页版里的三维显示与外部选中（与桌面版同一份宿主代码，桌面版 §2 已验）；把新 wasm 发到站点（计划 D9）。
 
+## 3.5 审核修复与 AIOS 部署监控面板 + ego lite 全链路回归（2026-11-26 复验）
+
+经交叉审核 `plant-ui`（`feat/pbs-tree`）与 `gen-model`（`pbs/acceptance-0.1.55`）并在真实 `1524×728`（250% DPI）视口下经 **AIOS 部署监控面板**（`127.0.0.1:8601` → `rs-server` `127.0.0.1:9498` → 后端 `127.0.0.1:8422`）驱动 `ego lite` 走查，补齐并闭环了以下问题：
+
+1. **眼睛半可见死循环与请求风暴收敛**：后端 `/api/v1/pbs/refnos` 增补顶层构件根 `root_refnos`（`R512` 从 485 个全层级节点收敛为 70 个顶层构件根），前端显示链路加 `readonly_targets` 只读门禁（0 次 `/model/generate`）并在聚合时剔除查空无几何节点。实测 `R512` 显示请求从 509 次 `/model/records` + 24 次 `/model/generate` 降至 **70 次 `/model/records` + 0 次生成**；补齐站点静态网格目录 Junction 后 **186 个网格全部 200 上屏渲染、0 个 404**（`web-07-r512-3d-rendered.png`）；第二次点击 `R512` 眼睛 **0 弹窗、0 网络请求瞬时隐藏全部 425 个目标**（`web-08-r512-second-eye-hidden.png`）。
+2. **切回页签与首次拉根联动**：补齐 `synced_selection` 帧同步。实测在「模型树」执行 `=24383/75433` 后切到「PBS 树」页签，自动发 `roots` + `ancestors` + 11 层 `children` 展开定位到 `VALV 1RCV520VP`（`web-04-tab-switch-auto-reveal.png`）。
+3. **高分屏窄面板横向滚动与 `STRU` 行名去重**：`ScrollArea::both()` + `min_content_width` 保留完整房号与分支名，支吊架 `name == noun` 改写为 `STRU 24383/69063`（消除 `STRU STRU`，`web-05-stru-label-dedup.png`）。
+4. **404 精确分型与非 PBS 构件静默**：区分 `ROUTE_MISSING` 与 `not_found`，实测选中土建 `=9304/2` 时 PBS 树 **0 条 `WARN` 日志**（`web-06-non-pbs-silent-404.png`）；后端 `/api/v1/pbs/children` 缺父节点改回 404。
+5. **自动化复跑**：`cargo test -p plant-ui -p rs-plant` **295 passed, 0 failed**（含 doctest 1 passed）；`gen-model` `web_service::pbs` **11 passed, 0 failed**。
+
 ## 4. 复跑要点
 
 - 本机的 cargo 是定制版：忽略 `CARGO_TARGET_DIR`，最终产物固定在 `./target`，中间产物在 `D:/Rust/.cargo/targets/plant-ui-557ea2cb`
