@@ -60,7 +60,9 @@ rfd = { version = "0.15", default-features = false }
 # egui 0.37 起 `default_fonts` 不再是缺省特性，原先缺省字体里的两款单色 emoji 也拆成了
 # `monochrome_emoji_fonts`。两个都开：`fonts::definitions()` 是在 `FontDefinitions::default()` 上加自己的
 # 字体，后备链要与 0.35 时一样（Hack / Ubuntu-Light / NotoEmoji / emoji-icon-font）。
-egui = { version = "0.37.0", features = ["default_fonts", "monochrome_emoji_fonts"] }
+# `experimental`：0.37 把文本框的内边距与最小高度挪进了主题，要钉回原值得实现 `StyleProvider`
+# （见 style/theme_tokens.rs），而这个 trait 只在该特性下公开。它只放开可见性，不改运行时行为。
+egui = { version = "0.37.0", features = ["default_fonts", "monochrome_emoji_fonts", "experimental"] }
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit", "inspection"] }
 egui_extras = "0.37"
 egui_dock = "0.22.0"

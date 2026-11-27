@@ -7,7 +7,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use egui::class::HasClasses as _;
 use egui::style::{ScrollStyle, Selection, WidgetVisuals, Widgets};
+use egui::theme::{DefaultStyle, StyleProvider};
+use egui::widget_style::{ButtonStyle, StyleArgs, TextEditStyle, WidgetState};
 use egui::{
     Color32, Context, CornerRadius, FontFamily, FontId, Margin, Stroke, Style, TextStyle, Vec2,
     Visuals, epaint::Shadow,
@@ -83,6 +86,57 @@ pub fn apply(ctx: &Context, t: &Tokens, d: Density) {
     // egui 0.32+ 默认跟随系统主题，存在 dark/light 两个样式槽；全部覆盖，
     // 避免系统亮色主题时 egui 自身部件与令牌配色错位。
     ctx.all_styles_mut(|s| *s = style.clone());
+    ctx.add_widget_theme::<TextEditStyle>(TextEditMetrics);
+    ctx.add_widget_theme::<ButtonStyle>(ButtonMetrics);
+}
+
+/// 文本框的内边距。egui 0.35 及以前写死在控件里，界面上每个输入框都是按它排的版。
+const TEXT_EDIT_MARGIN: Margin = Margin::symmetric(4, 2);
+
+/// 把文本框的尺寸钉在 egui 0.35 的口径上。
+///
+/// 0.37 起这两个量归主题管：内边距跟 `button_padding` 走，高度不低于 `interact_size.y`。
+/// 照单全收的话，带框的输入框会变高、文字右移；自绘外框的那几个（`widgets::text_input`、
+/// 标题栏搜索框）靠「文本框只有一行字那么高」在行里垂直居中，高度一垫，字就贴到了框顶。
+///
+/// `DragValue` 进键盘编辑时借的也是文本框，它一直按按钮的尺寸来，不动它。
+struct TextEditMetrics;
+
+impl StyleProvider<TextEditStyle> for TextEditMetrics {
+    fn style(&mut self, args: &StyleArgs<'_>) -> TextEditStyle {
+        let mut style: TextEditStyle = DefaultStyle.style(args);
+        if !args.classes.has_class(&egui::DragValue::CLASS) {
+            let layout = &mut style.atom_layout;
+            layout.min_size = Vec2::ZERO;
+            // 缺省主题给的是「button_padding 减去描边宽度」，描边那一份留着，只换掉前一项。
+            layout.frame.inner_margin = layout.frame.inner_margin
+                - Margin::from(args.style.spacing.button_padding)
+                + TEXT_EDIT_MARGIN;
+        }
+        style
+    }
+}
+
+/// 「闲着不画框」的按钮（下拉列表里没选中的行、`selectable_label` 一类）闲着时的尺寸，钉在
+/// egui 0.35 的口径上。
+///
+/// 0.35 里它闲着时不给描边留位置，比悬停或选中时窄 2 个点、矮 2 个点；0.37 改成一直留着，
+/// 尺寸不再随悬停变。这里照旧不留，界面上每一行的位置与升级前相同。想跟上游（悬停时不再
+/// 长大那 2 个点），删掉这个 provider 和 `apply` 里注册它的那一行即可。
+struct ButtonMetrics;
+
+impl StyleProvider<ButtonStyle> for ButtonMetrics {
+    fn style(&mut self, args: &StyleArgs<'_>) -> ButtonStyle {
+        let mut style: ButtonStyle = DefaultStyle.style(args);
+        if args.state == WidgetState::Inactive
+            && args
+                .classes
+                .has_class(&egui::Button::CLASS_HIDE_FRAME_WHEN_INACTIVE)
+        {
+            style.atom_layout.frame.stroke = Stroke::NONE;
+        }
+        style
+    }
 }
 
 fn widget(bg: Color32, weak_bg: Color32, stroke: Color32, fg: Color32, r: u8) -> WidgetVisuals {
