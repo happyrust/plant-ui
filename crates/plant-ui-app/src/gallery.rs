@@ -63,7 +63,7 @@ impl eframe::App for GalleryApp {
                 &t,
                 d,
                 "plant-ui · 组件画廊",
-                "egui 0.35 · 组件层迁自 ui/redesign",
+                "egui 0.37 · 组件层迁自 ui/redesign",
             );
             ui.add_space(12.0);
 

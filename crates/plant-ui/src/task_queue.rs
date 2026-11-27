@@ -4800,14 +4800,16 @@ mod tests {
                 screen_rect: Some(screen),
                 ..Default::default()
             });
-            egui::Area::new("task-queue-test".into())
+            egui::Area::new(egui::Id::unique("task-queue-test"))
                 .fixed_pos(screen.min)
                 .show(&ctx, |ui| {
                     ui.set_min_size(screen.size());
                     ui.set_max_size(screen.size());
                     show(ui, &t, d, model, &mut state, false, &mut cmds);
                 });
-            let output = ctx.end_pass();
+            let mut output = ctx.end_pass();
+            // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
+            output.textures_delta.clear();
             text.clear();
             for clipped in &output.shapes {
                 collect_text(&clipped.shape, &mut text);
@@ -6946,14 +6948,16 @@ mod tests {
                 screen_rect: Some(screen),
                 ..Default::default()
             });
-            egui::Area::new("task-queue-layout-test".into())
+            egui::Area::new(egui::Id::unique("task-queue-layout-test"))
                 .fixed_pos(panel.min)
                 .show(&ctx, |ui| {
                     ui.set_min_size(panel.size());
                     ui.set_max_size(panel.size());
                     show(ui, &t, d, model, &mut state, false, &mut cmds);
                 });
-            let output = ctx.end_pass();
+            let mut output = ctx.end_pass();
+            // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
+            output.textures_delta.clear();
             texts.clear();
             for clipped in &output.shapes {
                 collect_text_rects(&clipped.shape, clipped.clip_rect, &mut texts);

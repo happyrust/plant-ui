@@ -16,6 +16,32 @@ use bevy_time::{Real, Time};
 use bevy_window::{CursorMoved, FileDragAndDrop, Ime, Window};
 use egui::Modifiers;
 
+/// A [`egui::DroppedFile`], dropped via [`bevy_window::FileDragAndDrop`].
+#[derive(Debug)]
+struct BevyDroppedFile {
+    path: std::path::PathBuf,
+}
+
+impl egui::DroppedFile for BevyDroppedFile {
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.path).map_err(|err| err.to_string())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn bytes_async(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + '_>> {
+        Box::pin(async {
+            Err("reading dropped file contents is not supported on this platform".to_owned())
+        })
+    }
+}
+
 /// Cached pointer position, used to populate [`egui::Event::PointerButton`] events.
 #[derive(Component, Default)]
 pub struct EguiContextPointerPosition {
@@ -525,6 +551,7 @@ pub fn write_mouse_wheel_events_system(
                 delta,
                 modifiers,
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
             },
         });
     }
@@ -1008,7 +1035,7 @@ pub fn write_egui_input_system(
     modifier_keys_state: Res<ModifierKeysState>,
     mut egui_input_event_reader: EventReader<EguiInputEvent>,
     mut egui_file_dnd_event_reader: EventReader<EguiFileDragAndDropEvent>,
-    mut egui_contexts: Query<(Entity, &mut EguiInput)>,
+    mut egui_contexts: Query<(Entity, &mut EguiInput, &mut EguiContext)>,
     windows: Query<&Window>,
     time: Res<Time<Real>>,
 ) {
@@ -1016,7 +1043,7 @@ pub fn write_egui_input_system(
         #[cfg(feature = "log_input_events")]
         log::warn!("{context:?}: {event:?}");
 
-        let (_, mut egui_input) = match egui_contexts.get_mut(*context) {
+        let (_, mut egui_input, _) = match egui_contexts.get_mut(*context) {
             Ok(egui_input) => egui_input,
             Err(err) => {
                 log::error!(
@@ -1033,7 +1060,7 @@ pub fn write_egui_input_system(
         #[cfg(feature = "log_file_dnd_events")]
         log::warn!("{context:?}: {event:?}");
 
-        let (_, mut egui_input) = match egui_contexts.get_mut(*context) {
+        let (_, mut egui_input, _) = match egui_contexts.get_mut(*context) {
             Ok(egui_input) => egui_input,
             Err(err) => {
                 log::error!(
@@ -1049,10 +1076,11 @@ pub fn write_egui_input_system(
                 path_buf,
             } => {
                 egui_input.hovered_files.clear();
-                egui_input.dropped_files.push(egui::DroppedFile {
-                    path: Some(path_buf.clone()),
-                    ..Default::default()
-                });
+                egui_input
+                    .dropped_files
+                    .push(std::sync::Arc::new(BevyDroppedFile {
+                        path: path_buf.clone(),
+                    }));
             }
             FileDragAndDrop::HoveredFile {
                 window: _,
@@ -1069,7 +1097,7 @@ pub fn write_egui_input_system(
         }
     }
 
-    for (entity, mut egui_input) in egui_contexts.iter_mut() {
+    for (entity, mut egui_input, mut egui_context) in egui_contexts.iter_mut() {
         egui_input.focused = focused_non_window_egui_context.as_deref().map_or_else(
             || {
                 window_to_egui_context_map
@@ -1080,7 +1108,12 @@ pub fn write_egui_input_system(
             },
             |context| context.0 == entity,
         );
-        egui_input.modifiers = modifier_keys_state.to_egui_modifiers();
+        let modifiers = modifier_keys_state.to_egui_modifiers();
+        if egui_context.get_mut().input(|i| i.modifiers) != modifiers {
+            egui_input
+                .events
+                .push(egui::Event::ModifiersChanged(modifiers));
+        }
         egui_input.time = Some(time.elapsed_secs_f64());
     }
 }

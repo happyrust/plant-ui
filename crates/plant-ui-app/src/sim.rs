@@ -2884,14 +2884,16 @@ mod tests {
                 screen_rect: Some(screen),
                 ..Default::default()
             });
-            egui::Area::new("sim-queue-render".into())
+            egui::Area::new(egui::Id::unique("sim-queue-render"))
                 .fixed_pos(screen.min)
                 .show(&ctx, |ui| {
                     ui.set_min_size(screen.size());
                     ui.set_max_size(screen.size());
                     plant_ui::task_queue::show(ui, &t, d, &vm, &mut state, false, &mut cmds);
                 });
-            let output = ctx.end_pass();
+            let mut output = ctx.end_pass();
+            // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
+            output.textures_delta.clear();
             text.clear();
             for clipped in &output.shapes {
                 collect_text(&clipped.shape, &mut text);

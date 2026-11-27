@@ -856,7 +856,8 @@ mod tests {
         };
         ctx.begin_pass(input);
         show(ctx, &Tokens::light(), Density::Standard, state);
-        let _ = ctx.end_pass();
+        // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
+        ctx.end_pass().textures_delta.clear();
     }
 
     /// 开着设置窗转 8 帧，逐帧记下窗口高度。

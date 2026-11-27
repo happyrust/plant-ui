@@ -108,10 +108,12 @@ fn row_ids_survive_expanding_a_node() {
             screen_rect: Some(screen),
             ..Default::default()
         };
-        let out = ctx.run_ui(input, |ui| {
+        let mut out = ctx.run_ui(input, |ui| {
             let mut cmds = Vec::new();
             plant_ui::workbench::tree::show(ui, &Tokens::light(), Density::Standard, vm, &mut cmds);
         });
+        // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
+        out.textures_delta.clear();
         let boxes = red_boxes(&out.shapes);
         if !boxes.is_empty() {
             found.push(format!("  第 {i} 帧：{} 行换了 id {boxes:?}", boxes.len()));

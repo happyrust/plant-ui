@@ -355,14 +355,16 @@ fn painted_text(mut draw: impl FnMut(&mut egui::Ui)) -> String {
             screen_rect: Some(screen),
             ..Default::default()
         });
-        egui::Area::new("workbench-paint-test".into())
+        egui::Area::new(egui::Id::unique("workbench-paint-test"))
             .fixed_pos(screen.min)
             .show(&ctx, |ui| {
                 ui.set_min_size(screen.size());
                 ui.set_max_size(screen.size());
                 draw(ui);
             });
-        let output = ctx.end_pass();
+        let mut output = ctx.end_pass();
+        // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
+        output.textures_delta.clear();
         text.clear();
         for clipped in &output.shapes {
             collect(&clipped.shape, &mut text);

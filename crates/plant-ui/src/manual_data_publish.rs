@@ -541,7 +541,7 @@ mod tests {
                 events,
                 ..Default::default()
             });
-            egui::Area::new("test-manual-publish".into())
+            egui::Area::new(egui::Id::unique("test-manual-publish"))
                 .fixed_pos(screen.min)
                 .show(&ctx, |ui| {
                     ui.set_min_size(screen.size());
@@ -551,7 +551,8 @@ mod tests {
                     row1_idx_rect = ctx.read_response(row_index_widget_id(1)).map(|r| r.rect);
                     row2_col0_rect = ctx.read_response(cell_bg_widget_id(2, 0)).map(|r| r.rect);
                 });
-            let _ = ctx.end_pass();
+            // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
+            ctx.end_pass().textures_delta.clear();
             (row1_idx_rect, row2_col0_rect)
         };
 

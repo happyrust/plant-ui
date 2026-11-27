@@ -41,9 +41,7 @@ use bevy::prelude::{
     App as BevyApp, Camera2d, Commands, DefaultPlugins, PluginGroup, ResMut, Window, WindowPlugin,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use bevy::prelude::{
-    Component, Entity, EventWriter, IntoScheduleConfigs, PostUpdate, Query, Trigger, With,
-};
+use bevy::prelude::{Component, IntoScheduleConfigs, PostUpdate, Query, Trigger, With};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 #[cfg(not(target_arch = "wasm32"))]
@@ -52,7 +50,7 @@ use bevy_egui35::{
     EguiContexts, EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use bevy_egui35::{EguiFullOutput, EguiOutput, EguiPostUpdateSet, input::EguiInputEvent};
+use bevy_egui35::{EguiFullOutput, EguiOutput, EguiPostUpdateSet};
 use chrono::{DateTime, Utc};
 use command::ParsedCommand;
 use eframe::egui;
@@ -631,14 +629,12 @@ fn attach_inspection(ctx: &egui::Context) {
 #[cfg(target_arch = "wasm32")]
 fn attach_inspection(_ctx: &egui::Context) {}
 
-/// 一次已派发、正等底片回来的截图：`user_data` 是请求方认领它的号牌，
-/// `context` / `viewport` 说明回执该塞回哪。
+/// 一次已派发、正等底片回来的截图：`callback` 是请求方随命令递过来的回执口，
+/// 底片交给它就算应答，只能交一次。
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Component)]
 struct ScreenshotReplyTo {
-    user_data: egui::UserData,
-    context: Entity,
-    viewport: egui::ViewportId,
+    callback: egui::ScreenshotCallback,
 }
 
 /// 把 egui 的 `ViewportCommand::Screenshot` 接到 Bevy 的窗口截图上。
@@ -652,23 +648,21 @@ struct ScreenshotReplyTo {
 /// 必须赶在 `EguiPostUpdateSet::ProcessOutput` 之前跑：那一步会把 `EguiFullOutput`
 /// 整个 `take` 走。
 #[cfg(not(target_arch = "wasm32"))]
-fn dispatch_egui_screenshots(mut commands: Commands, contexts: Query<(Entity, &EguiFullOutput)>) {
-    for (context, full_output) in &contexts {
+fn dispatch_egui_screenshots(mut commands: Commands, contexts: Query<&EguiFullOutput>) {
+    for full_output in &contexts {
         let Some(output) = full_output.0.as_ref() else {
             continue;
         };
-        for (viewport, viewport_output) in output.viewport_output.iter() {
+        for viewport_output in output.viewport_output.values() {
             for command in &viewport_output.commands {
-                let egui::ViewportCommand::Screenshot(user_data) = command else {
+                let egui::ViewportCommand::Screenshot(callback) = command else {
                     continue;
                 };
                 commands
                     .spawn((
                         Screenshot::primary_window(),
                         ScreenshotReplyTo {
-                            user_data: user_data.clone(),
-                            context,
-                            viewport: *viewport,
+                            callback: callback.clone(),
                         },
                     ))
                     .observe(reply_screenshot_to_egui);
@@ -677,16 +671,14 @@ fn dispatch_egui_screenshots(mut commands: Commands, contexts: Query<(Entity, &E
     }
 }
 
-/// 底片回来了：转成 egui 认的 `ColorImage`，按号牌塞回那个上下文的输入队列，
-/// 由 `egui_inspection` 的 `input_hook` 认领。
+/// 底片回来了：转成 egui 认的 `ColorImage`，交给命令里带来的回执口。
 ///
-/// 回执要等下一帧的 `EguiInputSet::WriteEguiEvents` 才进 `EguiInput`，比请求晚两三帧
+/// `egui_inspection` 先把它记下，到下一帧的 `input_hook` 里才认领，比请求晚两三帧
 /// —— 探针那边的超时是 20 秒，绰绰有余。
 #[cfg(not(target_arch = "wasm32"))]
 fn reply_screenshot_to_egui(
     trigger: Trigger<ScreenshotCaptured>,
     replies: Query<&ScreenshotReplyTo>,
-    mut egui_input: EventWriter<EguiInputEvent>,
 ) {
     let Some(target) = trigger.target() else {
         return;
@@ -705,14 +697,13 @@ fn reply_screenshot_to_egui(
     // Bevy 自己的 `save_to_disk` 也是丢掉 alpha 的。
     let rgb = dynamic.to_rgb8();
     let size = [rgb.width() as usize, rgb.height() as usize];
-    egui_input.write(EguiInputEvent {
-        context: reply.context,
-        event: egui::Event::Screenshot {
-            viewport_id: reply.viewport,
-            user_data: reply.user_data.clone(),
-            image: std::sync::Arc::new(egui::ColorImage::from_rgb(size, rgb.as_raw())),
-        },
-    });
+    reply
+        .callback
+        .clone()
+        .complete(std::sync::Arc::new(egui::ColorImage::from_rgb(
+            size,
+            rgb.as_raw(),
+        )));
 }
 
 fn show_app(
@@ -807,7 +798,7 @@ fn show_app(
         background: look_background(view3d.look()),
     });
     let size = ctx.content_rect().size();
-    egui::Area::new("plant-workbench".into())
+    egui::Area::new(egui::Id::unique("plant-workbench"))
         .fixed_pos(egui::Pos2::ZERO)
         .order(egui::Order::Background)
         .show(ctx, |ui| {
@@ -10232,6 +10223,7 @@ mod tests {
 
     fn ime_output(cursor: egui::Rect) -> egui::output::IMEOutput {
         egui::output::IMEOutput {
+            purpose: egui::IMEPurpose::Normal,
             rect: cursor.expand(8.0),
             cursor_rect: cursor,
             should_interrupt_composition: false,

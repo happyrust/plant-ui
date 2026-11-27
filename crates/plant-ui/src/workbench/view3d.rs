@@ -975,14 +975,15 @@ mod tests {
             let mut cmds = Vec::new();
             // 用 Area 而不是 CentralPanel：宿主装配工作台时用的就是 Area，
             // 让这里的取尺寸方式和真机一致。
-            egui::Area::new("test-viewport".into())
+            egui::Area::new(egui::Id::unique("test-viewport"))
                 .fixed_pos(screen.min)
                 .show(&ctx, |ui| {
                     ui.set_min_size(screen.size());
                     ui.set_max_size(screen.size());
                     show(ui, &t, d, &vm, &mut cmds);
                 });
-            let _ = ctx.end_pass();
+            // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
+            ctx.end_pass().textures_delta.clear();
             cmds
         };
         // 空跑一帧登记控件矩形，之后每一批事件一帧。
@@ -1133,6 +1134,7 @@ mod tests {
                     delta: vec2(0.0, 40.0),
                     modifiers: Modifiers::NONE,
                     phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                 },
             ],
         ];

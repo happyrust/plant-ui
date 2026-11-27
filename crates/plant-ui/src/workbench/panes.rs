@@ -125,6 +125,10 @@ pub struct Viewer<'a> {
 impl TabViewer for Viewer<'_> {
     type Tab = Pane;
 
+    fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+        egui::Id::unique(self.title(tab).text())
+    }
+
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         let (icon, label) = tab.title();
         format!("{icon}  {label}").into()

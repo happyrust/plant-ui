@@ -40,7 +40,7 @@ log_input_events = []
 log_file_dnd_events = []
 
 [dependencies]
-egui = { version = "=0.35.0", default-features = false }
+egui = { version = "=0.37.0", default-features = false }
 bevy_a11y = { git = "https://gitee.com/happydpc/bevy.git", optional = true }
 bevy_app = { git = "https://gitee.com/happydpc/bevy.git" }
 bevy_derive = { git = "https://gitee.com/happydpc/bevy.git" }
@@ -94,7 +94,7 @@ bevy = { git = "https://gitee.com/happydpc/bevy.git", default-features = false, 
     "webgl2",
     "x11",
 ] }
-egui = { version = "=0.35.0", default-features = false, features = ["bytemuck"] }
+egui = { version = "=0.37.0", default-features = false, features = ["bytemuck"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))'.dev-dependencies]
 rfd = "0.15"

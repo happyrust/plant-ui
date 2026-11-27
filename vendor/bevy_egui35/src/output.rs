@@ -64,6 +64,8 @@ pub fn process_output_system(
                         egui_clipboard.set_text(_text);
                     }
                 }
+                // Only X11 / Wayland have a PRIMARY selection to put this in.
+                egui::OutputCommand::TextSelectionSettled(_) => {}
                 egui::OutputCommand::CopyImage(_image) => {
                     #[cfg(all(feature = "manage_clipboard", not(target_os = "android")))]
                     egui_clipboard.set_image(_image);

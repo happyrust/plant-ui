@@ -90,7 +90,7 @@ fn render(ctx: &Context, state: &mut State, model: &Vm, frames: usize) -> Vec<Op
             screen_rect: Some(screen),
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             let mut cmds = Vec::new();
             plant_ui::task_queue::show(
                 ui,
@@ -102,6 +102,8 @@ fn render(ctx: &Context, state: &mut State, model: &Vm, frames: usize) -> Vec<Op
                 &mut cmds,
             );
         });
+        // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
+        output.textures_delta.clear();
     }
     ["t-2", "t-3", "t-4"]
         .iter()

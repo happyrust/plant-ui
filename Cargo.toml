@@ -38,7 +38,7 @@ bevy = { git = "https://gitee.com/happydpc/bevy", default-features = false, feat
     "bevy_pbr", "bevy_picking", "bevy_mesh_picking_backend", "png", "webgl2",
     "bevy_anti_aliasing",
 ] }
-# egui 0.35 + Bevy 0.16 脱离上游支持矩阵，所以以可编辑源码树进 vendor（计划书 M3-1）
+# egui 0.37 + Bevy 0.16 脱离上游支持矩阵，所以以可编辑源码树进 vendor（计划书 M3-1；目录名还是进 vendor 时的 35）
 # `manage_clipboard`：两端的复制粘贴。原生走 arboard；浏览器靠 copy/cut/paste 事件
 # + navigator.clipboard，配套的快捷键放行见 vendor 里 web_clipboard.rs 的捕获拦截。
 # 所需依赖（arboard / thread_local / image / crossbeam-channel）全在 lock 与 vendor 里，开关不动 Cargo.lock。
@@ -57,13 +57,17 @@ bevy-wasm-tasks = { git = "https://gitee.com/happydpc/bevy-wasm-tasks", rev = "2
 # 用不上——对话框跑在自己的线程上，不进异步运行时。Linux 上要构建得自己开一个后端 feature。
 rfd = { version = "0.15", default-features = false }
 
-egui = "0.35.0"
-eframe = { version = "0.35", default-features = false, features = ["glow", "default_fonts", "accesskit", "inspection"] }
-egui_extras = "0.35"
-egui_dock = "0.20.1"
-egui-phosphor = "0.13.0"
+# egui 0.37 起 `default_fonts` 不再是缺省特性，原先缺省字体里的两款单色 emoji 也拆成了
+# `monochrome_emoji_fonts`。两个都开：`fonts::definitions()` 是在 `FontDefinitions::default()` 上加自己的
+# 字体，后备链要与 0.35 时一样（Hack / Ubuntu-Light / NotoEmoji / emoji-icon-font）。
+egui = { version = "0.37.0", features = ["default_fonts", "monochrome_emoji_fonts"] }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit", "inspection"] }
+egui_extras = "0.37"
+egui_dock = "0.22.0"
+# 上游 0.14.0 的依赖声明还停在 egui ^0.36，源码与 0.37 兼容；见下面 [patch.crates-io]。
+egui-phosphor = "0.14.0"
 # 验收探针用它的线协议直连运行中的应用（eframe 的 inspection feature 是服务端那一半）
-egui_inspection = "0.35"
+egui_inspection = "0.37"
 
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
 # 数据桥的并发通道：FuturesUnordered 在一个任务里并发驱动全部交互读查询。
@@ -104,6 +108,9 @@ web-time = "1.1"
 # 搬过来的时候漏掉它就会在 wgpu-hal 上停 10 个错。
 [patch.crates-io]
 gpu-allocator = { path = "vendor/gpu-allocator" }
+# egui-phosphor 0.14.0 原样，只把它 Cargo.toml 里 egui 的版本要求从 0.36 改到 0.37。
+# 上游发了带 egui 0.37 的版本之后删掉这一行与 vendor/forks/egui-phosphor。
+egui-phosphor = { path = "vendor/forks/egui-phosphor" }
 
 # egui upstream advice: optimize deps for runtime smoothness, keep own code at 0 for fast incremental builds
 [profile.dev.package."*"]
