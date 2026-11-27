@@ -3053,4 +3053,81 @@ mod tests {
         assert!(decode_pml1_lines(b"BAD1").is_err());
         assert!(decode_pml1_lines(&buf[..buf.len() - 4]).is_err());
     }
+
+    #[test]
+    #[ignore = "live E2E gate: requires running gen-model AMS (:18122) and APS (:18123) servers"]
+    fn live_model_lines_e2e_ams251007_aps250212_ams8000() {
+        let ams_url = std::env::var("PLANT_UI_LIVE_AMS_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:18122".into());
+        let aps_url = std::env::var("PLANT_UI_LIVE_APS_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:18123".into());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            // 1. ams251007 (31,618 REFGLN grid lines)
+            let grid_root = RefU64::from_two_nums(2013287551, 1);
+            let grid_batches = model_lines(&ams_url, &[grid_root], "", "", "")
+                .await
+                .expect("live ams251007 model_lines");
+            let grid_entries: u32 = grid_batches.iter().map(|b| b.entry_count).sum();
+            let grid_segs: u32 = grid_batches.iter().map(|b| b.segment_count).sum();
+            assert_eq!(grid_entries, 31618);
+            assert_eq!(grid_segs, 31618);
+            let grid_merged = plant_ui_view3d::model_lines::merge_batches_by_kind(&grid_batches);
+            assert_eq!(grid_merged.len(), 1);
+            let grid_mesh = plant_ui_view3d::model_lines::build_model_lines_mesh(
+                &grid_merged[&plant_ui::LineKind::Grid],
+            )
+            .expect("grid LineList mesh");
+            assert_eq!(grid_mesh.count_vertices(), 31618 * 2);
+
+            // 2. aps250212 (53 TRNCUR / 4,752 terrain contour segments)
+            let trn_root = RefU64::from_two_nums(2013286756, 1);
+            let trn_batches = model_lines(&aps_url, &[trn_root], "", "", "")
+                .await
+                .expect("live aps250212 model_lines");
+            let trn_entries: u32 = trn_batches.iter().map(|b| b.entry_count).sum();
+            let trn_segs: u32 = trn_batches.iter().map(|b| b.segment_count).sum();
+            assert_eq!(trn_entries, 53);
+            assert_eq!(trn_segs, 4752);
+            let trn_merged = plant_ui_view3d::model_lines::merge_batches_by_kind(&trn_batches);
+            assert_eq!(trn_merged.len(), 1);
+            let trn_mesh = plant_ui_view3d::model_lines::build_model_lines_mesh(
+                &trn_merged[&plant_ui::LineKind::Terrain],
+            )
+            .expect("terrain LineList mesh");
+            assert_eq!(trn_mesh.count_vertices(), 4752 * 2);
+
+            // 3. ams8000 /1RX03-PIPEBJ (889 entries / 1,667 segments across Node + Centreline)
+            let pipe_root = RefU64::from_two_nums(24384, 46);
+            let pipe_batches = model_lines(&ams_url, &[pipe_root], "", "", "")
+                .await
+                .expect("live ams8000 model_lines");
+            let pipe_entries: u32 = pipe_batches.iter().map(|b| b.entry_count).sum();
+            let pipe_segs: u32 = pipe_batches.iter().map(|b| b.segment_count).sum();
+            assert_eq!(pipe_entries, 889);
+            assert_eq!(pipe_segs, 1667);
+            let pipe_merged = plant_ui_view3d::model_lines::merge_batches_by_kind(&pipe_batches);
+            assert_eq!(pipe_merged.len(), 2);
+            let total_pipe_verts: usize = pipe_merged
+                .values()
+                .map(|pts| {
+                    plant_ui_view3d::model_lines::build_model_lines_mesh(pts)
+                        .expect("pipe LineList mesh")
+                        .count_vertices()
+                })
+                .sum();
+            assert_eq!(total_pipe_verts, 1667 * 2);
+
+            eprintln!(
+                "[plant-ui live e2e] PASS: ams251007=31618 segs (1 LineList mesh, {} verts), aps250212=53/4752 segs (1 LineList mesh, {} verts), ams8000=889/1667 segs (2 LineList meshes, {} verts)",
+                grid_mesh.count_vertices(),
+                trn_mesh.count_vertices(),
+                total_pipe_verts
+            );
+        });
+    }
 }
