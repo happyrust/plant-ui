@@ -37,13 +37,17 @@ use truck_modeling::builder::*;
 )]
 pub struct SRTorus {
     pub paax_expr: String,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub paax_pt: Vec3,
     //A Axis point
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub paax_dir: Vec3, //A Axis Direction
 
     pub pbax_expr: String,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub pbax_pt: Vec3,
     //B Axis point
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub pbax_dir: Vec3, //B Axis Direction
 
     pub pheig: f32,

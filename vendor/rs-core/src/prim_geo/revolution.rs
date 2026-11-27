@@ -29,9 +29,12 @@ use truck_stepio::out;
     Debug, Clone, Serialize, Deserialize, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize,
 )]
 pub struct Revolution {
+    #[with(rkyv::with::Map<rkyv::with::Map<crate::rkyv_glam::GlamArchive>>)]
     pub verts: Vec<Vec<Vec3>>,
     pub angle: f32,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub rot_dir: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub rot_pt: Vec3,
 }
 

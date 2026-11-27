@@ -50,6 +50,7 @@ pub struct Polyhedron {
     rkyv::Serialize,
 )]
 pub struct Polygon {
+    #[with(rkyv::with::Map<rkyv::with::Map<crate::rkyv_glam::GlamArchive>>)]
     pub loops: Vec<Vec<Vec3>>,
 }
 

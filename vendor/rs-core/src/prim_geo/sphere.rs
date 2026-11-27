@@ -32,6 +32,7 @@ use bevy_ecs::prelude::*;
 )]
 //
 pub struct Sphere {
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub center: Vec3,
     pub radius: f32,
 }

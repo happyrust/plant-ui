@@ -26,10 +26,15 @@ pub struct PdmsTubing {
     #[serde(rename = "_key")]
     pub leave_refno: RefnoEnum,
     pub arrive_refno: RefnoEnum,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub start_pt: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub end_pt: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub desire_leave_dir: Vec3,
+    #[with(rkyv::with::Map<crate::rkyv_glam::GlamArchive>)]
     pub leave_ref_dir: Option<Vec3>,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub desire_arrive_dir: Vec3,
     pub tubi_size: TubiSize,
     pub index: usize,

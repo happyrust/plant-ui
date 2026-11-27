@@ -33,7 +33,7 @@ pub enum NamedAttrValue {
     StringType(String),
     F32Type(f32),
     F32VecType(Vec<f32>),
-    Vec3Type(Vec3),
+    Vec3Type(#[with(crate::rkyv_glam::GlamArchive)] Vec3),
     StringArrayType(Vec<String>),
     BoolArrayType(Vec<bool>),
     IntArrayType(Vec<i32>),

@@ -38,8 +38,10 @@ use truck_modeling::*;
 )]
 pub struct LCylinder {
     pub paxi_expr: String,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub paxi_pt: Vec3,
     //A Axis point
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub paxi_dir: Vec3, //A Axis Direction
 
     pub pbdi: f32,
@@ -238,7 +240,9 @@ impl BrepShapeTrait for LCylinder {
 )]
 pub struct SCylinder {
     pub paxi_expr: String,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub paxi_pt: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub paxi_dir: Vec3,
     //dist to bottom
     pub phei: f32,

@@ -43,8 +43,10 @@ use opencascade::workplane::{Sketch, Workplane};
 )]
 pub struct Dish {
     pub paax_expr: String,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub paax_pt: Vec3,
     //Axis point
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub paax_dir: Vec3, //Axis Direction
 
     pub pdis: f32,

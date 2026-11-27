@@ -41,10 +41,14 @@ use truck_base::cgmath64::*;
 )]
 pub struct SweepSolid {
     pub profile: CateProfileParam,
+    #[with(rkyv::with::Map<crate::rkyv_glam::GlamArchive>)]
     pub drns: Option<DVec3>,
+    #[with(rkyv::with::Map<crate::rkyv_glam::GlamArchive>)]
     pub drne: Option<DVec3>,
     pub bangle: f32,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub plax: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub extrude_dir: DVec3,
     pub height: f32,
     pub path: SweepPath3D,

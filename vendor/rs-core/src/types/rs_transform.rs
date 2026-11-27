@@ -18,7 +18,7 @@ use std::fmt::Debug;
     // Deref,
     // DerefMut,
 )]
-pub struct RsTransform(pub Transform);
+pub struct RsTransform(#[with(crate::rkyv_glam::TransformArchive)] pub Transform);
 
 impl Debug for RsTransform {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

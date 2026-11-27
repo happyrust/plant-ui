@@ -90,6 +90,7 @@ pub struct EleGeosInfo {
     pub aabb: Option<Aabb>,
 
     //相对世界坐标系下的变换矩阵 rot, translation, scale
+    #[with(crate::rkyv_glam::TransformArchive)]
     pub world_transform: Transform,
 
     #[serde(default)]
@@ -598,6 +599,7 @@ pub struct EleInstGeo {
     pub aabb: Option<Aabb>,
     //相对于自身的坐标系变换
     #[serde(default)]
+    #[with(crate::rkyv_glam::TransformArchive)]
     pub transform: Transform,
     pub visible: bool,
     pub is_tubi: bool,

@@ -41,13 +41,19 @@ pub enum SpineCurveType {
 )]
 pub struct Spine3D {
     pub refno: RefnoEnum,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub pt0: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub pt1: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub thru_pt: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub center_pt: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub cond_pos: Vec3,
     pub radius: f32,
     pub curve_type: SpineCurveType,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub preferred_dir: Vec3,
 }
 
@@ -131,6 +137,7 @@ impl SweepPath3D {
 )]
 pub struct Arc3D {
     /// 弧的中心点
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub center: Vec3,
 
     /// 弧的半径
@@ -140,15 +147,18 @@ pub struct Arc3D {
     pub angle: f32,
 
     /// 弧的起始点
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub start_pt: Vec3,
 
     /// 弧的绘制方向，如果顺时针则为 `true`
     pub clock_wise: bool,
 
     /// 弧的轴
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub axis: Vec3,
 
     /// 弧的首选轴
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub pref_axis: Vec3,
 }
 
@@ -163,7 +173,9 @@ pub struct Arc3D {
     rkyv::Serialize,
 )]
 pub struct Line3D {
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub start: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub end: Vec3,
     pub is_spine: bool,
 }

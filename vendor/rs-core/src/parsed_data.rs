@@ -82,9 +82,12 @@ pub struct GmseParamData {
 pub struct CateAxisParam {
     pub refno: RefnoEnum,
     pub number: i32,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub pt: Vec3,
+    #[with(rkyv::with::Map<crate::rkyv_glam::GlamArchive>)]
     pub dir: Option<Vec3>,
     pub dir_flag: f32,
+    #[with(rkyv::with::Map<crate::rkyv_glam::GlamArchive>)]
     pub ref_dir: Option<Vec3>,
     pub pbore: f32,
     pub pwidth: f32,
@@ -459,7 +462,9 @@ pub mod geo_params_data {
 )]
 pub struct CateBoxParam {
     pub refno: RefnoEnum,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub size: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub offset: Vec3,
     pub centre_line_flag: bool,
     pub tube_flag: bool,
@@ -546,6 +551,7 @@ pub struct CateExtrusionParam {
     pub x: f32,
     pub y: f32,
     pub z: f32,
+    #[with(rkyv::with::Map<crate::rkyv_glam::GlamArchive>)]
     pub verts: Vec<Vec3>,
     //2D points
     pub centre_line_flag: bool,
@@ -567,7 +573,9 @@ pub struct CateExtrusionParam {
 )]
 pub struct SannData {
     pub refno: RefnoEnum,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub xy: Vec2,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub dxy: Vec2,
     pub paxis: Option<CateAxisParam>,
     pub pangle: f32,
@@ -576,9 +584,13 @@ pub struct SannData {
     pub drad: f32,
     pub dwid: f32,
 
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub plin_pos: Vec2,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub plin_axis: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub plax: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub na_axis: Vec3,
 }
 
@@ -596,11 +608,16 @@ pub struct SannData {
 )]
 pub struct SProfileData {
     pub refno: RefnoEnum,
+    #[with(rkyv::with::Map<crate::rkyv_glam::GlamArchive>)]
     pub verts: Vec<Vec2>,
     pub frads: Vec<f32>,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub plax: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub plin_pos: Vec2,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub plin_axis: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub na_axis: Vec3,
 }
 
@@ -618,12 +635,19 @@ pub struct SProfileData {
 )]
 pub struct SRectData {
     pub refno: RefnoEnum,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub center: Vec2,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub size: Vec2,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub dxy: Vec2,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub plax: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub plin_pos: Vec2,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub plin_axis: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub na_axis: Vec3,
 }
 
@@ -824,6 +848,7 @@ pub struct CateRevolutionParam {
     pub pa: Option<CateAxisParam>,
     pub pb: Option<CateAxisParam>,
     pub angle: f32,
+    #[with(rkyv::with::Map<crate::rkyv_glam::GlamArchive>)]
     pub verts: Vec<Vec3>,
     pub x: f32,
     pub y: f32,

@@ -106,6 +106,7 @@ pub struct HoleEleGeosInfo {
     // pub generic_type: PdmsGenericType,
     pub aabb: Option<Aabb>,
     //相对世界坐标系下的变换矩阵 rot, translation, scale
+    #[with(crate::rkyv_glam::TransformArchive)]
     pub transform: Transform,
 
     #[serde(default)]

@@ -27,13 +27,19 @@ use truck_meshalgo::prelude::*;
     rkyv::Serialize,
 )]
 pub struct LPyramid {
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub pbax_pt: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub pbax_dir: Vec3, //B Axis Direction
 
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub pcax_pt: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub pcax_dir: Vec3, //C Axis Direction
 
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub paax_pt: Vec3,
+    #[with(crate::rkyv_glam::GlamArchive)]
     pub paax_dir: Vec3, //A Axis Direction
 
     pub pbtp: f32,
