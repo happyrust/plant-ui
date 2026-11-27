@@ -1,4 +1,4 @@
-//! plant-ui-app：Bevy 宿主（bevy_egui35 + plant-ui + plant-ui-data）。
+//! plant-ui-app：Bevy 宿主（bevy_egui + plant-ui + plant-ui-data）。
 //! 默认进入主工作台 S1；`--gallery` 进入 M0 组件画廊；`--look-demo`（浏览器端 `?look_demo=1`；debug 构建或
 //! `look-demo` feature）在主工作台里摆一座
 //! 演示厂，不要后端也能看三维外观（E3D 外观移植计划）；`--look-demo=far`（`?look_demo=far`）只框远景检验件取景。
@@ -46,11 +46,11 @@ use bevy::prelude::{Component, IntoScheduleConfigs, PostUpdate, Query, Trigger, 
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::window::PrimaryWindow;
-use bevy_egui35::{
+use bevy_egui::{
     EguiContexts, EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use bevy_egui35::{EguiFullOutput, EguiOutput, EguiPostUpdateSet};
+use bevy_egui::{EguiFullOutput, EguiOutput, EguiPostUpdateSet};
 use chrono::{DateTime, Utc};
 use command::ParsedCommand;
 use eframe::egui;

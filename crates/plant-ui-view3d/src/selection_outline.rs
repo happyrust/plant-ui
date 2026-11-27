@@ -583,7 +583,7 @@ impl ViewNode for SelectionOutlineNode {
 mod tests {
     use bevy::asset::AssetPlugin;
     use bevy::transform::{TransformPlugin, TransformSystems};
-    use bevy_egui35::egui;
+    use bevy_egui::egui;
 
     use super::*;
     use crate::e3d_look::material::SglLookMaterial;

@@ -32,7 +32,7 @@ $targetDir = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).ta
 $wasm = Join-Path $targetDir "wasm32-unknown-unknown/release/rs-plant.wasm"
 
 if (-not (Get-Command wasm-bindgen -ErrorAction SilentlyContinue)) {
-  cargo install wasm-bindgen-cli --version 0.2.126 --locked
+  cargo install wasm-bindgen-cli --version 0.2.130 --locked
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 wasm-bindgen `

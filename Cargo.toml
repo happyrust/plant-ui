@@ -22,27 +22,32 @@ plant-ui-view3d = { path = "crates/plant-ui-view3d" }
 plant-room = { path = "crates/plant-room" }
 plant-csg = { path = "crates/plant-csg" }
 parry3d = { path = "vendor/forks/parry/crates/parry3d" }
-glam = "0.29"
+glam = "0.33"
 # vendored from rs-core-pin (= git rev 5667b70 + get_world fallthrough fix), editable
 # `render` 开着 bevy_render：三维搬进来之后几何侧要它（view3d-migration.md 决定 1）
 aios_core = { path = "vendor/rs-core", default-features = false, features = ["render"] }
 # MBD 尺寸标注的冻结契约（gen-model/.planning/2026-09-09-plant-ui-mbd-dimensions，D1：单一契约源）。
-# 纯求解器库（glam 0.29 / serde，无 DB、HTTP、e3d 依赖，wasm 编得动），与 gen-model 服务端
+# 纯求解器库（glam 0.33 / serde，无 DB、HTTP、e3d 依赖，wasm 编得动），与 gen-model 服务端
 # 消费的是同一棵树；这里只用 contract 类型解 /api/mbd/v2/pipe 的响应体，不在客户端跑求解。
 plant-mbd = { path = "../vendor/plant-mbd/crates/plant-mbd" }
 
-# 三维那一半的地基。特性列表照抄 rs-plant3-d，换列表要连带核对 e3d_plugin 的用法。
-# `bevy_anti_aliasing`：E3D 外观的 FXAA 备选（E3D 外观移植计划阶段三）；vendor 与 lock 里本来就有，不新增下载。
-bevy = { git = "https://gitee.com/happydpc/bevy", default-features = false, features = [
-    "std", "bevy_winit", "bevy_asset", "bevy_render", "bevy_core_pipeline",
-    "bevy_pbr", "bevy_picking", "bevy_mesh_picking_backend", "png", "webgl2",
-    "bevy_anti_aliasing",
+# 三维那一半的地基。Bevy 用 crates.io 的正式版（以前是 gitee.com/happydpc/bevy 的 fork，上游 main 在
+# 2025-06 的快照）。特性按 0.20.1 重列：相机、灯光、网格、着色器、材质各成一个特性，鼠标 / 键盘 /
+# 触摸输入各是一个特性，多线程执行器（`async_executor`、`multi_threaded`）要显式开；
+# `bevy_anti_aliasing` 改叫 `bevy_anti_alias`（E3D 外观的 FXAA 备选），`bevy_mesh_picking_backend` 改叫 `mesh_picking`。
+bevy = { version = "0.20.1", default-features = false, features = [
+    "std", "async_executor", "multi_threaded", "bevy_log",
+    "bevy_asset", "bevy_window", "bevy_winit", "mouse", "keyboard", "touch",
+    "bevy_color", "bevy_image", "bevy_mesh", "bevy_camera", "bevy_light", "bevy_shader", "bevy_material",
+    "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_anti_alias",
+    "bevy_picking", "mesh_picking", "png", "webgl2",
 ] }
-# egui 0.37 + Bevy 0.16 脱离上游支持矩阵，所以以可编辑源码树进 vendor（计划书 M3-1；目录名还是进 vendor 时的 35）
+# 上游 bevy_egui 0.43.1（Bevy 0.20）还停在 egui 0.36，所以以可编辑源码树进 vendor：照上游 #510 升 egui 0.37，
+# 再带四个本地补丁（网页端剪贴板快捷键、粘贴只进一次、内网 HTTP 下的复制、桌面浏览器输入法）。
+# 上游发了带 egui 0.37 的版本后评估回到 crates.io。
 # `manage_clipboard`：两端的复制粘贴。原生走 arboard；浏览器靠 copy/cut/paste 事件
 # + navigator.clipboard，配套的快捷键放行见 vendor 里 web_clipboard.rs 的捕获拦截。
-# 所需依赖（arboard / thread_local / image / crossbeam-channel）全在 lock 与 vendor 里，开关不动 Cargo.lock。
-bevy_egui35 = { path = "vendor/bevy_egui35", default-features = false, features = [
+bevy_egui = { path = "vendor/bevy_egui", default-features = false, features = [
     "render", "default_fonts", "manage_clipboard", "open_url",
 ] }
 # 双端 spawn：原生走 tokio、浏览器走 spawn_local（view3d-migration.md 决定 5）
@@ -50,6 +55,7 @@ bevy_egui35 = { path = "vendor/bevy_egui35", default-features = false, features 
 # watch Sender 被 `World::clear_all()` drop）之后永久挂起，而不是立刻返回——立刻返回会让
 # 每条 `loop { …; sleep_updates(1).await }` 变成不让出的死循环，浏览器里它与页面共用主线程，
 # 刷新 / 关页就卡死（2026-09-18 实机）。改动已推回 gitee，所以这里仍是普通 git 依赖。
+# Bevy 0.20 的移植还没推到 gitee，先由文末的 [patch] 指到本地克隆；推上去之后把 rev 换成新提交。
 bevy-wasm-tasks = { git = "https://gitee.com/happydpc/bevy-wasm-tasks", rev = "28b30f8ee6bdf912246c045c3cf5086059294354" }
 
 # 设置窗里那个「浏览…」的系统目录对话框。`default-features = false` 关掉 Linux 的
@@ -95,7 +101,9 @@ ehttp = { version = "0.7", features = ["native-async"] }
 ewebsock = "0.8"
 getrandom = "0.3"
 ring = "0.17"
-wasm-bindgen = "=0.2.126"
+# 与 scripts/build-wasm.ps1 里 wasm-bindgen-cli 的版本必须一致。wgpu 30（Bevy 0.20）要 js-sys >= 0.3.104，
+# 所以从 0.2.126 抬到 0.2.130。
+wasm-bindgen = "=0.2.130"
 # 手动更新的逐单元进度只在 /api/v1/ws 上发（ADR-0005）。版本对齐 vendor 里已有的那一份
 # （surrealdb 的 ws 协议带进来的），不新增下载；服务端不上 TLS，所以只要 handshake。
 tungstenite = "0.23.0"
@@ -104,15 +112,23 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # std::time::Instant 在 wasm32-unknown-unknown 会 panic；此包在原生端保持同一 API。
 web-time = "1.1"
 
-# 上游 gpu-allocator 绑的 `windows` 版本与 wgpu-hal 的对不上，直接编不过：
-# `expected ID3D12Device, found a different ID3D12Device`（两份 windows crate）。
-# 这份 fork 把它钉到 windows 0.58，与 wgpu-hal 一致。rs-plant3-d 早就这么打了这个补丁，
-# 搬过来的时候漏掉它就会在 wgpu-hal 上停 10 个错。
 [patch.crates-io]
-gpu-allocator = { path = "vendor/gpu-allocator" }
 # egui-phosphor 0.14.0 原样，只把它 Cargo.toml 里 egui 的版本要求从 0.36 改到 0.37。
 # 上游发了带 egui 0.37 的版本之后删掉这一行与 vendor/forks/egui-phosphor。
 egui-phosphor = { path = "vendor/forks/egui-phosphor" }
+
+# ── Bevy 0.20 升级期间的临时重定向（收口时删除）───────────────────────────────────────────
+# 三个 gitee fork 的新提交都还没推，先指到 old/wt-bevy20/forks/ 下的本地克隆；推上去之后删掉这一段，
+# 让 Cargo.lock 锁到新的 rev。与 gen-model 那边的同名重定向是同一份克隆。
+# - nalgebra（aios_core 与 parry 的依赖）：`glam-0.33` 分支，补了 glam 0.33 的互转特性。
+# - rust-ploop-processor（aios_core 的依赖）：`glam-0.33` 分支，只改了一行 glam 版本。
+# - bevy-wasm-tasks：`bevy-0.20` 分支，换成 Bevy 0.20.1。
+[patch."https://gitee.com/happydpc/nalgebra"]
+nalgebra = { path = "../forks/nalgebra" }
+[patch."https://gitee.com/happydpc/rust-ploop-processor"]
+rust-ploop-processor = { path = "../forks/rust-ploop-processor/rust-ploop-processor" }
+[patch."https://gitee.com/happydpc/bevy-wasm-tasks"]
+bevy-wasm-tasks = { path = "../forks/bevy-wasm-tasks" }
 
 # egui upstream advice: optimize deps for runtime smoothness, keep own code at 0 for fast incremental builds
 [profile.dev.package."*"]

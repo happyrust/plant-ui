@@ -20,7 +20,7 @@ plant-csg.workspace = true
 aios_core.workspace = true
 anyhow.workspace = true
 bevy.workspace = true
-bevy_egui35.workspace = true
+bevy_egui.workspace = true
 web-time.workspace = true
 
 [dev-dependencies]

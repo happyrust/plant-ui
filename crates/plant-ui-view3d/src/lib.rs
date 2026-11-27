@@ -38,7 +38,7 @@ use bevy::render::renderer::{RenderAdapter, RenderDevice};
 use bevy::render::view::{NoIndirectDrawing, RenderLayers, VisibilitySystems};
 use bevy::render::{Render, RenderApp, RenderSystems, renderer::render_system};
 use bevy::transform::TransformSystems;
-use bevy_egui35::{EguiUserTextures, egui};
+use bevy_egui::{EguiUserTextures, egui};
 use plant_ui::{
     AntiAlias, CameraGesture, CameraMotion, CameraPose, IsolateMatching, LookMode, ModelAction,
     ModelRecord, TubeSegment, ViewportLook,

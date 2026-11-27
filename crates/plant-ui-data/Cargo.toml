@@ -24,4 +24,4 @@ tantivy = "0.26.1"
 [dev-dependencies]
 # 几何类集成测试（winding_probe / bran_*）用，锁到与 rs-core 同一个 glam 版本，
 # 否则 Vec3 是两个不同的类型。
-glam = "0.29"
+glam = "0.33"
