@@ -254,7 +254,7 @@ dependencies = [
  "bincode",
  "bitflags 2.13.1",
  "cached",
- "calamine 0.26.1 (git+https://gitee.com/happydpc/calamine)",
+ "calamine",
  "cavalier_contours",
  "chrono",
  "clap",
@@ -2182,22 +2182,6 @@ checksum = "ade8366b8bd5ba243f0a58f036cc0ca8a2f069cff1a2351ef1cac6b083e16fc0"
 name = "calamine"
 version = "0.26.1"
 source = "git+https://gitee.com/happydpc/calamine?rev=f35ae176fa9f763851b236f7166e38a884efc8d6#f35ae176fa9f763851b236f7166e38a884efc8d6"
-dependencies = [
- "atoi_simd",
- "byteorder",
- "codepage",
- "encoding_rs",
- "fast-float2",
- "log",
- "quick-xml 0.37.5",
- "serde",
- "zip",
-]
-
-[[package]]
-name = "calamine"
-version = "0.26.1"
-source = "git+https://gitee.com/happydpc/calamine#f35ae176fa9f763851b236f7166e38a884efc8d6"
 dependencies = [
  "atoi_simd",
  "byteorder",
@@ -7385,7 +7369,7 @@ dependencies = [
  "bevy",
  "bevy-wasm-tasks",
  "bevy_egui35",
- "calamine 0.26.1 (git+https://gitee.com/happydpc/calamine?rev=f35ae176fa9f763851b236f7166e38a884efc8d6)",
+ "calamine",
  "chrono",
  "config",
  "eframe",

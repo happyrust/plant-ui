@@ -24,8 +24,9 @@ git = "https://gitee.com/happydpc/bevy-wasm-tasks"
 rev = "28b30f8ee6bdf912246c045c3cf5086059294354"
 replace-with = "vendored-sources"
 
-[source."git+https://gitee.com/happydpc/calamine"]
+[source."git+https://gitee.com/happydpc/calamine?rev=f35ae176fa9f763851b236f7166e38a884efc8d6"]
 git = "https://gitee.com/happydpc/calamine"
+rev = "f35ae176fa9f763851b236f7166e38a884efc8d6"
 replace-with = "vendored-sources"
 
 [source."git+https://gitee.com/happydpc/cavalier_contours"]

@@ -81,7 +81,9 @@ dyn-clone = "1.0.9"
 rstar = { path = "../forks/rstar", features = ["serde"] }
 uuid = "1.3.0"
 config = "0.14.1"
-calamine = { git = "https://gitee.com/happydpc/calamine" }
+# 与根 Cargo.toml 钉同一个 rev：带 rev 与不带 rev 在 cargo 眼里是两个 git 源，同一个提交各来一份，
+# cargo vendor 会报 duplicate。
+calamine = { git = "https://gitee.com/happydpc/calamine", rev = "f35ae176fa9f763851b236f7166e38a884efc8d6" }
 
 thiserror = "1.0.60"
 log = "0.4.21"
