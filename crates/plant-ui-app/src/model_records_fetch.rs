@@ -762,6 +762,7 @@ pub(crate) async fn collect<T: RecordsTransport + ?Sized>(
         records: out.finish(),
         requests: tally.requests,
         bytes: tally.bytes,
+        lines: Vec::new(),
     })
 }
 

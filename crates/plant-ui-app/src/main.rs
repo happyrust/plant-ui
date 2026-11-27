@@ -805,6 +805,7 @@ fn show_app(
             .collect(),
         // 视口底色跟着视口此刻生效的外观走（E3D 外观移植计划）：纹理空白处透明，底色由绘制层画。
         background: look_background(view3d.look()),
+        line_layers: app.line_layers,
     });
     let size = ctx.content_rect().size();
     egui::Area::new("plant-workbench".into())
@@ -844,6 +845,10 @@ fn show_app(
     // 虚拟孔洞图层指令按序交给视口（ADR-0031）。
     for op in app.pending_hole_ops.drain(..) {
         view3d.virtual_hole_op(op);
+    }
+    // E3D 3D 线框图层指令按序交给视口（全链路线框计划 Phase 4）。
+    for op in app.pending_model_lines.drain(..) {
+        view3d.push_model_lines_op(op);
     }
     let window_px = windows.single().ok().map(|window| window.physical_size());
     for command in app.view3d_commands.drain(..) {
@@ -1796,6 +1801,9 @@ struct App {
     hole_session: VirtualHoleSession,
     /// 等着交给视口的虚拟孔洞图层指令（ADR-0031 阶段二 / 阶段四）。
     pending_hole_ops: Vec<VirtualHoleOp>,
+    /// 5 类 E3D 3D 线框图层显隐状态与待下发视口指令（全链路线框计划 Phase 4）。
+    line_layers: plant_ui::LineLayerVisibility,
+    pending_model_lines: Vec<plant_ui_view3d::ModelLinesOp>,
     /// 虚拟孔洞表的文件选择：原生端是对话框线程，浏览器端是隐藏 input。
     hole_pick: Option<HoleFilePick>,
     /// 布尔回执「目标一个实例都没有」时的重发等待：宿主先显示模型，等网格落地
@@ -3173,6 +3181,8 @@ impl App {
             pending_room_volume: Vec::new(),
             hole_session: VirtualHoleSession::new(),
             pending_hole_ops: Vec::new(),
+            line_layers: plant_ui::LineLayerVisibility::default(),
+            pending_model_lines: Vec::new(),
             hole_pick: None,
             hole_retry_pending: HashSet::new(),
             hole_focus_pending: None,
@@ -3899,6 +3909,7 @@ impl App {
                             // 常态（全部 rocksdb）不出声。
                             let memory_note = loaded.memory_note().unwrap_or_default();
                             let models = loaded.records;
+                            let loaded_lines = loaded.lines;
                             self.set_get_work_busy(false);
                             self.run_deferred_get_work();
                             let mesh_count =
@@ -3956,6 +3967,16 @@ impl App {
                             // 里落地：被回放的模型直接以 Hidden 出生，不会先亮
                             // 一下再暗。
                             self.pending_models = Some(models);
+                            let mut lines_by_scope: HashMap<RefU64, Vec<plant_ui::ModelLineBatch>> =
+                                HashMap::new();
+                            for batch in loaded_lines {
+                                lines_by_scope.entry(batch.root).or_default().push(batch);
+                            }
+                            self.pending_model_lines.push(
+                                plant_ui_view3d::ModelLinesOp::ReplaceAll(
+                                    lines_by_scope.into_iter().collect(),
+                                ),
+                            );
                             if !replay_hidden.is_empty() {
                                 self.set_model_visible(replay_hidden, false);
                             }
@@ -4037,6 +4058,46 @@ impl App {
                     };
                     match result {
                         Ok(loaded) if loaded.records.is_empty() => {
+                            if !loaded.lines.is_empty() {
+                                let memory_note = loaded.memory_note().unwrap_or_default();
+                                let line_entries: u32 =
+                                    loaded.lines.iter().map(|b| b.entry_count).sum();
+                                let line_segments: u32 =
+                                    loaded.lines.iter().map(|b| b.segment_count).sum();
+                                self.pbs.readonly_targets.remove(&target);
+                                self.tree.visibility_unavailable.remove(&target);
+                                self.scope_targets.insert(target);
+                                let visible = self
+                                    .tree
+                                    .pending_direction
+                                    .get(&target)
+                                    .copied()
+                                    .unwrap_or(true);
+                                self.pending_model_lines.push(
+                                    plant_ui_view3d::ModelLinesOp::SetScope {
+                                        scope: target,
+                                        batches: loaded.lines,
+                                    },
+                                );
+                                self.pending_model_lines.push(
+                                    plant_ui_view3d::ModelLinesOp::SetScopesVisible {
+                                        scopes: vec![target],
+                                        visible,
+                                    },
+                                );
+                                let element = self.tree.element(target);
+                                self.logs.info_of(
+                                    &mut self.vm.logs,
+                                    element,
+                                    format!(
+                                        "查询到 {line_entries} 条 3D 线框（{line_segments} 段）{memory_note}"
+                                    ),
+                                );
+                                self.finish_model_progress("模型加载完成");
+                                self.pending_room_frame.take_if(|room| *room == target);
+                                dirty = true;
+                                continue;
+                            }
                             // 查空 → 默认重新生成（只限显示方向、每 refno 每会话一发；
                             // 发不出去 / 已经试过的照旧收「未加载」，见 `mark_model_scope_unavailable`）。
                             let wants_show =
@@ -4115,6 +4176,12 @@ impl App {
                         Ok(loaded) => {
                             let memory_note = loaded.memory_note().unwrap_or_default();
                             let models = loaded.records;
+                            self.pending_model_lines.push(
+                                plant_ui_view3d::ModelLinesOp::SetScope {
+                                    scope: target,
+                                    batches: loaded.lines,
+                                },
+                            );
                             self.pbs.readonly_targets.remove(&target);
                             self.tree.visibility_unavailable.remove(&target);
                             // 真有记录就不必再生成：排着队等默认重新生成的这一个摘掉（留着的话轮到时
@@ -5969,6 +6036,8 @@ impl App {
                                 .for_each(|visible| *visible = false);
                             self.view3d_commands
                                 .push(Cmd::Model(plant_ui::ModelAction::HideAll));
+                            self.pending_model_lines
+                                .push(plant_ui_view3d::ModelLinesOp::SetAllScopesVisible(false));
                         }
                         plant_ui::ModelAction::ShowAll => {
                             self.tree
@@ -5977,6 +6046,8 @@ impl App {
                                 .for_each(|visible| *visible = true);
                             self.view3d_commands
                                 .push(Cmd::Model(plant_ui::ModelAction::ShowAll));
+                            self.pending_model_lines
+                                .push(plant_ui_view3d::ModelLinesOp::SetAllScopesVisible(true));
                         }
                         // 退出房间视图：徽章立即摘下，可见性恢复由视口按快照执行。
                         // 隔离/恢复不写树的 pending 方向账——真实可见性会沿
@@ -6021,6 +6092,12 @@ impl App {
                     purge_meshes,
                 } => self.settle_mutation_confirm(accepted, purge_meshes),
                 Cmd::NodeDataIngestChoice(choice) => self.settle_data_ingest_choice(choice),
+                Cmd::SetLineKindVisible { kind, visible } => {
+                    self.line_layers.set_visible(kind, visible);
+                    self.pending_model_lines.push(
+                        plant_ui_view3d::ModelLinesOp::SetKindVisible { kind, visible },
+                    );
+                }
             }
         }
         if dirty {
@@ -6820,6 +6897,8 @@ impl App {
             }
         }
         if !unload.is_empty() {
+            self.pending_model_lines
+                .push(plant_ui_view3d::ModelLinesOp::ClearScopes(unload.clone()));
             self.view3d_commands
                 .push(Cmd::Model(plant_ui::ModelAction::Unload { refnos: unload }));
         }
@@ -8135,6 +8214,14 @@ impl App {
                 .or_insert(previous);
             self.tree.visibility_unavailable.remove(refno);
             self.tree.pending_direction.insert(*refno, visible);
+        }
+        if !refnos.is_empty() {
+            self.pending_model_lines.push(
+                plant_ui_view3d::ModelLinesOp::SetScopesVisible {
+                    scopes: refnos.clone(),
+                    visible,
+                },
+            );
         }
         let plan = model_visibility_plan(&refnos, &self.model_scopes, &self.model_scope_pending);
         if !plan.resolved.is_empty() {

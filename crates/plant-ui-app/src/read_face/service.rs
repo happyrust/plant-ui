@@ -188,7 +188,7 @@ impl ServiceReadFace {
         progress: Progress<'_>,
     ) -> anyhow::Result<ModelRecords> {
         let identity = req.identity;
-        model_update_api::model_records(
+        let mut records = model_update_api::model_records(
             identity.base,
             &ModelRecordsRequest {
                 scope_roots: req.scope_roots,
@@ -199,7 +199,20 @@ impl ServiceReadFace {
             },
             progress,
         )
+        .await?;
+        // 能力探测门控的 3D 线框拉取：老后端静默跳过，失败不阻塞实体显示。
+        if let Ok(lines) = model_update_api::model_lines(
+            identity.base,
+            req.scope_roots,
+            identity.project,
+            identity.mdb,
+            identity.namespace,
+        )
         .await
+        {
+            records.lines = lines;
+        }
+        Ok(records)
     }
 
     /// 这一面没有进程内缓存：每次读都是一次往返。

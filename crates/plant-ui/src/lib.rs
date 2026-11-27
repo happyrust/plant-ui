@@ -450,6 +450,133 @@ impl ViewportLookOverrides {
     }
 }
 
+/// 3D 线框语义分类（与 gen-model `POST /api/v1/model/lines` / `PML1` 契约 D1 逐码一致）。
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LineKind {
+    Grid,
+    DraftingAid,
+    Terrain,
+    Node,
+    Centreline,
+}
+
+impl LineKind {
+    pub const ALL: [Self; 5] = [
+        Self::Grid,
+        Self::DraftingAid,
+        Self::Terrain,
+        Self::Node,
+        Self::Centreline,
+    ];
+
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Grid => 0,
+            Self::DraftingAid => 1,
+            Self::Terrain => 2,
+            Self::Node => 3,
+            Self::Centreline => 4,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Grid),
+            1 => Some(Self::DraftingAid),
+            2 => Some(Self::Terrain),
+            3 => Some(Self::Node),
+            4 => Some(Self::Centreline),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Grid => "轴网",
+            Self::DraftingAid => "辅助线",
+            Self::Terrain => "等高线",
+            Self::Node => "节点",
+            Self::Centreline => "中心线",
+        }
+    }
+
+    pub const fn default_visible(self) -> bool {
+        matches!(self, Self::Grid | Self::DraftingAid | Self::Terrain)
+    }
+
+    /// sRGB RGBA 预览色（两端 3D 线框层统一配色）。
+    pub const fn rgba(self) -> [u8; 4] {
+        match self {
+            Self::Grid => [102, 204, 255, 255],
+            Self::DraftingAid => [255, 184, 77, 255],
+            Self::Terrain => [102, 217, 140, 255],
+            Self::Node => [255, 102, 178, 255],
+            Self::Centreline => [255, 215, 0, 255],
+        }
+    }
+}
+
+/// 5 类 3D 线框图层的显隐状态（D1 推荐默认：开 `grid` / `drafting_aid` / `terrain`，关 `node` / `centreline`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LineLayerVisibility {
+    pub grid: bool,
+    pub drafting_aid: bool,
+    pub terrain: bool,
+    pub node: bool,
+    pub centreline: bool,
+}
+
+impl Default for LineLayerVisibility {
+    fn default() -> Self {
+        Self {
+            grid: true,
+            drafting_aid: true,
+            terrain: true,
+            node: false,
+            centreline: false,
+        }
+    }
+}
+
+impl LineLayerVisibility {
+    pub const fn is_visible(self, kind: LineKind) -> bool {
+        match kind {
+            LineKind::Grid => self.grid,
+            LineKind::DraftingAid => self.drafting_aid,
+            LineKind::Terrain => self.terrain,
+            LineKind::Node => self.node,
+            LineKind::Centreline => self.centreline,
+        }
+    }
+
+    pub fn set_visible(&mut self, kind: LineKind, visible: bool) {
+        match kind {
+            LineKind::Grid => self.grid = visible,
+            LineKind::DraftingAid => self.drafting_aid = visible,
+            LineKind::Terrain => self.terrain = visible,
+            LineKind::Node => self.node = visible,
+            LineKind::Centreline => self.centreline = visible,
+        }
+    }
+}
+
+/// 一组合批后的 E3D 3D 线框数据（按 `(root, kind)` 聚合，世界系毫米端点）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelLineBatch {
+    pub root: RefU64,
+    pub dbnum: u32,
+    pub kind: LineKind,
+    pub entry_count: u32,
+    pub segment_count: u32,
+    pub world_bounds: [[f32; 3]; 2],
+    /// 扁平世界系线段端点（mm）：`[x0, y0, z0, x1, y1, z1, ...]`，长度 = `segment_count * 6`。
+    pub points: Vec<f32>,
+}
+
 /// UI 发出的命令：独立应用直接执行，接进 Bevy 后转成 Event。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
@@ -801,6 +928,8 @@ pub enum Cmd {
     /// 好看清孔洞在实体内部的样子。与房间 X-Ray 互斥——两家抢同一份半透明材质，
     /// 后拨的赢（宿主负责关掉另一家）。
     SetVirtualHoleXRay(bool),
+    /// 切换一类 E3D 3D 线框图层的显隐（轴网 / 辅助线 / 等高线 / 节点 / 中心线）。
+    SetLineKindVisible { kind: LineKind, visible: bool },
 }
 
 #[cfg(test)]

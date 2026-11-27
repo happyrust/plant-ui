@@ -46,6 +46,8 @@ use plant_ui::{
 
 pub mod e3d_look;
 mod look_materials;
+pub mod model_lines;
+pub use model_lines::ModelLinesOp;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mesh_fetch;
 pub mod mesh_source;
@@ -217,7 +219,7 @@ impl Plugin for View3dPlugin {
             .init_asset_loader::<MeshLoader>()
             .add_systems(
                 Startup,
-                (setup, room_clip::setup_room_clip, virtual_hole::setup_virtual_hole),
+                (setup, room_clip::setup_room_clip, virtual_hole::setup_virtual_hole, model_lines::setup_model_lines),
             )
             .add_systems(
                 Update,
@@ -230,6 +232,7 @@ impl Plugin for View3dPlugin {
                     update_interaction_quality,
                     apply_resize,
                     apply_commands,
+                    model_lines::apply_model_lines_ops,
                     // 直段根的 Visibility 这一帧被谁改过都在这儿记一笔（逐段眼睛，ADR-0033 阶段四）。
                     track_tube_segments,
                     // 房间体与直段截断排在可见性 / 隔离落地之后、材质刷新之前：补出来的兄弟段
@@ -450,6 +453,7 @@ pub struct View3d {
     room_frame_bounds: Option<(Vec3, Vec3)>,
     /// 虚拟孔洞图层的待办（ADR-0031）：宿主经 `virtual_hole_op` 交来，`virtual_hole` 按序执行。
     virtual_hole_ops: VecDeque<plant_ui::virtual_hole::VirtualHoleOp>,
+    pub(crate) model_line_ops: VecDeque<ModelLinesOp>,
     /// 虚拟孔洞图层攒下的布尔回执，宿主每帧经 `take_virtual_hole_receipts` 取走。
     virtual_hole_receipts: Vec<plant_ui::virtual_hole::VirtualHoleReceipt>,
     /// 选中孔洞的标签（毫米锚点 + 文字），随选中整份替换（ADR-0031 阶段二）。
@@ -676,6 +680,10 @@ impl View3d {
     /// 撤掉尺寸标注层。没挂着时是无操作。
     pub fn clear_dimensions(&mut self) {
         self.commands.push_back(ViewCommand::Dimensions(None));
+    }
+
+    pub fn push_model_lines_op(&mut self, op: ModelLinesOp) {
+        self.model_line_ops.push_back(op);
     }
 
     /// 本帧落在画内的尺寸标注文字：纹理 UV（文字中心）+ 文字。出画与相机身后的已筛掉；
@@ -1438,6 +1446,7 @@ fn setup(
         room_clip_status: None,
         room_frame_bounds: None,
         virtual_hole_ops: VecDeque::new(),
+        model_line_ops: VecDeque::new(),
         virtual_hole_receipts: Vec::new(),
         hole_labels: Vec::new(),
         hole_label_uvs: Vec::new(),
@@ -3266,6 +3275,7 @@ pub(crate) fn blank_view() -> View3d {
         image: Handle::default(),
         commands: VecDeque::new(),
         pending_models: VecDeque::new(),
+        model_line_ops: VecDeque::new(),
         loading_meshes: Vec::new(),
         failed_meshes: Vec::new(),
         retrying_meshes: Vec::new(),

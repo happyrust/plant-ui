@@ -513,6 +513,24 @@ pub struct HealthCapabilities {
     /// → `None` = 这个后端不打包。字面值宽松：一个声明格写坏了不该让整份 `/health` 解析失败。
     #[serde(default, deserialize_with = "lenient_u64")]
     pub model_records_batch_max_roots: Option<u64>,
+    /// 独立 3D 线框端点 `POST /api/v1/model/lines` 是否可用（2026-11-27 全链路线框计划 D2/D3）。
+    /// 老后端缺此格或非布尔 → `None`（客户端自动跳过，不报错）。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub model_lines: Option<bool>,
+}
+
+/// 只认布尔；别的（字符串、数字、`null`、对象）一律 `None`，不报错。
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Bool(bool),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Raw::deserialize(deserializer)? {
+        Raw::Bool(flag) => Some(flag),
+        Raw::Other(_) => None,
+    })
 }
 
 /// 只认非负整数；别的（字符串、小数、`null`、对象）一律 `None`，不报错。
@@ -5599,7 +5617,7 @@ mod tests {
     fn health_capabilities_read_the_batch_limit_and_tolerate_absence() {
         let declared: Health = serde_json::from_str(
             r#"{"project":"ProjAMS","data_read_mode":"direct",
-                "capabilities":{"dbnum_model_ensure":true,"model_records_batch_max_roots":64,
+                "capabilities":{"dbnum_model_ensure":true,"model_lines":true,"model_records_batch_max_roots":64,
                                 "mesh_formats":["mesh","glb"]}}"#,
         )
         .unwrap();
@@ -5607,11 +5625,13 @@ mod tests {
             declared.capabilities.model_records_batch_max_roots,
             Some(64)
         );
+        assert_eq!(declared.capabilities.model_lines, Some(true));
         assert_eq!(declared.data_read_mode.as_deref(), Some("direct"));
 
         let legacy: Health = serde_json::from_str(r#"{"project":"ProjAMS"}"#).unwrap();
         assert_eq!(legacy.capabilities, HealthCapabilities::default());
         assert_eq!(legacy.capabilities.model_records_batch_max_roots, None);
+        assert_eq!(legacy.capabilities.model_lines, None);
 
         for odd in [r#""64""#, "64.5", "null", "-1", r#"{"max":64}"#] {
             let health: Health = serde_json::from_str(&format!(
