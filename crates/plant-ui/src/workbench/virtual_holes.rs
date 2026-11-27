@@ -76,7 +76,7 @@ fn toolbar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(rect.shrink2(vec2(0.0, d.px(3.0))))
-            .id(egui::Id::new("vh-toolbar")),
+            .scope_id(egui::Id::unique("vh-toolbar")),
         |ui| {
             ui.spacing_mut().item_spacing.x = d.px(space::S2);
             if ui
@@ -158,7 +158,7 @@ fn hole_row(
     let selected = vm.virtual_holes.selected.as_deref() == Some(row.id.as_str());
     let h = d.px(52.0);
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), h));
-    let row_resp = ui.interact(rect, egui::Id::new(("vh-row", index)), Sense::click());
+    let row_resp = ui.interact(rect, egui::Id::unique(("vh-row", index)), Sense::click());
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -189,7 +189,7 @@ fn hole_row(
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(top)
-            .id(egui::Id::new(("vh-row-top", index))),
+            .scope_id(egui::Id::unique(("vh-row-top", index))),
         |ui| {
             ui.spacing_mut().item_spacing.x = d.px(space::S2);
             let id = if row.id.is_empty() {
@@ -217,7 +217,7 @@ fn hole_row(
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(bottom)
-            .id(egui::Id::new(("vh-row-bottom", index))),
+            .scope_id(egui::Id::unique(("vh-row-bottom", index))),
         |ui| {
             ui.spacing_mut().item_spacing.x = d.px(space::S2);
             target_chip(ui, t, d, row);

@@ -360,7 +360,7 @@ pub fn show(
     let mut commands = Vec::new();
     let mut window_open = state.open;
     egui::Window::new("三维数据接口")
-        .id(egui::Id::new("data-publish-window"))
+        .id(egui::Id::unique("data-publish-window"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut window_open)
         .collapsible(false)
@@ -381,7 +381,7 @@ pub fn show(
                         ui,
                         tokens,
                         density,
-                        egui::Id::new("data-publish-title"),
+                        egui::Id::unique("data-publish-title"),
                         &mut state.request.title,
                         "请输入发布标题",
                         field_width,
@@ -572,7 +572,7 @@ pub(crate) fn show_delete_confirmation(
     let mut close_requested = false;
     let mut confirmed = false;
     egui::Window::new("确认删除提资")
-        .id(egui::Id::new("data-publish-delete-confirmation"))
+        .id(egui::Id::unique("data-publish-delete-confirmation"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut open)
         .collapsible(false)
@@ -749,7 +749,7 @@ pub(crate) fn show_preview(
     }
 
     egui::Window::new("预览提取数据")
-        .id(egui::Id::new("data-publish-preview-window"))
+        .id(egui::Id::unique("data-publish-preview-window"))
         .open(&mut open)
         .movable(true)
         .collapsible(false)

@@ -136,7 +136,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, vm: &Vm, state: &mut St
     let mut cmds = Vec::new();
     let mut open = state.open;
     egui::Window::new("房间浏览器")
-        .id(egui::Id::new("room-browser-window"))
+        .id(egui::Id::unique("room-browser-window"))
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
@@ -349,7 +349,7 @@ fn controls(ui: &mut Ui, t: &Tokens, d: Density, rows: &[Row], state: &mut State
     cui.spacing_mut().item_spacing.x = d.px(8.0);
     cui.add(
         TextEdit::singleline(&mut state.search)
-            .id(egui::Id::new("room-browser-search"))
+            .id(egui::Id::unique("room-browser-search"))
             .desired_width(d.px(240.0))
             .font(Font::meta(d))
             .background_color(t.bg_input)
@@ -517,7 +517,11 @@ fn room_row(ui: &mut Ui, t: &Tokens, d: Density, row: &Row, cmds: &mut Vec<Cmd>)
             Vec2::splat(d.px(20.0)),
         );
         let focusable = row.focusable();
-        let resp = ui.interact(btn, ui.id().with(("room-op", row.room)), Sense::click());
+        let resp = ui.interact(
+            btn,
+            ui.scope_id().with(("room-op", row.room)),
+            Sense::click(),
+        );
         let fg = if !focusable {
             t.text_muted.linear_multiply(0.5)
         } else if resp.hovered() {

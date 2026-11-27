@@ -1170,7 +1170,7 @@ pub fn show(
     if state.form.delete_confirmation_open {
         ctx.move_to_top(egui::LayerId::new(
             egui::Order::Middle,
-            egui::Id::new(CONFIRM_WINDOW_ID),
+            egui::Id::unique(CONFIRM_WINDOW_ID),
         ));
     }
     cmds
@@ -1211,7 +1211,7 @@ fn show_window(
         viewport.top() + ((viewport.height() - size.y) * 0.5).max(0.0),
     );
     egui::Window::new("三维数据提资")
-        .id(egui::Id::new("data-handover-window"))
+        .id(egui::Id::unique("data-handover-window"))
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
@@ -1266,7 +1266,7 @@ fn show_bar(
         .px(640.0)
         .min((viewport.width() - d.px(24.0)).max(d.px(320.0)));
     egui::Window::new("三维数据提资（收起）")
-        .id(egui::Id::new("data-handover-bar"))
+        .id(egui::Id::unique("data-handover-bar"))
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
@@ -1443,7 +1443,7 @@ fn left_column(
                 ui,
                 t,
                 d,
-                egui::Id::new("data-handover-title"),
+                egui::Id::unique("data-handover-title"),
                 &mut state.form.request.title,
                 "请输入提资标题",
                 field_w,
@@ -2519,7 +2519,7 @@ fn footer(
     let hint_rect = Rect::from_min_max(pos2(x, inner.top()), pos2(x + hint_w, inner.bottom()));
     ui.interact(
         hint_rect,
-        ui.id().with("data-handover-hint"),
+        ui.scope_id().with("data-handover-hint"),
         Sense::hover(),
     )
     .on_hover_text(model.hint.as_str());
@@ -4313,7 +4313,7 @@ mod tests {
     fn the_confirmation_window_id_matches_the_borrowed_dialog() {
         let source = include_str!("data_publish.rs");
         assert!(
-            source.contains(&format!("egui::Id::new(\"{CONFIRM_WINDOW_ID}\")")),
+            source.contains(&format!("egui::Id::unique(\"{CONFIRM_WINDOW_ID}\")")),
             "data_publish.rs 里「确认删除提资」的窗口 id 变了，CONFIRM_WINDOW_ID 要跟着改"
         );
     }

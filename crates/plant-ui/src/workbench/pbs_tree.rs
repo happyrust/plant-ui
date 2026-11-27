@@ -132,7 +132,7 @@ fn header(
                 let tools = if state.draft.is_empty() { 2.0 } else { 3.0 };
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.draft)
-                        .id(Id::new("pbs-tree-search"))
+                        .id(Id::unique("pbs-tree-search"))
                         .desired_width((ui.available_width() - tool_w * tools).max(d.px(80.0)))
                         .font(Font::meta(d))
                         .background_color(t.bg_input)
@@ -373,9 +373,9 @@ fn row_ui(
         &[]
     };
     // 行 id 按节点身份定死（理由同模型树：虚拟滚动下自动 id 是「第几行」，行序一变右键菜单就串行）。
-    let id = Id::new(("wb-pbs-tree-row", &row.id));
+    let id = Id::unique(("wb-pbs-tree-row", &row.id));
     let out = ui
-        .scope_builder(UiBuilder::new().id(id), |ui| {
+        .scope_builder(UiBuilder::new().scope_id(id), |ui| {
             widgets::tree_row_ui(
                 ui,
                 t,
@@ -651,7 +651,7 @@ pub fn confirm_dialog(
     if data.rebuild_confirm {
         let mut open = true;
         egui::Window::new("确认重建 PBS 树")
-            .id(Id::new("plant-pbs-rebuild-confirm"))
+            .id(Id::unique("plant-pbs-rebuild-confirm"))
             .collapsible(false)
             .resizable(false)
             .default_width(440.0)
@@ -703,7 +703,7 @@ pub fn confirm_dialog(
     };
     let accept_label = format!("{verb} {} 个", confirm.count);
     egui::Window::new(title)
-        .id(Id::new("plant-pbs-tree-confirm"))
+        .id(Id::unique("plant-pbs-tree-confirm"))
         .collapsible(false)
         .resizable(false)
         .default_width(440.0)

@@ -222,7 +222,7 @@ fn section(
     collapsed_by_default: bool,
     cmds: &mut Vec<Cmd>,
 ) {
-    let id = ui.id().with(("props-sec", title));
+    let id = ui.scope_id().with(("props-sec", title));
     let mut collapsed = ui.data_mut(|store| *store.get_temp_mut_or(id, collapsed_by_default));
 
     let (rect, resp) =

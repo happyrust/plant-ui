@@ -228,9 +228,9 @@ fn row_ui(
     cmds: &mut Vec<Cmd>,
 ) {
     // 行 id 按 refno 定死：虚拟滚动下自动 id 是「第几行」，行序一变右键菜单就串行。
-    let id = Id::new(("wb-spooling-row", row.refno));
+    let id = Id::unique(("wb-spooling-row", row.refno));
     let out = with_locate(ui, t, d, row.refno, &row.label, cmds, |ui| {
-        ui.scope_builder(UiBuilder::new().id(id), |ui| {
+        ui.scope_builder(UiBuilder::new().scope_id(id), |ui| {
             widgets::tree_row_ui(
                 ui,
                 t,
@@ -333,9 +333,9 @@ fn members_ui(ui: &mut Ui, t: &Tokens, d: Density, data: &SpoolingDataVm, cmds: 
 }
 
 fn member_row(ui: &mut Ui, t: &Tokens, d: Density, member: &SpoolingMemberVm, cmds: &mut Vec<Cmd>) {
-    let id = Id::new(("wb-spooling-member", member.refno));
+    let id = Id::unique(("wb-spooling-member", member.refno));
     let out = with_locate(ui, t, d, member.refno, &member.label, cmds, |ui| {
-        ui.scope_builder(UiBuilder::new().id(id), |ui| {
+        ui.scope_builder(UiBuilder::new().scope_id(id), |ui| {
             widgets::tree_row_ui(
                 ui,
                 t,

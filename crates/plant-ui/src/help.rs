@@ -214,7 +214,7 @@ fn show_help_window(
         clamped_window_rect(ctx, d, 560.0, 480.0, 420.0, 320.0);
 
     egui::Window::new("使用指引与快捷键")
-        .id(egui::Id::new("plant-help-guide-window"))
+        .id(egui::Id::unique("plant-help-guide-window"))
         .open(&mut open)
         .movable(true)
         .collapsible(false)
@@ -331,7 +331,7 @@ fn show_about_window(
         clamped_window_rect(ctx, d, 520.0, 460.0, 420.0, 340.0);
 
     egui::Window::new("关于 布置平台")
-        .id(egui::Id::new("plant-about-window"))
+        .id(egui::Id::unique("plant-about-window"))
         .open(&mut open)
         .movable(true)
         .collapsible(false)

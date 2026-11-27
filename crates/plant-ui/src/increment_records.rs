@@ -395,7 +395,7 @@ fn toolbar(
         egui::UiBuilder::new()
             .layout(egui::Layout::left_to_right(Align::Center))
             .max_rect(rect.shrink2(vec2(d.px(space::S3), d.px(4.0))))
-            .id(egui::Id::new("incr-toolbar")),
+            .scope_id(egui::Id::unique("incr-toolbar")),
         |ui| {
             ui.spacing_mut().item_spacing.x = d.px(space::S1);
             for filter in [
@@ -474,7 +474,7 @@ fn day_header(
     collapsed: bool,
 ) -> bool {
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), d.px(28.0)));
-    let resp = ui.interact(rect, egui::Id::new(("incr-day", day)), Sense::click());
+    let resp = ui.interact(rect, egui::Id::unique(("incr-day", day)), Sense::click());
     if !ui.is_rect_visible(rect) {
         return resp.clicked();
     }
@@ -511,7 +511,7 @@ fn day_header(
         egui::UiBuilder::new()
             .layout(egui::Layout::left_to_right(Align::Center))
             .max_rect(rect.shrink2(vec2(d.px(space::S4), 0.0)))
-            .id(egui::Id::new(("incr-day-ui", day))),
+            .scope_id(egui::Id::unique(("incr-day-ui", day))),
         |ui| {
             ui.spacing_mut().item_spacing.x = d.px(space::S2);
             ui.label(
@@ -583,7 +583,7 @@ fn footer(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, cmds: &mut Vec<Cmd>) {
         egui::UiBuilder::new()
             .layout(egui::Layout::left_to_right(Align::Center))
             .max_rect(rect.shrink2(vec2(d.px(space::S4), 0.0)))
-            .id(egui::Id::new("incr-footer")),
+            .scope_id(egui::Id::unique("incr-footer")),
         |ui| {
             ui.spacing_mut().item_spacing.x = d.px(space::S2);
             if more {
@@ -646,7 +646,7 @@ fn record_row(
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), h));
     let row_resp = ui.interact(
         rect,
-        egui::Id::new(("incr-row", &entry.task_id)),
+        egui::Id::unique(("incr-row", &entry.task_id)),
         Sense::click(),
     );
     if !ui.is_rect_visible(rect) {
@@ -675,7 +675,7 @@ fn record_row(
         egui::UiBuilder::new()
             .layout(egui::Layout::left_to_right(Align::Center))
             .max_rect(top)
-            .id(egui::Id::new(("incr-row-top", &entry.task_id))),
+            .scope_id(egui::Id::unique(("incr-row-top", &entry.task_id))),
         |ui| {
             ui.spacing_mut().item_spacing.x = d.px(space::S2);
             ui.label(RichText::new(icon).font(Font::body(d)).color(icon_color));
@@ -733,7 +733,7 @@ fn record_row(
         egui::UiBuilder::new()
             .layout(egui::Layout::left_to_right(Align::Center))
             .max_rect(bottom)
-            .id(egui::Id::new(("incr-row-bottom", &entry.task_id))),
+            .scope_id(egui::Id::unique(("incr-row-bottom", &entry.task_id))),
         |ui| {
             ui.spacing_mut().item_spacing.x = d.px(space::S2);
             ui.add_space(d.px(22.0));
@@ -931,7 +931,7 @@ fn chain_line(
         egui::UiBuilder::new()
             .layout(egui::Layout::left_to_right(Align::Center))
             .max_rect(rect.shrink2(vec2(d.px(space::S4), 0.0)))
-            .id(egui::Id::new(("incr-chain", &failed.task_id))),
+            .scope_id(egui::Id::unique(("incr-chain", &failed.task_id))),
         |ui| {
             ui.spacing_mut().item_spacing.x = d.px(space::S2);
             ui.add_space(d.px(22.0));
@@ -1706,7 +1706,7 @@ fn warnings_block(
     if ui
         .interact(
             head.response.rect,
-            egui::Id::new(("incr-warn", &entry.task_id)),
+            egui::Id::unique(("incr-warn", &entry.task_id)),
             Sense::click(),
         )
         .clicked()
@@ -1759,7 +1759,7 @@ fn degraded_banner(ui: &mut Ui, t: &Tokens, d: Density, text: &str) {
         egui::UiBuilder::new()
             .layout(egui::Layout::left_to_right(Align::Center))
             .max_rect(rect.shrink2(vec2(d.px(14.0), 0.0)))
-            .id(egui::Id::new("incr-banner")),
+            .scope_id(egui::Id::unique("incr-banner")),
         |ui| {
             ui.spacing_mut().item_spacing.x = d.px(space::S2);
             ui.label(RichText::new(ph::WARNING).font(Font::meta(d)).color(t.warn));

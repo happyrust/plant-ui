@@ -55,7 +55,7 @@ pub fn show(ctx: &egui::Context, tokens: &Tokens, density: Density, state: &mut 
     let mut commands = Vec::new();
     let mut window_open = state.open;
     egui::Window::new("手动提资接口")
-        .id(egui::Id::new("manual-data-publish-window"))
+        .id(egui::Id::unique("manual-data-publish-window"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut window_open)
         .collapsible(false)
@@ -96,7 +96,7 @@ fn show_contents(
             ui,
             tokens,
             density,
-            egui::Id::new("manual-data-publish-title"),
+            egui::Id::unique("manual-data-publish-title"),
             &mut state.title,
             "请输入提资标题",
             field_width,
@@ -341,15 +341,15 @@ fn show_contents(
 }
 
 fn row_index_widget_id(row_idx: usize) -> egui::Id {
-    egui::Id::new(("manual-data-publish-row-idx", row_idx))
+    egui::Id::unique(("manual-data-publish-row-idx", row_idx))
 }
 
 fn cell_bg_widget_id(row_idx: usize, col_idx: usize) -> egui::Id {
-    egui::Id::new(("manual-data-publish-cell-bg", row_idx, col_idx))
+    egui::Id::unique(("manual-data-publish-cell-bg", row_idx, col_idx))
 }
 
 fn cell_widget_id(row_idx: usize, col_idx: usize) -> egui::Id {
-    egui::Id::new(("manual-data-publish-cell", row_idx, col_idx))
+    egui::Id::unique(("manual-data-publish-cell", row_idx, col_idx))
 }
 
 fn split_row_rects(row_rect: Rect, index_w: f32, name_w: f32) -> (Rect, Rect, Rect) {

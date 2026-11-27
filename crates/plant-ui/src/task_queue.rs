@@ -2517,7 +2517,7 @@ pub fn show(
                         let in_flight = &mut state.in_flight;
                         ui.scope_builder(
                             egui::UiBuilder::new()
-                                .id(egui::Id::new(("task-queue-detail", row.task_id.as_str()))),
+                                .scope_id(egui::Id::unique(("task-queue-detail", row.task_id.as_str()))),
                             |ui| row_detail(ui, t, d, vm, row, in_flight, cmds),
                         );
                     }
@@ -3270,7 +3270,7 @@ fn excluded_row(ui: &mut Ui, t: &Tokens, d: Density, db: &DbnumStatus) {
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(zone)
-                .id(egui::Id::new(("early-run-blocked", db.dbnum))),
+                .scope_id(egui::Id::unique(("early-run-blocked", db.dbnum))),
             |ui| {
                 ui.add_enabled(false, widgets::button(t, d, "提前执行"))
                     .on_disabled_hover_text(reason);
@@ -3450,7 +3450,7 @@ fn cols(rect: Rect, d: Density, actions: bool) -> Cols {
 /// 这种直接定死 id 的路子，`push_id` 不行——它只定住子 Ui 的 `id`，内部控件仍从
 /// `unique_id = id.with(父 Ui 的自动计数)` 取号，行序又被混了回来。
 fn row_id(task_id: &str) -> egui::Id {
-    egui::Id::new(("task-queue-row", task_id))
+    egui::Id::unique(("task-queue-row", task_id))
 }
 
 /// 组件 `C/QueueRow`：状态点 / 设计库 / 类型 / 保存窗口 / 状态 / 进度与说明 / 计时 / 操作。
@@ -3699,7 +3699,7 @@ fn early_run_button(
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(zone)
-            .id(egui::Id::new(("early-run", task_id))),
+            .scope_id(egui::Id::unique(("early-run", task_id))),
         |ui| match gate {
             EarlyRun::Hidden => {}
             EarlyRun::Blocked(reason) => {
@@ -3785,7 +3785,7 @@ fn model_rebuild_button(
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(zone)
-            .id(egui::Id::new(("model-rebuild", task_id))),
+            .scope_id(egui::Id::unique(("model-rebuild", task_id))),
         |ui| {
             let button = || widgets::button(t, d, "").icon(ph::ARROWS_CLOCKWISE);
             match gate {
@@ -3859,7 +3859,7 @@ fn model_cleanup_button(
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(zone)
-            .id(egui::Id::new(("model-cleanup", task_id))),
+            .scope_id(egui::Id::unique(("model-cleanup", task_id))),
         |ui| {
             let button = || widgets::button(t, d, "").icon(ph::BROOM);
             match gate {

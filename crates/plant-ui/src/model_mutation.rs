@@ -225,7 +225,7 @@ pub fn show(
         vm.kind().title()
     };
     let mut window = egui::Window::new(title)
-        .id(egui::Id::new("plant-model-mutation"))
+        .id(egui::Id::unique("plant-model-mutation"))
         .collapsible(false)
         .resizable(false)
         .default_width(460.0);

@@ -18,7 +18,7 @@ use crate::vm::{LogLevel, LogLineVm, WorkbenchVm};
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
     // 筛选是界面自己的状态而非数据，跟属性面板的分组折叠一样存在 egui 的临时数据里，
     // 这样 show 的签名仍是 &Vm 进、Vec<Cmd> 出。
-    let filter_id = ui.id().with("logs-filter");
+    let filter_id = ui.scope_id().with("logs-filter");
     let mut filter = ui.data_mut(|s| *s.get_temp_mut_or::<Option<LogLevel>>(filter_id, None));
 
     egui::Frame::new().fill(t.bg_panel).show(ui, |ui| {

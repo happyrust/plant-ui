@@ -130,7 +130,7 @@ fn header(
                 let hint = format!("搜索房间号 / 名称（在册 {} 间）", data.total);
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.draft)
-                        .id(Id::new("room-tree-search"))
+                        .id(Id::unique("room-tree-search"))
                         .desired_width((ui.available_width() - tool_w * tools).max(d.px(80.0)))
                         .font(Font::meta(d))
                         .background_color(t.bg_input)
@@ -292,9 +292,9 @@ fn row_ui(
         })
         .collect();
     // 行 id 按节点身份定死（理由同模型树：虚拟滚动下自动 id 是「第几行」，行序一变右键菜单就串行）。
-    let id = Id::new(("wb-room-tree-row", &row.id));
+    let id = Id::unique(("wb-room-tree-row", &row.id));
     let out = ui
-        .scope_builder(UiBuilder::new().id(id), |ui| {
+        .scope_builder(UiBuilder::new().scope_id(id), |ui| {
             widgets::tree_row_ui(
                 ui,
                 t,
@@ -555,7 +555,7 @@ pub fn confirm_dialog(
     let mut open = true;
     let accept_label = format!("加载 {} 个", confirm.count);
     egui::Window::new("加载数量较多")
-        .id(Id::new("plant-room-tree-load-confirm"))
+        .id(Id::unique("plant-room-tree-load-confirm"))
         .collapsible(false)
         .resizable(false)
         .default_width(440.0)

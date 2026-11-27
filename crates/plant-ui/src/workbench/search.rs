@@ -120,7 +120,7 @@ pub fn search_box(
     cmds: &mut Vec<Cmd>,
 ) {
     let (rect, _) = ui.allocate_exact_size(vec2(d.px(320.0), d.px(26.0)), Sense::hover());
-    let id = Id::new("chrome-search-input");
+    let id = Id::unique("chrome-search-input");
     let focused = ui.memory(|memory| memory.has_focus(id));
 
     // 键盘要抢在 TextEdit 前面处理：单行输入自己会吃掉上下键（移光标）与回车
@@ -211,7 +211,7 @@ pub fn search_box(
         let mut open = true;
         let cursor = state.cursor;
         let clicked = egui::Popup::from_response(&response)
-            .id(Id::new("chrome-search-popup"))
+            .id(Id::unique("chrome-search-popup"))
             .anchor(rect)
             .open_bool(&mut open)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)

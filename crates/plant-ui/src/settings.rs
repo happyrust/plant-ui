@@ -249,7 +249,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
     let mut save = false;
     let mut cancel = false;
     egui::Window::new("设置")
-        .id(egui::Id::new("plant-settings-window"))
+        .id(egui::Id::unique("plant-settings-window"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut open)
         .collapsible(false)
@@ -863,7 +863,7 @@ mod tests {
     /// 开着设置窗转 8 帧，逐帧记下窗口高度。
     fn window_heights(status: MeshDirStatus, read_face_lock: Option<&str>) -> Vec<f32> {
         let ctx = egui::Context::default();
-        let window_id = egui::Id::new(WINDOW_ID);
+        let window_id = egui::Id::unique(WINDOW_ID);
         let mut state = State::default();
         state.read_face_lock = read_face_lock.map(str::to_owned);
         state.open();
@@ -901,7 +901,7 @@ mod tests {
 
     /// 这一帧设置窗那一层里有几个灰掉的控件。
     fn disabled_widgets(ctx: &egui::Context) -> usize {
-        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(WINDOW_ID));
+        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(WINDOW_ID));
         ctx.viewport(|viewport| {
             viewport
                 .prev_pass
@@ -1067,7 +1067,7 @@ mod tests {
     #[test]
     fn tree_source_lock_keeps_settings_window_height_stable() {
         let ctx = egui::Context::default();
-        let window_id = egui::Id::new(WINDOW_ID);
+        let window_id = egui::Id::unique(WINDOW_ID);
         let mut state = State::default();
         state.tree_source_lock = Some("由 PLANT_TREE_SOURCE=db 压过".to_owned());
         state.open();

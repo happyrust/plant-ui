@@ -80,7 +80,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                             let unresolved = unresolved_hint(row);
                             let tags = row_tags(row, unresolved.as_deref().unwrap_or_default());
                             let out = ui
-                                .scope_builder(UiBuilder::new().id(id), |ui| {
+                                .scope_builder(UiBuilder::new().scope_id(id), |ui| {
                                     widgets::tree_row_ui(
                                         ui,
                                         t,
@@ -217,7 +217,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
 
 /// 树行的 egui id：refno 之外带上父行与经由的 GPITEM，不能混进行序（见 `show` 里的说明）。
 fn row_id(row: &TreeRowVm) -> Id {
-    Id::new((
+    Id::unique((
         "wb-tree-row",
         row.parent,
         row.refno,

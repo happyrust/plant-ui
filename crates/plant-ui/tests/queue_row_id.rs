@@ -108,7 +108,7 @@ fn render(ctx: &Context, state: &mut State, model: &Vm, frames: usize) -> Vec<Op
     ["t-2", "t-3", "t-4"]
         .iter()
         .map(|id| {
-            ctx.read_response(Id::new(("task-queue-row", *id)))
+            ctx.read_response(Id::unique(("task-queue-row", *id)))
                 .map(|r| r.rect)
         })
         .collect()
