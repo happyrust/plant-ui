@@ -6,7 +6,7 @@
  *
  * 做两件事：
  *   1. 起两个只听回环地址的端口。一个发页面：`web/public` 的 index.html 与字体，加上 `--pkg` 给的包；
- *      一个装模型服务：队列轮询要的几条给最小的合法回包，别的路由一律 404。
+ *      一个装模型服务：队列轮询要的几条给最小的合法回包（或 `--scene` 指定的那一套），别的路由一律 404。
  *   2. 用调试协议开一个单独的浏览器实例（单独的资料目录），打开页面，照计划切假服务的状态，把假服务这头
  *      看到的请求、浏览器那头的网络事件、截图都记进输出目录。
  *
@@ -22,14 +22,25 @@
  *             到假服务的方法、头、包体对不对。中间还有一步只记不判：连预检都不回时，主请求到点中止了，
  *             预检那条连接浏览器并不取消（Chrome 156 实测），要等对面回应或断开
  *   soak      全部不回话 10 分钟：挂着的请求数
- * 除 look 外，跑完按计划判一次：不回话的请求有没有被中止、挂着的请求有没有累积、页面另发的查询回没回来。
+ *   serve     只起假服务的接口端口，不发页面、不开浏览器：给桌面版连（见用法）。按 Ctrl+C 或到 `--serve-seconds` 停
+ * 除 look、serve 外，跑完按计划判一次：不回话的请求有没有被中止、挂着的请求有没有累积、页面另发的查询回没回来。
  * 判不过退出码是 1。
+ *
+ * 假服务回哪一套（`--scene=`，缺省 empty）：
+ *   empty     空队列、没有登记的库、一棵空树。请求层的几个计划量的是往返与中止，用它
+ *   rows      队列里有行：一行在跑、两行在排，一轮房间重算收完还欠着面板与构件，另有阻断、够不着、排除的库各一个
+ *             （进「本期不执行」）。看任务队列面板在队列有行时的排版用（GitHub #30），配 look 或 serve
  *
  * 用法（PowerShell / bash 同）：
  *   node scripts/web-http-check.mjs --pkg=<wasm-bindgen 出的包目录> --chrome=<浏览器可执行文件> --plan=starve \
  *        [--out=<输出目录>] [--page-port=5810] [--api-port=5811] [--cdp-port=9347] [--load-timeout=300]
  *   浏览器路径也可用环境变量 PLANT_UI_CHROME 给；参数优先。包照 `scripts/build-wasm.ps1` 的步骤出，
  *   `--out-dir` 换成一个临时目录。
+ *
+ *   桌面版连假服务：`node scripts/web-http-check.mjs --plan=serve --scene=rows`（不用给包与浏览器），另起桌面版，
+ *   环境变量 `PLANT_MODEL_API_URL` 与 `PLANT_DATA_API_URL` 指到接口端口（缺省 http://127.0.0.1:5811）、
+ *   `PLANT_READ_FACE=service`，`PLANT_UI_SETTINGS_FILE` 与 `PLANT_ASSET_ROOT` 指到临时目录，不读真的设置与项目配置。
+ *   接口端口也接桌面版的队列进度通道（`/api/v1/ws`）：握手照回，之后不发消息。
  *
  * 输出目录里：`server.jsonl`（假服务看到的每个请求：到了、回完了、没回完就被对面断开了）、`browser.jsonl`
  * （浏览器的网络事件与控制台）、`timeline.jsonl`（每一步，同时打在标准输出）、截图（整窗一张，底部面板特写一张）。
@@ -40,13 +51,15 @@
  * `MODEL_UPDATE`。
  */
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-const PLANS = ['look', 'baseline', 'starve', 'drip', 'post', 'soak'];
-const USAGE = `用法：node scripts/web-http-check.mjs --pkg=<包目录> --chrome=<浏览器> [--plan=${PLANS.join('|')}] [--out=<目录>]`;
+const PLANS = ['look', 'baseline', 'starve', 'drip', 'post', 'soak', 'serve'];
+const SCENES = ['empty', 'rows'];
+const USAGE = `用法：node scripts/web-http-check.mjs --pkg=<包目录> --chrome=<浏览器> [--plan=${PLANS.join('|')}] [--scene=${SCENES.join('|')}] [--out=<目录>]`;
 
 const args = Object.fromEntries(
   process.argv.slice(2).map((arg) => {
@@ -71,9 +84,13 @@ function need(name, envName) {
 
 const plan = args.plan ?? 'look';
 if (!PLANS.includes(plan)) bail(`没有这个计划：${plan}`);
-const pkgDir = path.resolve(need('pkg'));
-if (!fs.existsSync(path.join(pkgDir, 'rs-plant.js'))) bail(`包目录里没有 rs-plant.js：${pkgDir}`);
-const chrome = need('chrome', 'PLANT_UI_CHROME');
+const scene = args.scene ?? 'empty';
+if (!SCENES.includes(scene)) bail(`假服务没有这一套回包：${scene}`);
+// serve 只起接口端口：不发页面、不开浏览器，包与浏览器都不用给。
+const serveOnly = plan === 'serve';
+const pkgDir = serveOnly ? null : path.resolve(need('pkg'));
+if (pkgDir && !fs.existsSync(path.join(pkgDir, 'rs-plant.js'))) bail(`包目录里没有 rs-plant.js：${pkgDir}`);
+const chrome = serveOnly ? null : need('chrome', 'PLANT_UI_CHROME');
 const publicDir = path.resolve(args.public ?? path.join(import.meta.dirname, '..', 'web', 'public'));
 const scratch = path.join(os.tmpdir(), 'plant-ui-web-http-check');
 const outDir = path.resolve(args.out ?? path.join(scratch, plan));
@@ -225,7 +242,110 @@ function hold(id, res, pathname) {
   seen.maxHeld = Math.max(seen.maxHeld, held.size);
 }
 
-// 队列轮询用到的几条与模型树的根，给最小的合法回包；别的路由一律 404（带错误包封）。
+// 身份与 `/health` 回的那一份一致：任务表里项目对不上的行，界面不显示。
+const PROJECT = 'HEALTHPRJ';
+const born = Date.now();
+// 起假服务那一刻往回数这么多秒的时刻。任务的时刻带毫秒；库文件里保存的时刻精确到秒。
+const ago = (seconds) => new Date(born - seconds * 1000).toISOString();
+const savedAt = (seconds) => ago(seconds).replace(/\.\d+Z$/, '+00:00');
+
+// rows：队列里有行时任务队列面板长什么样（GitHub #30）。字段照 gen-model 的回包写（样例在
+// docs/evidence/assets/2026-11-04-cross-r3-*.json），时刻从起假服务那一刻往回推，界面上的计时是活的。
+function rowsScene() {
+  // [库号, 窗口两端的会话号, 状态, 入队多少秒了, 开跑多少秒了]
+  const batches = [
+    [7001, 120, 123, 'running', 360, 125],
+    [7002, 40, 41, 'queued', 90, null],
+    [8000, 1108, 1109, 'queued', 40, null],
+  ];
+  const id = (dbnum) => `db-fake-${dbnum}`;
+  const queue = {
+    paused: false,
+    rows: batches.map(([dbnum, start, end, state]) => ({
+      task_id: id(dbnum),
+      dbnum,
+      db_type: 'DESI',
+      state,
+      start_sesno: start,
+      end_sesno: end,
+    })),
+  };
+  const tasks = batches.map(([dbnum, start, end, state, queued, started]) => ({
+    task_id: id(dbnum),
+    kind: 'data_batch',
+    state,
+    project: PROJECT,
+    created_at: ago(queued),
+    started_at: started === null ? null : ago(started),
+    finished_at: null,
+    dbnum,
+    db_type: 'DESI',
+    start_sesno: start,
+    end_sesno: end,
+    start_sesno_time: savedAt(queued + 1500),
+    end_sesno_time: savedAt(queued + 20),
+    // 在跑的那一行已经交给单元循环：分母有了，界面说「生成中 · 3 / 12 个单元」。
+    ...(state === 'running' ? { units_done: 3, total_units: 12 } : {}),
+    events_seen: 0,
+  }));
+  // 一轮收完的房间重算，还欠着 2 块面板、31 个构件：贴底的「房间归属重算」那一格有数可摆。
+  tasks.push({
+    task_id: 'room-fake-1',
+    kind: 'room_recalc',
+    state: 'succeeded',
+    project: PROJECT,
+    created_at: ago(960),
+    started_at: ago(930),
+    finished_at: ago(840),
+    units_done: 128,
+    total_units: 128,
+    events_seen: 0,
+    detail: { panels: 2, elements: 31, dead_letters: 0 },
+  });
+  // 服务端按创建时刻倒序给。
+  tasks.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+  const lib = (dbnum, extra) => ({
+    dbnum,
+    db_type: 'DESI',
+    file_name: `fake${dbnum}_0001`,
+    file_latest_sesno: 0,
+    applied_sesno: 0,
+    initialized: false,
+    not_in_project: false,
+    ...extra,
+  });
+  const dbnums = [
+    // 队列里那三个库：登记表有行，队列行才有操作列。
+    ...batches.map(([dbnum, start, end]) =>
+      lib(dbnum, {
+        file_latest_sesno: end,
+        applied_sesno: start - 1,
+        initialized: true,
+        model_sesno: start - 1,
+        model_verdict: 'in_sync',
+        model_source: 'database',
+      }),
+    ),
+    // 进「本期不执行」的三个库：阻断（文件回退）、够不着（MDB 声明了、项目目录里没有）、排除（不在 MDB 的名单里）。
+    lib(6003, {
+      file_latest_sesno: 4,
+      applied_sesno: 9,
+      initialized: true,
+      blocked: true,
+      anomaly: { kind: 'rollback', file_latest_sesno: 4, applied_sesno: 9 },
+    }),
+    lib(7009, { not_in_project: true }),
+    lib(7011, { excluded: true }),
+  ];
+  return { queue, tasks: { tasks, has_more: false }, dbnums: { dbnums } };
+}
+
+const replies =
+  scene === 'rows'
+    ? rowsScene()
+    : { queue: { paused: false, rows: [] }, tasks: { tasks: [], has_more: false }, dbnums: { dbnums: [] } };
+
+// 队列轮询用到的几条与模型树的根，给最小的合法回包（队列、任务表、登记表这三条按 `--scene`）；别的路由一律 404（带错误包封）。
 function respond(req, url, res) {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, CORS);
@@ -234,9 +354,9 @@ function respond(req, url, res) {
   }
   switch (`${req.method} ${url.pathname}`) {
     case 'GET /api/v1/queue':
-      return json(res, 200, { paused: false, rows: [] });
+      return json(res, 200, replies.queue);
     case 'GET /api/v1/tasks':
-      return json(res, 200, { tasks: [], has_more: false });
+      return json(res, 200, replies.tasks);
     case 'GET /api/v1/health':
       return json(res, 200, {
         version: 'fake-0.0.1',
@@ -248,7 +368,7 @@ function respond(req, url, res) {
         started_at: startedAt,
       });
     case 'GET /api/v1/dbnums':
-      return json(res, 200, { dbnums: [] });
+      return json(res, 200, replies.dbnums);
     // 一棵空树。给了它，界面才算连上数据源。
     case 'GET /api/v1/tree/roots':
       return json(res, 200, { source: 'direct', nodes: [] });
@@ -320,6 +440,27 @@ api.on('connection', (socket) => {
   sockets.add(socket);
   socket.on('close', () => sockets.delete(socket));
 });
+// 桌面版的队列进度通道（`/api/v1/ws`）：握手照回，之后一条消息都不发，对面发来的订阅与心跳收下不理。
+// 不接的话桌面版一直说「实时通道断开」，顶栏下面多出一条，看到的就不是平常的排版。网页版不建这条连接。
+api.on('upgrade', (req, socket) => {
+  const key = req.headers['sec-websocket-key'];
+  const pathname = new URL(req.url, 'http://x').pathname;
+  if (!key || pathname !== '/api/v1/ws') {
+    socket.destroy();
+    return;
+  }
+  const accept = crypto
+    .createHash('sha1')
+    .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+    .digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+  );
+  note(serverLog, { ev: 'ws', path: pathname });
+  socket.on('data', () => {});
+  socket.on('error', () => {});
+});
 
 function setMode(next) {
   mode = next;
@@ -358,11 +499,22 @@ function listen(server, port) {
 }
 
 try {
-  await listen(page, pagePort);
+  if (!serveOnly) await listen(page, pagePort);
   await listen(api, apiPort);
 } catch (error) {
   console.error(`假服务的端口起不来：${error.message}`);
   process.exit(2);
+}
+
+// serve：到此为止，接口端口留着给桌面版连。
+if (serveOnly) {
+  note(timeline, { ev: 'serve', api: apiBase, scene });
+  const seconds = Number(args['serve-seconds'] ?? 0);
+  if (seconds > 0) {
+    await sleep(seconds * 1000);
+    process.exit(0);
+  }
+  await new Promise(() => {});
 }
 
 // ================================================================ 浏览器
@@ -440,7 +592,7 @@ const child = spawn(
   { detached: true, stdio: 'ignore' },
 );
 child.unref();
-note(timeline, { ev: 'chrome', pid: child.pid, plan, pkg: pkgDir });
+note(timeline, { ev: 'chrome', pid: child.pid, plan, scene, pkg: pkgDir });
 
 let cdp;
 const requests = new Map();
