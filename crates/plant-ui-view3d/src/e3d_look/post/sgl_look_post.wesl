@@ -1,5 +1,5 @@
 // E3D 外观后处理链：plant3d-web `sglLookPipeline.ts` 六段 GLSL 的 WGSL 翻译（来源是对 E3D 3.1 sglDx11 的逆向）。
-// 同一个文件按 shader_def 分六条管线，每条自己一套绑定：
+// 同一个文件按 shader_def 分六条管线（各是一个 `@if(SGL_…) { … }` 块），每条自己一套绑定：
 //   SGL_ND         prepass 法线纹理（RGB = 线性深度 3×10 bit、a = 标记）→ ND（rgb = 眼空间面法线 × 标记长度，
 //                  a = 线性深度，背景 0）。不读硬件深度：WebGL2 的 GLSL 后端做不了深度纹理的 textureLoad。
 //                  ND 纹理是 Rgba32Float（同来源 `_ndType = canFloat ? FloatType : HalfFloatType`）：f16 只有 11 bit
@@ -17,8 +17,8 @@
 // 像素坐标 y 向下（wgpu），GLSL 原文里 uv 的 +y 是屏幕向上，所有邻居方向都按此换过。
 // 超采样（toggles.w = s > 1）时 ND / HLR / 合成跑在 s 倍分辨率上，AO / 模糊 / 去杂跑在屏幕分辨率上。
 
-#import bevy_render::view::View
-#import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput
+import bevy_render::view::View;
+import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 
 struct SglLookPost {
     // x = 边线开，y = 伪阴影开，z = 合成生效（E3D 外观），w = 超采样倍数（ND 像素 / 屏幕像素；AO / 模糊 / 去杂
@@ -67,7 +67,7 @@ fn decode_linear_depth(rgb: vec3<f32>) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-#ifdef SGL_ND
+@if(SGL_ND) {
 
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var normal_tex: texture_2d<f32>;
@@ -148,10 +148,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return vec4(n * scale, d);
 }
 
-#endif
+}
 
 // ---------------------------------------------------------------------------
-#ifdef SGL_AO
+@if(SGL_AO) {
 
 @group(0) @binding(0) var<uniform> settings: SglLookPost;
 @group(0) @binding(1) var<uniform> view: View;
@@ -253,10 +253,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return vec4(vec3(clamp(ao, 0.0, 1.0)), 1.0);
 }
 
-#endif
+}
 
 // ---------------------------------------------------------------------------
-#ifdef SGL_BLUR
+@if(SGL_BLUR) {
 
 @group(0) @binding(0) var<uniform> settings: SglLookPost;
 @group(0) @binding(1) var nd_tex: texture_2d<f32>;
@@ -282,11 +282,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let sigma = (radius + 1.0) * 0.5;
     let falloff = 1.0 / (2.0 * sigma * sigma);
     let sharpness = settings.ao2.w;
-#ifdef SGL_BLUR_Y
+    @if(SGL_BLUR_Y)
     let step = vec2(0, 1);
-#else
+    @if(!SGL_BLUR_Y)
     let step = vec2(1, 0);
-#endif
     var total = 0.0;
     var wsum = 0.0;
     for (var i = -16; i <= 16; i++) {
@@ -308,10 +307,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return vec4(vec3(v), 1.0);
 }
 
-#endif
+}
 
 // ---------------------------------------------------------------------------
-#ifdef SGL_HLR
+@if(SGL_HLR) {
 
 @group(0) @binding(0) var<uniform> settings: SglLookPost;
 @group(0) @binding(1) var nd_tex: texture_2d<f32>;
@@ -366,10 +365,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return vec4(vec3(select(1.0, 0.0, edge)), 1.0);
 }
 
-#endif
+}
 
 // ---------------------------------------------------------------------------
-#ifdef SGL_DECLUTTER
+@if(SGL_DECLUTTER) {
 
 @group(0) @binding(0) var<uniform> settings: SglLookPost;
 @group(0) @binding(1) var hlr_tex: texture_2d<f32>;
@@ -412,10 +411,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return vec4(vec3(mix(1.0, c, t)), 1.0);
 }
 
-#endif
+}
 
 // ---------------------------------------------------------------------------
-#ifdef SGL_COMPOSITE
+@if(SGL_COMPOSITE) {
 
 @group(0) @binding(0) var<uniform> settings: SglLookPost;
 @group(0) @binding(1) var colour_tex: texture_2d<f32>;
@@ -529,4 +528,4 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return vec4(srgb_to_linear(bytes), 1.0);
 }
 
-#endif
+}

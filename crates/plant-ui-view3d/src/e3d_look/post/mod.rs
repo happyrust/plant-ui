@@ -1,7 +1,7 @@
 //! E3D 外观的后处理链（E3D 外观移植计划阶段二）：边线（HLR）与伪阴影（HBAO）。
 //!
 //! 从计划里那个已验证的 prepass spike 长出来（spike 的 example 已删，它的两段着色器就是这里的正文）：一个
-//! [`ViewNode`] 插在 `Core3d` 图的 `EndMainPass → Tonemapping` 之间，读 Bevy prepass 的法线纹理（`SglLookMaterial`
+//! 渲染系统排在 `Core3d` 调度的后处理集合里、色调映射之前，读 Bevy prepass 的法线纹理（`SglLookMaterial`
 //! 的 prepass 片元把线性深度写进 RGB、参与标记写进 alpha），依次跑 ND → HBAO → 双边模糊×2 → HLR → 去杂 → 合成，
 //! 中间纹理由 `TextureCache` 按视图分配。全部片元着色器，不碰 compute（WebGL2 没有）。ND 纹理用 `Rgba32Float`
 //!（同来源 `_ndType = canFloat ? FloatType : HalfFloatType`）：它的 a 通道是各段比对的线性深度，f16 在百米外的量化步长
@@ -14,32 +14,27 @@
 
 use std::f32::consts::FRAC_PI_6;
 
-use bevy::asset::{load_internal_asset, weak_handle};
-use bevy::core_pipeline::core_3d::graph::{Core3d, Node3d};
-use bevy::core_pipeline::fullscreen_vertex_shader::fullscreen_shader_vertex_state;
+use bevy::asset::{embedded_asset, load_embedded_asset};
 use bevy::core_pipeline::prepass::ViewPrepassTextures;
+use bevy::core_pipeline::schedule::Core3d;
+use bevy::core_pipeline::tonemapping::tonemapping;
+use bevy::core_pipeline::{Core3dSystems, FullscreenShader};
 use bevy::ecs::query::QueryItem;
 use bevy::prelude::*;
 use bevy::render::extract_component::{
     ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin,
     UniformComponentPlugin,
 };
-use bevy::render::render_graph::{
-    NodeRunError, RenderGraphApp, RenderGraphContext, RenderLabel, ViewNode, ViewNodeRunner,
-};
 use bevy::render::render_resource::binding_types::{texture_2d, uniform_buffer};
 use bevy::render::render_resource::*;
-use bevy::render::renderer::{RenderAdapter, RenderContext, RenderDevice};
+use bevy::render::renderer::{RenderAdapter, RenderContext, RenderDevice, ViewQuery};
+use bevy::render::sync_component::SyncComponent;
 use bevy::render::texture::{CachedTexture, TextureCache};
 use bevy::render::view::{ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms};
-use bevy::render::{Render, RenderApp, RenderSystems};
+use bevy::render::{GpuResourceAppExt, Render, RenderApp, RenderSystems};
 
 use super::presets::e3d_background;
 use crate::MODEL_SCALE;
-
-/// `sgl_look_post.wgsl`，[`SglLookPostPlugin::build`] 里 `load_internal_asset!` 装进来。
-pub const SGL_LOOK_POST_SHADER: Handle<Shader> =
-    weak_handle!("3c9e1f52-7b0a-4d6e-9a21-5e8f0c4d2b11");
 
 // --- E3D 3.1 sglDx11 硬编码的 HBAO / 双边模糊数值（plant3d-web `E3D31_HBAO`）---------------------------
 
@@ -138,7 +133,7 @@ pub struct SglLookPost {
 
 /// 合成段的调试直出：把后处理链的中间量当颜色画到视口里，查两端（PC / Web）画面差异用。宿主按
 /// `--look-debug=<名>`（桌面）/ `?look_debug=<名>`（浏览器）插进来，缺省 [`Self::Off`]；不进设置、不落盘。
-/// 编号与 `sgl_look_post.wgsl` 的 `debug_colour` 一一对应。
+/// 编号与 `sgl_look_post.wesl` 的 `debug_colour` 一一对应。
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SglLookDebugView {
     #[default]
@@ -272,12 +267,16 @@ fn srgb_bytes_vec4(colour: Color) -> Vec4 {
     Vec4::new(srgb.red, srgb.green, srgb.blue, 1.0)
 }
 
-impl ExtractComponent for SglLookPost {
+impl SyncComponent<RenderApp> for SglLookPost {
+    type Target = SglLookPost;
+}
+
+impl ExtractComponent<RenderApp> for SglLookPost {
     type QueryData = &'static SglLookPost;
     type QueryFilter = ();
     type Out = SglLookPost;
 
-    fn extract_component(item: QueryItem<'_, Self::QueryData>) -> Option<Self::Out> {
+    fn extract_component(item: QueryItem<'_, '_, Self::QueryData>) -> Option<Self::Out> {
         item.active().then_some(*item)
     }
 }
@@ -286,12 +285,7 @@ pub struct SglLookPostPlugin;
 
 impl Plugin for SglLookPostPlugin {
     fn build(&self, app: &mut App) {
-        load_internal_asset!(
-            app,
-            SGL_LOOK_POST_SHADER,
-            "sgl_look_post.wgsl",
-            Shader::from_wgsl
-        );
+        embedded_asset!(app, "sgl_look_post.wesl");
         app.init_resource::<SglLookDebugView>();
         app.add_plugins((
             ExtractComponentPlugin::<SglLookPost>::default(),
@@ -301,27 +295,23 @@ impl Plugin for SglLookPostPlugin {
             return;
         };
         render_app
+            .init_gpu_resource::<SglLookPipelines>()
             .add_systems(
                 Render,
                 prepare_textures.in_set(RenderSystems::PrepareResources),
             )
-            .add_render_graph_node::<ViewNodeRunner<SglLookNode>>(Core3d, SglLookLabel)
-            .add_render_graph_edges(
+            .add_systems(
                 Core3d,
-                (Node3d::EndMainPass, SglLookLabel, Node3d::Tonemapping),
+                sgl_look
+                    .in_set(SglLookLabel)
+                    .in_set(Core3dSystems::PostProcess)
+                    .before(tonemapping),
             );
-    }
-
-    fn finish(&self, app: &mut App) {
-        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
-            return;
-        };
-        render_app.init_resource::<SglLookPipelines>();
     }
 }
 
-/// 选中描边的节点（`crate::selection_outline`）要排在这个节点之后，所以标签在 crate 内可见。
-#[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
+/// 选中描边的系统（`crate::selection_outline`）要排在这个系统之后，所以集合在 crate 内可见。
+#[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
 pub(crate) struct SglLookLabel;
 
 /// 每个视图的中间纹理。`nd` / `hlr` 全分辨率；`ao` / `blur` / `ao_blurred` / `declutter` 按 `ao_scale` 缩小
@@ -438,12 +428,12 @@ struct SglLookPipelineIds {
 
 #[derive(Resource)]
 struct SglLookPipelines {
-    nd_layout: BindGroupLayout,
-    ao_layout: BindGroupLayout,
-    blur_layout: BindGroupLayout,
-    hlr_layout: BindGroupLayout,
-    declutter_layout: BindGroupLayout,
-    composite_layout: BindGroupLayout,
+    nd_layout: BindGroupLayoutDescriptor,
+    ao_layout: BindGroupLayoutDescriptor,
+    blur_layout: BindGroupLayoutDescriptor,
+    hlr_layout: BindGroupLayoutDescriptor,
+    declutter_layout: BindGroupLayoutDescriptor,
+    composite_layout: BindGroupLayoutDescriptor,
     /// ND 纹理的格式（[`nd_texture_format`]）：纹理与 ND 管线的目标格式都用它。
     nd_format: TextureFormat,
     /// `None` = 这台设备跑不了（见 [`float_targets_supported`]），节点不跑。
@@ -457,43 +447,41 @@ fn plain_texture() -> BindGroupLayoutEntryBuilder {
 fn queue_pipeline(
     cache: &PipelineCache,
     label: &'static str,
-    layout: &BindGroupLayout,
+    vertex: &VertexState,
+    shader: &Handle<Shader>,
+    layout: &BindGroupLayoutDescriptor,
     defs: &[&str],
     format: TextureFormat,
 ) -> CachedRenderPipelineId {
     cache.queue_render_pipeline(RenderPipelineDescriptor {
         label: Some(label.into()),
         layout: vec![layout.clone()],
-        vertex: fullscreen_shader_vertex_state(),
+        vertex: vertex.clone(),
         fragment: Some(FragmentState {
-            shader: SGL_LOOK_POST_SHADER,
+            shader: shader.clone(),
             shader_defs: defs.iter().map(|def| (*def).into()).collect(),
-            entry_point: "fragment".into(),
+            entry_point: Some("fragment".into()),
             targets: vec![Some(ColorTargetState {
                 format,
                 blend: None,
                 write_mask: ColorWrites::ALL,
             })],
+            ..default()
         }),
-        primitive: PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: MultisampleState::default(),
-        push_constant_ranges: vec![],
-        zero_initialize_workgroup_memory: false,
+        ..default()
     })
 }
 
 impl FromWorld for SglLookPipelines {
     fn from_world(world: &mut World) -> Self {
-        let device = world.resource::<RenderDevice>();
-        let nd_layout = device.create_bind_group_layout(
+        let nd_layout = BindGroupLayoutDescriptor::new(
             "sgl look nd layout",
             &BindGroupLayoutEntries::sequential(
                 ShaderStages::FRAGMENT,
                 (uniform_buffer::<ViewUniform>(true), plain_texture()),
             ),
         );
-        let ao_layout = device.create_bind_group_layout(
+        let ao_layout = BindGroupLayoutDescriptor::new(
             "sgl look ao layout",
             &BindGroupLayoutEntries::sequential(
                 ShaderStages::FRAGMENT,
@@ -504,7 +492,7 @@ impl FromWorld for SglLookPipelines {
                 ),
             ),
         );
-        let blur_layout = device.create_bind_group_layout(
+        let blur_layout = BindGroupLayoutDescriptor::new(
             "sgl look blur layout",
             &BindGroupLayoutEntries::sequential(
                 ShaderStages::FRAGMENT,
@@ -515,14 +503,14 @@ impl FromWorld for SglLookPipelines {
                 ),
             ),
         );
-        let hlr_layout = device.create_bind_group_layout(
+        let hlr_layout = BindGroupLayoutDescriptor::new(
             "sgl look hlr layout",
             &BindGroupLayoutEntries::sequential(
                 ShaderStages::FRAGMENT,
                 (uniform_buffer::<SglLookPost>(true), plain_texture()),
             ),
         );
-        let declutter_layout = device.create_bind_group_layout(
+        let declutter_layout = BindGroupLayoutDescriptor::new(
             "sgl look declutter layout",
             &BindGroupLayoutEntries::sequential(
                 ShaderStages::FRAGMENT,
@@ -530,7 +518,7 @@ impl FromWorld for SglLookPipelines {
             ),
         );
         // 合成：设置、颜色、去杂后边线、模糊后伪阴影，再加调试直出读的 ND / 去杂前 HLR / prepass 法线纹理
-        let composite_layout = device.create_bind_group_layout(
+        let composite_layout = BindGroupLayoutDescriptor::new(
             "sgl look composite layout",
             &BindGroupLayoutEntries::sequential(
                 ShaderStages::FRAGMENT,
@@ -560,11 +548,23 @@ impl FromWorld for SglLookPipelines {
                 queued: None,
             };
         }
+        let shader = load_embedded_asset!(world, "sgl_look_post.wesl");
+        let vertex = world.resource::<FullscreenShader>().to_vertex_state();
         let cache = world.resource::<PipelineCache>();
-        let nd = queue_pipeline(cache, "sgl look nd", &nd_layout, &["SGL_ND"], nd_format);
+        let nd = queue_pipeline(
+            cache,
+            "sgl look nd",
+            &vertex,
+            &shader,
+            &nd_layout,
+            &["SGL_ND"],
+            nd_format,
+        );
         let ao = queue_pipeline(
             cache,
             "sgl look ao",
+            &vertex,
+            &shader,
             &ao_layout,
             &["SGL_AO"],
             TextureFormat::R8Unorm,
@@ -572,6 +572,8 @@ impl FromWorld for SglLookPipelines {
         let blur_x = queue_pipeline(
             cache,
             "sgl look blur x",
+            &vertex,
+            &shader,
             &blur_layout,
             &["SGL_BLUR"],
             TextureFormat::R8Unorm,
@@ -579,6 +581,8 @@ impl FromWorld for SglLookPipelines {
         let blur_y = queue_pipeline(
             cache,
             "sgl look blur y",
+            &vertex,
+            &shader,
             &blur_layout,
             &["SGL_BLUR", "SGL_BLUR_Y"],
             TextureFormat::R8Unorm,
@@ -586,6 +590,8 @@ impl FromWorld for SglLookPipelines {
         let hlr = queue_pipeline(
             cache,
             "sgl look hlr",
+            &vertex,
+            &shader,
             &hlr_layout,
             &["SGL_HLR"],
             TextureFormat::R8Unorm,
@@ -593,6 +599,8 @@ impl FromWorld for SglLookPipelines {
         let declutter = queue_pipeline(
             cache,
             "sgl look declutter",
+            &vertex,
+            &shader,
             &declutter_layout,
             &["SGL_DECLUTTER"],
             TextureFormat::R8Unorm,
@@ -600,9 +608,11 @@ impl FromWorld for SglLookPipelines {
         let composite = queue_pipeline(
             cache,
             "sgl look composite",
+            &vertex,
+            &shader,
             &composite_layout,
             &["SGL_COMPOSITE"],
-            TextureFormat::bevy_default(),
+            crate::VIEWPORT_TEXTURE_FORMAT,
         );
         Self {
             nd_layout,
@@ -627,7 +637,7 @@ impl FromWorld for SglLookPipelines {
 
 /// 一次全屏三角形：绑定组 0 + 动态偏移，画到 `target`。
 fn draw_fullscreen(
-    render_context: &mut RenderContext,
+    render_context: &mut RenderContext<'_, '_>,
     label: &'static str,
     pipeline: &RenderPipeline,
     bind_group: &BindGroup,
@@ -638,229 +648,213 @@ fn draw_fullscreen(
         label: Some(label),
         color_attachments: &[Some(RenderPassColorAttachment {
             view: target,
+            depth_slice: None,
             resolve_target: None,
             ops: Operations::default(),
         })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
+        multiview_mask: None,
     });
     pass.set_render_pipeline(pipeline);
     pass.set_bind_group(0, bind_group, offsets);
     pass.draw(0..3, 0..1);
 }
 
-#[derive(Default)]
-struct SglLookNode;
-
-impl ViewNode for SglLookNode {
-    type ViewQuery = (
-        &'static ViewTarget,
+/// 挂着 [`SglLookPost`] 的视图各跑一遍：ND → HBAO + 双边模糊 → HLR + 去杂 → 合成。排在 `Core3d` 调度的后处理集合里、
+/// 色调映射之前（原先是渲染图里 `EndMainPass → Tonemapping` 之间的节点）；视图上缺这些组件时不跑。
+fn sgl_look(
+    view: ViewQuery<(
+        &ViewTarget,
         // 两样效果都关时相机不挂 prepass（`sync_camera_look`），合成照跑，所以是可选的。
-        Option<&'static ViewPrepassTextures>,
-        &'static ViewUniformOffset,
-        &'static SglLookTextures,
-        &'static DynamicUniformIndex<SglLookPost>,
-        &'static SglLookPost,
-    );
+        Option<&ViewPrepassTextures>,
+        &ViewUniformOffset,
+        &SglLookTextures,
+        &DynamicUniformIndex<SglLookPost>,
+        &SglLookPost,
+    )>,
+    pipelines: Res<SglLookPipelines>,
+    cache: Res<PipelineCache>,
+    view_uniforms: Res<ViewUniforms>,
+    settings_uniforms: Res<ComponentUniforms<SglLookPost>>,
+    mut render_context: RenderContext,
+) {
+    let (target, prepass, view_offset, textures, settings_index, settings) = view.into_inner();
+    if !settings.active() {
+        return;
+    }
+    let Some(ids) = &pipelines.queued else {
+        return;
+    };
+    let (
+        Some(nd_pipeline),
+        Some(ao_pipeline),
+        Some(blur_x_pipeline),
+        Some(blur_y_pipeline),
+        Some(hlr_pipeline),
+        Some(declutter_pipeline),
+        Some(composite_pipeline),
+    ) = (
+        cache.get_render_pipeline(ids.nd),
+        cache.get_render_pipeline(ids.ao),
+        cache.get_render_pipeline(ids.blur_x),
+        cache.get_render_pipeline(ids.blur_y),
+        cache.get_render_pipeline(ids.hlr),
+        cache.get_render_pipeline(ids.declutter),
+        cache.get_render_pipeline(ids.composite),
+    )
+    else {
+        return;
+    };
+    // 法线纹理只在至少开一样效果时存在；两样都关时合成不读它，调试直出那一格绑 ND 顶位。
+    let normal = prepass.and_then(ViewPrepassTextures::normal_view);
+    if normal.is_none() && !settings.effects_off() {
+        return;
+    }
+    let Some(view_binding) = view_uniforms.uniforms.binding() else {
+        return;
+    };
+    let Some(settings_binding) = settings_uniforms.uniforms().binding() else {
+        return;
+    };
+    let settings_offset = settings_index.index();
+    let device = render_context.render_device().clone();
 
-    fn run(
-        &self,
-        _graph: &mut RenderGraphContext,
-        render_context: &mut RenderContext,
-        (target, prepass, view_offset, textures, settings_index, settings): QueryItem<
-            Self::ViewQuery,
-        >,
-        world: &World,
-    ) -> Result<(), NodeRunError> {
-        if !settings.active() {
-            return Ok(());
-        }
-        let pipelines = world.resource::<SglLookPipelines>();
-        let Some(ids) = &pipelines.queued else {
-            return Ok(());
-        };
-        let cache = world.resource::<PipelineCache>();
-        let (
-            Some(nd_pipeline),
-            Some(ao_pipeline),
-            Some(blur_x_pipeline),
-            Some(blur_y_pipeline),
-            Some(hlr_pipeline),
-            Some(declutter_pipeline),
-            Some(composite_pipeline),
-        ) = (
-            cache.get_render_pipeline(ids.nd),
-            cache.get_render_pipeline(ids.ao),
-            cache.get_render_pipeline(ids.blur_x),
-            cache.get_render_pipeline(ids.blur_y),
-            cache.get_render_pipeline(ids.hlr),
-            cache.get_render_pipeline(ids.declutter),
-            cache.get_render_pipeline(ids.composite),
-        )
-        else {
-            return Ok(());
-        };
-        // 法线纹理只在至少开一样效果时存在；两样都关时合成不读它，调试直出那一格绑 ND 顶位。
-        let normal = prepass.and_then(ViewPrepassTextures::normal_view);
-        if normal.is_none() && !settings.effects_off() {
-            return Ok(());
-        }
-        let Some(view_binding) = world.resource::<ViewUniforms>().uniforms.binding() else {
-            return Ok(());
-        };
-        let Some(settings_binding) = world
-            .resource::<ComponentUniforms<SglLookPost>>()
-            .uniforms()
-            .binding()
-        else {
-            return Ok(());
-        };
-        let settings_offset = settings_index.index();
-        let device = render_context.render_device().clone();
+    // ① ND：prepass 法线纹理（线性深度 + 标记）→ 面法线 × 标记长度、线性深度（两样效果都关时没人读，不跑）。
+    // 不读硬件深度纹理：WebGL2 的 GLSL 后端做不了深度纹理的 textureLoad（阶段四 spike 实测）。
+    if let Some(normal) = normal.filter(|_| !settings.effects_off()) {
+        let nd_bind_group = device.create_bind_group(
+            "sgl look nd bind group",
+            &cache.get_bind_group_layout(&pipelines.nd_layout),
+            &BindGroupEntries::sequential((view_binding.clone(), normal)),
+        );
+        draw_fullscreen(
+            &mut render_context,
+            "sgl look nd",
+            nd_pipeline,
+            &nd_bind_group,
+            &[view_offset.offset],
+            &textures.nd.default_view,
+        );
+    }
 
-        // ① ND：prepass 法线纹理（线性深度 + 标记）→ 面法线 × 标记长度、线性深度（两样效果都关时没人读，不跑）。
-        // 不读硬件深度纹理：WebGL2 的 GLSL 后端做不了深度纹理的 textureLoad（阶段四 spike 实测）。
-        if let Some(normal) = normal.filter(|_| !settings.effects_off()) {
-            let nd_bind_group = device.create_bind_group(
-                "sgl look nd bind group",
-                &pipelines.nd_layout,
-                &BindGroupEntries::sequential((view_binding.clone(), normal)),
-            );
-            draw_fullscreen(
-                render_context,
-                "sgl look nd",
-                nd_pipeline,
-                &nd_bind_group,
-                &[view_offset.offset],
-                &textures.nd.default_view,
-            );
-        }
-
-        // ② HBAO + 双边模糊 X / Y。
-        if settings.ao_on() {
-            let ao_bind_group = device.create_bind_group(
-                "sgl look ao bind group",
-                &pipelines.ao_layout,
-                &BindGroupEntries::sequential((
-                    settings_binding.clone(),
-                    view_binding.clone(),
-                    &textures.nd.default_view,
-                )),
-            );
-            draw_fullscreen(
-                render_context,
-                "sgl look ao",
-                ao_pipeline,
-                &ao_bind_group,
-                &[settings_offset, view_offset.offset],
-                &textures.ao.default_view,
-            );
-            let blur_x_bind_group = device.create_bind_group(
-                "sgl look blur x bind group",
-                &pipelines.blur_layout,
-                &BindGroupEntries::sequential((
-                    settings_binding.clone(),
-                    &textures.nd.default_view,
-                    &textures.ao.default_view,
-                )),
-            );
-            draw_fullscreen(
-                render_context,
-                "sgl look blur x",
-                blur_x_pipeline,
-                &blur_x_bind_group,
-                &[settings_offset],
-                &textures.blur.default_view,
-            );
-            let blur_y_bind_group = device.create_bind_group(
-                "sgl look blur y bind group",
-                &pipelines.blur_layout,
-                &BindGroupEntries::sequential((
-                    settings_binding.clone(),
-                    &textures.nd.default_view,
-                    &textures.blur.default_view,
-                )),
-            );
-            draw_fullscreen(
-                render_context,
-                "sgl look blur y",
-                blur_y_pipeline,
-                &blur_y_bind_group,
-                &[settings_offset],
-                &textures.ao_blurred.default_view,
-            );
-        }
-
-        // ③ HLR 边线 + 去杂。
-        if settings.hlr_on() {
-            let hlr_bind_group = device.create_bind_group(
-                "sgl look hlr bind group",
-                &pipelines.hlr_layout,
-                &BindGroupEntries::sequential((
-                    settings_binding.clone(),
-                    &textures.nd.default_view,
-                )),
-            );
-            draw_fullscreen(
-                render_context,
-                "sgl look hlr",
-                hlr_pipeline,
-                &hlr_bind_group,
-                &[settings_offset],
-                &textures.hlr.default_view,
-            );
-            let declutter_bind_group = device.create_bind_group(
-                "sgl look declutter bind group",
-                &pipelines.declutter_layout,
-                &BindGroupEntries::sequential((
-                    settings_binding.clone(),
-                    &textures.hlr.default_view,
-                )),
-            );
-            draw_fullscreen(
-                render_context,
-                "sgl look declutter",
-                declutter_pipeline,
-                &declutter_bind_group,
-                &[settings_offset],
-                &textures.declutter.default_view,
-            );
-        }
-
-        // ④ 合成：source → destination，画背景、字节域合成与超采样平均（关着的通道由 toggles 在着色器里忽略，
-        // 纹理照绑不读）；后三张只有调试直出（`debug.x ≠ 0`）读。
-        let post = target.post_process_write();
-        let composite_bind_group = device.create_bind_group(
-            "sgl look composite bind group",
-            &pipelines.composite_layout,
+    // ② HBAO + 双边模糊 X / Y。
+    if settings.ao_on() {
+        let ao_bind_group = device.create_bind_group(
+            "sgl look ao bind group",
+            &cache.get_bind_group_layout(&pipelines.ao_layout),
             &BindGroupEntries::sequential((
                 settings_binding.clone(),
-                post.source,
-                &textures.declutter.default_view,
-                &textures.ao_blurred.default_view,
+                view_binding.clone(),
                 &textures.nd.default_view,
-                &textures.hlr.default_view,
-                normal.unwrap_or(&textures.nd.default_view),
             )),
         );
         draw_fullscreen(
-            render_context,
-            "sgl look composite",
-            composite_pipeline,
-            &composite_bind_group,
-            &[settings_offset],
-            post.destination,
+            &mut render_context,
+            "sgl look ao",
+            ao_pipeline,
+            &ao_bind_group,
+            &[settings_offset, view_offset.offset],
+            &textures.ao.default_view,
         );
-        Ok(())
+        let blur_x_bind_group = device.create_bind_group(
+            "sgl look blur x bind group",
+            &cache.get_bind_group_layout(&pipelines.blur_layout),
+            &BindGroupEntries::sequential((
+                settings_binding.clone(),
+                &textures.nd.default_view,
+                &textures.ao.default_view,
+            )),
+        );
+        draw_fullscreen(
+            &mut render_context,
+            "sgl look blur x",
+            blur_x_pipeline,
+            &blur_x_bind_group,
+            &[settings_offset],
+            &textures.blur.default_view,
+        );
+        let blur_y_bind_group = device.create_bind_group(
+            "sgl look blur y bind group",
+            &cache.get_bind_group_layout(&pipelines.blur_layout),
+            &BindGroupEntries::sequential((
+                settings_binding.clone(),
+                &textures.nd.default_view,
+                &textures.blur.default_view,
+            )),
+        );
+        draw_fullscreen(
+            &mut render_context,
+            "sgl look blur y",
+            blur_y_pipeline,
+            &blur_y_bind_group,
+            &[settings_offset],
+            &textures.ao_blurred.default_view,
+        );
     }
+
+    // ③ HLR 边线 + 去杂。
+    if settings.hlr_on() {
+        let hlr_bind_group = device.create_bind_group(
+            "sgl look hlr bind group",
+            &cache.get_bind_group_layout(&pipelines.hlr_layout),
+            &BindGroupEntries::sequential((settings_binding.clone(), &textures.nd.default_view)),
+        );
+        draw_fullscreen(
+            &mut render_context,
+            "sgl look hlr",
+            hlr_pipeline,
+            &hlr_bind_group,
+            &[settings_offset],
+            &textures.hlr.default_view,
+        );
+        let declutter_bind_group = device.create_bind_group(
+            "sgl look declutter bind group",
+            &cache.get_bind_group_layout(&pipelines.declutter_layout),
+            &BindGroupEntries::sequential((settings_binding.clone(), &textures.hlr.default_view)),
+        );
+        draw_fullscreen(
+            &mut render_context,
+            "sgl look declutter",
+            declutter_pipeline,
+            &declutter_bind_group,
+            &[settings_offset],
+            &textures.declutter.default_view,
+        );
+    }
+
+    // ④ 合成：source → destination，画背景、字节域合成与超采样平均（关着的通道由 toggles 在着色器里忽略，
+    // 纹理照绑不读）；后三张只有调试直出（`debug.x ≠ 0`）读。
+    let post = target.post_process_write();
+    let composite_bind_group = device.create_bind_group(
+        "sgl look composite bind group",
+        &cache.get_bind_group_layout(&pipelines.composite_layout),
+        &BindGroupEntries::sequential((
+            settings_binding.clone(),
+            post.source,
+            &textures.declutter.default_view,
+            &textures.ao_blurred.default_view,
+            &textures.nd.default_view,
+            &textures.hlr.default_view,
+            normal.unwrap_or(&textures.nd.default_view),
+        )),
+    );
+    draw_fullscreen(
+        &mut render_context,
+        "sgl look composite",
+        composite_pipeline,
+        &composite_bind_group,
+        &[settings_offset],
+        post.destination,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SHADER: &str = include_str!("sgl_look_post.wgsl");
+    const SHADER: &str = include_str!("sgl_look_post.wesl");
 
     /// E3D 3.1 的常量一字不差，毫米换算按 1 单位 = 100 mm。
     #[test]
@@ -1001,7 +995,7 @@ mod tests {
             "SGL_DECLUTTER",
             "SGL_COMPOSITE",
         ] {
-            assert!(SHADER.contains(&format!("#ifdef {def}")), "{def}");
+            assert!(SHADER.contains(&format!("@if({def})")), "{def}");
         }
         assert!(
             SHADER.contains("debug: vec4<u32>,")

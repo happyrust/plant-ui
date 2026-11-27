@@ -1325,6 +1325,10 @@ fn physical_size(size: UVec2, scale: u32, max_texture_dim: u32) -> UVec2 {
     (size * scale).min(UVec2::splat(max_texture_dim.max(16)))
 }
 
+/// 三维离屏图的格式。Bevy 0.19 起渲染到图像的相机，主纹理就用这张图的格式，后处理合成与选中描边的
+/// 管线目标格式要与它一致（`e3d_look::post`、`selection_outline`）。
+pub(crate) const VIEWPORT_TEXTURE_FORMAT: TextureFormat = TextureFormat::Bgra8UnormSrgb;
+
 /// 不带初始数据：渲染目标第一帧就被整张画满。带数据的话 Bevy 会把一整块零字节传上 GPU（超采样时几十 MB），
 /// WebGL2 还不收 BGRA 的上传（控制台 `texSubImage2D: invalid format`）。
 fn viewport_image(size: UVec2) -> Image {
@@ -1337,7 +1341,7 @@ fn viewport_image(size: UVec2) -> Image {
                 ..default()
             },
             dimension: TextureDimension::D2,
-            format: TextureFormat::Bgra8UnormSrgb,
+            format: VIEWPORT_TEXTURE_FORMAT,
             mip_level_count: 1,
             sample_count: 1,
             usage: TextureUsages::TEXTURE_BINDING
