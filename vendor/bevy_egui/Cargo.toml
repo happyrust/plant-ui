@@ -254,7 +254,7 @@ version = "1"
 optional = true
 
 [dependencies.egui]
-version = "0.36"
+version = "0.37"
 default-features = false
 
 [dependencies.encase]
@@ -308,7 +308,7 @@ features = [
 default-features = false
 
 [dev-dependencies.egui]
-version = "0.36"
+version = "0.37"
 features = ["bytemuck"]
 default-features = false
 
