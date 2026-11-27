@@ -864,7 +864,7 @@ fn convert_vertices_to_polyline(vertices: &[Vec3]) -> anyhow::Result<Polyline> {
 
             let v1 = (cur_pt - last_pt).normalize();
             let v2 = (next_pt - cur_pt).normalize();
-            let angle = (-v1).angle_between(v2);
+            let angle = (-v1).angle_to(v2);
 
             if angle.abs() < 0.001 {
                 // 角度太小，作为直线处理
@@ -965,7 +965,7 @@ pub fn gen_polyline_original(pts: &Vec<Vec3>) -> anyhow::Result<Polyline> {
 
             let mut v1 = (cur_pt - last).normalize();
             let mut v2 = (next - cur_pt).normalize();
-            let angle = (-v1).angle_between(v2);
+            let angle = (-v1).angle_to(v2);
             if angle.abs() < 0.001 {
                 continue;
             }
