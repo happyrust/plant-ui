@@ -91,7 +91,7 @@ pub fn build_model_lines_mesh(points: &[f32]) -> Option<Mesh> {
         return None;
     }
     let mut positions: Vec<[f32; 3]> = Vec::with_capacity((points.len() / 6) * 2);
-    for seg in points.chunks_exact(6) {
+    for seg in points.as_chunks::<6>().0 {
         if !seg.iter().all(|v| v.is_finite()) {
             continue;
         }
