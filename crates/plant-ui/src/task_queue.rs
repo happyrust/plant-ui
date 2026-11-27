@@ -7167,6 +7167,28 @@ mod tests {
         }
     }
 
+    /// 顶栏三枚按钮各发各的命令：收成一张表再画之后，名字和命令不许串。
+    #[test]
+    fn each_bar_button_sends_its_own_command() {
+        let sends = |model: &Vm| -> Vec<(&'static str, Cmd)> {
+            bar_buttons(model)
+                .into_iter()
+                .map(|button| (button.label, button.cmd))
+                .collect()
+        };
+        let mut model = vm(Vec::new(), Vec::new());
+        assert_eq!(
+            sends(&model),
+            vec![
+                ("暂停队列", Cmd::SetQueuePaused(true)),
+                ("立刻扫一遍", Cmd::ScanNow),
+                ("重新生成房间", Cmd::RebuildRooms),
+            ]
+        );
+        model.queue.paused = true;
+        assert_eq!(sends(&model)[0], ("恢复队列", Cmd::SetQueuePaused(false)));
+    }
+
     /// 顶栏的按钮：放得下就带文字，放不下先只留图标，再放不下另起一行。
     #[test]
     fn bar_buttons_shed_their_labels_before_they_move_to_a_second_row() {
