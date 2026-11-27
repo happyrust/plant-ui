@@ -84,7 +84,7 @@ impl RvmGeoInfos {
         //         }
         //     });
         //
-        // final_shape.transform_by_mat(&self.world_transform.compute_matrix().as_dmat4());
+        // final_shape.transform_by_mat(&self.world_transform.to_matrix().as_dmat4());
         // Some(final_shape)
         None
     }
@@ -99,7 +99,7 @@ impl RvmGeoInfos {
         // if ngmr_shapes.is_empty() {   return None;}
 
         // let mut final_shape: Shape = Compound::from_shapes(&ngmr_shapes).into();
-        // final_shape.transform_by_mat(&self.world_transform.compute_matrix().as_dmat4());
+        // final_shape.transform_by_mat(&self.world_transform.to_matrix().as_dmat4());
         // Some(final_shape)
         None
     }
@@ -165,7 +165,7 @@ impl RvmInstGeo {
         // //scale 不能要，已经包含在OCC的真实参数里
         // let mut new_transform = self.transform;
         // new_transform.scale = Vec3::ONE;
-        // shape.transform_by_mat(&new_transform.compute_matrix().as_dmat4());
+        // shape.transform_by_mat(&new_transform.to_matrix().as_dmat4());
         // Some(shape)
         None
     }

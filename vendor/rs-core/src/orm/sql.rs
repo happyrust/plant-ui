@@ -2,7 +2,7 @@ use crate::orm::traits::*;
 use crate::tool::db_tool::db1_dehash;
 use crate::{get_default_pdms_db_info, orm};
 use anyhow::anyhow;
-use bevy_reflect::{DynamicStruct, ReflectFromReflect};
+use bevy_reflect::{ReflectFromReflect, structs::DynamicStruct};
 use sea_orm::DatabaseBackend;
 
 pub fn get_all_create_table_sqls() -> anyhow::Result<Vec<String>> {

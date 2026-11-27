@@ -10,11 +10,11 @@ use crate::tool::hash_tool::hash_two_str;
 use crate::{RefU64, RefnoEnum, gen_bytes_hash};
 use bevy_ecs::prelude::Resource;
 #[cfg(feature = "render")]
-use bevy_render::mesh::PrimitiveTopology::TriangleList;
+use bevy_asset::RenderAssetUsages;
 #[cfg(feature = "render")]
-use bevy_render::mesh::{Indices, Mesh};
+use bevy_mesh::PrimitiveTopology::TriangleList;
 #[cfg(feature = "render")]
-use bevy_render::render_asset::RenderAssetUsages;
+use bevy_mesh::{Indices, Mesh};
 use bevy_transform::components::Transform;
 use dashmap::DashSet;
 use glam::{Vec3, bool, i32, u64};
@@ -468,8 +468,7 @@ impl PlantGeoData {
     ///返回三角模型 （tri_mesh, AABB）
     #[cfg(feature = "render")]
     pub fn gen_bevy_mesh_with_aabb(&self) -> Option<(Mesh, Option<Aabb>)> {
-        let mut mesh =
-            bevy_render::prelude::Mesh::new(TriangleList, RenderAssetUsages::RENDER_WORLD);
+        let mut mesh = Mesh::new(TriangleList, RenderAssetUsages::RENDER_WORLD);
         let d = PlantMesh::default();
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, d.vertices.clone());
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, d.normals.clone());
@@ -652,7 +651,7 @@ impl EleInstGeo {
         new_transform.scale = Vec3::ONE;
         shape
             .as_mut()
-            .transform_by_mat(&new_transform.compute_matrix().as_dmat4());
+            .transform_by_mat(&new_transform.to_matrix().as_dmat4());
         Ok(shape)
     }
 }

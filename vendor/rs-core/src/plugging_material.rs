@@ -1,5 +1,6 @@
 use crate::types::*;
 use bevy_ecs::prelude::Event;
+use bevy_ecs::prelude::Message;
 use bevy_ecs::prelude::Resource;
 use serde::Deserialize;
 use serde::Serialize;
@@ -44,7 +45,7 @@ pub struct PluggingMaterial {
 }
 
 ///发送事件，向数据库里更新封堵材料配置数据
-#[derive(Serialize, Deserialize, Debug, Default, Clone, Event)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Event, Message)]
 pub struct UpdatePluggingSettingEvent {
     pub add_plugging_setting: Vec<PluggingMaterial>,
     pub delete_plugging_setting: Vec<PluggingMaterial>,

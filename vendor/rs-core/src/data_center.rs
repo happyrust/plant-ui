@@ -9,7 +9,6 @@ use crate::data_center::AttrValue::{AttrFloat, AttrStrArray, AttrString};
 use crate::metadata_manager::FileBytes;
 use crate::schema::generate_basic_versioned_schema;
 use crate::types::*;
-use bevy_ecs::prelude::Component;
 use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -488,7 +487,7 @@ pub struct AuditDataVec {
 }
 
 //可提资物资信息
-#[derive(Resource, Default, Clone, Debug, Serialize, Deserialize, Component, PartialEq)]
+#[derive(Resource, Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct VirtualHoleData {
     pub key: String,
     pub No: String,

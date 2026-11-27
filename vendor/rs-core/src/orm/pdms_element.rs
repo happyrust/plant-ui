@@ -2,8 +2,9 @@ use crate::impl_db_op_trait;
 use crate::orm::traits::{DbOpTrait, ReflectDbOpTrait};
 use crate::types::*;
 use bevy_reflect::{
-    DynamicStruct, Reflect, ReflectFromReflect, Struct, TypeRegistry, Typed,
+    Reflect, ReflectFromReflect, TypeRegistry, Typed,
     std_traits::ReflectDefault,
+    structs::{DynamicStruct, Struct},
 };
 use sea_orm::{DatabaseBackend, QueryTrait, Schema, entity::prelude::*};
 use serde::{Deserialize, Serialize};

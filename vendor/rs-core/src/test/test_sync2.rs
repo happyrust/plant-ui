@@ -105,7 +105,7 @@ use crate::types::*;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
-use bevy_reflect::{Reflect, Struct, DynamicStruct, Typed, std_traits::ReflectDefault};
+use bevy_reflect::{Reflect, Typed, std_traits::ReflectDefault, structs::{DynamicStruct, Struct}};
 use sea_orm::{DatabaseBackend, QueryTrait, Schema};
 use crate::orm::traits::{DbOpTrait, ReflectDbOpTrait};
 use crate::impl_db_op_trait;

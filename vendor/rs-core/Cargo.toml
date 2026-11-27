@@ -12,7 +12,9 @@ default = [
     # "debug_spatial",
 ] #"occ", "gen_model", "sql"
 occ = ["dep:opencascade"]
-render = ["dep:bevy_render"]
+# 网格转换（PlantMesh -> bevy Mesh）。Bevy 0.17 起 Mesh 在 bevy_mesh、RenderAssetUsages 在 bevy_asset，
+# 不必再拖整个 bevy_render。
+render = ["dep:bevy_mesh", "dep:bevy_asset"]
 manifold = ["dep:manifold-sys"]
 truck = [
     # "dep:truck-base",
@@ -38,19 +40,21 @@ strum = { version = "0.25.0", features = ["derive"] }
 strum_macros = "0.25"
 deku = "0.16.0"
 smol_str = { version = "0.3.2", features = ["serde"] }
-glam = { version = "0.29.3", features = ["serde", "rkyv"] }
+# 跟 Bevy 0.20 钉的 glam 0.33 走（Transform 的字段就是这一版的类型）。glam 0.30 起的 `rkyv` feature
+# 对应 rkyv 0.8，这里不开：本仓的 rkyv 0.7 归档布局是契约，由 `rkyv_glam` 模块按原布局包装。
+glam = { version = "0.33", features = ["serde"] }
 id_tree = { git = "https://gitee.com/happydpc/id_tree", features = [
     "serde_support",
 ] }
 dashmap = { version = "=7.0.0-rc2", features = ["serde"] }
-hexasphere = "15.0.0"
+hexasphere = "19.0"
 anyhow = "1.0.57"
 #lyon = "1.0.0"
 nalgebra = { git = "https://gitee.com/happydpc/nalgebra", features = [
     "serde",
     "rkyv",
-    "glam029",
-    "convert-glam029",
+    "glam033",
+    "convert-glam033",
 ] }
 # fork 转 path：parry 仓库是 2d/3d 共享顶层 src 的 workspace，cargo vendor 收不到包外共享源码（产物缺 src）
 parry3d = { path = "../forks/parry/crates/parry3d", package = "parry3d", features = [
@@ -90,13 +94,14 @@ log = "0.4.21"
 simplelog = "0.12.2"
 
 
-bevy_transform = { git = "https://gitee.com/happydpc/bevy", package = "bevy_transform", features = [
-    "serialize",
-] }
-bevy_math = { git = "https://gitee.com/happydpc/bevy", package = "bevy_math" }
-bevy_ecs = { git = "https://gitee.com/happydpc/bevy", package = "bevy_ecs" }
-bevy_reflect = { git = "https://gitee.com/happydpc/bevy", package = "bevy_reflect" }
-bevy_render = { git = "https://gitee.com/happydpc/bevy", package = "bevy_render", optional = true }
+# Bevy 用 crates.io 的正式版（以前是 gitee.com/happydpc/bevy 的 fork）。fork 给 Transform 加的两样东西收回本仓：
+# rkyv 派生 -> `rkyv_glam::TransformArchive`；`transform_vec3` / `is_nan` -> `TransformExt`。
+bevy_transform = { version = "0.20.1", features = ["serialize"] }
+bevy_math = { version = "0.20.1" }
+bevy_ecs = { version = "0.20.1" }
+bevy_reflect = { version = "0.20.1" }
+bevy_mesh = { version = "0.20.1", optional = true }
+bevy_asset = { version = "0.20.1", optional = true }
 
 base64 = "0.22.0"
 serde = { version = "1.0.133", features = ["derive"] }

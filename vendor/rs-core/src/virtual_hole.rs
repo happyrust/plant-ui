@@ -3,6 +3,7 @@ use crate::geometry::GeoBasicType;
 use crate::parsed_data::geo_params_data::PdmsGeoParam;
 use crate::types::*;
 use bevy_ecs::event::Event;
+use bevy_ecs::message::Message;
 use bevy_ecs::resource::Resource;
 use bevy_transform::prelude::*;
 use parry3d::bounding_volume::Aabb;
@@ -132,7 +133,7 @@ pub struct ShowReviewerDataVec {
 }
 
 //绘制虚拟孔洞埋件需要的数据
-#[derive(Clone, Debug, Default, Serialize, Deserialize, Event)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Event, Message)]
 pub struct HoleGeoData {
     //图数据库的key
     pub key: String,

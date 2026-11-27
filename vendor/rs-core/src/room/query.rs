@@ -64,7 +64,7 @@ pub async fn query_room_panel_by_point(point: Vec3) -> anyhow::Result<Option<Ref
                 continue;
             };
             let Some(mut tri_mesh) = mesh.get_tri_mesh_with_flag(
-                (geom_inst.world_trans * inst.transform).compute_matrix(),
+                (geom_inst.world_trans * inst.transform).to_matrix(),
                 TriMeshFlags::ORIENTED,
             ) else {
                 continue;

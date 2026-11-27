@@ -1,9 +1,9 @@
 use anyhow::anyhow;
 use bevy_ecs::component::Component;
 #[cfg(feature = "render")]
-use bevy_render::prelude::*;
+use bevy_asset::RenderAssetUsages;
 #[cfg(feature = "render")]
-use bevy_render::render_asset::RenderAssetUsages;
+use bevy_mesh::Mesh;
 use bevy_transform::prelude::Transform;
 use derive_more::{Deref, DerefMut};
 use downcast_rs::*;
@@ -201,8 +201,8 @@ impl PlantMesh {
     ///todo 后面需要把uv使用上
     #[cfg(feature = "render")]
     pub fn gen_bevy_mesh(&self) -> Mesh {
-        use bevy_render::mesh::Indices;
-        use bevy_render::render_resource::PrimitiveTopology::TriangleList;
+        use bevy_mesh::Indices;
+        use bevy_mesh::PrimitiveTopology::TriangleList;
 
         let mut mesh = Mesh::new(TriangleList, RenderAssetUsages::default());
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.vertices.clone());

@@ -1,4 +1,4 @@
-use bevy_reflect::{DynamicStruct, reflect_trait};
+use bevy_reflect::{reflect_trait, structs::DynamicStruct};
 use sea_orm::{DatabaseBackend, DatabaseConnection};
 
 #[reflect_trait]

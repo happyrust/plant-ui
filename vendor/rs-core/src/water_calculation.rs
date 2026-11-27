@@ -1,6 +1,7 @@
 use crate::types::*;
 use bevy_ecs::prelude::Component;
 use bevy_ecs::prelude::Event;
+use bevy_ecs::prelude::Message;
 use bevy_ecs::prelude::Resource;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -29,7 +30,7 @@ pub struct FloodingHoleVec {
 }
 
 ///导出水淹计算stp需要用到的数据
-#[derive(Clone, Debug, Default, Event, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Event, Message, Deserialize, Serialize)]
 pub struct ExportFloodingStpEvent {
     ///文件名
     pub file_name: String,
@@ -103,7 +104,7 @@ impl ExportFloodingStpEvent {
 }
 
 ///将水淹计算保存到图数据库
-#[derive(Clone, Debug, Default, Event, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Event, Message, Deserialize, Serialize)]
 pub struct FloodingStpToArangodb {
     pub _key: String,
     //文件名
@@ -117,7 +118,7 @@ pub struct FloodingStpToArangodb {
 }
 
 ///将数据库中的数据组织成资源，导出历史记录时使用
-#[derive(Resource, Clone, Debug, Default, Event, Deserialize, Serialize)]
+#[derive(Resource, Clone, Debug, Default, Event, Message, Deserialize, Serialize)]
 pub struct FloodingStpToArangodbVec {
     pub data: Vec<FloodingStpToArangodb>,
 }

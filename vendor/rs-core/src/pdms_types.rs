@@ -15,7 +15,7 @@ use bevy_ecs::prelude::*;
 use bevy_math::*;
 use bevy_reflect::Reflect;
 #[cfg(feature = "render")]
-use bevy_render::prelude::*;
+use bevy_mesh::prelude::*;
 use bevy_transform::prelude::*;
 use dashmap::DashMap;
 use derive_more::{Deref, DerefMut};

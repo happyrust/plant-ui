@@ -18,7 +18,7 @@ use crate::{
 };
 use crate::{pdms_types::*, query_refno_sesno};
 use bevy_ecs::component::Component;
-use bevy_reflect::{DynamicStruct, Reflect};
+use bevy_reflect::{Reflect, structs::DynamicStruct};
 use derive_more::{Deref, DerefMut};
 use glam::{Affine3A, DMat3, DQuat, DVec3, Mat3, Mat4, Quat, Vec3};
 use indexmap::IndexMap;

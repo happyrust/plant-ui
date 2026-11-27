@@ -1,6 +1,7 @@
 use crate::types::*;
 use bevy_ecs::prelude::Component;
 use bevy_ecs::prelude::Event;
+use bevy_ecs::prelude::Message;
 use bevy_ecs::prelude::Resource;
 use bevy_transform::prelude::Transform;
 use serde::{Deserialize, Serialize};
@@ -171,7 +172,7 @@ pub struct VagueSearchExportRequest {
 }
 
 ///显示范围内所有模型
-#[derive(Clone, Debug, Default, Serialize, Deserialize, Event)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Event, Message)]
 pub struct ShowModelInRangeEvent {
     pub refno: RefU64,
     pub range: f32,
@@ -187,7 +188,7 @@ pub struct ReviewBluePrint {
 }
 
 ///得到编校审上传图纸Event
-#[derive(Clone, Debug, Default, Event, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Event, Message, Serialize, Deserialize)]
 pub struct GetBluePrintEvent {
     pub filter_type: String,
     pub filter_value: String,
