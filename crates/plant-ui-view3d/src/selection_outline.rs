@@ -8,45 +8,37 @@
 //! - 遮罩相机是主相机的子实体（位姿天然一致），只看 [`MASK_LAYER`]，把选中件原样画进一张遮罩图——只用它的
 //!   alpha。别的构件不在这一层，所以遮罩是选中件**不被遮挡**的整个剪影。遮罩图按屏幕分辨率的
 //!   [`MASK_SUPERSAMPLE`] 倍画，不开多重采样（缘由见 [`spawn_selection_mask`]）。
-//! - 主相机的 `Core3d` 图里、E3D 后处理之后加一个全屏节点，分两段：先把遮罩平均成一张屏幕分辨率的覆盖率图
-//!   （`selection_mask_resolve.wgsl`，抗锯齿出在这一步），再给离剪影不到 [`SelectionOutline::width_px`]
-//!   像素、自己又不在剪影里的像素叠上描边色（`selection_outline.wgsl`）。
+//! - 主相机的 `Core3d` 调度里、E3D 后处理之后加一个全屏系统，分两段：先把遮罩平均成一张屏幕分辨率的覆盖率图
+//!   （`selection_mask_resolve.wesl`，抗锯齿出在这一步），再给离剪影不到 [`SelectionOutline::width_px`]
+//!   像素、自己又不在剪影里的像素叠上描边色（`selection_outline.wesl`）。
 //!
-//! 没有选中件时遮罩相机关着、节点不提取，不花一点帧时间；遮罩相机还跟着空闲停画的闸门（`render_gate`）一起停。
+//! 没有选中件时遮罩相机关着、描边不提取，不花一点帧时间；遮罩相机还跟着空闲停画的闸门（`render_gate`）一起停。
 //! 遮罩用选中件自己的材质画，半透明的选中件在遮罩里也是半透明的，着色器按邻域里的最大 alpha 归一后再判内外。
 
-use bevy::asset::{load_internal_asset, weak_handle};
-use bevy::core_pipeline::core_3d::graph::{Core3d, Node3d};
-use bevy::core_pipeline::fullscreen_vertex_shader::fullscreen_shader_vertex_state;
-use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::asset::{embedded_asset, load_embedded_asset};
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{ClearColorConfig, RenderTarget};
+use bevy::core_pipeline::schedule::Core3d;
+use bevy::core_pipeline::tonemapping::{Tonemapping, tonemapping};
+use bevy::core_pipeline::{Core3dSystems, FullscreenShader};
 use bevy::ecs::query::QueryItem;
 use bevy::prelude::*;
-use bevy::render::RenderApp;
-use bevy::render::camera::{ClearColorConfig, RenderTarget};
 use bevy::render::extract_component::{
     ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin,
     UniformComponentPlugin,
 };
 use bevy::render::render_asset::RenderAssets;
-use bevy::render::render_graph::{
-    NodeRunError, RenderGraphApp, RenderGraphContext, RenderLabel, ViewNode, ViewNodeRunner,
-};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_buffer};
 use bevy::render::render_resource::*;
-use bevy::render::renderer::{RenderContext, RenderDevice};
+use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
+use bevy::render::sync_component::SyncComponent;
 use bevy::render::texture::GpuImage;
-use bevy::render::view::{NoIndirectDrawing, RenderLayers, ViewTarget};
+use bevy::render::view::{NoIndirectDrawing, ViewTarget};
+use bevy::render::{GpuResourceAppExt, RenderApp};
 
 use crate::e3d_look::post::SglLookLabel;
 use crate::look_materials::LookMaterials;
 use crate::{ModelMesh, View3d, ViewCamera, physical_size};
-
-/// `selection_outline.wgsl`，[`SelectionOutlinePlugin::build`] 里 `load_internal_asset!` 装进来。
-pub(crate) const SELECTION_OUTLINE_SHADER: Handle<Shader> =
-    weak_handle!("7d2b9c64-3f18-4e0a-b5d7-91c4a6e2f803");
-/// `selection_mask_resolve.wgsl`，同上。
-const SELECTION_MASK_RESOLVE_SHADER: Handle<Shader> =
-    weak_handle!("c41e7a05-8d36-4b9f-a2e1-5f7093bd64a8");
 
 /// 选中件在缺省的 0 层之外多挂的那一层；遮罩相机只看它。
 pub(crate) const MASK_LAYER: usize = 1;
@@ -77,7 +69,7 @@ pub(crate) fn outline_width_px(pixels_per_point: f32) -> f32 {
 }
 
 /// 挂在主相机上的描边设置。总在相机上，没有选中件（[`Self::active`] 为 false）时 [`ExtractComponent`]
-/// 不提取——渲染世界里没有它，节点就不跑。
+/// 不提取——渲染世界里没有它，描边系统就不跑。
 #[derive(Component, Debug, Clone, PartialEq)]
 pub(crate) struct SelectionOutline {
     /// 遮罩图：选中件的剪影（只用 alpha），遮罩相机的输出。尺寸见 [`mask_size`]，由 [`sync_selection_mask`]
@@ -107,7 +99,7 @@ impl SelectionOutline {
 #[derive(Component)]
 pub(crate) struct SelectionMaskCamera;
 
-/// 着色器 uniform（`selection_outline.wgsl` 的 `SelectionOutline`）。
+/// 着色器 uniform（`selection_outline.wesl` 的 `SelectionOutline`）。
 #[derive(Component, Debug, Clone, Copy, ShaderType)]
 pub(crate) struct SelectionOutlineUniform {
     /// rgb = 描边色（sRGB 字节 / 255，着色器在字节域里叠），a = 强度。
@@ -116,7 +108,7 @@ pub(crate) struct SelectionOutlineUniform {
     params: Vec4,
 }
 
-/// 渲染世界里这个视图用哪两张图。节点按它在不在来判「这一帧画不画描边」：不提取时它被摘掉，
+/// 渲染世界里这个视图用哪两张图。描边系统按它在不在来判「这一帧画不画描边」：不提取时它被摘掉，
 /// 而 `DynamicUniformIndex` 会留在实体上，不能拿来判。
 #[derive(Component, Debug, Clone, Copy)]
 pub(crate) struct SelectionOutlineMask {
@@ -124,12 +116,16 @@ pub(crate) struct SelectionOutlineMask {
     coverage: AssetId<Image>,
 }
 
-impl ExtractComponent for SelectionOutline {
+impl SyncComponent<RenderApp> for SelectionOutline {
+    type Target = (SelectionOutlineUniform, SelectionOutlineMask);
+}
+
+impl ExtractComponent<RenderApp> for SelectionOutline {
     type QueryData = &'static SelectionOutline;
     type QueryFilter = ();
     type Out = (SelectionOutlineUniform, SelectionOutlineMask);
 
-    fn extract_component(item: QueryItem<'_, Self::QueryData>) -> Option<Self::Out> {
+    fn extract_component(item: QueryItem<'_, '_, Self::QueryData>) -> Option<Self::Out> {
         item.active.then(|| {
             (
                 item.uniform(),
@@ -149,7 +145,7 @@ fn mask_image(size: UVec2) -> Image {
     target_image(
         "plant-ui selection mask",
         size,
-        TextureFormat::bevy_default(),
+        TextureFormat::Rgba8UnormSrgb,
     )
 }
 
@@ -238,11 +234,11 @@ pub(crate) fn spawn_selection_mask(
         Camera3d::default(),
         Camera {
             order: -1,
-            target: RenderTarget::Image(mask.clone().into()),
             clear_color: ClearColorConfig::Custom(Color::NONE),
             is_active: false,
             ..default()
         },
+        RenderTarget::Image(mask.clone().into()),
         Transform::IDENTITY,
         Msaa::Off,
         Tonemapping::None,
@@ -345,18 +341,8 @@ pub(crate) struct SelectionOutlinePlugin;
 
 impl Plugin for SelectionOutlinePlugin {
     fn build(&self, app: &mut App) {
-        load_internal_asset!(
-            app,
-            SELECTION_OUTLINE_SHADER,
-            "selection_outline.wgsl",
-            Shader::from_wgsl
-        );
-        load_internal_asset!(
-            app,
-            SELECTION_MASK_RESOLVE_SHADER,
-            "selection_mask_resolve.wgsl",
-            Shader::from_wgsl
-        );
+        embedded_asset!(app, "selection_outline.wesl");
+        embedded_asset!(app, "selection_mask_resolve.wesl");
         app.add_plugins((
             ExtractComponentPlugin::<SelectionOutline>::default(),
             UniformComponentPlugin::<SelectionOutlineUniform>::default(),
@@ -365,36 +351,26 @@ impl Plugin for SelectionOutlinePlugin {
             return;
         };
         // 排在 E3D 后处理之后：描边不该被边线 / 伪阴影压暗，也不参与它的字节域合成；色调映射之前，FXAA 顺带把它抹匀。
-        // PBR 外观下前一个节点不跑，这里就是主通道之后的第一段。
+        // PBR 外观下前一个系统不跑，这里就是主通道之后的第一段。
         render_app
-            .add_render_graph_node::<ViewNodeRunner<SelectionOutlineNode>>(
+            .init_gpu_resource::<SelectionOutlinePipeline>()
+            .add_systems(
                 Core3d,
-                SelectionOutlineLabel,
-            )
-            .add_render_graph_edges(
-                Core3d,
-                (SglLookLabel, SelectionOutlineLabel, Node3d::Tonemapping),
+                selection_outline
+                    .in_set(Core3dSystems::PostProcess)
+                    .after(SglLookLabel)
+                    .before(tonemapping),
             );
     }
-
-    fn finish(&self, app: &mut App) {
-        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
-            return;
-        };
-        render_app.init_resource::<SelectionOutlinePipeline>();
-    }
 }
-
-#[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
-struct SelectionOutlineLabel;
 
 #[derive(Resource)]
 struct SelectionOutlinePipeline {
     /// 第一段（遮罩 → 覆盖率）。
-    resolve_layout: BindGroupLayout,
+    resolve_layout: BindGroupLayoutDescriptor,
     resolve_id: CachedRenderPipelineId,
     /// 第二段（描边）。
-    outline_layout: BindGroupLayout,
+    outline_layout: BindGroupLayoutDescriptor,
     outline_id: CachedRenderPipelineId,
     /// 两段共用的线性采样器。第一段靠它在屏幕像素的中心一次取到 2×2 个遮罩像素的平均；第二段按 uv 采覆盖率图，
     /// 颜色目标可以是它的整数倍（超采样），描边外沿也靠线性采样渐隐。
@@ -403,9 +379,8 @@ struct SelectionOutlinePipeline {
 
 impl FromWorld for SelectionOutlinePipeline {
     fn from_world(world: &mut World) -> Self {
-        let device = world.resource::<RenderDevice>();
         // 遮罩（按 uv 采样）、采样器
-        let resolve_layout = device.create_bind_group_layout(
+        let resolve_layout = BindGroupLayoutDescriptor::new(
             "selection mask resolve layout",
             &BindGroupLayoutEntries::sequential(
                 ShaderStages::FRAGMENT,
@@ -416,7 +391,7 @@ impl FromWorld for SelectionOutlinePipeline {
             ),
         );
         // 设置、颜色（按像素读）、覆盖率（按 uv 采样）、采样器
-        let outline_layout = device.create_bind_group_layout(
+        let outline_layout = BindGroupLayoutDescriptor::new(
             "selection outline layout",
             &BindGroupLayoutEntries::sequential(
                 ShaderStages::FRAGMENT,
@@ -428,24 +403,32 @@ impl FromWorld for SelectionOutlinePipeline {
                 ),
             ),
         );
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("selection outline sampler"),
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            ..default()
-        });
+        let sampler = world
+            .resource::<RenderDevice>()
+            .create_sampler(&SamplerDescriptor {
+                label: Some("selection outline sampler"),
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                ..default()
+            });
+        let vertex = world.resource::<FullscreenShader>().to_vertex_state();
+        let resolve_shader = load_embedded_asset!(world, "selection_mask_resolve.wesl");
+        let outline_shader = load_embedded_asset!(world, "selection_outline.wesl");
         let pipeline_cache = world.resource::<PipelineCache>();
         let resolve_id = pipeline_cache.queue_render_pipeline(fullscreen_pipeline(
             "selection mask resolve",
+            &vertex,
             &resolve_layout,
-            SELECTION_MASK_RESOLVE_SHADER,
+            resolve_shader,
             COVERAGE_FORMAT,
         ));
+        // 主相机画到离屏图上，主纹理就是那张图的格式。
         let outline_id = pipeline_cache.queue_render_pipeline(fullscreen_pipeline(
             "selection outline",
+            &vertex,
             &outline_layout,
-            SELECTION_OUTLINE_SHADER,
-            TextureFormat::bevy_default(),
+            outline_shader,
+            crate::VIEWPORT_TEXTURE_FORMAT,
         ));
         Self {
             resolve_layout,
@@ -460,123 +443,113 @@ impl FromWorld for SelectionOutlinePipeline {
 /// 一段全屏三角形的管线：片元入口 `fragment`，整张覆盖目标，不混合。
 fn fullscreen_pipeline(
     label: &'static str,
-    layout: &BindGroupLayout,
+    vertex: &VertexState,
+    layout: &BindGroupLayoutDescriptor,
     shader: Handle<Shader>,
     format: TextureFormat,
 ) -> RenderPipelineDescriptor {
     RenderPipelineDescriptor {
         label: Some(label.into()),
         layout: vec![layout.clone()],
-        vertex: fullscreen_shader_vertex_state(),
+        vertex: vertex.clone(),
         fragment: Some(FragmentState {
             shader,
-            shader_defs: vec![],
-            entry_point: "fragment".into(),
+            entry_point: Some("fragment".into()),
             targets: vec![Some(ColorTargetState {
                 format,
                 blend: None,
                 write_mask: ColorWrites::ALL,
             })],
+            ..default()
         }),
-        primitive: PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: MultisampleState::default(),
-        push_constant_ranges: vec![],
-        zero_initialize_workgroup_memory: false,
+        ..default()
     }
 }
 
-#[derive(Default)]
-struct SelectionOutlineNode;
-
-impl ViewNode for SelectionOutlineNode {
-    type ViewQuery = (
-        &'static ViewTarget,
-        &'static DynamicUniformIndex<SelectionOutlineUniform>,
-        &'static SelectionOutlineMask,
+/// 主相机挂着 [`SelectionOutlineMask`]（有选中件）时跑两段：遮罩平均成覆盖率，再把描边叠到主纹理上。排在
+/// `Core3d` 调度的后处理集合里、E3D 后处理之后、色调映射之前；视图上缺这些组件时不跑。
+fn selection_outline(
+    view: ViewQuery<(
+        &ViewTarget,
+        &DynamicUniformIndex<SelectionOutlineUniform>,
+        &SelectionOutlineMask,
+    )>,
+    pipeline: Res<SelectionOutlinePipeline>,
+    pipeline_cache: Res<PipelineCache>,
+    outline_uniforms: Res<ComponentUniforms<SelectionOutlineUniform>>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
+    mut render_context: RenderContext,
+) {
+    let (target, uniform_index, images) = view.into_inner();
+    // 两条管线、uniform、两张图的 GPU 纹理都齐了才翻主纹理：`post_process_write` 一调就换了源与目标，
+    // 之后不写满目标就会露出上一帧的内容。
+    let (Some(resolve_pipeline), Some(outline_pipeline)) = (
+        pipeline_cache.get_render_pipeline(pipeline.resolve_id),
+        pipeline_cache.get_render_pipeline(pipeline.outline_id),
+    ) else {
+        return;
+    };
+    let Some(uniforms) = outline_uniforms.uniforms().binding() else {
+        return;
+    };
+    let (Some(mask), Some(coverage)) =
+        (gpu_images.get(images.mask), gpu_images.get(images.coverage))
+    else {
+        return;
+    };
+    let post = target.post_process_write();
+    let device = render_context.render_device();
+    let resolve_bind_group = device.create_bind_group(
+        "selection mask resolve bind group",
+        &pipeline_cache.get_bind_group_layout(&pipeline.resolve_layout),
+        &BindGroupEntries::sequential((&mask.texture_view, &pipeline.sampler)),
     );
-
-    fn run(
-        &self,
-        _graph: &mut RenderGraphContext,
-        render_context: &mut RenderContext,
-        (target, uniform_index, images): QueryItem<Self::ViewQuery>,
-        world: &World,
-    ) -> Result<(), NodeRunError> {
-        // 两条管线、uniform、两张图的 GPU 纹理都齐了才翻主纹理：`post_process_write` 一调就换了源与目标，
-        // 之后不写满目标就会露出上一帧的内容。
-        let pipeline = world.resource::<SelectionOutlinePipeline>();
-        let pipeline_cache = world.resource::<PipelineCache>();
-        let (Some(resolve_pipeline), Some(outline_pipeline)) = (
-            pipeline_cache.get_render_pipeline(pipeline.resolve_id),
-            pipeline_cache.get_render_pipeline(pipeline.outline_id),
-        ) else {
-            return Ok(());
-        };
-        let Some(uniforms) = world
-            .resource::<ComponentUniforms<SelectionOutlineUniform>>()
-            .uniforms()
-            .binding()
-        else {
-            return Ok(());
-        };
-        let gpu_images = world.resource::<RenderAssets<GpuImage>>();
-        let (Some(mask), Some(coverage)) =
-            (gpu_images.get(images.mask), gpu_images.get(images.coverage))
-        else {
-            return Ok(());
-        };
-        let post = target.post_process_write();
-        let device = render_context.render_device();
-        let resolve_bind_group = device.create_bind_group(
-            "selection mask resolve bind group",
-            &pipeline.resolve_layout,
-            &BindGroupEntries::sequential((&mask.texture_view, &pipeline.sampler)),
-        );
-        let outline_bind_group = device.create_bind_group(
-            "selection outline bind group",
-            &pipeline.outline_layout,
-            &BindGroupEntries::sequential((
-                uniforms,
-                post.source,
-                &coverage.texture_view,
-                &pipeline.sampler,
-            )),
-        );
-        // 第一段：遮罩相机这一帧刚画完的遮罩（它排在主相机之前）平均成屏幕分辨率的覆盖率。
-        {
-            let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
-                label: Some("selection mask resolve"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &coverage.texture_view,
-                    resolve_target: None,
-                    ops: Operations::default(),
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_render_pipeline(resolve_pipeline);
-            pass.set_bind_group(0, &resolve_bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        // 第二段：描边叠到主纹理上。
+    let outline_bind_group = device.create_bind_group(
+        "selection outline bind group",
+        &pipeline_cache.get_bind_group_layout(&pipeline.outline_layout),
+        &BindGroupEntries::sequential((
+            uniforms,
+            post.source,
+            &coverage.texture_view,
+            &pipeline.sampler,
+        )),
+    );
+    // 第一段：遮罩相机这一帧刚画完的遮罩（它排在主相机之前）平均成屏幕分辨率的覆盖率。
+    {
         let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("selection outline"),
+            label: Some("selection mask resolve"),
             color_attachments: &[Some(RenderPassColorAttachment {
-                view: post.destination,
+                view: &coverage.texture_view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: Operations::default(),
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
-        pass.set_render_pipeline(outline_pipeline);
-        pass.set_bind_group(0, &outline_bind_group, &[uniform_index.index()]);
+        pass.set_render_pipeline(resolve_pipeline);
+        pass.set_bind_group(0, &resolve_bind_group, &[]);
         pass.draw(0..3, 0..1);
-        Ok(())
     }
+    // 第二段：描边叠到主纹理上。
+    let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("selection outline"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: post.destination,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations::default(),
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_render_pipeline(outline_pipeline);
+    pass.set_bind_group(0, &outline_bind_group, &[uniform_index.index()]);
+    pass.draw(0..3, 0..1);
 }
 
 #[cfg(test)]
@@ -595,8 +568,8 @@ mod tests {
         DEFAULT_MAX_TEXTURE_DIM, OrbitCamera, PreparedResize, ViewportRenderCamera, blank_view,
     };
 
-    const SHADER: &str = include_str!("selection_outline.wgsl");
-    const RESOLVE_SHADER: &str = include_str!("selection_mask_resolve.wgsl");
+    const SHADER: &str = include_str!("selection_outline.wesl");
+    const RESOLVE_SHADER: &str = include_str!("selection_mask_resolve.wesl");
 
     /// 主相机 + 遮罩相机 + 空闲停画的闸门，没有渲染器。返回（App，主相机，遮罩相机），已经跑过一帧。
     fn outline_app() -> (App, Entity, Entity) {

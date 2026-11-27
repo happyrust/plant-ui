@@ -1,12 +1,12 @@
 // 选中描边的第二段（ADR-0032 修订 2026-11-18）：读选中件剪影的覆盖率图，在剪影外沿叠一圈描边色。
 // 遮罩里只有选中件、没有别的构件，所以被挡住的那一段轮廓也在：描边会画在挡它的构件上（plant3d-web 的 OutlinePass 同口径）。
 //
-// 覆盖率图（单通道，屏幕分辨率）是第一段 `selection_mask_resolve.wgsl` 把遮罩相机画的 alpha 平均出来的，选中件的边缘
+// 覆盖率图（单通道，屏幕分辨率）是第一段 `selection_mask_resolve.wesl` 把遮罩相机画的 alpha 平均出来的，选中件的边缘
 // 在里面是连续的灰度。这里按 uv 线性采样它；颜色目标可以是它的整数倍（E3D 外观的超采样），按像素坐标读。
 // 遮罩是选中件用自己的材质画出来的：半透明的选中件覆盖率也不到 1，所以内外不按绝对值判，按邻域里的
 // 最大值（level）归一后再判——不透明件 level = 1，归一等于没做。
 
-#import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput
+import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 
 struct SelectionOutline {
     // rgb = 描边色（sRGB 字节 / 255），a = 强度
