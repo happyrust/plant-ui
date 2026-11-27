@@ -7020,6 +7020,12 @@ mod tests {
                 let texts = painted_rects(&model, size);
                 let says = |needle: &str| texts.iter().any(|(text, _)| text.contains(needle));
                 assert!(says("运行 "), "顶栏没画出来：{texts:?}");
+                // 队列里有行，行就得真的画出来：列表区要是缩没了，下面「字不相交」会白白通过。
+                assert_eq!(
+                    says("db7001"),
+                    !model.queue.rows.is_empty(),
+                    "行没画对：{texts:?}"
+                );
                 // 这条测试量的是字占的地方：字体要是没给汉字留宽度，它什么都量不出来。
                 let lane = texts
                     .iter()
@@ -7082,6 +7088,12 @@ mod tests {
                 // 面板够高的时候，房间那一句所在的一行和它下面的字，都是贴底那一格自己的。
                 let tall = painted(480.0);
                 let lane = lane_top(&tall).expect("房间那一格该画出来");
+                // 有行的队列，面板够高的时候行得在，理由同上一条测试。
+                assert_eq!(
+                    tall.iter().any(|(text, _)| text == "db7001"),
+                    !make().queue.rows.is_empty(),
+                    "行没画对：{tall:?}"
+                );
                 let pinned: Vec<&str> = tall
                     .iter()
                     .filter(|(_, at)| at.bottom() > lane)

@@ -356,7 +356,7 @@ cargo run -p rs-plant
 
 验证过的（记录与截图：`docs/evidence/2026-11-26-data-handover-sim-inspection.md`）：
 
-- `cargo clippy -p plant-ui -p rs-plant --all-targets` 通过；`cargo test -p plant-ui -p rs-plant` 全过（最后一次 2026-11-27 07:37，并入 v0.1.19 之后：plant-ui 369 条、rs-plant 326 条，另有 1 条手动实测默认不跑），
+- `cargo clippy -p plant-ui -p rs-plant --all-targets` 通过；`cargo test -p plant-ui -p rs-plant` 全过（最后一次 2026-11-27 08:05，并入 v0.1.19 之后：plant-ui 369 条、rs-plant 326 条，另有 1 条手动实测默认不跑），
   旧入口的测试一条没改。
 - 模拟模式（`PLANT_UI_SIM=1`）下用验收探针把整条路点了一遍：菜单 → 开窗 → 添加 → 检查 → 硬拦 → 更新到最新（增量 + 首次导入）→
   自动重新检查 → 放行 → 文件又存盘后自己变回落后 → 再更新 → 提交前再查 → 确认删除 → 已提交；另有阻断库、移出元素、收成一条、
