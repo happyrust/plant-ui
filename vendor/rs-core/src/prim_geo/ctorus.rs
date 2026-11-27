@@ -1,4 +1,5 @@
 use bevy_ecs::prelude::*;
+use crate::types::TransformExt;
 use bevy_transform::prelude::Transform;
 use glam::{DVec2, DVec3, Quat, Vec3};
 use std::collections::hash_map::DefaultHasher;

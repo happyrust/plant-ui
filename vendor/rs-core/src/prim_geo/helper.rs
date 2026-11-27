@@ -166,6 +166,18 @@ impl Ray2D {
     }
 }
 
+/// 3×3 求逆，行列式取 `z · (x × y)`，也就是 glam 0.29 的算式。
+///
+/// glam 0.33 的 `Mat3::inverse` 把行列式改成了 `x · (y × z)`，结果末位会差。[`RotateInfo::cal_rotate_info`]
+/// 算出来的圆心、半径直接进落库的弯头几何，所以这里不跟上游的新写法。
+fn mat3_inverse(m: &Mat3) -> Mat3 {
+    let yz = m.y_axis.cross(m.z_axis);
+    let zx = m.z_axis.cross(m.x_axis);
+    let xy = m.x_axis.cross(m.y_axis);
+    let inv_det = Vec3::splat(m.z_axis.dot(xy).recip());
+    Mat3::from_cols(yz * inv_det, zx * inv_det, xy * inv_det).transpose()
+}
+
 #[derive(Default, Debug)]
 pub struct RotateInfo {
     pub center: Vec3,
@@ -209,7 +221,7 @@ impl RotateInfo {
         let mat3 = Mat3::from_cols(pb_dir, y_dir, axis_z);
 
         //先转换到二维平面
-        let trans = mat3.inverse();
+        let trans = mat3_inverse(&mat3);
         let pa_2d = (trans * pa_dir).truncate();
         let pb_2d = (trans * pb_dir).truncate();
         // dbg!(pa_2d);

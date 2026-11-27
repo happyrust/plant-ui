@@ -37,7 +37,7 @@ pub async fn get_local_transform(
 ) -> anyhow::Result<Option<Transform>> {
     get_local_mat4(refno, parent_refno)
         .await
-        .map(|m| m.map(|x| Transform::from_matrix(x.as_mat4())))
+        .map(|m| m.map(|x| crate::transform_from_mat4(x.as_mat4())))
 }
 
 /// Calculate the local transformation matrix for an entity relative to its parent
@@ -121,7 +121,7 @@ pub async fn get_local_mat4(
                     .await?
                     .unwrap_or(DMat4::IDENTITY);
                 let c_local_mat = parent_world.inverse() * c_world;
-                let c_t = Transform::from_matrix(c_local_mat.as_mat4());
+                let c_t = crate::transform_from_mat4(c_local_mat.as_mat4());
 
                 let jlin_offset = c_t.rotation.as_dquat() * jlin_pos;
                 let c_axis = c_t.rotation.as_dquat() * DVec3::Z;
@@ -361,7 +361,7 @@ pub async fn get_local_mat4(
 pub async fn get_world_transform(refno: RefnoEnum) -> anyhow::Result<Option<Transform>> {
     get_world_mat4(refno)
         .await
-        .map(|m| m.map(|x| Transform::from_matrix(x.as_mat4())))
+        .map(|m| m.map(|x| crate::transform_from_mat4(x.as_mat4())))
 }
 
 /// Calculate the world transformation matrix for an entity by combining local transforms

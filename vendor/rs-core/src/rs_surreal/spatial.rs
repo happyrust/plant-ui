@@ -195,7 +195,7 @@ pub async fn get_spline_line_dir(refno: RefnoEnum) -> anyhow::Result<DVec3> {
 pub async fn get_world_transform(refno: RefnoEnum) -> anyhow::Result<Option<Transform>> {
     get_world_mat4(refno, false)
         .await
-        .map(|m| m.map(|x| Transform::from_matrix(x.as_mat4())))
+        .map(|m| m.map(|x| crate::transform_from_mat4(x.as_mat4())))
 }
 
 //获得世界坐标系

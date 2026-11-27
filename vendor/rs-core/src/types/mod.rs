@@ -16,6 +16,7 @@ pub mod table;
 
 use glam::u32;
 pub use refno::*;
+pub use rs_transform::{TransformExt, transform_from_mat4};
 
 pub type NounHash = u32;
 
