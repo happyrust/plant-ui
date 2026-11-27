@@ -57,7 +57,7 @@ fn shadow_participant(n: vec3<f32>) -> bool {
     return effect_code(n) >= 2;
 }
 
-// 与 sgl_look.wgsl 的 encode_linear_depth 是一对：法线纹理 RGB 的 3 × 10 bit 定点 → 线性眼空间深度（世界单位）。
+// 与 ../sgl_look.wesl 的 encode_linear_depth 是一对：法线纹理 RGB 的 3 × 10 bit 定点 → 线性眼空间深度（世界单位）。
 // 清零的纹理（没画过的像素）解出 0 = 背景。
 const ND_DEPTH_RANGE: f32 = 65504.0;
 

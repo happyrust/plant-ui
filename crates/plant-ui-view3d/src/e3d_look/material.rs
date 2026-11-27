@@ -17,20 +17,25 @@
 //! prepass 片元把「参与标记」（bit0 边线、bit1 伪阴影）写进法线纹理的 alpha（`Rgb10a2Unorm` 的 2 bit），
 //! 阶段二的边线 / 伪阴影通道读它。
 
-use bevy::asset::weak_handle;
+use bevy::asset::{AssetPath, embedded_path};
+use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::reflect::TypePath;
-use bevy::render::mesh::MeshVertexBufferLayoutRef;
 use bevy::render::render_resource::{
-    AsBindGroup, RenderPipelineDescriptor, ShaderRef, ShaderType, SpecializedMeshPipelineError,
+    AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
 };
+use bevy::shader::ShaderRef;
 
 use super::colour_table::rgb_bytes;
 use super::presets::{SGL_ENV_GROUND_LUM, SGL_ENV_SKY_LUM, SglLight};
 
-/// `sgl_look.wgsl`，`View3dPlugin::build` 里 `load_internal_asset!` 装进来。
-pub const SGL_LOOK_SHADER: Handle<Shader> = weak_handle!("3c9e1f52-7b0a-4d6e-9a21-5e8f0c4d2b10");
+/// `sgl_look.wesl`，`View3dPlugin::build` 里 `embedded_asset!` 嵌进来。
+fn sgl_look_shader() -> ShaderRef {
+    ShaderRef::Path(
+        AssetPath::from_path_buf(embedded_path!("sgl_look.wesl")).with_source("embedded"),
+    )
+}
 
 /// 参与标记：这块几何要不要进边线 / 伪阴影（sglDx11 法线纹理 .w 的两位）。
 pub const EFFECT_EDGES: u32 = 1;
@@ -140,7 +145,7 @@ impl SglLookMaterial {
     }
 
     /// 染色（选中 / 悬停）：亮面是颜色本身，暗面按同一套光照压暗，从不加白——构件还认得出形状，
-    /// 颜色也不会被环境反射洗成淡黄、近白（见 `sgl_look.wgsl` 的 `tint_shade`）。
+    /// 颜色也不会被环境反射洗成淡黄、近白（见 `sgl_look.wesl` 的 `tint_shade`）。
     pub fn tint(mut self) -> Self {
         self.params.flags.z = SHADING_TINT;
         self
@@ -154,12 +159,18 @@ pub fn translucency_to_alpha(translucency_percent: f32) -> f32 {
 
 impl Material for SglLookMaterial {
     fn fragment_shader() -> ShaderRef {
-        SGL_LOOK_SHADER.into()
+        sgl_look_shader()
     }
 
-    /// 同一个文件：Bevy 编 prepass 管线时定义 `PREPASS_PIPELINE`，走写标记那一半。
+    /// 同一个文件：Bevy 编 prepass 管线时定义 `PREPASS_PIPELINE`，走写标记那一半。prepass 本身按默认开着：
+    /// 阶段二的边线 / 伪阴影读它写的深度与标记。
     fn prepass_fragment_shader() -> ShaderRef {
-        SGL_LOOK_SHADER.into()
+        sgl_look_shader()
+    }
+
+    /// 没有阴影：SGL 本来就没有。
+    fn enable_shadows() -> bool {
+        false
     }
 
     fn alpha_mode(&self) -> AlphaMode {
@@ -171,7 +182,7 @@ impl Material for SglLookMaterial {
     }
 
     fn specialize(
-        _pipeline: &MaterialPipeline<Self>,
+        _pipeline: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
         _key: MaterialPipelineKey<Self>,
@@ -248,11 +259,11 @@ mod tests {
     /// 着色器文本钉：公式的四项、sRGB 字节域输出、prepass 把线性深度写进 RGB、标记写进 alpha。改公式得连这条一起改。
     #[test]
     fn the_shader_implements_the_sgl_formula_and_writes_flags_in_the_prepass() {
-        let source = include_str!("sgl_look.wgsl");
+        let source = include_str!("sgl_look.wesl");
         for required in [
-            "@group(2) @binding(0) var<uniform> material: SglLookParams;",
-            "@group(2) @binding(1) var env_cube: texture_cube<f32>;",
-            "@group(2) @binding(2) var env_sampler: sampler;",
+            "@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: SglLookParams;",
+            "@group(constants::MATERIAL_BIND_GROUP) @binding(1) var env_cube: texture_cube<f32>;",
+            "@group(constants::MATERIAL_BIND_GROUP) @binding(2) var env_sampler: sampler;",
             "pow(max(ndh, 1e-6), kse) * ndl_raw",
             "c * (ka + kd * ndl) + vec3(ks * spec) + kr * env",
             // 染色：同一组系数算明暗，乘在颜色上，不加白
@@ -264,8 +275,8 @@ mod tests {
             "srgb_to_linear(",
             "reflect(-v, n)",
             "f32(material.flags.x) / 3.0",
-            "#ifdef PREPASS_PIPELINE",
-            "#ifdef NORMAL_PREPASS",
+            "@if(PREPASS_PIPELINE)",
+            "@if(NORMAL_PREPASS)",
             "const ND_DEPTH_RANGE: f32 = 65504.0;",
             "let eye = view.view_from_world * in.world_position;",
             "out.normal = vec4(encode_linear_depth(-eye.z), f32(material.flags.x) / 3.0);",

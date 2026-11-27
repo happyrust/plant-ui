@@ -982,7 +982,7 @@ mod tests {
         );
         assert!(
             SHADER.contains("const ND_DEPTH_RANGE: f32 = 65504.0;")
-                && include_str!("../sgl_look.wgsl")
+                && include_str!("../sgl_look.wesl")
                     .contains("const ND_DEPTH_RANGE: f32 = 65504.0;"),
             "编码 / 解码两头的深度范围要一致"
         );

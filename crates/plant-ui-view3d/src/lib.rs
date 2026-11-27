@@ -22,7 +22,7 @@ use aios_core::shape::pdms_shape::PlantMesh;
 use aios_core::RefU64;
 use bevy::anti_aliasing::fxaa::Fxaa;
 use bevy::asset::io::Reader;
-use bevy::asset::{AssetLoader, AssetServer, Assets, LoadContext, LoadState, load_internal_asset};
+use bevy::asset::{AssetLoader, AssetServer, Assets, LoadContext, LoadState, embedded_asset};
 use bevy::core_pipeline::prepass::NormalPrepass;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::pbr::{NotShadowCaster, NotShadowReceiver};
@@ -55,7 +55,7 @@ mod selection_outline;
 mod virtual_hole;
 
 use e3d_look::env_cube::SglEnvCube;
-use e3d_look::material::{SGL_LOOK_SHADER, SglLookMaterial};
+use e3d_look::material::SglLookMaterial;
 use e3d_look::post::{
     SglLookDebugView, SglLookPost, SglLookPostPlugin, blur_sharpness_for_depth_range,
     eye_depth_range,
@@ -188,12 +188,7 @@ fn parse_indirect_draw_flag(value: Option<&str>) -> bool {
 
 impl Plugin for View3dPlugin {
     fn build(&self, app: &mut bevy::prelude::App) {
-        load_internal_asset!(
-            app,
-            SGL_LOOK_SHADER,
-            "e3d_look/sgl_look.wgsl",
-            Shader::from_wgsl
-        );
+        embedded_asset!(app, "e3d_look/sgl_look.wesl");
         app.init_resource::<ViewportResizeSync>()
             .init_resource::<WorldAxesEnabled>()
             .init_resource::<IndirectDrawing>()
@@ -202,16 +197,11 @@ impl Plugin for View3dPlugin {
             .init_resource::<room_clip::RoomClip>()
             // 选中配色启动时读一次环境变量（`PLANT_UI_SELECTION_PALETTE`），进程内不变。
             .insert_resource(LookMaterials::with_palette(SelectionPalette::from_env()))
-            // E3D 外观的实体材质：prepass 开着，阶段二的边线 / 伪阴影读它写的深度与标记；
-            // 没有阴影（SGL 本来就没有）。
-            .add_plugins(MaterialPlugin::<SglLookMaterial> {
-                prepass_enabled: true,
-                shadows_enabled: false,
-                ..default()
-            })
+            // E3D 外观的实体材质（prepass 开、阴影关，见它的 `Material` 实现）。
+            .add_plugins(MaterialPlugin::<SglLookMaterial>::default())
             // 边线 / 伪阴影后处理（阶段二）：只对挂了生效 `SglLookPost` 的视图跑。
             .add_plugins(SglLookPostPlugin)
-            // 选中描边：渲染图里接在 E3D 后处理之后，所以插件也排在它后面（连边时那个节点得已经在图上）。
+            // 选中描边：`Core3d` 调度里排在 E3D 后处理之后（按系统集合排，与插件先后无关）。
             .add_plugins(selection_outline::SelectionOutlinePlugin)
             .add_plugins(ExtractResourcePlugin::<ViewportResizeSync>::default())
             .init_asset_loader::<MeshLoader>()

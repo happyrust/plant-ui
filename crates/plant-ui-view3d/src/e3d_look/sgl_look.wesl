@@ -13,15 +13,14 @@
 // flags / 3 精确可表示）。后处理不读硬件深度纹理：WebGL2 的 GLSL 后端做不了深度纹理的 textureLoad
 //（阶段四 spike 实测），面法线本来就是由深度差分重建的，所以法线纹理里不存法线、存深度，两端一套。
 
-#ifdef PREPASS_PIPELINE
-#import bevy_pbr::prepass_io::{VertexOutput, FragmentOutput}
-#else
-#import bevy_pbr::forward_io::VertexOutput
-#endif
-#import bevy_pbr::mesh_view_bindings::view
+@if(PREPASS_PIPELINE)
+import bevy_pbr::prepass::io::{VertexOutput, FragmentOutput};
+@if(!PREPASS_PIPELINE)
+import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
 
 // ND 深度的归一范围（世界单位，1 单位 = 100 mm：65504 单位 = 6.5 km）；30 bit 定点的分辨率 ≈ 0.006 mm。
-// 与 sgl_look_post.wgsl 的 decode_linear_depth 是一对。
+// 与 post/sgl_look_post.wesl 的 decode_linear_depth 是一对。
 const ND_DEPTH_RANGE: f32 = 65504.0;
 
 // 线性深度 → 3 × 10 bit（高 / 中 / 低），每段存成 k/1023，UNORM10 能精确存回。分段在浮点里做，
@@ -49,9 +48,9 @@ struct SglLookParams {
     flags: vec4<u32>,
 }
 
-@group(2) @binding(0) var<uniform> material: SglLookParams;
-@group(2) @binding(1) var env_cube: texture_cube<f32>;
-@group(2) @binding(2) var env_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: SglLookParams;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var env_cube: texture_cube<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var env_sampler: sampler;
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     let lo = c / 12.92;
@@ -81,27 +80,23 @@ fn tint_shade(c: vec3<f32>, kd: f32, ks: f32, kr: f32, ndl: f32, spec: f32, env:
     return mix(tint_shade_floor(c), 1.0, clamp(lit / span, 0.0, 1.0));
 }
 
-#ifdef PREPASS_PIPELINE
-
+@if(PREPASS_PIPELINE)
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var out: FragmentOutput;
-#ifdef NORMAL_PREPASS
     // RGB = 线性眼空间深度（世界单位），alpha = 参与标记（sglDx11 是法线纹理 .w 的两位）
-    let eye = view.view_from_world * in.world_position;
-    out.normal = vec4(encode_linear_depth(-eye.z), f32(material.flags.x) / 3.0);
-#endif
-#ifdef MOTION_VECTOR_PREPASS
+    @if(NORMAL_PREPASS) {
+        let eye = view.view_from_world * in.world_position;
+        out.normal = vec4(encode_linear_depth(-eye.z), f32(material.flags.x) / 3.0);
+    }
+    @if(MOTION_VECTOR_PREPASS)
     out.motion_vector = vec2(0.0);
-#endif
-#ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION)
     out.frag_depth = in.unclipped_depth;
-#endif
     return out;
 }
 
-#else
-
+@if(!PREPASS_PIPELINE)
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     var n = normalize(in.world_normal);
@@ -145,5 +140,3 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     }
     return vec4(srgb_to_linear(clamp(rgb, vec3(0.0), vec3(1.0))), material.shading.y);
 }
-
-#endif
