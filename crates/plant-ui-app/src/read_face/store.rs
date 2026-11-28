@@ -158,6 +158,7 @@ impl StoreReadFace {
             sources: Vec::new(),
             requests: 0,
             bytes: 0,
+            lines: Vec::new(),
         })
     }
 

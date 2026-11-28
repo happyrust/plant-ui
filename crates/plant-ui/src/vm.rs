@@ -491,6 +491,8 @@ pub struct View3dVm {
     /// 底色由绘制层在纹理底下画：`None` = 跟主题（`viewport_top/bottom`），`Some` = 外观自己的配色
     /// （E3D 外观是 grey→白，渐变关是纯 grey），由宿主按此刻生效的外观算好填进来。
     pub background: Option<(egui::Color32, egui::Color32)>,
+    /// 5 类 3D 线框图层显隐状态（轴网 / 辅助线 / 等高线 / 节点 / 中心线）。
+    pub line_layers: crate::LineLayerVisibility,
 }
 
 /// 一条投影好的尺寸标注文字。

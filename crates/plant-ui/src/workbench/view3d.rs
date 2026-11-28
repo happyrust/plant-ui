@@ -169,8 +169,9 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     dimension_labels(ui, t, d, rect, view, &view.dimension_labels);
     // 虚拟孔洞选中行的标签（ADR-0031）：同一套投影与画字，单独一份名单。
     dimension_labels(ui, t, d, rect, view, &view.hole_labels);
-    // 浮层先画完再判拾取：工具栏、立方体、HUD 盖住的这几片是控件，不是模型。
+    // 浮层先画完再判拾取：工具栏、立方体、HUD、线框图层条盖住的这几片是控件，不是模型。
     let bar = toolbar(ui, t, d, rect, vm, response.id, cmds);
+    let line_bar = line_layer_bar(ui, t, d, rect, view, response.id, cmds);
     let cube = viewcube::show(ui, t, d, view, rect, response.id, cmds);
     if response.clicked_by(egui::PointerButton::Primary)
         && let Some(pointer) = response.interact_pointer_pos()
@@ -184,7 +185,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
         );
         // 点过视口，键盘就归视口。快捷键的开关是焦点，不是「鼠标在不在上面」。
         ui.memory_mut(|m| m.request_focus(response.id));
-        if !bar.contains(pointer) && !cube.contains(pointer) && !hud.contains(pointer) {
+        if !bar.contains(pointer)
+            && !line_bar.contains(pointer)
+            && !cube.contains(pointer)
+            && !hud.contains(pointer)
+        {
             cmds.push(Cmd::PickViewport(pointer_texture_uv(
                 rect.size(),
                 view.size,
@@ -200,7 +205,10 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     let zooming = ui.input(|i| i.smooth_scroll_delta.y) != 0.0
         && response.hovered()
         && ui.input(|i| i.pointer.hover_pos()).is_some_and(|pointer| {
-            !bar.contains(pointer) && !cube.contains(pointer) && !hud.contains(pointer)
+            !bar.contains(pointer)
+                && !line_bar.contains(pointer)
+                && !cube.contains(pointer)
+                && !hud.contains(pointer)
         });
     hover_pick(ui, &response, rect, view, [bar, cube, hud], zooming, cmds);
     camera(ui, rect, view.size, [bar, cube, hud], &response, cmds);
@@ -482,6 +490,73 @@ fn tool_buttons(
             }
         }
     }
+}
+
+/// 视口底部居中的 5 类 3D 线框图层开关条（轴网 / 辅助线 / 等高线 / 节点 / 中心线）。
+fn line_layer_bar(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    view_rect: Rect,
+    view: &View3dVm,
+    viewport: Id,
+    cmds: &mut Vec<Cmd>,
+) -> Rect {
+    let h = d.px(26.0);
+    let w = d.px(300.0).min((view_rect.width() - d.px(24.0)).max(0.0));
+    if w < d.px(120.0) || view_rect.height() < d.px(120.0) {
+        return Rect::NOTHING;
+    }
+    let rect = Rect::from_center_size(
+        pos2(view_rect.center().x, view_rect.bottom() - d.px(10.0) - h / 2.0),
+        vec2(w, h),
+    );
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let out = egui::Frame::new()
+        .fill(t.bg_elevated.gamma_multiply(0.92))
+        .stroke(Stroke::new(1.0, t.border))
+        .corner_radius(radius::MD)
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing.x = d.px(4.0);
+            for kind in crate::LineKind::ALL {
+                let active = view.line_layers.is_visible(kind);
+                let [r, g, b, _] = kind.rgba();
+                let dot = Color32::from_rgb(r, g, b);
+                let fill = if active {
+                    Color32::from_rgba_unmultiplied(r, g, b, 38)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let btn = egui::Button::new(
+                    RichText::new(format!("● {}", kind.label()))
+                        .size(d.px(11.0))
+                        .color(if active { dot } else { t.text_muted }),
+                )
+                .fill(fill)
+                .stroke(Stroke::new(1.0, if active { dot } else { t.border }));
+                if ui
+                    .add(btn)
+                    .on_hover_text(format!(
+                        "{}3D {}线框图层",
+                        if active { "隐藏" } else { "显示" },
+                        kind.label()
+                    ))
+                    .clicked()
+                {
+                    ui.memory_mut(|m| m.request_focus(viewport));
+                    cmds.push(Cmd::SetLineKindVisible {
+                        kind,
+                        visible: !active,
+                    });
+                }
+            }
+        });
+    out.response.rect
 }
 
 /// 严格按修饰键匹配的一次性取键。
@@ -907,6 +982,7 @@ mod tests {
                 dimension_labels: Vec::new(),
                 hole_labels: Vec::new(),
                 background: None,
+                line_layers: crate::LineLayerVisibility::default(),
             }),
             ..Default::default()
         }

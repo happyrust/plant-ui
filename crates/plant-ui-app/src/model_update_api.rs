@@ -15,6 +15,7 @@ mod records_fetch;
 
 pub(crate) use records_fetch::{FetchOptions, ModelRecordsRequest};
 
+use plant_ui::RefU64;
 use plant_ui::model_update::{Enqueued, Failure, Preview};
 use plant_ui::task_queue::{
     DbnumReport, Health, ModelSource, PendingUnits, Poll, QueueSnapshot, ResidentProgress,
@@ -1657,6 +1658,8 @@ pub struct ModelRecords {
     pub requests: usize,
     /// 这些 `model/records` 回执的响应体字节数之和。
     pub bytes: usize,
+    /// 并行取回的独立 3D 线框批（老后端不支持 `capabilities.model_lines` 时为空）。
+    pub lines: Vec<plant_ui::ModelLineBatch>,
 }
 
 impl ModelRecords {
@@ -1714,6 +1717,192 @@ pub async fn model_records(
 ) -> anyhow::Result<ModelRecords> {
     let transport = records_fetch::HttpRecordsTransport::new(base);
     records_fetch::collect(&transport, req, &FetchOptions::from_env(), progress).await
+}
+
+const PML1_MAGIC: &[u8; 4] = b"PML1";
+const PMLE_MAGIC: &[u8; 4] = b"PMLE";
+const PML1_VERSION: u16 = 1;
+const PML1_HEADER_BYTES: usize = 16;
+const PML1_GROUP_HEADER_BYTES: usize = 40;
+const PML1_TRAILER_BYTES: usize = 8;
+
+const fn ceil8(len: usize) -> usize {
+    (len + 7) & !7
+}
+
+fn parse_pdms_refno(raw: &str) -> Option<RefU64> {
+    let trimmed = raw.trim();
+    let (a, b) = trimmed
+        .split_once('/')
+        .or_else(|| trimmed.split_once('_'))?;
+    let w0: u32 = a.trim().parse().ok()?;
+    let w1: u32 = b.trim().parse().ok()?;
+    Some(RefU64::from_two_nums(w0, w1))
+}
+
+/// 解码 gen-model `POST /api/v1/model/lines` 返回的 8 字节对齐 `PML1` 二进制流。
+pub fn decode_pml1_lines(bytes: &[u8]) -> anyhow::Result<Vec<plant_ui::ModelLineBatch>> {
+    anyhow::ensure!(
+        bytes.len() >= PML1_HEADER_BYTES + PML1_TRAILER_BYTES,
+        "PML1 流过短（仅 {} 字节）",
+        bytes.len()
+    );
+    anyhow::ensure!(&bytes[0..4] == PML1_MAGIC, "PML1 流头魔数不合法");
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    anyhow::ensure!(version == PML1_VERSION, "不支持的 PML1 版本 {version}");
+    let group_count = u32::from_le_bytes(bytes[8..12].try_into()?) as usize;
+    let header_total_segs = u32::from_le_bytes(bytes[12..16].try_into()?);
+
+    let mut pos = PML1_HEADER_BYTES;
+    let mut out = Vec::with_capacity(group_count);
+    let mut seen_segs = 0u32;
+
+    for _ in 0..group_count {
+        anyhow::ensure!(
+            pos + PML1_GROUP_HEADER_BYTES <= bytes.len(),
+            "PML1 组头在偏移 {pos} 处截断"
+        );
+        let kind = plant_ui::LineKind::from_code(bytes[pos])
+            .ok_or_else(|| anyhow::anyhow!("PML1 未知 LineKind 码 {}", bytes[pos]))?;
+        let root_len = bytes[pos + 1] as usize;
+        let entry_count = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into()?);
+        let segment_count = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into()?);
+        let dbnum = u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into()?);
+        let mut b = [0.0f32; 6];
+        for (idx, slot) in b.iter_mut().enumerate() {
+            let off = pos + 16 + idx * 4;
+            *slot = f32::from_bits(u32::from_le_bytes(bytes[off..off + 4].try_into()?));
+        }
+        pos += PML1_GROUP_HEADER_BYTES;
+        let padded_root = ceil8(root_len);
+        anyhow::ensure!(
+            pos + padded_root <= bytes.len(),
+            "PML1 根名在偏移 {pos} 处截断"
+        );
+        let root_str = std::str::from_utf8(&bytes[pos..pos + root_len])?;
+        let root = parse_pdms_refno(root_str).unwrap_or(RefU64(0));
+        pos += padded_root;
+        anyhow::ensure!(pos % 8 == 0, "PML1 端点载荷未按 8 字节对齐（offset={pos}）");
+        let payload_bytes = (segment_count as usize)
+            .checked_mul(24)
+            .ok_or_else(|| anyhow::anyhow!("PML1 载荷长度溢出"))?;
+        anyhow::ensure!(
+            pos + payload_bytes <= bytes.len(),
+            "PML1 端点载荷在偏移 {pos} 处截断"
+        );
+        let mut points = Vec::with_capacity(segment_count as usize * 6);
+        for chunk in bytes[pos..pos + payload_bytes].chunks_exact(4) {
+            points.push(f32::from_bits(u32::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3],
+            ])));
+        }
+        pos += payload_bytes;
+        seen_segs = seen_segs
+            .checked_add(segment_count)
+            .ok_or_else(|| anyhow::anyhow!("PML1 总段数溢出"))?;
+        out.push(plant_ui::ModelLineBatch {
+            root,
+            dbnum,
+            kind,
+            entry_count,
+            segment_count,
+            world_bounds: [[b[0], b[1], b[2]], [b[3], b[4], b[5]]],
+            points,
+        });
+    }
+
+    anyhow::ensure!(
+        pos + PML1_TRAILER_BYTES == bytes.len(),
+        "PML1 尾部长度不符：pos={pos} len={}",
+        bytes.len()
+    );
+    anyhow::ensure!(&bytes[pos..pos + 4] == PMLE_MAGIC, "PML1 流尾魔数不合法");
+    let trailer_groups = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into()?) as usize;
+    anyhow::ensure!(
+        trailer_groups == group_count,
+        "PML1 流尾组数 {trailer_groups} 与头 {group_count} 不一致"
+    );
+    anyhow::ensure!(
+        seen_segs == header_total_segs,
+        "PML1 实际段数 {seen_segs} 与头 {header_total_segs} 不一致"
+    );
+    Ok(out)
+}
+
+static MODEL_LINES_CAPABILITY: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, bool>>,
+> = std::sync::OnceLock::new();
+
+async fn backend_supports_model_lines(base: &str) -> bool {
+    let cache = MODEL_LINES_CAPABILITY.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if let Some(&supported) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(base) {
+        return supported;
+    }
+    let supported = service_health(base)
+        .await
+        .ok()
+        .and_then(|h| h.capabilities.model_lines)
+        .unwrap_or(false);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(base.to_owned(), supported);
+    supported
+}
+
+/// 并行拉取一组范围根名下的独立 3D 线框（`POST /api/v1/model/lines` `PML1` 二进制流）。
+/// 老后端未在 `/health.capabilities.model_lines` 宣告支持或回 404/405 时静默降级为空集。
+pub async fn model_lines(
+    base: &str,
+    scope_roots: &[RefU64],
+    project: &str,
+    mdb: &str,
+    namespace: &str,
+) -> anyhow::Result<Vec<plant_ui::ModelLineBatch>> {
+    if scope_roots.is_empty() || !backend_supports_model_lines(base).await {
+        return Ok(Vec::new());
+    }
+    let mut all = Vec::new();
+    for chunk in scope_roots.chunks(records_fetch::MAX_MODEL_RECORDS_ROOTS) {
+        let mut body = serde_json::Map::new();
+        if !project.trim().is_empty() {
+            body.insert("project".into(), serde_json::json!(project));
+        }
+        if !mdb.trim().is_empty() {
+            body.insert("mdb".into(), serde_json::json!(mdb));
+        }
+        if !namespace.trim().is_empty() {
+            body.insert("namespace".into(), serde_json::json!(namespace));
+        }
+        body.insert("format".into(), serde_json::json!("bin"));
+        if chunk.len() == 1 {
+            let r = chunk[0];
+            body.insert(
+                "generation_root".into(),
+                serde_json::json!(format!("{}/{}", r.get_0(), r.get_1())),
+            );
+        } else {
+            let roots: Vec<String> = chunk
+                .iter()
+                .map(|r| format!("{}/{}", r.get_0(), r.get_1()))
+                .collect();
+            body.insert("generation_roots".into(), serde_json::json!(roots));
+        }
+        let body_str = serde_json::Value::Object(body).to_string();
+        match post_bytes(base, "/api/v1/model/lines", body_str, Duration::from_secs(30)).await {
+            Ok(bytes) => {
+                all.extend(decode_pml1_lines(&bytes)?);
+            }
+            Err(error) => {
+                let code = failure_of(&error).code;
+                if code == "not_found" || code == "method_not_allowed" {
+                    return Ok(Vec::new());
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(all)
 }
 
 fn generate_status(raw: &str) -> GenerateStatus {
@@ -1778,6 +1967,25 @@ async fn post_text(base: &str, path: &str, body: String, timeout: Duration) -> a
         .map_err(transport)
         .context("请求模型更新服务失败")?;
     request_text(response)
+}
+
+async fn post_bytes(base: &str, path: &str, body: String, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+    let mut req = ehttp::Request::post(format!("{base}{path}"), body.into_bytes());
+    req.headers = ehttp::Headers::new(&[
+        ("Accept", "application/octet-stream"),
+        ("Content-Type", "application/json; charset=utf-8"),
+    ]);
+    req.timeout = Some(timeout);
+    let response = crate::http::fetch(req)
+        .await
+        .map_err(transport)
+        .context("请求模型线框服务失败")?;
+    let status = response.status;
+    if !response.ok {
+        let text = response.text().unwrap_or("");
+        return Err(anyhow::Error::new(ApiError(error_packet(status, text))));
+    }
+    Ok(response.bytes)
 }
 
 /// 无 body 的 DELETE。`ehttp` 没有现成的构造器，拿 `get()` 的壳换方法名——其余
@@ -2801,5 +3009,125 @@ mod tests {
         assert!(validate_tree_source("db", TreeSourceKind::Db).is_ok());
         assert!(validate_tree_source("direct", TreeSourceKind::Db).is_err());
         assert!(validate_tree_source("db", TreeSourceKind::Direct).is_err());
+    }
+
+    #[test]
+    fn decode_pml1_lines_parses_8_byte_aligned_stream_and_rejects_corruption() {
+        let root_str = "251007/12";
+        let root_bytes = root_str.as_bytes();
+        let padded_root = ceil8(root_bytes.len());
+        let pts = [0.0f32, 1.0, 2.0, 100.0, 200.0, 300.0];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PML1");
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        // group header (40B)
+        buf.push(plant_ui::LineKind::Grid.code());
+        buf.push(root_bytes.len() as u8);
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&31618u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&251007u32.to_le_bytes());
+        for v in [0.0f32, 1.0, 2.0, 100.0, 200.0, 300.0] {
+            buf.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        buf.extend_from_slice(root_bytes);
+        buf.resize(buf.len() + (padded_root - root_bytes.len()), 0);
+        for v in pts {
+            buf.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        buf.extend_from_slice(b"PMLE");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+
+        let batches = decode_pml1_lines(&buf).expect("valid PML1");
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].root, RefU64::from_two_nums(251007, 12));
+        assert_eq!(batches[0].dbnum, 251007);
+        assert_eq!(batches[0].kind, plant_ui::LineKind::Grid);
+        assert_eq!(batches[0].entry_count, 31618);
+        assert_eq!(batches[0].segment_count, 1);
+        assert_eq!(batches[0].points, pts);
+
+        assert!(decode_pml1_lines(b"BAD1").is_err());
+        assert!(decode_pml1_lines(&buf[..buf.len() - 4]).is_err());
+    }
+
+    #[test]
+    #[ignore = "live E2E gate: requires running gen-model AMS (:18122) and APS (:18123) servers"]
+    fn live_model_lines_e2e_ams251007_aps250212_ams8000() {
+        let ams_url = std::env::var("PLANT_UI_LIVE_AMS_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:18122".into());
+        let aps_url = std::env::var("PLANT_UI_LIVE_APS_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:18123".into());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            // 1. ams251007 (31,618 REFGLN grid lines)
+            let grid_root = RefU64::from_two_nums(2013287551, 1);
+            let grid_batches = model_lines(&ams_url, &[grid_root], "", "", "")
+                .await
+                .expect("live ams251007 model_lines");
+            let grid_entries: u32 = grid_batches.iter().map(|b| b.entry_count).sum();
+            let grid_segs: u32 = grid_batches.iter().map(|b| b.segment_count).sum();
+            assert_eq!(grid_entries, 31618);
+            assert_eq!(grid_segs, 31618);
+            let grid_merged = plant_ui_view3d::model_lines::merge_batches_by_kind(&grid_batches);
+            assert_eq!(grid_merged.len(), 1);
+            let grid_mesh = plant_ui_view3d::model_lines::build_model_lines_mesh(
+                &grid_merged[&plant_ui::LineKind::Grid],
+            )
+            .expect("grid LineList mesh");
+            assert_eq!(grid_mesh.count_vertices(), 31618 * 2);
+
+            // 2. aps250212 (53 TRNCUR / 4,752 terrain contour segments)
+            let trn_root = RefU64::from_two_nums(2013286756, 1);
+            let trn_batches = model_lines(&aps_url, &[trn_root], "", "", "")
+                .await
+                .expect("live aps250212 model_lines");
+            let trn_entries: u32 = trn_batches.iter().map(|b| b.entry_count).sum();
+            let trn_segs: u32 = trn_batches.iter().map(|b| b.segment_count).sum();
+            assert_eq!(trn_entries, 53);
+            assert_eq!(trn_segs, 4752);
+            let trn_merged = plant_ui_view3d::model_lines::merge_batches_by_kind(&trn_batches);
+            assert_eq!(trn_merged.len(), 1);
+            let trn_mesh = plant_ui_view3d::model_lines::build_model_lines_mesh(
+                &trn_merged[&plant_ui::LineKind::Terrain],
+            )
+            .expect("terrain LineList mesh");
+            assert_eq!(trn_mesh.count_vertices(), 4752 * 2);
+
+            // 3. ams8000 /1RX03-PIPEBJ (889 entries / 1,667 segments across Node + Centreline)
+            let pipe_root = RefU64::from_two_nums(24384, 46);
+            let pipe_batches = model_lines(&ams_url, &[pipe_root], "", "", "")
+                .await
+                .expect("live ams8000 model_lines");
+            let pipe_entries: u32 = pipe_batches.iter().map(|b| b.entry_count).sum();
+            let pipe_segs: u32 = pipe_batches.iter().map(|b| b.segment_count).sum();
+            assert_eq!(pipe_entries, 889);
+            assert_eq!(pipe_segs, 1667);
+            let pipe_merged = plant_ui_view3d::model_lines::merge_batches_by_kind(&pipe_batches);
+            assert_eq!(pipe_merged.len(), 2);
+            let total_pipe_verts: usize = pipe_merged
+                .values()
+                .map(|pts| {
+                    plant_ui_view3d::model_lines::build_model_lines_mesh(pts)
+                        .expect("pipe LineList mesh")
+                        .count_vertices()
+                })
+                .sum();
+            assert_eq!(total_pipe_verts, 1667 * 2);
+
+            eprintln!(
+                "[plant-ui live e2e] PASS: ams251007=31618 segs (1 LineList mesh, {} verts), aps250212=53/4752 segs (1 LineList mesh, {} verts), ams8000=889/1667 segs (2 LineList meshes, {} verts)",
+                grid_mesh.count_vertices(),
+                trn_mesh.count_vertices(),
+                total_pipe_verts
+            );
+        });
     }
 }

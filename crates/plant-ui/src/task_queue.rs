@@ -513,6 +513,24 @@ pub struct HealthCapabilities {
     /// → `None` = 这个后端不打包。字面值宽松：一个声明格写坏了不该让整份 `/health` 解析失败。
     #[serde(default, deserialize_with = "lenient_u64")]
     pub model_records_batch_max_roots: Option<u64>,
+    /// 独立 3D 线框端点 `POST /api/v1/model/lines` 是否可用（2026-11-27 全链路线框计划 D2/D3）。
+    /// 老后端缺此格或非布尔 → `None`（客户端自动跳过，不报错）。
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub model_lines: Option<bool>,
+}
+
+/// 只认布尔；别的（字符串、数字、`null`、对象）一律 `None`，不报错。
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Bool(bool),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Raw::deserialize(deserializer)? {
+        Raw::Bool(flag) => Some(flag),
+        Raw::Other(_) => None,
+    })
 }
 
 /// 只认非负整数；别的（字符串、小数、`null`、对象）一律 `None`，不报错。
@@ -2255,7 +2273,7 @@ pub fn not_running(vm: &Vm) -> Vec<&DbnumStatus> {
 
 /// 「本期不执行」按三个理由分开数。**不许合成一个总数**——三档的出路完全不同：
 /// 阻断要人去处理文件、够不着多半在别的项目目录里、排除本来就不在范围内。
-/// 一个 84px 的框里滚着两百多行而标题只说「本期不执行」，等于没说（施工单 Q3）。
+/// 一个两三行高的框里滚着两百多行而标题只说「本期不执行」，等于没说（施工单 Q3）。
 pub fn not_running_tally(rows: &[&DbnumStatus]) -> String {
     let blocked = rows.iter().filter(|db| db.blocked).count();
     let unreachable = rows
@@ -2436,9 +2454,17 @@ pub fn show(
         summary_bar(ui, t, d, vm, &all, cmds);
         feed_banner(ui, t, d, vm, &all, cmds);
         toolbar(ui, t, d, &all, state);
+        let hits = visible(&all, state.filter, &state.search);
+        // 队列里有行要看的时候，贴底那两格放不下就让地方，列表至少留得下表头和一行（GitHub #30）。
+        // 没有行就不用让，那两格照原样。
+        let list_min = if hits.is_empty() {
+            0.0
+        } else {
+            d.px(LIST_MIN)
+        };
         // 泳道与「本期不执行」贴底：它们与 dbnum 列表平级，不该跟着列表一起滚走
         // ——一个库默默阻断好几周的时候，滚出视野就等于没说。
-        let footer_top = footer(ui, t, d, vm);
+        let footer_top = footer(ui, t, d, vm, list_min);
         // 列表区到贴底那一格为止还剩多高，以那一格实际开始画的地方为准，不问 `available_height`：
         // 那一格放不下的时候，egui 按「底边不动」把它的矩形截短，而这条底边是内容溢出之后的底，
         // 截完顶沿就比它实际开始画的地方低，溢出多少、剩余高度就多报多少（GitHub #29）。
@@ -2453,11 +2479,16 @@ pub fn show(
             vm.dbnums.iter().map(|db| (db.dbnum, db)).collect();
         let active = active_of(&all);
         // 面板矮到连表头都放不下的时候不画它：硬画会盖住贴底的那一格（GitHub #29）。
-        if room(ui) >= d.px(26.0) {
+        // 有行的时候地方先给行：表头和一行都放得下才画表头（GitHub #30）。
+        let header_needs = if hits.is_empty() {
+            d.px(HEADER_H)
+        } else {
+            d.px(LIST_MIN)
+        };
+        if room(ui) >= header_needs {
             header(ui, t, d, actions);
         }
 
-        let hits = visible(&all, state.filter, &state.search);
         if hits.is_empty() {
             // 空的时候不进滚动区：滚动区再矮也要占一截高度，面板矮了它会把这句话画到贴底的那一格上（GitHub #29）。
             return empty_note(ui, t, d, vm, state, room(ui));
@@ -3034,38 +3065,169 @@ fn toolbar(ui: &mut Ui, t: &Tokens, d: Density, all: &[RowVm], state: &mut State
     }
 }
 
+/// 列表里表头与一行的高度（逻辑像素）。
+const HEADER_H: f32 = 26.0;
+const ROW_H: f32 = 34.0;
+/// 队列里有行时列表至少留这么高：表头加一行。
+const LIST_MIN: f32 = HEADER_H + ROW_H;
+/// 贴底那两格的尺寸：房间那一格的标题行与它下面的一格；「本期不执行」的标题行、一行、列表框。
+const LANE_HEAD: f32 = 26.0;
+const LANE_BODY: f32 = 48.0;
+const EXCLUDED_HEAD: f32 = 24.0;
+const EXCLUDED_ROW: f32 = 24.0;
+/// 列表框照一直以来画出来的高度定。原先写的是「84 封顶」，可滚动区按贴底那一格上一帧的高度取，从来取不到 84，
+/// 画出来的一直是它的默认下限 64。面板够高、队列是空的时候要与原先看上去一样（GitHub #30），就是这个数。
+const EXCLUDED_LIST: f32 = 64.0;
+
+/// 贴底那两格这一帧各画成什么样。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FooterShape {
+    /// 房间那一格带不带标题行下面的计数与说明。
+    lane_body: bool,
+    /// 「本期不执行」的列表框多高；0 = 只留标题行。
+    excluded_list: f32,
+}
+
+/// 贴底那两格让不让地方。`avail` 是它们上面几条画完之后面板还剩的高度，`list_min` 是要给列表留的
+/// 高度（队列里没有行就是 0：没有东西要看，两格照原样）。
+///
+/// 放得下就照原样。放不下按这个顺序让：先缩「本期不执行」的列表，至少留一行；再把房间那一格收成
+/// 标题行；还不够，列表框也收起来。两格的标题行不让——有库被阻断这件事不能看不见（GitHub #30）。
+fn footer_shape(d: Density, avail: f32, list_min: f32, lane: bool, excluded: usize) -> FooterShape {
+    let has_excluded = excluded > 0;
+    let lane_head = if lane { d.px(LANE_HEAD) } else { 0.0 };
+    let lane_body = if lane { d.px(LANE_BODY) } else { 0.0 };
+    let excluded_head = if has_excluded {
+        d.px(EXCLUDED_HEAD)
+    } else {
+        0.0
+    };
+    let full = if has_excluded {
+        d.px(EXCLUDED_LIST)
+    } else {
+        0.0
+    };
+    let one = if has_excluded {
+        d.px(EXCLUDED_ROW)
+    } else {
+        0.0
+    };
+    let heads = lane_head + excluded_head;
+    let budget = avail - list_min;
+    if list_min <= 0.0 || heads + lane_body + full <= budget {
+        return FooterShape {
+            lane_body: lane,
+            excluded_list: full,
+        };
+    }
+    // 列表框的高度取整到像素。
+    let list = (budget - heads - lane_body).floor().clamp(one, full);
+    if heads + lane_body + list <= budget {
+        return FooterShape {
+            lane_body: lane,
+            excluded_list: list,
+        };
+    }
+    let list = (budget - heads).floor().clamp(one, full);
+    if heads + list <= budget {
+        return FooterShape {
+            lane_body: false,
+            excluded_list: list,
+        };
+    }
+    FooterShape {
+        lane_body: false,
+        excluded_list: 0.0,
+    }
+}
+
 /// 贴底的两格：房间归属重算泳道 + 本期不执行。都与 dbnum 列表平级。
 ///
+/// `list_min` 是要给列表留的高度，放不下时这两格怎么让见 [`footer_shape`]。
 /// 回它实际画到的最上沿；没有这两格就是 `None`。列表区按这个数留地方。
-fn footer(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm) -> Option<f32> {
+fn footer(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, list_min: f32) -> Option<f32> {
     let lane = lane(vm);
     let excluded = not_running(vm);
     if lane.is_none() && excluded.is_empty() {
         return None;
     }
-    let shown = egui::Panel::bottom("task-queue-footer")
+    let shape = footer_shape(
+        d,
+        ui.available_height(),
+        list_min,
+        lane.is_some(),
+        excluded.len(),
+    );
+    // egui 照上一帧记下的高度摆这一格。这个高度记在面板自己的 id 底下：所在 `Ui` 的作用域 id 加上面板的名字。
+    const NAME: &str = "task-queue-footer";
+    let placed =
+        egui::PanelState::load(ui.ctx(), ui.scope_id().with(NAME)).map(|state| state.size().y);
+    let shown = egui::Panel::bottom(NAME)
         .frame(egui::Frame::new().fill(t.bg_panel))
         .show_separator_line(false)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             if let Some(lane) = lane {
-                room_lane(ui, t, d, &lane);
+                room_lane(ui, t, d, &lane, shape.lane_body);
             }
             if !excluded.is_empty() {
-                excluded_block(ui, t, d, &excluded);
+                excluded_block(ui, t, d, &excluded, shape.excluded_list);
             }
             ui.min_rect().top()
         });
+    // 这一格的高度变了（列表里刚有行、刚空了，或者面板被拉高拉矮）：这一帧它还摆在照旧高度算的位置上，
+    // 下一帧才归位。催一帧，不然要等到下一次有事才动，这期间它与列表之间不是空着一截就是压着。
+    if placed.is_none_or(|height| (height - shown.response.rect.height()).abs() > 0.5) {
+        ui.ctx().request_repaint();
+    }
     Some(shown.inner)
 }
 
-fn room_lane(ui: &mut Ui, t: &Tokens, d: Density, lane: &Lane) {
+const LANE_OFF: &str = "房间增量没开（room_incremental = false），本项目当前不做增量房间归属重算。";
+const LANE_UNSEEN: &str = "房间增量开着，但还没有过房间轮记录——待重算的数量随第一轮任务带出来。";
+const LANE_STARVING: &str =
+    "队列一直不空，房间收敛排不上。这段窗口里材料表读到的房间号可能是旧的，且不会有任何报错。";
+const LANE_BUSY: &str = "队列跑空时才收一轮。队列持续繁忙，材料表的房间号可能滞后。";
+
+/// 房间那一格的三个计数：面板、构件、到了重试上限的（没有就不说）。
+fn lane_counts(lane: &Lane) -> (String, String, Option<String>) {
+    (
+        format!("{} 块面板待重算", lane.panels),
+        format!("{} 个构件待重算", lane.elements),
+        (lane.dead_letters > 0).then(|| format!("{} 个已达重试上限", lane.dead_letters)),
+    )
+}
+
+/// 房间那一格标题行下面的那几句，连成一段。那一格收成标题行时放进悬停。
+fn lane_summary(lane: &Lane) -> String {
+    if lane.state == LaneState::Off {
+        return LANE_OFF.to_owned();
+    }
+    if !lane.seen {
+        return LANE_UNSEEN.to_owned();
+    }
+    let (panels, elements, dead) = lane_counts(lane);
+    let counts: Vec<String> = [Some(panels), Some(elements), dead]
+        .into_iter()
+        .flatten()
+        .collect();
+    let note = if lane.starving {
+        LANE_STARVING
+    } else {
+        LANE_BUSY
+    };
+    format!("{}\n{note}", counts.join(" · "))
+}
+
+/// 房间归属重算那一格。`with_body` = 画不画标题行下面的计数与说明：面板矮、又有行要看的时候
+/// 只留标题行（GitHub #30），收起来的那几句放进标题行的悬停。
+fn room_lane(ui: &mut Ui, t: &Tokens, d: Density, lane: &Lane, with_body: bool) {
     let fill = if lane.starving {
         t.danger_bg
     } else {
         t.bg_header
     };
-    let head = strip_rect(ui, t, d.px(26.0), fill);
+    let head = strip_rect(ui, t, d.px(LANE_HEAD), fill);
     let mut row = child(ui, head.shrink2(vec2(d.px(14.0), 0.0)), Align::Center);
     row.spacing_mut().item_spacing.x = d.px(8.0);
     let (mark, _) = row.allocate_exact_size(vec2(d.px(13.0), d.px(13.0)), Sense::hover());
@@ -3110,7 +3272,12 @@ fn room_lane(ui: &mut Ui, t: &Tokens, d: Density, lane: &Lane) {
         }
     });
 
-    let body = strip_rect(ui, t, d.px(48.0), fill);
+    if !with_body {
+        ui.interact(head, ui.scope_id().with("room-lane-head"), Sense::hover())
+            .on_hover_text(lane_summary(lane));
+        return;
+    }
+    let body = strip_rect(ui, t, d.px(LANE_BODY), fill);
     let mut ui = child(ui, body.shrink2(vec2(d.px(14.0), d.px(5.0))), Align::Min);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = d.px(4.0);
@@ -3119,7 +3286,7 @@ fn room_lane(ui: &mut Ui, t: &Tokens, d: Density, lane: &Lane) {
             // 靠下次启动全量重建回补（gen-model `room_incremental` 的口径）——
             // 画一条永远 0 的泳道比不画更糟。
             ui.label(
-                RichText::new("房间增量没开（room_incremental = false），本项目当前不做增量房间归属重算。")
+                RichText::new(LANE_OFF)
                     .font(Font::meta(d))
                     .color(t.text_muted),
             );
@@ -3127,7 +3294,7 @@ fn room_lane(ui: &mut Ui, t: &Tokens, d: Density, lane: &Lane) {
         }
         if !lane.seen {
             ui.label(
-                RichText::new("房间增量开着，但还没有过房间轮记录——待重算的数量随第一轮任务带出来。")
+                RichText::new(LANE_UNSEEN)
                     .font(Font::meta(d))
                     .color(t.text_muted),
             );
@@ -3135,42 +3302,35 @@ fn room_lane(ui: &mut Ui, t: &Tokens, d: Density, lane: &Lane) {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = d.px(14.0);
+            let (panels, elements, dead) = lane_counts(lane);
             ui.label(
-                RichText::new(format!("{} 块面板待重算", lane.panels))
+                RichText::new(panels)
                     .font(Font::meta(d))
                     .color(t.text_secondary),
             );
             ui.label(
-                RichText::new(format!("{} 个构件待重算", lane.elements))
+                RichText::new(elements)
                     .font(Font::meta(d))
                     .color(t.text_secondary),
             );
             // 死信到顶之后自动路径不会再碰它们，界面是唯一能把它们暴露出来的地方。
-            if lane.dead_letters > 0 {
-                ui.label(
-                    RichText::new(format!("{} 个已达重试上限", lane.dead_letters))
-                        .font(Font::meta(d))
-                        .color(t.danger),
-                );
+            if let Some(dead) = dead {
+                ui.label(RichText::new(dead).font(Font::meta(d)).color(t.danger));
             }
         });
         let (text, color) = if lane.starving {
-            (
-                "队列一直不空，房间收敛排不上。这段窗口里材料表读到的房间号可能是旧的，且不会有任何报错。",
-                t.danger,
-            )
+            (LANE_STARVING, t.danger)
         } else {
-            (
-                "队列跑空时才收一轮。队列持续繁忙，材料表的房间号可能滞后。",
-                t.text_muted,
-            )
+            (LANE_BUSY, t.text_muted)
         };
         ui.label(RichText::new(text).font(Font::micro(d)).color(color));
     });
 }
 
-fn excluded_block(ui: &mut Ui, t: &Tokens, d: Density, rows: &[&DbnumStatus]) {
-    let head = strip_rect(ui, t, d.px(24.0), t.bg_panel);
+/// 「本期不执行」那一格。`list` 是列表框的高度；0 = 面板矮、又有行要看，只留标题行（GitHub #30），
+/// 逐个库的原因放进标题行的悬停。
+fn excluded_block(ui: &mut Ui, t: &Tokens, d: Density, rows: &[&DbnumStatus], list: f32) {
+    let head = strip_rect(ui, t, d.px(EXCLUDED_HEAD), t.bg_panel);
     let mut row = child(ui, head.shrink2(vec2(d.px(14.0), 0.0)), Align::Center);
     row.spacing_mut().item_spacing.x = d.px(8.0);
     row.label(
@@ -3191,9 +3351,18 @@ fn excluded_block(ui: &mut Ui, t: &Tokens, d: Density, rows: &[&DbnumStatus]) {
         );
     });
 
+    if list <= 0.0 {
+        ui.interact(head, ui.scope_id().with("excluded-head"), Sense::hover())
+            .on_hover_text(excluded_summary(rows));
+        return;
+    }
     ScrollArea::vertical()
         .id_salt("task-queue-excluded")
-        .max_height(d.px(84.0))
+        // 框就是 `list` 这么高，上下限都钉在它上面。只给上限的话，滚动区按「此刻还剩多高」取：贴底这一格的高度是
+        // egui 照上一帧记的，上一帧没有这个框，这一帧就一点不剩，框是 0，这一格也就永远长不出它来。
+        // 下限留着默认的 64 也不行：框缩不到 `list` 那么矮，多占的地方还是从列表那边扣。
+        .min_scrolled_height(list)
+        .max_height(list)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for db in rows {
@@ -3202,9 +3371,28 @@ fn excluded_block(ui: &mut Ui, t: &Tokens, d: Density, rows: &[&DbnumStatus]) {
         });
 }
 
+/// 「本期不执行」逐个库的一句话，连成一段；库太多只列前几个。列表框收起来时放进悬停。
+fn excluded_summary(rows: &[&DbnumStatus]) -> String {
+    const SHOWN: usize = 12;
+    let mut lines: Vec<String> = rows
+        .iter()
+        .take(SHOWN)
+        .map(|db| format!("db{} {}", db.dbnum, not_running_reason(db)))
+        .collect();
+    if rows.len() > SHOWN {
+        lines.push(format!(
+            "……还有 {} 个，把面板拉高可以逐个看到",
+            rows.len() - SHOWN
+        ));
+    }
+    lines.join("\n")
+}
+
 fn excluded_row(ui: &mut Ui, t: &Tokens, d: Density, db: &DbnumStatus) {
-    let (rect, resp) =
-        ui.allocate_exact_size(vec2(ui.available_width(), d.px(24.0)), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(ui.available_width(), d.px(EXCLUDED_ROW)),
+        Sense::hover(),
+    );
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -3326,7 +3514,8 @@ fn anomaly_brief(anomaly: &FileAnomaly) -> String {
 
 /// 表头。列位与 [`queue_row`] 共用 [`cols`] 算出来的那一组 x，两处不许各排各的。
 fn header(ui: &mut Ui, t: &Tokens, d: Density, actions: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), d.px(26.0)), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), d.px(HEADER_H)), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, t.bg_panel);
     hairline(ui.painter(), rect, t.border);
@@ -3477,7 +3666,7 @@ fn queue_row(
     vm: &Vm,
     cmds: &mut Vec<Cmd>,
 ) -> (egui::Response, bool) {
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), d.px(34.0)));
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), d.px(ROW_H)));
     let resp = ui.interact(rect, row_id(&row.task_id), Sense::click());
     if !ui.is_rect_visible(rect) {
         return (resp, true);
@@ -5431,7 +5620,7 @@ mod tests {
     fn health_capabilities_read_the_batch_limit_and_tolerate_absence() {
         let declared: Health = serde_json::from_str(
             r#"{"project":"ProjAMS","data_read_mode":"direct",
-                "capabilities":{"dbnum_model_ensure":true,"model_records_batch_max_roots":64,
+                "capabilities":{"dbnum_model_ensure":true,"model_lines":true,"model_records_batch_max_roots":64,
                                 "mesh_formats":["mesh","glb"]}}"#,
         )
         .unwrap();
@@ -5439,11 +5628,13 @@ mod tests {
             declared.capabilities.model_records_batch_max_roots,
             Some(64)
         );
+        assert_eq!(declared.capabilities.model_lines, Some(true));
         assert_eq!(declared.data_read_mode.as_deref(), Some("direct"));
 
         let legacy: Health = serde_json::from_str(r#"{"project":"ProjAMS"}"#).unwrap();
         assert_eq!(legacy.capabilities, HealthCapabilities::default());
         assert_eq!(legacy.capabilities.model_records_batch_max_roots, None);
+        assert_eq!(legacy.capabilities.model_lines, None);
 
         for odd in [r#""64""#, "64.5", "null", "-1", r#"{"max":64}"#] {
             let health: Health = serde_json::from_str(&format!(
@@ -5924,7 +6115,7 @@ mod tests {
     ///
     /// 契约只有 `excluded` 的那阵子，MDB 声明了、项目目录里却没文件的库只能借
     /// 「不在当前 MDB 声明的名单里」那句话出现——读起来正好是反的（施工单 Q5）。
-    /// 标题那格也得按三个理由分开数：一个 84px 的框里滚两百多行而只说「本期不执行」
+    /// 标题那格也得按三个理由分开数：一个两三行高的框里滚两百多行而只说「本期不执行」
     /// 等于没说（Q3）。
     #[test]
     fn unreachable_and_excluded_never_share_a_sentence() {
@@ -6937,33 +7128,72 @@ mod tests {
     fn painted_rects(model: &Vm, size: egui::Vec2) -> Vec<(String, Rect)> {
         let mut state = State::default();
         let ctx = egui::Context::default();
-        let t = crate::style::theme_tokens::current();
-        let d = Density::Standard;
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1000.0));
-        let panel = panel_rect(size);
-        let mut cmds = Vec::new();
         let mut texts = Vec::new();
         for _ in 0..3 {
-            ctx.begin_pass(egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            });
-            egui::Area::new(egui::Id::unique("task-queue-layout-test"))
-                .fixed_pos(panel.min)
-                .show(&ctx, |ui| {
-                    ui.set_min_size(panel.size());
-                    ui.set_max_size(panel.size());
-                    show(ui, &t, d, model, &mut state, false, &mut cmds);
-                });
-            let mut output = ctx.end_pass();
-            // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
-            output.textures_delta.clear();
-            texts.clear();
-            for clipped in &output.shapes {
-                collect_text_rects(&clipped.shape, clipped.clip_rect, &mut texts);
-            }
+            texts = painted_frame(&ctx, &mut state, model, size);
         }
         texts
+    }
+
+    /// 在同一个界面上下文里画一帧：egui 上一帧记下的东西（贴底那一格的高度）都还在。
+    fn painted_frame(
+        ctx: &egui::Context,
+        state: &mut State,
+        model: &Vm,
+        size: egui::Vec2,
+    ) -> Vec<(String, Rect)> {
+        let t = crate::style::theme_tokens::current();
+        let panel = panel_rect(size);
+        let mut cmds = Vec::new();
+        painted_in(ctx, "task-queue-layout-test", panel, |ui| {
+            show(ui, &t, Density::Standard, model, state, false, &mut cmds);
+        })
+    }
+
+    /// 在 `panel` 这一块里画一帧，收下这一帧画出来的每一段字和它占的位置。
+    fn painted_in(
+        ctx: &egui::Context,
+        area: &'static str,
+        panel: Rect,
+        add_contents: impl FnOnce(&mut Ui),
+    ) -> Vec<(String, Rect)> {
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1000.0))),
+            ..Default::default()
+        });
+        egui::Area::new(egui::Id::unique(area))
+            .fixed_pos(panel.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(panel.size());
+                ui.set_max_size(panel.size());
+                add_contents(ui);
+            });
+        let mut output = ctx.end_pass();
+        // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_rects(&clipped.shape, clipped.clip_rect, &mut texts);
+        }
+        texts
+    }
+
+    /// 只把贴底那两格画出来（连画三帧）：上面什么都没有，这一块的高度就是 [`footer_shape`] 的 `avail`。
+    /// 回画出来的每一段字，与这两格实际占的高度（它画到的最上沿离这一块的底多远）。
+    fn painted_footer(model: &Vm, avail: f32, list_min: f32) -> (Vec<(String, Rect)>, f32) {
+        let ctx = egui::Context::default();
+        let t = crate::style::theme_tokens::current();
+        let panel = panel_rect(vec2(550.0, avail));
+        let mut texts = Vec::new();
+        let mut height = 0.0;
+        for _ in 0..3 {
+            texts = painted_in(&ctx, "task-queue-footer-test", panel, |ui| {
+                let top =
+                    footer(ui, &t, Density::Standard, model, list_min).expect("贴底那两格该画出来");
+                height = panel.bottom() - top;
+            });
+        }
+        (texts, height)
     }
 
     /// 哪两段字叠在一起了、哪一段画到面板外面去了。一条都没有才算看得清。
@@ -7001,6 +7231,30 @@ mod tests {
             dead: true,
             ..Default::default()
         }];
+        model
+    }
+
+    /// 同一种队列，另有三个进「本期不执行」的库：阻断、够不着、排除各一个（阻断的排在最前）。
+    fn crowded_with_not_running() -> Vm {
+        let mut model = crowded();
+        model.feed = Feed::Live;
+        model.dbnums = vec![
+            DbnumStatus {
+                dbnum: 6003,
+                blocked: true,
+                ..Default::default()
+            },
+            DbnumStatus {
+                dbnum: 7009,
+                not_in_project: true,
+                ..Default::default()
+            },
+            DbnumStatus {
+                dbnum: 7011,
+                excluded: true,
+                ..Default::default()
+            },
+        ];
         model
     }
 
@@ -7168,6 +7422,193 @@ mod tests {
                     "「{sentence}」那一句画到「{other}」上了：{sentence_at:?} / {at:?}"
                 );
             }
+        }
+    }
+
+    /// 贴底那两格让不让地方、按什么顺序让（GitHub #30）。高度都是这两格上面几条画完之后面板还剩的。
+    #[test]
+    fn the_footer_gives_way_to_the_list_in_a_fixed_order() {
+        let d = Density::Standard;
+        let shape = |lane_body, excluded_list| FooterShape {
+            lane_body,
+            excluded_list,
+        };
+        // 队列里没有行：再矮也照原样。
+        assert_eq!(footer_shape(d, 100.0, 0.0, true, 3), shape(true, 64.0));
+        // 两格合起来 162，再给列表留 60：222 放得下，照原样。
+        assert_eq!(footer_shape(d, 222.0, 60.0, true, 3), shape(true, 64.0));
+        // 差一点：先缩「本期不执行」的列表，最少留一行。
+        assert_eq!(footer_shape(d, 221.0, 60.0, true, 3), shape(true, 63.0));
+        assert_eq!(footer_shape(d, 182.0, 60.0, true, 3), shape(true, 24.0));
+        // 列表缩到一行还不够：房间那一格收成标题行，省下的地方先还给列表。
+        assert_eq!(footer_shape(d, 181.0, 60.0, true, 3), shape(false, 64.0));
+        assert_eq!(footer_shape(d, 170.0, 60.0, true, 3), shape(false, 60.0));
+        // 桌面版默认大小的面板里就是这一档。
+        assert_eq!(footer_shape(d, 163.0, 60.0, true, 3), shape(false, 53.0));
+        assert_eq!(footer_shape(d, 134.0, 60.0, true, 3), shape(false, 24.0));
+        // 一行也留不下：列表框收起来，只剩两行标题。
+        assert_eq!(footer_shape(d, 133.0, 60.0, true, 3), shape(false, 0.0));
+        // 没有不执行的库：只有房间那一格，放不下就收成标题行。
+        assert_eq!(footer_shape(d, 134.0, 60.0, true, 0), shape(true, 0.0));
+        assert_eq!(footer_shape(d, 133.0, 60.0, true, 0), shape(false, 0.0));
+        // 还没读到健康状态、没有房间那一格：只缩列表。
+        assert_eq!(footer_shape(d, 148.0, 60.0, false, 3), shape(false, 64.0));
+        assert_eq!(footer_shape(d, 120.0, 60.0, false, 3), shape(false, 36.0));
+    }
+
+    /// 队列里有行、贴底那两格又高的时候：行要看得到，两格的标题行要在，字不叠（GitHub #30）。
+    #[test]
+    fn rows_stay_visible_when_the_footer_is_tall() {
+        let model = crowded_with_not_running();
+        // 纵向出不出界不在这里管（外层会裁），只看左右，理由同矮面板那一条。
+        let bounds = panel_rect(vec2(550.0, 480.0));
+        for height in (23..=48).map(|step| step as f32 * 10.0) {
+            let texts = painted_rects(&model, vec2(550.0, height));
+            let says = |needle: &str| texts.iter().any(|(text, _)| text == needle);
+            assert!(says("db7001"), "高 {height}：行没画出来：{texts:?}");
+            // 表头和一行都放得下的时候表头得在：固定的几条 138，贴底最少 50，再加表头与一行 60。
+            if height >= 250.0 {
+                assert!(says("设计库"), "高 {height}：表头没画出来：{texts:?}");
+            }
+            assert!(
+                says("房间归属重算") && says("本期不执行"),
+                "高 {height}：贴底那两格的标题行不全：{texts:?}"
+            );
+            let found = illegible(&texts, bounds);
+            assert!(found.is_empty(), "高 {height}：{found:#?}");
+        }
+    }
+
+    /// 贴底那两格算出来是什么样，画出来就得是什么样，占的高度也对得上（GitHub #30）。
+    ///
+    /// 「本期不执行」的列表框曾经一行都画不出来：只给了滚动区上限，它按「此刻还剩多高」取，而这一格的高度是
+    /// egui 照上一帧记的——上一帧没有这个框，这一帧就一点不剩。算得对、画不出，只量算法的测试看不见。
+    #[test]
+    fn the_footer_is_painted_the_way_it_was_shaped() {
+        let model = crowded_with_not_running();
+        let says = |texts: &[(String, Rect)], needle: &str| {
+            texts.iter().any(|(text, _)| text.starts_with(needle))
+        };
+        // 每一档：这两格上面还剩多高、给列表留多高；房间那一格带不带说明、看得到哪几个库、看不到哪几个库、两格一共占多高。
+        type Case = (
+            f32,
+            f32,
+            bool,
+            &'static [&'static str],
+            &'static [&'static str],
+            f32,
+        );
+        let cases: [Case; 6] = [
+            // 队列里没有行：照原样。列表框 64，两行多一点，第三个库露出上半。
+            (
+                300.0,
+                0.0,
+                true,
+                &["db6003", "db7009", "db7011"],
+                &[],
+                162.0,
+            ),
+            // 有行、放得下：照原样。
+            (
+                222.0,
+                60.0,
+                true,
+                &["db6003", "db7009", "db7011"],
+                &[],
+                162.0,
+            ),
+            // 列表框缩到一行：只剩排在最前的阻断库。
+            (182.0, 60.0, true, &["db6003"], &["db7009", "db7011"], 122.0),
+            // 房间那一格收成标题行，列表框正好两行。
+            (158.0, 60.0, false, &["db6003", "db7009"], &["db7011"], 98.0),
+            // 桌面版默认大小的面板里就是这一档：列表框 53，两行多一点。
+            (163.0, 60.0, false, &["db6003", "db7009"], &[], 103.0),
+            // 一行也留不下：只剩两行标题。
+            (
+                133.0,
+                60.0,
+                false,
+                &[],
+                &["db6003", "db7009", "db7011"],
+                50.0,
+            ),
+        ];
+        for (avail, list_min, lane_body, shown, hidden, height) in cases {
+            let (texts, painted) = painted_footer(&model, avail, list_min);
+            assert!(
+                says(&texts, "房间归属重算") && says(&texts, "本期不执行"),
+                "还剩 {avail}：两格的标题行不全：{texts:?}"
+            );
+            assert_eq!(
+                says(&texts, LANE_BUSY),
+                lane_body,
+                "还剩 {avail}：房间那一格的说明：{texts:?}"
+            );
+            for db in shown {
+                assert!(says(&texts, db), "还剩 {avail}：{db} 没画出来：{texts:?}");
+            }
+            for db in hidden {
+                assert!(
+                    !says(&texts, db),
+                    "还剩 {avail}：{db} 不该看得到：{texts:?}"
+                );
+            }
+            assert!(
+                (painted - height).abs() < 0.5,
+                "还剩 {avail}：两格占了 {painted}，该是 {height}"
+            );
+        }
+    }
+
+    /// 列表里刚有行、刚空了的时候，贴底那两格跟着换样子，换完仍旧贴着面板的底：不在原地留一截空，也不压着列表
+    /// （GitHub #30）。同一个界面上下文里来回换：高度是 egui 照上一帧记的，每次都从头画的测试量不到这一步。
+    #[test]
+    fn the_footer_follows_the_list_filling_up_and_emptying() {
+        // 固定的几条 100 上下，再留 196：没有行时两格照原样（162）放得下；有行时列表框缩到一行多，第三个库看不到。
+        // （照 egui 0.35 写的时候那几条是 138、面板高 334。测试里没有中文字体，字宽是缺省字体给的；0.37 下顶栏三枚按钮
+        // 带着字也排得进计数那一行，不另起一行，少 38。面板高跟着减，留给贴底两格与列表的仍是 196。）
+        let size = vec2(550.0, 296.0);
+        let panel = panel_rect(size);
+        let busy = crowded_with_not_running();
+        let mut idle = busy.clone();
+        idle.queue.rows.clear();
+        idle.tasks.retain(|task| task.kind == KIND_ROOM_RECALC);
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        for (round, model) in [&idle, &busy, &idle, &busy].into_iter().enumerate() {
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                texts = painted_frame(&ctx, &mut state, model, size);
+            }
+            let says = |needle: &str| texts.iter().any(|(text, _)| text.starts_with(needle));
+            let has_rows = !model.queue.rows.is_empty();
+            assert_eq!(says("db7001"), has_rows, "第 {round} 轮：行：{texts:?}");
+            // 有行的时候表头与一行都得放得下。
+            assert!(
+                !has_rows || says("设计库"),
+                "第 {round} 轮：表头没画出来：{texts:?}"
+            );
+            assert!(
+                says("房间归属重算") && says("本期不执行") && says("db6003"),
+                "第 {round} 轮：贴底那两格不全：{texts:?}"
+            );
+            assert_eq!(
+                says("db7011"),
+                !has_rows,
+                "第 {round} 轮：列表框没跟着变：{texts:?}"
+            );
+            // 贴着底：最靠下的一段字离面板的底不到一行。两格变矮了还摆在旧位置上的话，底下会空出一截。
+            let lowest = texts
+                .iter()
+                .map(|(_, at)| at.bottom())
+                .fold(f32::MIN, f32::max);
+            assert!(
+                panel.bottom() - lowest < Density::Standard.px(EXCLUDED_ROW),
+                "第 {round} 轮：贴底那两格没贴着底，最靠下的字到 {lowest}，面板的底在 {}",
+                panel.bottom()
+            );
+            let found = illegible(&texts, panel);
+            assert!(found.is_empty(), "第 {round} 轮：{found:#?}");
         }
     }
 
