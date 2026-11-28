@@ -19,12 +19,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use aios_core::{GeomInstQuery, RefU64};
-use bevy::asset::{AssetId, AssetServer, Assets, LoadState};
+use bevy::asset::{AssetId, AssetServer, Assets, LoadState, RenderAssetUsages};
+use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::math::DVec3;
-use bevy::pbr::{NotShadowCaster, NotShadowReceiver};
 use bevy::prelude::*;
 use bevy::render::mesh::{PrimitiveTopology, VertexAttributeValues};
-use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::Face;
 use plant_room::{RoomSolid, panel_tri_mesh};
 
@@ -728,7 +727,7 @@ impl Active {
                 });
                 panels.push(PanelMesh {
                     handle,
-                    matrix: record.world_trans.compute_matrix() * inst.transform.compute_matrix(),
+                    matrix: record.world_trans.to_matrix() * inst.transform.to_matrix(),
                     shell,
                     fills,
                     outline_pending: true,

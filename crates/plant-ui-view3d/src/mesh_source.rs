@@ -1,7 +1,7 @@
 //! `meshes` 资产源：把网格文件的根目录从「资产根下固定的一层」变成一项可改的设置。
 //!
 //! 为什么要自己写一个 reader：`register_asset_source` 必须早于 `AssetPlugin`，而
-//! `AssetSourceBuilder::with_reader` 那个闭包只在建源时调用一次——照搬
+//! `AssetSourceBuilder::new` 收的那个闭包只在建源时调用一次——照搬
 //! `FileAssetReader` 的话根目录就跟着进程一辈子，改设置只能重启。这里把根放在
 //! 进程级的锁里、每次读文件现取，设置窗改完当场生效。
 //!
@@ -45,8 +45,7 @@ mod native {
     use std::sync::{OnceLock, RwLock};
 
     use bevy::asset::io::{
-        AssetReader, AssetReaderError, AssetSource, AssetSourceBuilder, PathStream, Reader,
-        VecReader,
+        AssetReader, AssetReaderError, AssetSourceBuilder, PathStream, Reader, VecReader,
     };
 
     fn root() -> &'static RwLock<PathBuf> {
@@ -69,7 +68,7 @@ mod native {
 
     /// 注册到 `App::register_asset_source` 的源定义。必须在 `AssetPlugin` 之前注册。
     pub fn source_builder() -> AssetSourceBuilder {
-        AssetSource::build().with_reader(|| Box::new(SwappableMeshReader))
+        AssetSourceBuilder::new(|| Box::new(SwappableMeshReader))
     }
 
     struct SwappableMeshReader;
@@ -162,8 +161,7 @@ mod web {
     use std::time::Duration;
 
     use bevy::asset::io::{
-        AssetReader, AssetReaderError, AssetSource, AssetSourceBuilder, PathStream, Reader,
-        VecReader,
+        AssetReader, AssetReaderError, AssetSourceBuilder, PathStream, Reader, VecReader,
     };
     use wasm_bindgen::prelude::*;
     use wasm_bindgen_futures::JsFuture;
@@ -196,7 +194,7 @@ mod web {
             },
             Policy::new(concurrency),
         ));
-        AssetSource::build().with_reader(move || {
+        AssetSourceBuilder::new(move || {
             Box::new(WebMeshReader {
                 base: Arc::clone(&base),
                 fetcher: Arc::clone(&fetcher),

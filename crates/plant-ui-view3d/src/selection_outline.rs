@@ -287,14 +287,14 @@ pub(crate) fn sync_selection_mask(
         if images
             .get(handle)
             .is_some_and(|image| image.texture_descriptor.size != wanted)
-            && let Some(image) = images.get_mut(handle)
+            && let Some(mut image) = images.get_mut(handle)
         {
             image.texture_descriptor.size = wanted;
         }
     }
     if projection.is_changed() {
         for mut mask_projection in &mut mask {
-            *mask_projection = projection.clone();
+            *mask_projection = (*projection).clone();
         }
     }
 }

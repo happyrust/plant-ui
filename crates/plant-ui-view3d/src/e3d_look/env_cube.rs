@@ -10,9 +10,9 @@
 //! 变换把 PDMS (x, y, z) 转成世界 (x, z, −y)，**恰好就是这个换法**，所以着色器里用世界空间的反射向量
 //! 直接采样，不再旋转。wgpu 的立方体面序也是 +X −X +Y −Y +Z −Z，与 DDS / D3D 同源，六面原样上传。
 
+use bevy::asset::RenderAssetUsages;
 use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::prelude::*;
-use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::{
     Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
 };

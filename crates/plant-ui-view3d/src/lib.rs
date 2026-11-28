@@ -20,25 +20,27 @@ use std::str::FromStr;
 use aios_core::pdms_types::PdmsGenericType;
 use aios_core::shape::pdms_shape::PlantMesh;
 use aios_core::RefU64;
-use bevy::anti_aliasing::fxaa::Fxaa;
+use bevy::anti_alias::fxaa::Fxaa;
 use bevy::asset::io::Reader;
-use bevy::asset::{AssetLoader, AssetServer, Assets, LoadContext, LoadState, embedded_asset};
+use bevy::asset::{
+    AssetLoader, AssetServer, Assets, LoadContext, LoadState, RenderAssetUsages, embedded_asset,
+};
+use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
+use bevy::camera::{ClearColorConfig, RenderTarget};
 use bevy::core_pipeline::prepass::NormalPrepass;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::pbr::{NotShadowCaster, NotShadowReceiver};
+use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::prelude::*;
-use bevy::render::camera::{ClearColorConfig, RenderTarget};
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::mesh::PrimitiveTopology;
-use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::{
-    Extent3d, Shader, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
 use bevy::render::renderer::{RenderAdapter, RenderDevice};
-use bevy::render::view::{NoIndirectDrawing, RenderLayers, VisibilitySystems};
+use bevy::render::view::NoIndirectDrawing;
 use bevy::render::{Render, RenderApp, RenderSystems, renderer::render_system};
 use bevy::transform::TransformSystems;
-use bevy_egui::{EguiUserTextures, egui};
+use bevy_egui::{EguiTextureHandle, EguiUserTextures, egui};
 use plant_ui::{
     AntiAlias, CameraGesture, CameraMotion, CameraPose, IsolateMatching, LookMode, ModelAction,
     ModelRecord, TubeSegment, ViewportLook,
@@ -292,6 +294,7 @@ impl Plugin for View3dPlugin {
 /// 跑完之后才确认该代次。两个原子量由两边共享，不把“过了一次 Update”误当成
 /// “离屏相机真的画完了一帧”。
 #[derive(Resource, Clone, ExtractResource)]
+#[extract_app(RenderApp)]
 struct ViewportResizeSync {
     requested_generation: u64,
     rendered_generation: Arc<AtomicU64>,
@@ -1285,7 +1288,7 @@ struct OrbitCamera {
     anim: Option<SnapAnim>,
 }
 
-#[derive(Default)]
+#[derive(Default, TypePath)]
 struct MeshLoader;
 
 impl AssetLoader for MeshLoader {
@@ -1375,7 +1378,7 @@ fn setup(
         render_scale,
         max_texture_dim,
     )));
-    let texture = egui_textures.add_image(image.clone());
+    let texture = egui_textures.add_image(EguiTextureHandle::Strong(image.clone()));
     commands.insert_resource(View3d {
         texture,
         size: INITIAL_SIZE,
@@ -1457,10 +1460,10 @@ fn setup(
     let mut view_camera = commands.spawn((
         Camera3d::default(),
         Camera {
-            target: RenderTarget::Image(image.into()),
             clear_color: ClearColorConfig::Custom(Color::NONE),
             ..default()
         },
+        RenderTarget::Image(image.into()),
         Transform::from_xyz(8.0, 6.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
         Tonemapping::None,
         // E3D 外观的后处理开关（阶段二）：总在相机上，`sync_camera_look` 每帧按外观填；
@@ -1502,7 +1505,7 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: 1_600.0,
-            shadows_enabled: false,
+            shadow_maps_enabled: false,
             ..default()
         },
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.8, -0.7, 0.0)),
@@ -1510,7 +1513,7 @@ fn setup(
     ));
     // 环境光：PBR 下背光面若全黑，模型会看着像剪影。给一档柔和环境把暗部提起来，
     // 之前 unlit 时不需要它，这次开 PBR 才补上。
-    commands.insert_resource(AmbientLight {
+    commands.insert_resource(GlobalAmbientLight {
         color: Color::WHITE,
         brightness: 220.0,
         affects_lightmapped_meshes: false,
@@ -1871,7 +1874,7 @@ fn scene_depth_range(
         Projection::Orthographic(orthographic) => orthographic.near,
         _ => 0.0,
     };
-    eye_depth_range(min, max, &camera.compute_matrix().inverse(), near)
+    eye_depth_range(min, max, &camera.to_matrix().inverse(), near)
 }
 
 fn ndc_to_texture_uv(ndc: Vec3) -> Option<[f32; 2]> {
@@ -1884,7 +1887,7 @@ fn project_dimension_labels(
     labels: &[DimensionLabel],
     mut project: impl FnMut(Vec3) -> Option<[f32; 2]>,
 ) -> Vec<Option<[f32; 2]>> {
-    let scene = scene_transform().compute_matrix();
+    let scene = scene_transform().to_matrix();
     labels
         .iter()
         .map(|label| {
@@ -2436,7 +2439,7 @@ fn retry_meshes(mut view: ResMut<View3d>, assets: Res<AssetServer>) {
             // `reload` 要等读取器把文件交出来才翻，取不到的话干脆不翻。网页端的文件要
             // 排队、要走网络，交出来之前早过了 `RETRY_GRACE`，还在路上的那些会被当成
             // 又失败了一次。
-            let _same: Handle<Mesh> = assets.load(path.as_str());
+            let _same: Handle<Mesh> = assets.load(path.clone());
             view.retry_round.resent(path);
         }
         if !files.is_empty() {
@@ -2498,7 +2501,7 @@ fn apply_resize(
     mut sync: ResMut<ViewportResizeSync>,
     mut images: ResMut<Assets<Image>>,
     mut egui_textures: ResMut<EguiUserTextures>,
-    mut cameras: Query<&mut Camera, With<ViewportRenderCamera>>,
+    mut targets: Query<&mut RenderTarget, With<ViewportRenderCamera>>,
 ) {
     let rendered_frame = sync.rendered_frames();
     while view
@@ -2515,8 +2518,8 @@ fn apply_resize(
         // 在新目标预热这一帧里，dock 可能又被拖回当前尺寸。此时丢掉预热目标，
         // 相机重新指回仍完整保留的展示纹理，避免下一帧无意义地来回切换。
         if view.pending_resize.map(|(size, _)| size) == Some(view.size) {
-            for mut camera in &mut cameras {
-                camera.target = RenderTarget::Image(view.image.clone().into());
+            for mut target in &mut targets {
+                *target = RenderTarget::Image(view.image.clone().into());
             }
             view.retired_resize.push_back(RetiredResize {
                 image: prepared.image,
@@ -2564,10 +2567,10 @@ fn apply_resize(
         scale,
         view.max_texture_dim,
     )));
-    let texture = egui_textures.add_image(image.clone());
+    let texture = egui_textures.add_image(EguiTextureHandle::Strong(image.clone()));
     sync.requested_generation += 1;
-    for mut camera in &mut cameras {
-        camera.target = RenderTarget::Image(image.clone().into());
+    for mut target in &mut targets {
+        *target = RenderTarget::Image(image.clone().into());
     }
     view.prepared_resize = Some(PreparedResize {
         size: wanted,
@@ -3131,7 +3134,7 @@ fn update_grid(
     }
     grid.level = level;
     grid.rebuild = false;
-    if let Some(mesh) = meshes.get_mut(&grid_mesh.0) {
+    if let Some(mut mesh) = meshes.get_mut(&grid_mesh.0) {
         *mesh = build_grid_mesh(level, grid.color);
     }
     for mut transform in &mut axes {
@@ -3158,7 +3161,7 @@ fn scene_bounds_from_mm(min_mm: [f32; 3], max_mm: [f32; 3]) -> Option<(Vec3, Vec
     if !min.is_finite() || !max.is_finite() || (min.cmpgt(max)).any() {
         return None;
     }
-    let matrix = scene_transform().compute_matrix();
+    let matrix = scene_transform().to_matrix();
     let mut out_min = Vec3::splat(f32::INFINITY);
     let mut out_max = Vec3::splat(f32::NEG_INFINITY);
     for x in [min.x, max.x] {
@@ -3473,7 +3476,7 @@ mod tests {
     /// 与管子落在同一处。这里对着包围盒换算（它也走 `scene_transform`）互证一次。
     #[test]
     fn the_dimension_layer_shares_the_scene_transform_with_model_geometry() {
-        let matrix = scene_transform().compute_matrix();
+        let matrix = scene_transform().to_matrix();
         let point = matrix.transform_point3(Vec3::new(1000., 2000., 3000.));
         assert!(point.abs_diff_eq(Vec3::new(1000., 3000., -2000.) * MODEL_SCALE, 0.001));
         let (min, max) = scene_bounds_from_mm([1000., 2000., 3000.], [1000., 2000., 3000.])
@@ -3612,7 +3615,7 @@ mod tests {
         let old_texture = app
             .world_mut()
             .resource_mut::<EguiUserTextures>()
-            .add_image(old_image.clone());
+            .add_image(EguiTextureHandle::Strong(old_image.clone()));
         let mut view = test_view();
         view.image = old_image.clone();
         view.texture = old_texture;
@@ -3621,10 +3624,8 @@ mod tests {
         app.insert_resource(view).add_systems(Update, apply_resize);
         for _ in 0..2 {
             app.world_mut().spawn((
-                Camera {
-                    target: RenderTarget::Image(old_image.clone().into()),
-                    ..default()
-                },
+                Camera::default(),
+                RenderTarget::Image(old_image.clone().into()),
                 ViewportRenderCamera,
             ));
         }
@@ -3654,10 +3655,10 @@ mod tests {
         };
         let camera_targets = {
             let world = app.world_mut();
-            let mut cameras = world.query_filtered::<&Camera, With<ViewportRenderCamera>>();
-            cameras
+            let mut targets = world.query_filtered::<&RenderTarget, With<ViewportRenderCamera>>();
+            targets
                 .iter(world)
-                .map(|camera| match &camera.target {
+                .map(|target| match target {
                     RenderTarget::Image(target) => target.handle.clone(),
                     other => panic!("离屏相机被改到了非 Image 目标：{other:?}"),
                 })
@@ -3714,7 +3715,7 @@ mod tests {
         let old_texture = app
             .world_mut()
             .resource_mut::<EguiUserTextures>()
-            .add_image(old_image.clone());
+            .add_image(EguiTextureHandle::Strong(old_image.clone()));
         let mut view = test_view();
         view.image = old_image.clone();
         view.texture = old_texture;
@@ -3724,10 +3725,8 @@ mod tests {
         let camera = app
             .world_mut()
             .spawn((
-                Camera {
-                    target: RenderTarget::Image(old_image.clone().into()),
-                    ..default()
-                },
+                Camera::default(),
+                RenderTarget::Image(old_image.clone().into()),
                 ViewportRenderCamera,
             ))
             .id();
@@ -3749,9 +3748,13 @@ mod tests {
         let view = app.world().resource::<View3d>();
         assert_eq!(view.image, old_image);
         assert!(view.prepared_resize.is_none());
-        let camera = app.world().entity(camera).get::<Camera>().expect("相机");
+        let target = app
+            .world()
+            .entity(camera)
+            .get::<RenderTarget>()
+            .expect("相机");
         assert!(
-            matches!(&camera.target, RenderTarget::Image(target) if target.handle == old_image),
+            matches!(target, RenderTarget::Image(target) if target.handle == old_image),
             "取消预热后相机没有回到当前展示目标"
         );
         assert!(
@@ -4081,7 +4084,7 @@ mod tests {
         let old_texture = app
             .world_mut()
             .resource_mut::<EguiUserTextures>()
-            .add_image(old_image.clone());
+            .add_image(EguiTextureHandle::Strong(old_image.clone()));
         let mut view = test_view();
         view.image = old_image.clone();
         view.texture = old_texture;
@@ -4090,10 +4093,8 @@ mod tests {
         assert_eq!(view.rendering_scale(), 1, "还没开始重建，相机画的仍是 1× 的旧图");
         app.insert_resource(view).add_systems(Update, apply_resize);
         app.world_mut().spawn((
-            Camera {
-                target: RenderTarget::Image(old_image.clone().into()),
-                ..default()
-            },
+            Camera::default(),
+            RenderTarget::Image(old_image.clone().into()),
             ViewportRenderCamera,
         ));
 
@@ -4305,7 +4306,7 @@ mod tests {
                 Projection::Orthographic(orthographic) => orthographic.near,
                 _ => 0.0,
             };
-            eye_depth_range(min, max, &camera.compute_matrix().inverse(), near)
+            eye_depth_range(min, max, &camera.to_matrix().inverse(), near)
         };
         let new = |bounds: &HashMap<RefU64, (Vec3, Vec3)>| {
             union_of_bounds(bounds)
@@ -5031,7 +5032,9 @@ mod tests {
     /// 报法（`HttpError`）报。
     #[test]
     fn showing_again_retries_only_what_may_come_back() {
-        use bevy::asset::io::{AssetReader, AssetReaderError, AssetSource, PathStream, VecReader};
+        use bevy::asset::io::{
+            AssetReader, AssetReaderError, AssetSourceBuilder, PathStream, VecReader,
+        };
         use std::path::Path;
         use std::sync::{Arc, Mutex};
 
@@ -5109,7 +5112,7 @@ mod tests {
         let mut app = App::new();
         app.register_asset_source(
             "scripted",
-            AssetSource::build().with_reader(move || Box::new(source.clone())),
+            AssetSourceBuilder::new(move || Box::new(source.clone())),
         )
         .add_plugins((MinimalPlugins, AssetPlugin::default()))
         .init_asset::<Mesh>()

@@ -18,10 +18,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use aios_core::RefU64;
-use bevy::pbr::{NotShadowCaster, NotShadowReceiver};
+use bevy::asset::RenderAssetUsages;
+use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::prelude::*;
 use bevy::render::mesh::{Indices, PrimitiveTopology};
-use bevy::render::render_asset::RenderAssetUsages;
 use plant_csg::{
     BooleanJob, BooleanPreviewBackend, BooleanStatus, CutterJob, CutterShape, MeshData,
 };
@@ -502,7 +502,7 @@ pub(crate) fn apply_virtual_hole_ops(
                     let Ok(root) = roots.get(parent) else {
                         continue;
                     };
-                    let world = root.compute_matrix() * local.compute_matrix();
+                    let world = root.to_matrix() * local.to_matrix();
                     instances.push(PendingInstance {
                         entity,
                         original,

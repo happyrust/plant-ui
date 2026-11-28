@@ -450,7 +450,7 @@ fn queue_pipeline(
     vertex: &VertexState,
     shader: &Handle<Shader>,
     layout: &BindGroupLayoutDescriptor,
-    defs: &[&str],
+    defs: &[&'static str],
     format: TextureFormat,
 ) -> CachedRenderPipelineId {
     cache.queue_render_pipeline(RenderPipelineDescriptor {
@@ -919,7 +919,7 @@ mod tests {
     #[test]
     fn eye_depth_range_spans_the_box_corners_and_clamps_to_near() {
         let camera = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
-        let view_from_world = camera.compute_matrix().inverse();
+        let view_from_world = camera.to_matrix().inverse();
         let range =
             eye_depth_range(Vec3::splat(-1.0), Vec3::splat(1.0), &view_from_world, 0.1).unwrap();
         assert!((range - 2.0).abs() < 1e-4, "{range}");

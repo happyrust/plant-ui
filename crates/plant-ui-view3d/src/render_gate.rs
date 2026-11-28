@@ -13,12 +13,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use bevy::anti_aliasing::fxaa::Fxaa;
+use bevy::anti_alias::fxaa::Fxaa;
+use bevy::camera::visibility::{RenderLayers, SetViewVisibility};
 use bevy::core_pipeline::prepass::NormalPrepass;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::render::render_resource::PipelineCache;
-use bevy::render::view::{PreviousVisibleEntities, RenderLayers};
 
 use crate::e3d_look::material::SglLookMaterial;
 use crate::e3d_look::post::SglLookPost;
@@ -101,7 +101,7 @@ type CameraChanged = Or<(
     Added<Fxaa>,
 )>;
 
-/// 会让离屏画面变样的实体、组件与资产变化。事件读取器与移除记录每帧都读空，免得旧事件拖到下一帧。
+/// 会让离屏画面变样的实体、组件与资产变化。消息读取器与移除记录每帧都读空，免得旧事件拖到下一帧。
 #[derive(SystemParam)]
 pub(crate) struct SceneChanges<'w, 's> {
     entities: Query<'w, 's, (), EntityChanged>,
@@ -112,11 +112,11 @@ pub(crate) struct SceneChanges<'w, 's> {
     removed_layers: RemovedComponents<'w, 's, RenderLayers>,
     removed_prepass: RemovedComponents<'w, 's, NormalPrepass>,
     removed_fxaa: RemovedComponents<'w, 's, Fxaa>,
-    mesh_events: EventReader<'w, 's, AssetEvent<Mesh>>,
-    standard_events: EventReader<'w, 's, AssetEvent<StandardMaterial>>,
-    sgl_events: EventReader<'w, 's, AssetEvent<SglLookMaterial>>,
-    image_events: EventReader<'w, 's, AssetEvent<Image>>,
-    ambient: Option<Res<'w, AmbientLight>>,
+    mesh_events: MessageReader<'w, 's, AssetEvent<Mesh>>,
+    standard_events: MessageReader<'w, 's, AssetEvent<StandardMaterial>>,
+    sgl_events: MessageReader<'w, 's, AssetEvent<SglLookMaterial>>,
+    image_events: MessageReader<'w, 's, AssetEvent<Image>>,
+    ambient: Option<Res<'w, GlobalAmbientLight>>,
 }
 
 impl SceneChanges<'_, '_> {
@@ -148,7 +148,7 @@ fn drain_removed<T: Component>(removed: &mut RemovedComponents<T>) -> bool {
 }
 
 /// `Unused` 只是句柄掉光了的通知，资产本身还没动，不算变化。
-fn drain_assets<A: Asset>(events: &mut EventReader<AssetEvent<A>>) -> bool {
+fn drain_assets<A: Asset>(events: &mut MessageReader<AssetEvent<A>>) -> bool {
     events.read().fold(false, |any, event| {
         any | !matches!(event, AssetEvent::Unused { .. })
     })
@@ -198,17 +198,24 @@ pub(crate) fn gate_viewport_render(
     }
 }
 
-/// 停画期间冻结 `ViewVisibility`。不活跃的相机被 `check_visibility` 跳过，没人再把网格标成可见，
+/// 停画期间冻结 `ViewVisibility`。不活跃的相机被可见性检查跳过，没人再把网格标成可见，
 /// `mark_newly_hidden_entities_invisible` 就会把上一帧可见的全部改成不可见，醒来再全部改回去。每改一次，
-/// render world 都要把整库网格重提取一遍。停画时清掉「上一帧可见」的名单，可见性原样留着；停画期间场景
-/// 本来就没变（一变就会醒），冻住的结果不会过时。
+/// render world 都要把整库网格重提取一遍。「上一帧可见」记在各实体的 `ViewVisibility` 里：停画时把上一帧可见、
+/// 本帧还没有视图标过的照旧标成可见（`set_visible` 对上一帧可见的不触发变更检测），可见性原样留着；
+/// 停画期间场景本来就没变（一变就会醒），冻住的结果不会过时。须排在重置之后、
+/// `MarkNewlyHiddenEntitiesInvisible` 之前（放进 `CheckVisibility` 集合就是）。
 pub(crate) fn freeze_view_visibility_while_idle(
     cameras: Query<&Camera, With<ViewportRenderCamera>>,
-    mut previous: ResMut<PreviousVisibleEntities>,
+    mut visibilities: Query<&mut ViewVisibility>,
 ) {
-    if !cameras.is_empty() && cameras.iter().all(|camera| !camera.is_active) {
-        previous.clear();
+    if cameras.is_empty() || cameras.iter().any(|camera| camera.is_active) {
+        return;
     }
+    visibilities.par_iter_mut().for_each(|mut visibility| {
+        if *visibility != ViewVisibility::HIDDEN && !visibility.get() {
+            visibility.set_visible();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -216,6 +223,8 @@ mod tests {
     use super::*;
     use crate::{Headlight, aim_headlight, blank_view};
     use bevy::asset::AssetPlugin;
+    use bevy::camera::visibility::{VisibilityPlugin, VisibilitySystems};
+    use bevy::mesh::MeshPlugin;
     use bevy::transform::{TransformPlugin, TransformSystems};
 
     fn gate_app() -> (App, Entity) {
@@ -472,37 +481,59 @@ mod tests {
         assert!(settle(&mut app, camera), "换上 2× 的图之后重新停画");
     }
 
+    /// 接上 Bevy 自己的可见性链（重置 → 检查 → 标记新隐藏的）：相机活跃时不插手，停画时可见性原样留着、
+    /// 也不触发变更检测。`MeshPlugin` 是 `VisibilityPlugin` 算包围盒那两个系统要的（网格与蒙皮逆绑定姿态两种资产）。
     #[test]
     fn view_visibility_is_frozen_only_while_the_viewport_is_idle() {
-        let (mut app, camera) = gate_app();
-        app.init_resource::<PreviousVisibleEntities>().add_systems(
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            MeshPlugin,
+            TransformPlugin,
+            VisibilityPlugin,
+        ))
+        .add_systems(
             PostUpdate,
-            freeze_view_visibility_while_idle.after(gate_viewport_render),
+            freeze_view_visibility_while_idle.in_set(VisibilitySystems::CheckVisibility),
         );
-        let model = app.world_mut().spawn_empty().id();
-        let mark_visible = |app: &mut App| {
-            app.world_mut()
-                .resource_mut::<PreviousVisibleEntities>()
-                .insert(model);
+        let camera = app
+            .world_mut()
+            .spawn((Camera::default(), ViewportRenderCamera))
+            .id();
+        // 没有包围盒就不做视锥剔除：相机一活跃，它就是可见的。
+        let model = app
+            .world_mut()
+            .spawn((Transform::default(), Visibility::Visible))
+            .id();
+        let view_visibility = |app: &App| {
+            let visibility = app
+                .world()
+                .entity(model)
+                .get_ref::<ViewVisibility>()
+                .unwrap();
+            (visibility.get(), visibility.last_changed())
         };
 
-        mark_visible(&mut app);
         app.update();
-        assert!(is_active(&app, camera));
-        assert!(
-            app.world()
-                .resource::<PreviousVisibleEntities>()
-                .contains(&model),
-            "相机活跃时不能动可见性名单"
+        app.update();
+        let (visible, marked_at) = view_visibility(&app);
+        assert!(visible, "相机活跃时网格应当可见");
+
+        app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = false;
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(
+            view_visibility(&app),
+            (true, marked_at),
+            "停画时可见性要原样留着，也不能触发变更检测（否则 render world 会重提取整库网格）"
         );
 
-        assert!(settle(&mut app, camera));
-        mark_visible(&mut app);
+        app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = true;
+        app.world_mut().entity_mut(model).insert(Visibility::Hidden);
         app.update();
-        assert!(
-            app.world().resource::<PreviousVisibleEntities>().is_empty(),
-            "停画时名单没清，网格会被标成不可见"
-        );
+        assert!(!view_visibility(&app).0, "相机活跃时可见性照常更新");
     }
 
     #[test]
