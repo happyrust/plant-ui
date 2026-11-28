@@ -91,7 +91,9 @@ pub fn build_env_cube_image() -> Result<Image, String> {
         TextureFormat::Rgba8Unorm,
         RenderAssetUsages::RENDER_WORLD,
     );
-    image.reinterpret_stacked_2d_as_array(6);
+    image
+        .reinterpret_stacked_2d_as_array(6)
+        .map_err(|error| format!("环境贴图六面叠不成立方体：{error}"))?;
     image.texture_view_descriptor = Some(TextureViewDescriptor {
         dimension: Some(TextureViewDimension::Cube),
         ..default()
