@@ -335,4 +335,141 @@ mod tests {
             Visibility::Visible
         );
     }
+
+    /// 只挂线框层两个系统的最小应用。
+    fn lines_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(crate::blank_view())
+            .add_systems(Startup, setup_model_lines)
+            .add_systems(Update, apply_model_lines_ops);
+        app
+    }
+
+    /// `scope` 名下一批 `kind` 类的线，一段。
+    fn batch(scope: RefU64, kind: LineKind) -> ModelLineBatch {
+        ModelLineBatch {
+            root: scope,
+            dbnum: 251007,
+            kind,
+            entry_count: 1,
+            segment_count: 1,
+            world_bounds: [[0.0; 3], [1000.0, 0.0, 0.0]],
+            points: vec![0.0, 0.0, 0.0, 1000.0, 0.0, 0.0],
+        }
+    }
+
+    /// 眼下有哪些线框实体：`(范围, 分类, 显隐, 网格的顶点数)`，按范围、分类排好。
+    fn layers(app: &mut App) -> Vec<(u64, LineKind, Visibility, usize)> {
+        let mut query = app
+            .world_mut()
+            .query::<(&ModelLinesLayer, &Visibility, &Mesh3d)>();
+        let world = app.world();
+        let meshes = world.resource::<Assets<Mesh>>();
+        let mut found: Vec<_> = query
+            .iter(world)
+            .map(|(layer, visibility, mesh)| {
+                let vertices = meshes.get(&mesh.0).map_or(0, Mesh::count_vertices);
+                (layer.scope.0, layer.kind, *visibility, vertices)
+            })
+            .collect();
+        found.sort_by_key(|&(scope, kind, ..)| (scope, kind));
+        found
+    }
+
+    /// 把一条指令交给视口，再跑一帧。
+    fn run(app: &mut App, op: ModelLinesOp) {
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .push_model_lines_op(op);
+        app.update();
+    }
+
+    /// 两个系统在应用里真跑一遍：每个 `(范围, 分类)` 一个实体，同类的批合进一张网格；分类开关与范围显隐
+    /// 落到 `Visibility` 上，同一帧里刚生成的实体也算；撤掉范围，实体跟着没。
+    #[test]
+    fn ops_run_as_systems_keep_one_layer_per_scope_and_kind() {
+        use LineKind::{Centreline, Grid, Terrain};
+        use Visibility::{Hidden, Visible};
+        let (a, b) = (RefU64(7), RefU64(9));
+        let mut app = lines_app();
+
+        // 整场装入：a 有两批轴网（合成一张 4 个顶点的网格）和一批中心线（这一类默认关），b 有一批等高线。
+        run(
+            &mut app,
+            ModelLinesOp::ReplaceAll(vec![
+                (
+                    a,
+                    vec![batch(a, Grid), batch(a, Grid), batch(a, Centreline)],
+                ),
+                (b, vec![batch(b, Terrain)]),
+            ]),
+        );
+        assert_eq!(
+            layers(&mut app),
+            vec![
+                (7, Grid, Visible, 4),
+                (7, Centreline, Hidden, 2),
+                (9, Terrain, Visible, 2)
+            ]
+        );
+
+        // 打开中心线这一类。
+        run(
+            &mut app,
+            ModelLinesOp::SetKindVisible {
+                kind: Centreline,
+                visible: true,
+            },
+        );
+        assert_eq!(layers(&mut app)[1], (7, Centreline, Visible, 2));
+
+        // 藏起 a 这个范围：它的两层都藏，b 不动。
+        run(
+            &mut app,
+            ModelLinesOp::SetScopesVisible {
+                scopes: vec![a],
+                visible: false,
+            },
+        );
+        let shown = |app: &mut App| -> Vec<Visibility> {
+            layers(app).into_iter().map(|layer| layer.2).collect()
+        };
+        assert_eq!(shown(&mut app), vec![Hidden, Hidden, Visible]);
+
+        // 全部隐藏，再全部显示。
+        run(&mut app, ModelLinesOp::SetAllScopesVisible(false));
+        assert_eq!(shown(&mut app), vec![Hidden; 3]);
+        run(&mut app, ModelLinesOp::SetAllScopesVisible(true));
+        assert_eq!(shown(&mut app), vec![Visible; 3]);
+
+        // 同一帧里先换掉 b 的线、再关掉等高线这一类：刚生成的那个实体也得是藏着的。
+        {
+            let mut view = app.world_mut().resource_mut::<View3d>();
+            view.push_model_lines_op(ModelLinesOp::SetScope {
+                scope: b,
+                batches: vec![batch(b, Terrain), batch(b, Terrain)],
+            });
+            view.push_model_lines_op(ModelLinesOp::SetKindVisible {
+                kind: Terrain,
+                visible: false,
+            });
+        }
+        app.update();
+        assert_eq!(layers(&mut app)[2], (9, Terrain, Hidden, 4));
+
+        // 撤掉 a；b 换成空的一批也等于撤掉。
+        run(&mut app, ModelLinesOp::ClearScopes(vec![a]));
+        assert_eq!(layers(&mut app).len(), 1);
+        run(
+            &mut app,
+            ModelLinesOp::SetScope {
+                scope: b,
+                batches: Vec::new(),
+            },
+        );
+        assert!(layers(&mut app).is_empty());
+    }
 }
