@@ -662,18 +662,21 @@ fn draw_fullscreen(
     pass.draw(0..3, 0..1);
 }
 
+/// [`sgl_look`] 在视图上读的几样东西。
+type SglLookView = (
+    &'static ViewTarget,
+    // 两样效果都关时相机不挂 prepass（`sync_camera_look`），合成照跑，所以是可选的。
+    Option<&'static ViewPrepassTextures>,
+    &'static ViewUniformOffset,
+    &'static SglLookTextures,
+    &'static DynamicUniformIndex<SglLookPost>,
+    &'static SglLookPost,
+);
+
 /// 挂着 [`SglLookPost`] 的视图各跑一遍：ND → HBAO + 双边模糊 → HLR + 去杂 → 合成。排在 `Core3d` 调度的后处理集合里、
 /// 色调映射之前（原先是渲染图里 `EndMainPass → Tonemapping` 之间的节点）；视图上缺这些组件时不跑。
 fn sgl_look(
-    view: ViewQuery<(
-        &ViewTarget,
-        // 两样效果都关时相机不挂 prepass（`sync_camera_look`），合成照跑，所以是可选的。
-        Option<&ViewPrepassTextures>,
-        &ViewUniformOffset,
-        &SglLookTextures,
-        &DynamicUniformIndex<SglLookPost>,
-        &SglLookPost,
-    )>,
+    view: ViewQuery<SglLookView>,
     pipelines: Res<SglLookPipelines>,
     cache: Res<PipelineCache>,
     view_uniforms: Res<ViewUniforms>,
