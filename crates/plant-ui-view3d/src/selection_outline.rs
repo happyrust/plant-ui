@@ -241,7 +241,8 @@ pub(crate) fn spawn_selection_mask(
         RenderTarget::Image(mask.clone().into()),
         Transform::IDENTITY,
         Msaa::Off,
-        Tonemapping::None,
+        // 与主相机同一个口径：升级前的 `None` 在 Bevy 0.20 里叫 `Linear`（见 `setup` 里主相机那处）。
+        Tonemapping::Linear,
         RenderLayers::layer(MASK_LAYER),
         SelectionMaskCamera,
     ));

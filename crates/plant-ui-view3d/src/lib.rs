@@ -1465,7 +1465,9 @@ fn setup(
         },
         RenderTarget::Image(image.into()),
         Transform::from_xyz(8.0, 6.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
-        Tonemapping::None,
+        // 不要色调曲线，但要材质着色器里那一段（夹负值、曝光、去色带抖动）：Bevy 0.20 起 `None` 把这一段
+        // 也关掉了，与升级前的 `None` 逐像素等价的是 `Linear`。
+        Tonemapping::Linear,
         // E3D 外观的后处理开关（阶段二）：总在相机上，`sync_camera_look` 每帧按外观填；
         // prepass 组件与 Msaa 也由它按外观挂 / 摘。
         SglLookPost::off(),
