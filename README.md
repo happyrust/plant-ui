@@ -15,12 +15,13 @@
 | `crates/plant-room` | `plant-room` | 房间体判定的纯库，与 gen-model 共用一份口径（ADR-0029） |
 | `crates/plant-csg` | `plant-csg` | 布尔运算的薄封装，原生端接 manifold 内核（ADR-0031） |
 
-`vendor/` 下是可编辑的依赖源码树（`rs-core`、`bevy_egui35`、若干 fork），`vendor/registry` 是 `cargo vendor` 产物，`.cargo/config.toml` 把全部 crates.io 与 git 源替换到这里。
+`vendor/` 下是可编辑的依赖源码树（`rs-core`、`bevy_egui`、若干 fork），`vendor/registry` 是 `cargo vendor` 产物，`.cargo/config.toml` 把全部 crates.io 与 git 源替换到这里。
 
 ## 前置
 
 - Rust 工具链按 `rust-toolchain.toml`（`nightly-2026-07-21`，带 `wasm32-unknown-unknown`）。
 - Windows 上要能编 C 依赖（`ring` 等），构建 wasm 还需要带 wasm32 target 的 LLVM clang 或 Zig，`scripts/build-wasm.ps1` 会自己找。
+- 构建 wasm 用的 `wasm-bindgen-cli` 要与 `Cargo.toml` 里钉的 `wasm-bindgen` 同一个版本（眼下 `0.2.130`），差一个版本 wasm-bindgen 那一步就报 schema 对不上、不出包。`scripts/build-wasm.ps1` 只在找不到 `wasm-bindgen` 时才装，不核版本，本机装着别的版本要自己换。
 - 编译并发在 `.cargo/config.toml` 里限到 `jobs = 8`：bevy / parry / wgpu 这一档单个 rustc 峰值能吃到数 GB，跑满会以 `STATUS_STACK_BUFFER_OVERRUN` 退出并在仓库根吐 `rustc-ice-*.txt`，看着像代码问题。
 - 本机把 `CARGO_TARGET_DIR` 指到仓库外的 `D:\Rust\target`，与其他仓共用一份 target。要独占就自己设一个别的目录。
 
@@ -121,7 +122,7 @@ cargo build -p rs-plant --bin inspect
 | 想知道 | 去哪 |
 |---|---|
 | 一个词到底指什么 | `CONTEXT.md` |
-| 为什么这么定 | `docs/adr/`（0005 起，共 29 份） |
+| 为什么这么定 | `docs/adr/`（0005 起，共 34 份） |
 | 某项功能做什么、不做什么 | `docs/features/` |
 | 施工顺序与验收口径 | `docs/plans/` |
 | 界面字段逐格出处 | `design/QUEUE-FIELD-MAP.md`（任务队列）、`design/MODEL-UPDATE-FIELD-MAP.md`（增量更新）、`design/DATA-PUBLISH-FIELD-MAP.md`（三维数据提资） |
