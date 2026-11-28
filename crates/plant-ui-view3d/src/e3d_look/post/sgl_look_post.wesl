@@ -484,7 +484,8 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 // E3D 在 8-bit UNORM 目标的字节域里合成：背景渐变、半透明叠加、× 边线 × 伪阴影都按字节算，超采样时再对
 // s×s 个子像素在字节域取平均（= MSAA 解析）。colour 是在透明黑底上画出来的（线性、预乘），先除回直通色再转字节。
 // 输出不透明，且同一屏幕像素的 s×s 个子像素写同一个值：egui 线性采样缩回视口时，相同值的平均还是它自己，
-// 屏幕上就是字节域的结果；egui 不再参与混合，也就不会在线性空间里把边线压浅、对预乘色再乘一次 alpha。
+// 屏幕上就是字节域的结果；egui 不再参与混合，也就不会在线性空间里把边线压浅（升级前的 bevy_egui 还会对预乘色
+// 再乘一次 alpha，0.39.1 起不乘了）。
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let s = max(i32(settings.toggles.w), 1);

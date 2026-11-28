@@ -853,6 +853,7 @@ mod tests {
 
     /// uniform 里颜色是 sRGB 字节 / 255（着色器在字节域里叠）、宽度在 params.x；着色器按同一个布局读。
     /// 两段着色器对得上：第一段把遮罩的 alpha 写进单通道的覆盖率图，第二段读它的 r。
+    /// 第二段进出都是预乘色（离屏图里是预乘色，egui 也按预乘色铺）：先除回直通色再叠，alpha 不满时乘回去。
     #[test]
     fn the_uniform_matches_the_shader_layout() {
         let outline = SelectionOutline {
@@ -873,6 +874,9 @@ mod tests {
             "let width = outline.params.x;",
             "textureSampleLevel(coverage_tex, coverage_sampler, uv, 0.0).r",
             "outline.colour.rgb * k",
+            "src.rgb / max(src.a, 1.0e-5)",
+            "select(out_a, 1.0, out_a > 0.99999)",
+            "srgb_to_linear(bytes) * scale",
         ] {
             assert!(SHADER.contains(pin), "着色器里找不到：{pin}");
         }

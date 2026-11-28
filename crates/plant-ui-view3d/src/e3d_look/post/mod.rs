@@ -128,7 +128,8 @@ pub struct SglLookPost {
     /// x = 去杂 min，y = max，z = 样本权重，w = 模糊半径（像素）。
     pub declutter: Vec4,
     /// 背景渐变在视口顶 / 底的两色（sRGB 字节 / 255）。合成在字节域里把背景画进离屏图并输出不透明，
-    /// egui 就不再参与混合——它在线性空间里混，会把落在背景上的边线压浅，还会对预乘色再乘一次 alpha。
+    /// egui 就不再参与混合——它在线性空间里混，会把落在背景上的边线压浅（升级前的 bevy_egui 还会对预乘色再乘一次
+    /// alpha，0.39.1 起不乘了）。
     pub bg_top: Vec4,
     pub bg_bottom: Vec4,
     /// x = 调试直出模式（[`SglLookDebugView`] 的编号，0 关），其余留空。

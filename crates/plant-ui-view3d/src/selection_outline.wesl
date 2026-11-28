@@ -95,10 +95,15 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     if (k <= 0.0) {
         return src;
     }
-    // 在 sRGB 字节域里叠（E3D 外观的合成段同口径，线性空间里叠会把描边的抗锯齿边缘压浅），按直通 alpha 做 over：
-    // PBR 外观的离屏图底是透明的，egui 拿它当直通 alpha 铺到视口上；E3D 外观合成后 alpha 恒为 1，就是普通的插值。
-    let src_bytes = linear_to_srgb(clamp(src.rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+    // 在 sRGB 字节域里叠（E3D 外观的合成段同口径，线性空间里叠会把描边的抗锯齿边缘压浅），按直通 alpha 做 over，
+    // 进出都是预乘色：PBR 外观的离屏图底是透明的，Bevy 在透明黑底上混出来的就是预乘色，egui 也按预乘色把它铺到
+    // 视口上（bevy_egui 0.39.1 起不再对纹理多乘一次 alpha）。所以先把 src 除回直通色再叠，叠完乘上 alpha 交出去。
+    let src_straight = src.rgb / max(src.a, 1.0e-5);
+    let src_bytes = linear_to_srgb(clamp(src_straight, vec3<f32>(0.0), vec3<f32>(1.0)));
     let out_a = k + src.a * (1.0 - k);
     let bytes = (outline.colour.rgb * k + src_bytes * (src.a * (1.0 - k))) / max(out_a, 1.0e-5);
-    return vec4<f32>(srgb_to_linear(bytes), out_a);
+    // alpha 满的时候（E3D 外观合成后恒为 1，或描边压在不透明件上）就是普通的插值，不乘：k + (1 − k) 在浮点里
+    // 可能差一个最低位，别让它动到颜色。
+    let scale = select(out_a, 1.0, out_a > 0.99999);
+    return vec4<f32>(srgb_to_linear(bytes) * scale, out_a);
 }
