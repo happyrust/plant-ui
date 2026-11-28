@@ -924,7 +924,7 @@ mod tests {
             record.insts[0].transform.scale.to_array(),
             [1600.0, 1200.0, 800.0]
         );
-        let mat = (record.world_trans * record.insts[0].transform).compute_matrix();
+        let mat = (record.world_trans * record.insts[0].transform).to_matrix();
         let lo = mat.transform_point3(glam::Vec3::new(-0.5, -0.5, -0.5));
         let hi = mat.transform_point3(glam::Vec3::new(0.5, 0.5, 0.5));
         let extent = hi - lo;

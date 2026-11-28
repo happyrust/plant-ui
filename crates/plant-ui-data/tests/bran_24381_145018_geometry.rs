@@ -91,7 +91,7 @@ async fn assert_generated_mesh_bounds_match_database_bounds() {
         for inst in &model.insts {
             let mesh = PlantMesh::des_mesh_file(&mesh_dir.join(format!("{}.mesh", inst.geo_hash)))
                 .unwrap();
-            let transform = (model.world_trans * inst.transform).compute_matrix();
+            let transform = (model.world_trans * inst.transform).to_matrix();
             for &vertex in &mesh.vertices {
                 let point = transform.transform_point3(vertex);
                 actual_min = actual_min.min(point);

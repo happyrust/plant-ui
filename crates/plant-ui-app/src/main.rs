@@ -41,7 +41,7 @@ use bevy::prelude::{
     App as BevyApp, Camera2d, Commands, DefaultPlugins, PluginGroup, ResMut, Window, WindowPlugin,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use bevy::prelude::{Component, IntoScheduleConfigs, PostUpdate, Query, Trigger, With};
+use bevy::prelude::{Component, IntoScheduleConfigs, On, PostUpdate, Query, With};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 #[cfg(not(target_arch = "wasm32"))]
@@ -405,7 +405,7 @@ fn run_gallery(scene: &str) -> eframe::Result {
 fn run(canvas: &str, asset_root: String) {
     let window = Window {
         title: "rs-plant".into(),
-        resolution: (1600.0_f32, 1000.0_f32).into(),
+        resolution: (1600_u32, 1000_u32).into(),
         ..Default::default()
     };
     #[cfg(target_arch = "wasm32")]
@@ -676,17 +676,11 @@ fn dispatch_egui_screenshots(mut commands: Commands, contexts: Query<&EguiFullOu
 /// `egui_inspection` 先把它记下，到下一帧的 `input_hook` 里才认领，比请求晚两三帧
 /// —— 探针那边的超时是 20 秒，绰绰有余。
 #[cfg(not(target_arch = "wasm32"))]
-fn reply_screenshot_to_egui(
-    trigger: Trigger<ScreenshotCaptured>,
-    replies: Query<&ScreenshotReplyTo>,
-) {
-    let Some(target) = trigger.target() else {
+fn reply_screenshot_to_egui(captured: On<ScreenshotCaptured>, replies: Query<&ScreenshotReplyTo>) {
+    let Ok(reply) = replies.get(captured.entity) else {
         return;
     };
-    let Ok(reply) = replies.get(target) else {
-        return;
-    };
-    let dynamic = match trigger.event().0.clone().try_into_dynamic() {
+    let dynamic = match captured.image.clone().try_into_dynamic() {
         Ok(dynamic) => dynamic,
         Err(error) => {
             eprintln!("截图格式无法解读，这一次请求作废：{error}");
