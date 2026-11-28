@@ -244,7 +244,7 @@ fn body(
                 .id_salt("room-tree-rows")
                 .auto_shrink([false, false]);
             if let Some(y) = reveal_offset(ui, d, rows, data.reveal.as_ref()) {
-                area = area.vertical_scroll_offset(y);
+                area = super::jump_scroll_to(ui, area, y);
             }
             // 模型动作要有真的渲染器才做得成，独立壳里不摆这几项（与模型树同一条房规）。
             let live = vm.view3d.as_ref().is_some_and(|v| v.live);

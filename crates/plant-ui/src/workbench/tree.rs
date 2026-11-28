@@ -53,7 +53,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let mut area = ScrollArea::vertical().auto_shrink([false, false]);
                     if let Some(y) = reveal_offset(ui, d, rows, vm.tree_reveal) {
-                        area = area.vertical_scroll_offset(y);
+                        area = super::jump_scroll_to(ui, area, y);
                     }
                     // 模型动作要有真的渲染器才做得成，独立壳里不摆这几项。
                     let live = vm.view3d.as_ref().is_some_and(|v| v.live);

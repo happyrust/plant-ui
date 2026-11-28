@@ -115,6 +115,30 @@ pub fn noun_icon(noun: &str) -> &'static str {
     }
 }
 
+/// 把滚动区这一帧直接摆到纵向偏移 `y`，不让滚动区的物理插手。三棵树（模型树 / 房间树 / PBS 树）的定位用。
+///
+/// egui 0.37 起 `ScrollArea` 带一层物理：越过边界的偏移按橡皮筋弹回，之后带着速度滑行。它定边界用的是
+/// **上一帧**的内容高度，而定位恰好落在内容刚变长的那一帧——目标行所在的子层这一帧才展开出来。直接
+/// `vertical_scroll_offset(y)` 的话，`y` 越过旧边界被当成「拉过头」：弹回一步、留下一个往回的速度，之后
+/// 几帧顺着它滑回半路或顶上，树展开了却不滚到那一行（egui 0.35 没有这层物理；多设一帧偏移也没用，
+/// 速度还在）。
+///
+/// 所以设偏移的这一帧把物理关掉：不回弹，也不滑行——正滑着的速度一并清零，定位就是「带我过去」。偏移由
+/// 滚动区在帧末按本帧的内容高度夹一次。样式只改在这一帧的这个 `ui` 上，下一帧起物理照常。
+///
+/// 整棵树放得进视口时那层物理本来就不生效，模拟数据的小树看不出这一条；`tests/tree_reveal_scroll.rs`
+/// 用比视口长的树钉住它。
+pub(crate) fn jump_scroll_to(
+    ui: &mut egui::Ui,
+    area: egui::ScrollArea,
+    y: f32,
+) -> egui::ScrollArea {
+    let kinetic = &mut ui.spacing_mut().scroll.kinetic;
+    kinetic.rubber_band = false;
+    kinetic.decay_time = 0.0;
+    area.vertical_scroll_offset(y)
+}
+
 /// 外壳持久状态（dock 布局 + 各视图自己的绘制状态）。属于界面本身而非数据，
 /// 所以不进 Vm。
 pub struct WorkbenchState {
