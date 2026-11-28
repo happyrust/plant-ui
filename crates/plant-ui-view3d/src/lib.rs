@@ -1320,10 +1320,13 @@ fn physical_size(size: UVec2, scale: u32, max_texture_dim: u32) -> UVec2 {
 
 /// 三维离屏图的格式。Bevy 0.19 起渲染到图像的相机，主纹理就用这张图的格式，后处理合成与选中描边的
 /// 管线目标格式要与它一致（`e3d_look::post`、`selection_outline`）。
-pub(crate) const VIEWPORT_TEXTURE_FORMAT: TextureFormat = TextureFormat::Bgra8UnormSrgb;
+///
+/// 只能是 `Rgba8UnormSrgb`：相机刚换到一张新建的离屏图（改视口大小）的那一帧，这张图在渲染世界里还没准备好，
+/// Bevy 查不到它的格式，主纹理就退回 `Rgba8UnormSrgb`（`bevy_render` 的 `extract_cameras`）。图用别的格式的话，
+/// 那一帧主纹理与这两条写死目标格式的管线对不上，wgpu 报校验错误，而 Bevy 0.20 遇到校验错误会直接退出程序。
+pub(crate) const VIEWPORT_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
 
-/// 不带初始数据：渲染目标第一帧就被整张画满。带数据的话 Bevy 会把一整块零字节传上 GPU（超采样时几十 MB），
-/// WebGL2 还不收 BGRA 的上传（控制台 `texSubImage2D: invalid format`）。
+/// 不带初始数据：渲染目标第一帧就被整张画满。带数据的话 Bevy 会把一整块零字节传上 GPU（超采样时几十 MB）。
 fn viewport_image(size: UVec2) -> Image {
     Image {
         texture_descriptor: TextureDescriptor {
@@ -4043,7 +4046,8 @@ mod tests {
     }
 
     /// 离屏图的物理尺寸是逻辑尺寸 × 倍数，但不超过设备的纹理边长上限：超采样下跨三块屏的窗只是那一轴打折，不炸。
-    /// 没带初始数据：渲染目标不该往 GPU 传一块零（WebGL2 还不收 BGRA 上传）。
+    /// 没带初始数据：渲染目标不该往 GPU 传一块零。格式钉在 Bevy 查不到目标格式时的退路上（见
+    /// `VIEWPORT_TEXTURE_FORMAT`）。
     #[test]
     fn the_offscreen_image_is_clamped_to_the_device_limit_and_carries_no_data() {
         assert_eq!(
@@ -4061,6 +4065,11 @@ mod tests {
         );
         let image = viewport_image(UVec2::new(64, 32));
         assert!(image.data.is_none());
+        assert_eq!(
+            image.texture_descriptor.format,
+            TextureFormat::Rgba8UnormSrgb,
+            "换成别的格式，改视口大小的那一帧就是一次 wgpu 校验错误，程序直接退出"
+        );
         assert_eq!(image.texture_descriptor.size.width, 64);
         assert_eq!(image.texture_descriptor.size.height, 32);
         assert!(
