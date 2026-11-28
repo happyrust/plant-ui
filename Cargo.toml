@@ -55,8 +55,9 @@ bevy_egui = { path = "vendor/bevy_egui", default-features = false, features = [
 # watch Sender 被 `World::clear_all()` drop）之后永久挂起，而不是立刻返回——立刻返回会让
 # 每条 `loop { …; sleep_updates(1).await }` 变成不让出的死循环，浏览器里它与页面共用主线程，
 # 刷新 / 关页就卡死（2026-09-18 实机）。改动已推回 gitee，所以这里仍是普通 git 依赖。
-# Bevy 0.20 的移植还没推到 gitee，先由文末的 [patch] 指到本地克隆；推上去之后把 rev 换成新提交。
-bevy-wasm-tasks = { git = "https://gitee.com/happydpc/bevy-wasm-tasks", rev = "28b30f8ee6bdf912246c045c3cf5086059294354" }
+# 2026-11-29 起这个 fork 改用 GitHub 上的那一份（happyrust/bevy-wasm-tasks，原先在 gitee.com/happydpc）；rev 是 `bevy-0.20`
+# 分支上换成 Bevy 0.20.1 的那个提交。
+bevy-wasm-tasks = { git = "https://github.com/happyrust/bevy-wasm-tasks", rev = "46a41e65a1bf6d9faae8898b45755c9f32dc3482" }
 
 # 设置窗里那个「浏览…」的系统目录对话框。`default-features = false` 关掉 Linux 的
 # xdg-portal 与 tokio 集成：前者会拖进 ashpd / zbus 一整串没 vendored 的包，后者这里
@@ -116,19 +117,6 @@ web-time = "1.1"
 # egui-phosphor 0.14.0 原样，只把它 Cargo.toml 里 egui 的版本要求从 0.36 改到 0.37。
 # 上游发了带 egui 0.37 的版本之后删掉这一行与 vendor/forks/egui-phosphor。
 egui-phosphor = { path = "vendor/forks/egui-phosphor" }
-
-# ── Bevy 0.20 升级期间的临时重定向（收口时删除）───────────────────────────────────────────
-# 三个 gitee fork 的新提交都还没推，先指到 old/wt-bevy20/forks/ 下的本地克隆；推上去之后删掉这一段，
-# 让 Cargo.lock 锁到新的 rev。与 gen-model 那边的同名重定向是同一份克隆。
-# - nalgebra（aios_core 与 parry 的依赖）：`glam-0.33` 分支，补了 glam 0.33 的互转特性。
-# - rust-ploop-processor（aios_core 的依赖）：`glam-0.33` 分支，只改了一行 glam 版本。
-# - bevy-wasm-tasks：`bevy-0.20` 分支，换成 Bevy 0.20.1。
-[patch."https://gitee.com/happydpc/nalgebra"]
-nalgebra = { path = "../forks/nalgebra" }
-[patch."https://gitee.com/happydpc/rust-ploop-processor"]
-rust-ploop-processor = { path = "../forks/rust-ploop-processor/rust-ploop-processor" }
-[patch."https://gitee.com/happydpc/bevy-wasm-tasks"]
-bevy-wasm-tasks = { path = "../forks/bevy-wasm-tasks" }
 
 # egui upstream advice: optimize deps for runtime smoothness, keep own code at 0 for fast incremental builds
 [profile.dev.package."*"]

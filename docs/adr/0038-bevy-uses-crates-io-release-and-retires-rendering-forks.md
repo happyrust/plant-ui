@@ -46,10 +46,10 @@
 |---|---|---|
 | `vendor/bevy_egui`（替下已删除的 `vendor/bevy_egui35`） | 以上游 `bevy_egui 0.43.1` 原样为底（`7946746b0`，计划 D9），叠加：1）照上游 PR `#510` 升 egui 0.37（`aaccdff8d`，3 个文件 6 行）；2）重放原 `bevy_egui35` 的 4 个网页端补丁——`Ctrl/Cmd+C/X/V` 在捕获阶段放行（`7b1009c5e`）、粘贴只进一次（`e63f74718`）、内网 HTTP 下退回 `execCommand('copy')`（`1decd42fc`）、桌面浏览器里的中文输入法（`4eca94e77`） | 上游发出支持 egui 0.37 的正式版，并且这 4 个网页端剪贴板 / 输入法问题在上游解决（`#512` 覆盖其中一部分输入法）之后，再评估换回 crates.io |
 | `vendor/forks/egui-phosphor` | 上游 `0.14.0` 只改 `Cargo.toml` 里 1 行依赖（`egui ^0.36` → `^0.37`），经 `[patch.crates-io]` 挂入 | 上游发出声明 `egui ^0.37` 的版本后，删掉该目录与 `[patch.crates-io]` 条目 |
-| `bevy-wasm-tasks`（`gitee.com/happydpc/bevy-wasm-tasks`） | 上游停在 Bevy 0.18；本仓还依赖 fork 里「宿主退出后 `sleep_updates` 永久挂起」的修正（`28b30f8ee`）。升级期间经临时 `[patch]` 指到本地 `../forks/bevy-wasm-tasks` 的 `bevy-0.20` 分支（`46a41e65a`） | 收口时把 `bevy-0.20` 推上 gitee、更新 `Cargo.toml` 的 `rev`、删临时 `[patch]`（计划 D14）；上游出了 Bevy 0.20+ 的版本并合入宿主退出的修法后退役 fork |
-| `nalgebra`（`gitee.com/happydpc/nalgebra`） | `parry 0.17` 钉 `nalgebra ^0.33`（上游到 `0.35` 才支持 glam 0.30–0.33），所以在 `0.33` 的 fork 上补了 `glam033` / `convert-glam033`；升级期间经临时 `[patch]` 指到本地 `../forks/nalgebra` 的 `glam-0.33` 分支（`b1ac7e0f4`） | 收口时推 `glam-0.33`、删临时 `[patch]`（计划 D14）；`parry` 升级到不再钉 `nalgebra 0.33` 之后退役 fork |
-| `rust-ploop-processor`（`gitee.com/happydpc/rust-ploop-processor`） | 内部的 gitee 仓，跟着 `glam 0.29 → 0.33`；升级期间经临时 `[patch]` 指到本地 `../forks/rust-ploop-processor` 的 `glam-0.33` 分支（`8c54e6e27`） | 收口时推 `glam-0.33`、删临时 `[patch]`（计划 D14） |
-| `vendor/forks/parry`（以及 `vendor/forks/rstar`、`vendor/rs-core`） | `parry 0.17` 是本地 path fork（`vendor/rs-core/Cargo.toml` 60、65 行），里面把 `nalgebra` 指到 gitee；`vendor/rs-core` 是可编辑的 `aios_core` 源码树 | 这次不动（计划 D3）；等几何内核升级到不再用 `parry 0.17` 时再看 |
+| `bevy-wasm-tasks`（`github.com/happyrust/bevy-wasm-tasks`，原先在 `gitee.com/happydpc`） | 上游停在 Bevy 0.18；本仓还依赖 fork 里「宿主退出后 `sleep_updates` 永久挂起」的修正（`28b30f8ee`）。`bevy-0.20` 分支（`46a41e65a`）把它换到了 Bevy 0.20.1：升级期间经临时 `[patch]` 指到本地克隆，收口时（2026-11-29，计划 D14）推到 GitHub，`Cargo.toml` 的 `rev` 钉在这个提交上，临时 `[patch]` 删掉 | 上游出了 Bevy 0.20+ 的版本并合入宿主退出的修法后退役 fork |
+| `nalgebra`（`github.com/happyrust/nalgebra`，原先在 `gitee.com/happydpc`） | `parry 0.17` 钉 `nalgebra ^0.33`（上游到 `0.35` 才支持 glam 0.30–0.33），所以在 `0.33` 的 fork 上补了 `glam033` / `convert-glam033`（`glam-0.33` 分支，`b1ac7e0f4`）：升级期间经临时 `[patch]` 指到本地克隆，收口时（2026-11-29，计划 D14）推到 GitHub，`vendor/rs-core` 与 `vendor/forks/parry` 里的声明都钉在这个提交上，临时 `[patch]` 删掉 | `parry` 升级到不再钉 `nalgebra 0.33` 之后退役 fork |
+| `rust-ploop-processor`（`github.com/happyrust/rust-ploop-processor`，原先在 `gitee.com/happydpc`） | 内部的仓，跟着 `glam 0.29 → 0.33`（`glam-0.33` 分支，`8c54e6e27`）：升级期间经临时 `[patch]` 指到本地克隆，收口时（2026-11-29，计划 D14）推到 GitHub，`vendor/rs-core/Cargo.toml` 里的声明钉在这个提交上，临时 `[patch]` 删掉 | 内部的仓，没有上游可回 |
+| `vendor/forks/parry`（以及 `vendor/forks/rstar`、`vendor/rs-core`） | `parry 0.17` 是本地 path fork（`vendor/rs-core/Cargo.toml` 60、65 行），里面的 `nalgebra` 指到上面那个 fork；`vendor/rs-core` 是可编辑的 `aios_core` 源码树 | 这次不动（计划 D3）；等几何内核升级到不再用 `parry 0.17` 时再看 |
 
 ### D3　跑起来之后遇到的四处语义变化与处理
 
@@ -98,4 +98,4 @@
 - 还没做完的：
   1. D3 第 4 条等用户确认留不留。
   2. 没验的（证据文档第 7 节）：真人用系统输入法敲字、真缺 `EXT_color_buffer_float` 的物理设备（在 Chrome 里藏扩展模拟过，不带色调映射补丁也起得来）。winit fork 的网页输入法补丁最终删不删，等真人用系统输入法敲过再定。带真模型与真后端的网页端和桌面端流程在阶段四走过（`docs/evidence/2026-11-28-bevy-0.20-with-backend.md`：装载、点选、重新生成后取回工作，新旧一致；期间查出并修掉 egui 0.37 带来的一处回归，定位之后模型树不滚到目标行）；读面对拍、真模型上的房间截断与虚拟孔洞、由文件保存推进的增量更新仍没走。
-  3. 计划 D14 的收口：把三个 fork 的分支推上 gitee、去掉临时 `[patch]`、`.cargo/config.toml` 的源清单再改一次并重跑 `cargo vendor`。第一轮重跑 vendor（`7aae8afc9`）之后，离线配置下的五层、wasm check 与 wasm release 构建都过了。
+  3. 计划 D14 的收口做了（2026-11-29），与计划不同的一处：三个 fork 的分支没有推 gitee，按用户 01:38 的话（「这些依赖如果是在 gitee的，可以帮我上传到github ，改用 github」）推到了 GitHub（`happyrust/nalgebra`、`happyrust/rust-ploop-processor`、`happyrust/bevy-wasm-tasks`）。声明改指 GitHub 并钉到提交，临时 `[patch]` 删掉，`.cargo/config.toml` 的源替换清单多三段，`cargo vendor` 重跑过（`vendor/registry` 只多出这 4 个包，原有的 1074 个逐字节没变）。还在 gitee 上的依赖（`calamine`、`id_tree`、`cavalier_contours`、`surrealdb`，以及没启用的 `manifold-sys`、`occt-rs`）这次没有动，搬不搬等用户定。

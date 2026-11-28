@@ -28,6 +28,21 @@ replace-with = "vendored-sources"
 git = "https://gitee.com/happydpc/surrealdb"
 replace-with = "vendored-sources"
 
+[source."git+https://github.com/happyrust/bevy-wasm-tasks?rev=46a41e65a1bf6d9faae8898b45755c9f32dc3482"]
+git = "https://github.com/happyrust/bevy-wasm-tasks"
+rev = "46a41e65a1bf6d9faae8898b45755c9f32dc3482"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/happyrust/nalgebra?rev=b1ac7e0f4c0bd4ed347f03d18bf8a731c3b34518"]
+git = "https://github.com/happyrust/nalgebra"
+rev = "b1ac7e0f4c0bd4ed347f03d18bf8a731c3b34518"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/happyrust/rust-ploop-processor?rev=8c54e6e279bc0f31ee2657c9b9f82d23ba7e5b51"]
+git = "https://github.com/happyrust/rust-ploop-processor"
+rev = "8c54e6e279bc0f31ee2657c9b9f82d23ba7e5b51"
+replace-with = "vendored-sources"
+
 [source.vendored-sources]
 directory = "vendor/registry"
 
