@@ -1538,6 +1538,9 @@ mod tests {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_asset::<Mesh>()
+            // Bevy 0.20 起 `Mesh3d` 自己只要 `Transform`，`Visibility` 是 `VisibilityPlugin` 补登记的必需组件。
+            // 这里不起整条可见性链，只登记这一条：直段实体和真场景里一样带着 `Visibility`，截断才查得到它们。
+            .register_required_components::<Mesh3d, Visibility>()
             .insert_resource(crate::blank_view())
             .init_resource::<RoomVolumeMaterials>()
             .insert_resource(SectionMaterial(Handle::default()))
