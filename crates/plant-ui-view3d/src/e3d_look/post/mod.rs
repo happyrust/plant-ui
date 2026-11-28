@@ -12,15 +12,19 @@
 //! 都关也照跑合成——背景渐变与超采样的字节域平均都在合成里做（那时相机不挂 prepass、中间纹理只是 1×1 占位，
 //! ND / HBAO / HLR 一段都不跑）。
 
+use std::any::TypeId;
 use std::f32::consts::FRAC_PI_6;
+use std::sync::Arc;
 
-use bevy::asset::{embedded_asset, load_embedded_asset};
+use bevy::asset::{UntypedAssetId, embedded_asset, load_embedded_asset};
 use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::core_pipeline::schedule::Core3d;
 use bevy::core_pipeline::tonemapping::tonemapping;
 use bevy::core_pipeline::{Core3dSystems, FullscreenShader};
 use bevy::ecs::query::QueryItem;
+use bevy::pbr::PreparedMaterial;
 use bevy::prelude::*;
+use bevy::render::erased_render_asset::{ErasedRenderAssets, prepare_erased_assets};
 use bevy::render::extract_component::{
     ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin,
     UniformComponentPlugin,
@@ -301,6 +305,12 @@ impl Plugin for SglLookPostPlugin {
                 prepare_textures.in_set(RenderSystems::PrepareResources),
             )
             .add_systems(
+                Render,
+                keep_standard_materials_out_of_prepass
+                    .in_set(RenderSystems::PrepareAssets)
+                    .after(prepare_erased_assets::<MeshMaterial3d<StandardMaterial>>),
+            )
+            .add_systems(
                 Core3d,
                 sgl_look
                     .in_set(SglLookLabel)
@@ -313,6 +323,42 @@ impl Plugin for SglLookPostPlugin {
 /// 选中描边的系统（`crate::selection_outline`）要排在这个系统之后，所以集合在 crate 内可见。
 #[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
 pub(crate) struct SglLookLabel;
+
+/// 这份已准备的材质是不是 `StandardMaterial`、而且还开着 prepass。
+fn standard_material_in_prepass(id: UntypedAssetId, material: &PreparedMaterial) -> bool {
+    id.type_id() == TypeId::of::<StandardMaterial>() && material.properties.prepass_enabled
+}
+
+/// 让 `StandardMaterial` 留在 prepass 之外：辅助几何（三轴、断口、标注线、无效 TUBI 的兜底虚线……）不描边、
+/// 不接伪阴影，等于 E3D 的 handles 全关。
+///
+/// 这原本是宿主一句 `PbrPlugin { prepass_enabled: false }` 的事。Bevy 0.18 起材质进不进 prepass 只认
+/// `Material::enable_prepass()`，`StandardMaterial` 用的是缺省的 `true`；`PbrPlugin` 那个字段还在，却没有代码再读它
+/// （到 0.20.1 都是）。所以在渲染世界里补：每份 `StandardMaterial` 刚准备好、prepass 的特化（在后面的
+/// `PrepareMeshes` 里）还没看到它的时候，把这一位关掉。材质一改就会重新准备出一份新的，所以每帧都看；没有要关的
+/// 就只读不写。上游把那个字段接回去之后，这个系统可以直接删。
+fn keep_standard_materials_out_of_prepass(
+    mut materials: ResMut<ErasedRenderAssets<PreparedMaterial>>,
+) {
+    if !materials
+        .iter()
+        .any(|(id, material)| standard_material_in_prepass(id, material))
+    {
+        return;
+    }
+    for (id, material) in materials.iter_mut() {
+        if !standard_material_in_prepass(id, material) {
+            continue;
+        }
+        match Arc::get_mut(&mut material.properties) {
+            Some(properties) => properties.prepass_enabled = false,
+            // 刚准备好的那一份只有这张表拿着。真走到这里，是 Bevy 里有别处开始长期持有它了。
+            None => bevy::log::warn_once!(
+                "StandardMaterial 的材质属性已被别处共享，没能把它挡在 prepass 之外，辅助几何会被描边"
+            ),
+        }
+    }
+}
 
 /// 每个视图的中间纹理。`nd` / `hlr` 全分辨率；`ao` / `blur` / `ao_blurred` / `declutter` 按 `ao_scale` 缩小
 /// （超采样时 = 屏幕分辨率）。`nd`：rgb = 面法线 × 标记长度、a = 线性深度，格式见 [`nd_texture_format`]；其余单通道 0..1。
@@ -1083,5 +1129,66 @@ mod tests {
             decode(encode(1.0e9)) < RANGE,
             "超出范围的深度夹在范围内，不会溢出 f16 的 ND 纹理"
         );
+    }
+
+    /// 刚准备好的 `StandardMaterial` 被挡在 prepass 之外，别的材质类型不动；没有要关的那一拍只读不写。
+    #[test]
+    fn prepared_standard_materials_are_kept_out_of_the_prepass() {
+        use bevy::material::MaterialProperties;
+
+        use crate::e3d_look::material::SglLookMaterial;
+
+        fn prepared(prepass_enabled: bool) -> PreparedMaterial {
+            PreparedMaterial {
+                binding: default(),
+                properties: Arc::new(MaterialProperties {
+                    prepass_enabled,
+                    ..default()
+                }),
+            }
+        }
+        fn in_prepass(world: &World, id: UntypedAssetId) -> bool {
+            let materials = world.resource::<ErasedRenderAssets<PreparedMaterial>>();
+            materials.get(id).unwrap().properties.prepass_enabled
+        }
+
+        let aid = AssetId::<StandardMaterial>::default().untyped();
+        let model = AssetId::<SglLookMaterial>::default().untyped();
+        let mut materials = ErasedRenderAssets::<PreparedMaterial>::default();
+        materials.insert(aid, prepared(true));
+        materials.insert(model, prepared(true));
+        let mut world = World::new();
+        world.insert_resource(materials);
+        let mut schedule = Schedule::default();
+        schedule.add_systems(keep_standard_materials_out_of_prepass);
+
+        schedule.run(&mut world);
+        assert!(
+            !in_prepass(&world, aid),
+            "辅助几何的 StandardMaterial 不进 prepass"
+        );
+        assert!(
+            in_prepass(&world, model),
+            "E3D 外观的实体材质照旧进 prepass"
+        );
+
+        let changed_at = world
+            .resource_ref::<ErasedRenderAssets<PreparedMaterial>>()
+            .last_changed();
+        schedule.run(&mut world);
+        assert_eq!(
+            world
+                .resource_ref::<ErasedRenderAssets<PreparedMaterial>>()
+                .last_changed(),
+            changed_at,
+            "都关过了就只读：不凭空把已准备材质标成改过"
+        );
+
+        // 材质一改会重新准备出一份新的（又是开着的），下一拍接着关。
+        world
+            .resource_mut::<ErasedRenderAssets<PreparedMaterial>>()
+            .insert(aid, prepared(true));
+        schedule.run(&mut world);
+        assert!(!in_prepass(&world, aid));
     }
 }

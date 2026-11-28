@@ -445,6 +445,8 @@ fn run(canvas: &str, asset_root: String) {
             })
             // E3D 外观（阶段二）：`StandardMaterial` 的辅助几何（网格 / 三轴 / 断口 / 标注线）不进 prepass，
             // 在边线 / 伪阴影里等于 E3D 的 handles 全关；PBR 外观本来就不跑 prepass，不受影响。
+            // Bevy 0.20.1 的 `PbrPlugin` 不再读这个字段（上游遗漏），眼下真正把它们挡在外面的是 view3d 的
+            // `keep_standard_materials_out_of_prepass`；这里的设置留着，上游接回去之后那个系统就可以删。
             .set(bevy::pbr::PbrPlugin {
                 prepass_enabled: false,
                 ..Default::default()
