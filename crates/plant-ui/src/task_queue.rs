@@ -7612,6 +7612,41 @@ mod tests {
         }
     }
 
+    /// 贴底那两格的高度稳下来之后就不再催重画。它每帧拿 egui 上一帧给这一格记下的高度与这一帧的比，不一样才催一帧；
+    /// 读高度用的 id 要是与面板自己存状态用的对不上，就永远读不到，每一帧都当成高度变了，界面闲着也一直重画
+    /// （egui 0.37 起面板的 id 由所在 `Ui` 的作用域 id 与面板的名字合成）。画出来的东西两种情况下一样，只有这里量得到。
+    #[test]
+    fn a_settled_footer_stops_asking_for_repaints() {
+        let model = crowded_with_not_running();
+        let ctx = egui::Context::default();
+        let t = crate::style::theme_tokens::current();
+        let panel = panel_rect(vec2(550.0, 480.0));
+        let mut delays = Vec::new();
+        // 60 帧约一秒（没给时刻时 egui 每帧按 1/60 秒走）：浮层淡入、滚动条浮现这些十分之一秒上下的动画早走完了。
+        for _ in 0..60 {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1000.0))),
+                ..Default::default()
+            });
+            egui::Area::new(egui::Id::unique("task-queue-footer-repaint-test"))
+                .fixed_pos(panel.min)
+                .show(&ctx, |ui| {
+                    ui.set_min_size(panel.size());
+                    ui.set_max_size(panel.size());
+                    footer(ui, &t, Density::Standard, &model, 0.0).expect("贴底那两格该画出来");
+                });
+            let mut output = ctx.end_pass();
+            // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
+            output.textures_delta.clear();
+            delays.push(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay);
+        }
+        // 头几帧在量高度、在归位，动画也在走，催是应该的；之后高度没变，一帧都不该再催。
+        assert!(
+            delays[30..].iter().all(|delay| !delay.is_zero()),
+            "高度没变还在催重画，各帧要求的重画间隔：{delays:?}"
+        );
+    }
+
     /// 顶栏三枚按钮各发各的命令：收成一张表再画之后，名字和命令不许串。
     #[test]
     fn each_bar_button_sends_its_own_command() {
