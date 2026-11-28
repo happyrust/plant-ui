@@ -14,4 +14,4 @@ cargo 不跟踪 vendor 源码的改动：改了 `vendor/registry/<crate>` 之后
 
 | 补丁 | 原上游与基线 | 原说明 | 为什么退役、还差什么 |
 |---|---|---|---|
-| `0001-bevy_core_pipeline-only-queue-the-tonemapping-pipeline-for-HDR-views.patch` | https://gitee.com/happydpc/bevy @ `9d8f7921` | 非 HDR 视图不排色调映射管线；否则缺 `EXT_color_buffer_float` 的 WebGL2 设备上一启动就 panic（ADR-0032 D7，`docs/evidence/2026-10-22-e3d-look.md` §5）。 | Bevy 0.20.1 的 `bevy_core_pipeline` `tonemapping/mod.rs`（265、345–351 行）按视图的目标格式特化管线，非 HDR 视图不再要 `Rgba16Float`，补丁没有带过来（ADR-0038 D1）。源码核过，缺 `EXT_color_buffer_float` 的 WebGL2 设备上还没实机验：验过之后这个 `.patch` 文件可以删，验不过就照它在 0.20.1 上重做一份。 |
+| `0001-bevy_core_pipeline-only-queue-the-tonemapping-pipeline-for-HDR-views.patch` | https://gitee.com/happydpc/bevy @ `9d8f7921` | 非 HDR 视图不排色调映射管线；否则缺 `EXT_color_buffer_float` 的 WebGL2 设备上一启动就 panic（ADR-0032 D7，`docs/evidence/2026-10-22-e3d-look.md` §5）。 | Bevy 0.20.1 的 `bevy_core_pipeline` `tonemapping/mod.rs`（265、345–351 行）按视图的目标格式特化管线，非 HDR 视图不再要 `Rgba16Float`，补丁没有带过来（ADR-0038 D1）。源码核过；照当初发现问题的办法（在 Chrome 里把这两个扩展藏起来）复验过，不带补丁也起得来，带着演示厂的模型也一样（`docs/evidence/2026-11-28-bevy-0.20-upgrade.md` 第 5 节）。真缺扩展的物理设备没有试过。这个 `.patch` 文件留作记录，确认不再需要后可以删。 |

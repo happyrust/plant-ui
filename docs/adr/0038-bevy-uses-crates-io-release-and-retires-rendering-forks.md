@@ -31,12 +31,12 @@
 | 退役项 | 原先为何存在 | 现在为何不需要 | 验到哪一步 |
 |---|---|---|---|
 | `gitee.com/happydpc/bevy`（`9d8f7921`） | 源码约 40 行：依赖改指 gitee；给 `Transform` 加 rkyv 0.7 派生与 `is_nan()` / `transform_vec3()`；`NextState::is_pending` / `clone_pending`；WebGL2 下平行光数与级联数的上限从 1 改到 10；sprite 拾取去掉视口偏移 | 场景里只有一盏不投影的平行光（车头灯），`NextState` 那两个方法与 sprite 拾取本仓不用；`Transform` 的 rkyv 0.7 归档包装（21 个文件 93 个字段、72 个类型的编译期清单）与原来靠 fork 私有方法的几处入口都收进了 `vendor/rs-core`（`b0be3f678`–`34869208a`），归档字节不变（计划 D7：rkyv 留在 0.7） | 原生五层全过；`rkyv_glam` 的布局单测通过 |
-| `gitee.com/happydpc/wgpu`（`d7dfe449`，v24） | 把 `set_viewport` / `set_scissor` 的越界校验整段注释掉 | 关掉上游校验是权宜做法；回到上游 `wgpu 30.0.2`，真撞上越界就在宿主 / view3d 这边把矩形夹住，不再改 wgpu（计划 D3） | 原生压测 13 轮（拖分隔条、最小化再恢复、连发改尺寸）没撞上越界校验；网页端在 Chrome（WebGL2）里画得出界面，控制台没有 wgpu 的报错。带真模型的网页端**没验** |
+| `gitee.com/happydpc/wgpu`（`d7dfe449`，v24） | 把 `set_viewport` / `set_scissor` 的越界校验整段注释掉 | 关掉上游校验是权宜做法；回到上游 `wgpu 30.0.2`，真撞上越界就在宿主 / view3d 这边把矩形夹住，不再改 wgpu（计划 D3） | 原生压测 13 轮（拖分隔条、最小化再恢复、连发改尺寸）没撞上越界校验；网页端在 Chrome（WebGL2）里带演示厂画过 E3D 外观、web PBR 外观与点选描边，控制台没有 wgpu 的报错。带真模型的网页端**没验** |
 | `gitee.com/happydpc/winit`（`63a3129a`，0.30.9） | 网页端加一个隐藏的 `<input id="winit_input_agent">`，把组字事件转成 `WindowEvent::Ime`；另有一处 Windows 编译修正。结果是与 eframe 的 `0.30.13` 并存两份 | Bevy 0.20.1 与 eframe 0.37 收敛到 crates.io 的同一份 `winit 0.30.13`；网页端桌面浏览器的中文输入法改由 `vendor/bevy_egui` 的文本代理补丁（`4eca94e77`）承担 | 原生端走窗口消息的真实输入 14 步新旧一致；Chrome 里脚本驱动的文本输入 4 条期望全过（输入法组字、键入、组字接在已有文字后面、粘贴，每条都经页面的复制路径读回），0 panic。真人用系统输入法敲字**没验**（顶不住的话，按计划 D3 把那处补丁变基到 `0.30.13`，经 `[patch.crates-io]` 挂回来） |
 | `gitee.com/happydpc/accesskit`（0.18） | 依赖改指 gitee，加 macOS 一处 14 行改动 | Bevy 0.20.1 直接用 crates.io 的 `accesskit 0.24`（与 egui 0.37 的 `0.25` 并存） | 原生端控件树新旧对照全部按 id 配上 |
-| `gitee.com/happydpc/naga-oil`（0.17） | 只是把 `wgpu` 改指 gitee | Bevy 0.20 去掉了 `naga_oil`，改用 WESL；`plant-ui-view3d` 的 4 个着色器都译成了 `.wesl`（计划 D8；`2b7fd9e5b`、`703a88c29`、`f195527b7`、`78fd44d59`） | 运行时四个着色器都编译通过，新旧抓图对过 |
+| `gitee.com/happydpc/naga-oil`（0.17） | 只是把 `wgpu` 改指 gitee | Bevy 0.20 去掉了 `naga_oil`，改用 WESL；`plant-ui-view3d` 的 4 个着色器都译成了 `.wesl`（计划 D8；`2b7fd9e5b`、`703a88c29`、`f195527b7`、`78fd44d59`） | 原生端与 WebGL2 上，运行时四个着色器都编译通过；原生端新旧抓图对过 |
 | `vendor/gpu-allocator`（`[patch.crates-io]`） | 把 `windows` 钉到 `0.58`，对齐 `wgpu-hal 24` | `wgpu-hal 30` 自己依赖 `gpu-allocator 0.28` + `windows 0.62`，补丁目录在 `156cb81a2` 删了 | 编译、运行都过 |
-| `vendor/patches/0001-bevy_core_pipeline-…patch`（ADR-0032 D7） | 旧快照的 `prepare_view_tonemapping_pipelines` 对所有视图写死按 `ViewTarget::TEXTURE_FORMAT_HDR`（`Rgba16Float`）特化，缺 `EXT_color_buffer_float` 的 WebGL2 设备一启动就 panic | 上游 0.20.1 的 `bevy_core_pipeline` `tonemapping/mod.rs`（265、345–351 行）按 `key.target_format = view.target_format` 特化，非 HDR 视图不再要 `Rgba16Float` | 源码核过；缺 `EXT_color_buffer_float` 的 WebGL2 实机**没验**。`.patch` 文件先留着，验过再删（`vendor/patches/README.md`） |
+| `vendor/patches/0001-bevy_core_pipeline-…patch`（ADR-0032 D7） | 旧快照的 `prepare_view_tonemapping_pipelines` 对所有视图写死按 `ViewTarget::TEXTURE_FORMAT_HDR`（`Rgba16Float`）特化，缺 `EXT_color_buffer_float` 的 WebGL2 设备一启动就 panic | 上游 0.20.1 的 `bevy_core_pipeline` `tonemapping/mod.rs`（265、345–351 行）按 `key.target_format = view.target_format` 特化，非 HDR 视图不再要 `Rgba16Float` | 源码核过；照当初发现问题的办法（在 Chrome 里把这两个扩展藏起来，`docs/evidence/2026-10-22-e3d-look.md` §5）复验过：不带补丁也起得来，带着演示厂的模型点选也不崩，降级那句照出。真缺扩展的物理设备手头没有。`.patch` 文件留作记录（`vendor/patches/README.md`） |
 
 ### D2　留下来的本地源码树与 fork，以及各自回到上游的条件
 
@@ -95,5 +95,5 @@
 - 对过的场景里，看得出来的画面变化只有 D3 第 4 条那两处：web PBR 外观下半透明面落在空背景上的部分亮一点，界面上深色底的白字边缘暗一点。E3D 外观的三维画面逐像素一致。
 - 还没做完的：
   1. D3 第 4 条等用户确认留不留。
-  2. 没验的（证据文档第 7 节）：缺 `EXT_color_buffer_float` 的 WebGL2 设备、带真模型与真后端的网页端和桌面端流程、真人用系统输入法敲字。winit fork 的网页输入法补丁与色调映射补丁最终删不删，跟着这几项定。
+  2. 没验的（证据文档第 7 节）：带真模型与真后端的网页端和桌面端流程、真人用系统输入法敲字、真缺 `EXT_color_buffer_float` 的物理设备（在 Chrome 里藏扩展模拟过，不带色调映射补丁也起得来）。winit fork 的网页输入法补丁最终删不删，等真人用系统输入法敲过再定。
   3. 计划 D14 的收口：把三个 fork 的分支推上 gitee、去掉临时 `[patch]`、`.cargo/config.toml` 的源清单再改一次并重跑 `cargo vendor`。第一轮重跑 vendor（`7aae8afc9`）之后，离线配置下的五层、wasm check 与 wasm release 构建都过了。
