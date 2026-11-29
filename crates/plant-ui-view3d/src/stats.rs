@@ -8,22 +8,30 @@
 //! - 帧：每帧记一笔（取一次时钟、几个加法），半秒结一次，报帧率、平均帧时间、最长一帧，以及这半秒里三维离屏
 //!   相机真画了几帧——空闲停画（`render_gate`）会把相机停下来，那几帧界面照走、三维不画，只报帧率会把一个
 //!   很重的场景说成很轻。
-//! - 场景：帧账结账时顺带数一遍（[`count_scene`]）：全部模型网格实例过一遍，读各自的 `ViewVisibility`，三角形数
-//!   每份网格只数一次。**上一遍之后三维重画过才数**——没重画就是场景没变（闸门的判据，一变就会画），上一遍的数
-//!   还是对的，所以三维闲着时这本账不花时间。
+//! - 场景：帧账结账时顺带数一遍（[`count_scene`]）：全部模型网格实例过一遍数「场景」，三维离屏相机自己的可见名单
+//!   过一遍数「画出」，三角形数每份网格只数一次。**上一遍之后三维重画过才数**——没重画就是场景没变（闸门的判据，
+//!   一变就会画），上一遍的数还是对的，所以三维闲着时这本账不花时间。
 //! - 显存：每两秒问一次。分配器报账要加锁、把每一笔分配列一遍，这个数变得也慢，不必跟着每半秒问。
 //!
 //! 数一遍场景多久（本文件的测试 `scene_count_timing`，2026-11-29，Ryzen 9 7950X；网格份数是实例数的 1/25 到
-//! 1/50，打散着用）：本 crate 按发行版的优化级别编，5 万个实例 0.9 ms、20 万个 4.4 ms、100 万个 30 ms；调试构建
-//! （本 crate 不优化）是 7 / 28 / 190 ms。手上最大的真模型（整库 7997）是 5 万多个实例。这一遍落在结账的那一帧上：
-//! 转动视角时每半秒有一帧多出这么一段，「最长一帧」的读数里含着它。
+//! 1/50，打散着用，三分之二的实例在相机的名单里）：本 crate 按发行版的优化级别编，5 万个实例 1.6 ms、20 万个
+//! 7.5 ms、100 万个 50 ms；调试构建（本 crate 不优化）是 12 / 50 / 320 ms。手上最大的真模型（整库 7997）是 5 万多个
+//! 实例。这一遍落在结账的那一帧上：转动视角时每半秒有一帧多出这么一段，「最长一帧」的读数里含着它。
 //!
-//! 排在 `PostUpdate`、可见性检查收口之后：读到的 `ViewVisibility` 是这一帧定下来的结果（停画期间由
-//! `render_gate::freeze_view_visibility_while_idle` 原样留着），相机的 `is_active` 也是闸门这一帧刚写的。
+//! 「画出」认的是三维离屏相机自己的可见名单（它的 `VisibleEntities`），不认实体上的 `ViewVisibility`。后者说的是
+//! 「有没有哪一台相机看得见」，而界面那台二维相机（宿主的 `setup_ui_camera`）与模型同在缺省渲染层，它的正交视锥
+//! 罩着世界原点四周一大块（窗口那么宽、那么高，前后各一千个单位）：落在里面的模型，三维相机朝哪儿看它都是
+//! `true`。演示厂整个落在里面——照它数的话，把整座厂平移出视口「画出」也一件不减（2026-11-29 实机验收查出来的）。
+//!
+//! 排在 `PostUpdate`、可见性检查之后：名单是这一帧刚定的。停画期间 Bevy 跳过停着的相机、不动它的名单，名单就停在
+//! 最后画的那一帧上；相机的 `is_active` 也是闸门这一帧刚写的。
 //!
 //! 哪些算「画出」、哪些不数，口径写在 `plant_ui::viewport_stats` 的模块头上，两边对着同一段话。
 
+use std::any::TypeId;
+
 use bevy::asset::AssetId;
+use bevy::camera::visibility::VisibleEntities;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::mesh::PrimitiveTopology;
@@ -110,36 +118,39 @@ pub(crate) fn triangle_count(mesh: &Mesh) -> u64 {
     triangles as u64
 }
 
-/// 数一遍场景。`instances` 是全部模型网格实例的（网格，此刻画不画）；`memo` 记这一遍里每份网格的三角形数
-/// （还没到的记 `None`），由调用方留着复用，免得每一遍重新要内存。
+/// 数一遍场景。`instances` 是全部模型网格实例各自的网格，`drawn` 是其中三维相机此刻画着的那些实例各自的网格
+/// （调用方保证它是前者的子集）；`memo` 记这一遍里每份网格的三角形数（还没到的记 `None`），由调用方留着复用，
+/// 免得每一遍重新要内存。
 ///
-/// 每个实例只查一次 `memo`，网格本身每份只看一次：实例数通常是网格份数的几十倍，逐个实例去 `Assets` 里取
+/// 每个实例每一遍只查一次 `memo`，网格本身每份只看一次：实例数通常是网格份数的几十倍，逐个实例去 `Assets` 里取
 /// 网格再数索引，是把同一件事重做几十遍。`memo` 用 Bevy 的定种子哈希而不是标准库的 SipHash：键是进程内的
-/// 资产号，不用防着谁来撞；量过，换成 SipHash 这一遍要多花一倍上下的时间。
+/// 资产号，不用防着谁来撞；量过（「画出」还没单独过一遍名单的那一版），换成 SipHash 要多花一倍上下的时间。
 ///
 /// 网格还没到（或取失败了）的实例只进「场景」的实例数：它在场景里，但没有三角形可数，显卡也没有东西可画。
 fn count_scene(
-    instances: impl Iterator<Item = (AssetId<Mesh>, bool)>,
+    instances: impl Iterator<Item = AssetId<Mesh>>,
+    drawn: impl Iterator<Item = AssetId<Mesh>>,
     meshes: &Assets<Mesh>,
     memo: &mut HashMap<AssetId<Mesh>, Option<u64>>,
 ) -> SceneStats {
     memo.clear();
+    let mut triangles_of = |id: AssetId<Mesh>| match memo.get(&id) {
+        Some(known) => *known,
+        None => {
+            let counted = meshes.get(id).map(triangle_count);
+            memo.insert(id, counted);
+            counted
+        }
+    };
     let mut scene = SceneStats::default();
-    for (id, drawn) in instances {
+    for id in instances {
         scene.instances += 1;
-        let triangles = match memo.get(&id) {
-            Some(known) => *known,
-            None => {
-                let counted = meshes.get(id).map(triangle_count);
-                memo.insert(id, counted);
-                counted
-            }
-        };
-        let Some(triangles) = triangles else {
-            continue;
-        };
-        scene.triangles += triangles;
-        if drawn {
+        if let Some(triangles) = triangles_of(id) {
+            scene.triangles += triangles;
+        }
+    }
+    for id in drawn {
+        if let Some(triangles) = triangles_of(id) {
             scene.instances_drawn += 1;
             scene.triangles_drawn += triangles;
         }
@@ -222,8 +233,8 @@ pub(crate) struct StatsScratch {
 pub(crate) fn collect_view_stats(
     mut view: ResMut<View3d>,
     mut scratch: Local<StatsScratch>,
-    cameras: Query<&Camera, With<ViewportRenderCamera>>,
-    instances: Query<(&Mesh3d, &ViewVisibility), With<ModelMesh>>,
+    cameras: Query<(&Camera, &VisibleEntities), With<ViewportRenderCamera>>,
+    instances: Query<&Mesh3d, With<ModelMesh>>,
     meshes: Res<Assets<Mesh>>,
     device: Option<Res<RenderDevice>>,
 ) {
@@ -234,7 +245,7 @@ pub(crate) fn collect_view_stats(
         }
         return;
     }
-    let viewport_drawn = cameras.iter().any(|camera| camera.is_active);
+    let viewport_drawn = cameras.iter().any(|(camera, _)| camera.is_active);
     let frames = scratch.meter.tick(Instant::now(), viewport_drawn);
     scratch.redrawn |= viewport_drawn;
 
@@ -257,10 +268,18 @@ pub(crate) fn collect_view_stats(
     // 上一遍之后三维没重画过，就是场景没变，不再数。
     if first || scratch.redrawn {
         scratch.redrawn = false;
+        // 「画出」：三维相机的可见名单里带 `ModelMesh` 的那些。名单里还有地面网格、三轴、标注这些辅助几何，
+        // 它们对不上查询的筛选，`iter_many` 给的是 `Err`，`flatten` 把它们滤掉。视口只有一台离屏相机。
+        let in_view: &[Entity] = cameras
+            .iter()
+            .next()
+            .map_or(&[], |(_, visible)| visible.get(TypeId::of::<Mesh3d>()));
         let scene = count_scene(
+            instances.iter().map(|mesh| mesh.0.id()),
             instances
-                .iter()
-                .map(|(mesh, visibility)| (mesh.0.id(), visibility.get())),
+                .iter_many(in_view)
+                .flatten()
+                .map(|mesh| mesh.0.id()),
             &meshes,
             &mut scratch.memo,
         );
@@ -277,7 +296,12 @@ mod tests {
     use crate::blank_view;
     use aios_core::RefU64;
     use bevy::asset::{AssetPlugin, RenderAssetUsages};
+    use bevy::camera::CameraProjection;
+    use bevy::camera::visibility::{VisibilityPlugin, VisibilitySystems};
+    use bevy::ecs::system::SystemState;
+    use bevy::mesh::MeshPlugin;
     use bevy::render::mesh::Indices;
+    use bevy::transform::TransformPlugin;
 
     fn at(start: Instant, ms: u64) -> Instant {
         start + Duration::from_millis(ms)
@@ -431,18 +455,30 @@ mod tests {
         (app, camera)
     }
 
-    fn spawn_instance(app: &mut App, mesh: Handle<Mesh>, visibility: ViewVisibility) {
-        app.world_mut().spawn((
-            Mesh3d(mesh),
-            visibility,
-            ModelMesh {
-                refno: RefU64(1),
-                owner: RefU64(1),
-                colour: [0; 4],
-                line: false,
-                room_shell: false,
-            },
-        ));
+    fn spawn_instance(app: &mut App, mesh: Handle<Mesh>) -> Entity {
+        app.world_mut()
+            .spawn((
+                Mesh3d(mesh),
+                ModelMesh {
+                    refno: RefU64(1),
+                    owner: RefU64(1),
+                    colour: [0; 4],
+                    line: false,
+                    room_shell: false,
+                },
+            ))
+            .id()
+    }
+
+    /// 三维相机这一帧画着哪些：直接写它的可见名单，顶替真程序里的可见性检查。
+    fn set_in_view(app: &mut App, camera: Entity, entities: &[Entity]) {
+        let mut visible = app
+            .world_mut()
+            .get_mut::<VisibleEntities>(camera)
+            .expect("相机自带可见名单");
+        let list = visible.get_mut(TypeId::of::<Mesh3d>());
+        list.clear();
+        list.extend_from_slice(entities);
     }
 
     fn enable(app: &mut App, on: bool) {
@@ -460,21 +496,22 @@ mod tests {
     /// 的辅助几何（地面网格、三轴这一类）不数。
     #[test]
     fn the_scene_is_counted_the_frame_the_stats_are_switched_on() {
-        let (mut app, _) = stats_app();
+        let (mut app, camera) = stats_app();
         let (cube, line) = {
             let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
             // 8 个顶点、36 个索引：一个盒子，12 个三角形。
             let cube = meshes.add(triangle_list(8, Some((0..36).map(|i| i % 8).collect())));
             (cube, meshes.add(line_list()))
         };
-        spawn_instance(&mut app, cube.clone(), ViewVisibility::VISIBLE);
-        spawn_instance(&mut app, cube.clone(), ViewVisibility::HIDDEN);
-        spawn_instance(&mut app, line, ViewVisibility::VISIBLE);
+        let shown = spawn_instance(&mut app, cube.clone());
+        // 藏着的（或视野外的）：在场景里，不在相机的名单里。
+        spawn_instance(&mut app, cube.clone());
+        let wire = spawn_instance(&mut app, line);
         // 网格文件还在路上：句柄有了，资产还没到。
-        spawn_instance(&mut app, Handle::default(), ViewVisibility::VISIBLE);
-        // 辅助几何：有网格、看得见，但不是模型。
-        app.world_mut()
-            .spawn((Mesh3d(cube), ViewVisibility::VISIBLE));
+        let pending = spawn_instance(&mut app, Handle::default());
+        // 辅助几何：有网格、相机也画着，但不是模型。
+        let aid = app.world_mut().spawn(Mesh3d(cube)).id();
+        set_in_view(&mut app, camera, &[shown, wire, pending, aid]);
 
         app.update();
         assert_eq!(reading(&app), None, "没打开就没有读数");
@@ -543,7 +580,7 @@ mod tests {
 
         app.update();
         assert_eq!(counted(&app), Some(0), "打开的那一帧先数一遍：场景还是空的");
-        spawn_instance(&mut app, cube.clone(), ViewVisibility::VISIBLE);
+        spawn_instance(&mut app, cube.clone());
         let active = next_window(&mut app);
         assert!(active.fps > 0.0 && active.frame_ms > 0.0, "{active:?}");
         assert!(active.viewport_fps > 0.0, "相机画着：{active:?}");
@@ -556,15 +593,85 @@ mod tests {
             .get_mut::<Camera>()
             .expect("相机")
             .is_active = false;
-        spawn_instance(&mut app, cube, ViewVisibility::VISIBLE);
+        spawn_instance(&mut app, cube);
         let idle = next_window(&mut app);
         assert!(idle.fps > 0.0, "界面照常走：{idle:?}");
         assert_eq!(idle.viewport_fps, 0.0, "相机停着：{idle:?}");
         assert_eq!(counted(&app), Some(1), "三维没重画：不重数");
     }
 
+    /// 接上 Bevy 自己的可见性链，摆成真程序的样子：界面那台相机与模型同在缺省层，它的正交视锥把两件模型都罩着；
+    /// 三维相机只看得见面前那一件。实体上的 `ViewVisibility` 两件都是 `true`——有相机看得见——「画出」只认三维相机
+    /// 自己的名单。照 `ViewVisibility` 数的话，背后那一件也算画出：实机上把整座厂平移出视口，读数一件不减，就是这么
+    /// 查出来的。`MeshPlugin` 是算包围盒那两个系统要的；没有相机插件来算视锥，两台相机的视锥手工给。
+    #[test]
+    fn an_instance_only_the_interface_camera_sees_is_not_counted_as_drawn() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            MeshPlugin,
+            TransformPlugin,
+            VisibilityPlugin,
+        ))
+        .insert_resource(blank_view())
+        .add_systems(
+            PostUpdate,
+            collect_view_stats.after(VisibilitySystems::MarkNewlyHiddenEntitiesInvisible),
+        );
+        // 三维相机在原点朝 -Z 看。
+        let viewport = PerspectiveProjection::default().compute_frustum(&GlobalTransform::IDENTITY);
+        // 界面相机：窗口那么大的正交视锥，前后各一千个单位（`Camera2d` 的缺省值）。
+        let interface = OrthographicProjection {
+            area: Rect::new(-800.0, -500.0, 800.0, 500.0),
+            ..OrthographicProjection::default_2d()
+        }
+        .compute_frustum(&GlobalTransform::IDENTITY);
+        app.world_mut()
+            .spawn((Camera::default(), ViewportRenderCamera, viewport));
+        app.world_mut().spawn((Camera::default(), interface));
+        let cube = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::default());
+        let ahead = spawn_instance(&mut app, cube.clone());
+        let behind = spawn_instance(&mut app, cube);
+        app.world_mut()
+            .entity_mut(ahead)
+            .insert(Transform::from_xyz(0.0, 0.0, -10.0));
+        app.world_mut()
+            .entity_mut(behind)
+            .insert(Transform::from_xyz(0.0, 0.0, 10.0));
+        // 先空跑两帧：包围盒、世界变换与两台相机的名单都落定了再打开统计。
+        app.update();
+        app.update();
+        enable(&mut app, true);
+        app.update();
+
+        for (entity, which) in [(ahead, "面前那件"), (behind, "背后那件")] {
+            assert!(
+                app.world()
+                    .get::<ViewVisibility>(entity)
+                    .expect("模型实例带着可见性")
+                    .get(),
+                "{which}：界面相机看得见它，`ViewVisibility` 该是 true"
+            );
+        }
+        assert_eq!(
+            reading(&app).and_then(|stats| stats.scene),
+            Some(SceneStats {
+                instances: 2,
+                instances_drawn: 1,
+                triangles: 24,
+                triangles_drawn: 12,
+                meshes: 1,
+            }),
+            "背后那件只有界面相机看得见，不该算画出"
+        );
+    }
+
     /// 数一遍场景要多久——模块头上那几个数的出处。同一份场景数 11 遍取中位数；实例打散着用网格（相邻的实体
-    /// 不用相邻的网格），三分之一藏着。只打印，不判对错：耗时跟机器走。
+    /// 不用相邻的网格），三分之一不在相机的可见名单里。只打印，不判对错：耗时跟机器走。
     ///
     /// `cargo test -p plant-ui-view3d --lib scene_count_timing -- --ignored --nocapture`
     ///
@@ -587,18 +694,21 @@ mod tests {
                     .map(|_| meshes.add(triangle_list(8, Some((0..36).map(|i| i % 8).collect()))))
                     .collect()
             };
+            let mut in_view = Vec::with_capacity(instances as usize);
             for i in 0..instances {
                 let mesh = handles[(i.wrapping_mul(2_654_435_761) % distinct) as usize].clone();
-                let visibility = if i % 3 == 0 {
-                    ViewVisibility::HIDDEN
-                } else {
-                    ViewVisibility::VISIBLE
-                };
-                spawn_instance(&mut app, mesh, visibility);
+                let entity = spawn_instance(&mut app, mesh);
+                // 每三个里有一个不进名单（藏着的、视野外的）。
+                if i % 3 != 0 {
+                    in_view.push(entity);
+                }
             }
+            // Bevy 交出来的名单是按实体号排过的。
+            in_view.sort_unstable();
             let world = app.world_mut();
-            let mut query = world.query_filtered::<(&Mesh3d, &ViewVisibility), With<ModelMesh>>();
+            let mut state = SystemState::<Query<&Mesh3d, With<ModelMesh>>>::new(world);
             let world = &*world;
+            let query = state.get(world).expect("只读查询取得到");
             let meshes = world.resource::<Assets<Mesh>>();
             let mut memo = HashMap::default();
             let mut scene = SceneStats::default();
@@ -606,9 +716,11 @@ mod tests {
                 .map(|_| {
                     let start = Instant::now();
                     scene = count_scene(
+                        query.iter().map(|mesh| mesh.0.id()),
                         query
-                            .iter(world)
-                            .map(|(mesh, visibility)| (mesh.0.id(), visibility.get())),
+                            .iter_many(&in_view)
+                            .flatten()
+                            .map(|mesh| mesh.0.id()),
                         meshes,
                         &mut memo,
                     );
