@@ -540,6 +540,23 @@ fn mesh_fetch_from(value: Option<&str>) -> Option<usize> {
     value?.trim().parse().ok().filter(|&routes| routes > 0)
 }
 
+/// `?stats=1`（浏览器）：这一次打开就把三维视口的渲染统计展开。那一端没有设置文件，HUD 上「统计」拨开的状态
+/// 活不过刷新；验收脚本与查性能时带上这个参数，不必每次去点。不写就按出厂值（收着）。
+#[cfg(target_arch = "wasm32")]
+fn stats_requested() -> Option<bool> {
+    stats_flag_from(query_value(&location_search(), "stats").as_deref())
+}
+
+/// `stats` 的值：`1` / `true` / `on` 展开，`0` / `false` / `off` 收起，别的当没写。
+#[cfg(any(test, target_arch = "wasm32"))]
+fn stats_flag_from(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => Some(true),
+        "0" | "false" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// 解析 URL 查询参数里的 `room` refno（如 `24381_5062` 或 `24381/5062`）。
 #[cfg(any(test, target_arch = "wasm32"))]
 fn parse_url_refno(raw: &str) -> Option<RefU64> {
@@ -766,6 +783,8 @@ fn show_app(
     });
     // 导航历史抄的相机：这一帧的位姿，与下面 `camera_rot` 同拍。
     app.camera_pose = Some(view3d.camera_pose);
+    // 渲染统计量不量跟着设置里那一格走（HUD 上的「统计」拨的就是它）；值没变时视口那边什么都不做。
+    view3d.set_stats_enabled(app.settings_state.saved.viewport_stats);
     app.vm.view3d = Some(View3dVm {
         texture: view3d.texture,
         size: egui::vec2(view3d.size.x as f32, view3d.size.y as f32),
@@ -793,6 +812,8 @@ fn show_app(
         // 视口底色跟着视口此刻生效的外观走（E3D 外观移植计划）：纹理空白处透明，底色由绘制层画。
         background: look_background(view3d.look()),
         line_layers: app.line_layers,
+        // 渲染统计：关着时视口不量，这里是 `None`，绘制层就不画那块读数。
+        stats: view3d.stats().cloned(),
     });
     let size = ctx.content_rect().size();
     egui::Area::new(egui::Id::unique("plant-workbench"))
@@ -3030,6 +3051,11 @@ impl App {
             adopted.data_api_url = data_publish_api::base_url();
             if let Some(look) = settings_store::browser_look() {
                 adopted.look = look;
+            }
+            // 渲染统计同理没有落盘的地方：出厂收着，地址栏 `?stats=1` 让这一次打开就展开。
+            #[cfg(target_arch = "wasm32")]
+            if let Some(shown) = stats_requested() {
+                adopted.viewport_stats = shown;
             }
         }
         let model_api_url = adopted.model_api_url.clone();
@@ -5948,6 +5974,7 @@ impl App {
                 Cmd::ShowPipeDimensions(refno) => self.show_pipe_dimensions(refno),
                 Cmd::ClearPipeDimensions => self.clear_pipe_dimensions(),
                 Cmd::SetTubeTruncation(on) => self.set_tube_truncation(on),
+                Cmd::SetViewportStats(on) => self.set_viewport_stats(on),
                 Cmd::FocusPane(pane) => self.state.focus(pane),
                 Cmd::ToggleDock(side) => self.state.toggle_dock(side),
                 Cmd::OpenRoomBrowser => {
@@ -7979,6 +8006,14 @@ impl App {
                 "直段截断已关：整根分支显示"
             },
         );
+    }
+
+    /// 视口 HUD 上拨了「统计」：记进设置（桌面端落盘）。视口量不量由 `show_app` 每帧照这一格报
+    /// （`View3d::set_stats_enabled`），这里不另发命令；展开与收起也不写日志——面板自己看得见。
+    fn set_viewport_stats(&mut self, on: bool) {
+        self.settings_state.set_viewport_stats(on);
+        let saved = self.settings_state.saved.clone();
+        self.persist_settings(&saved);
     }
 
     /// 视口上一拍的截断回执抄进 HUD；做完（或不可用）那一刻说一句日志。
@@ -10127,6 +10162,21 @@ mod tests {
         assert_eq!(routes("?mesh_fetch=0"), None, "零路等于不取，不认");
         assert_eq!(routes("?mesh_fetch=-3"), None);
         assert_eq!(routes("?mesh_fetch=many"), None);
+    }
+
+    /// 地址栏的 `stats=1`：浏览器端这一次打开就展开渲染统计（那一端没有设置文件可记）。认不出的值当没写，
+    /// 不猜成开或关。
+    #[test]
+    fn the_stats_switch_can_come_from_the_query_string() {
+        let flag =
+            |search: &str| super::stats_flag_from(super::query_value(search, "stats").as_deref());
+        assert_eq!(flag("?stats=1"), Some(true));
+        assert_eq!(flag("?look=pbr&stats=on"), Some(true));
+        assert_eq!(flag("?stats=TRUE"), Some(true));
+        assert_eq!(flag("?stats=0"), Some(false));
+        assert_eq!(flag("?stats=off"), Some(false));
+        assert_eq!(flag("?stats=yes"), None, "认不出的值当没写");
+        assert_eq!(flag("?look=pbr"), None, "没写");
     }
 
     /// 再点一次「显示」要顺带重取早先没取到的网格（连接断过、服务报过错的那些），不必刷新页面。

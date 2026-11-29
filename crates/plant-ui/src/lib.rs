@@ -22,6 +22,8 @@ pub mod settings;
 pub mod spooling;
 pub mod style;
 pub mod task_queue;
+/// 三维视口的渲染统计（显卡 / 帧率 / 三角形 / 网格实例）：宿主量、绘制层画，这里是两边共用的形状与文字。
+pub mod viewport_stats;
 pub mod virtual_hole;
 pub mod vm;
 pub mod workbench;
@@ -930,6 +932,12 @@ pub enum Cmd {
     SetVirtualHoleXRay(bool),
     /// 切换一类 E3D 3D 线框图层的显隐（轴网 / 辅助线 / 等高线 / 节点 / 中心线）。
     SetLineKindVisible { kind: LineKind, visible: bool },
+    /// 视口 HUD 上的「统计」开关：展开 / 收起渲染统计（显卡、帧率、三角形与网格实例的数量，见
+    /// [`viewport_stats`]）。
+    ///
+    /// 与 [`Self::SetTubeTruncation`] 同理是一项显示偏好：宿主记进设置（桌面端落盘），并告诉视口量不量——
+    /// 收着的时候不量，没有开销。
+    SetViewportStats(bool),
 }
 
 #[cfg(test)]

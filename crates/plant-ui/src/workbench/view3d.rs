@@ -5,7 +5,8 @@
 //! 跟着 dock 分隔条走，拉伸的话管子会随手一拖就变成椭圆。
 //!
 //! 视口里的浮层：左上角 HUD、实时渲染时的左侧工具栏、右上角视图立方体
-//! （[`super::viewcube`]，S1-B 稿），以及三根世界轴的轴端标签。HUD 末尾带一段
+//! （[`super::viewcube`]，S1-B 稿）、立方体下面的渲染统计（[`crate::viewport_stats`]，HUD 上的「统计」
+//! 拨开才有），以及三根世界轴的轴端标签。HUD 末尾带一段
 //! 格距读数——网格与三轴是视口里唯一的长度参照，不把一格多长说出来，它们就
 //! 只是一组看得见疏密、读不出尺寸的线。光标处的坐标读数仍留白，那是另一类
 //! 信息件（要逐帧的射线命中），另轮再说。
@@ -14,7 +15,7 @@
 
 use egui::{
     Align, Align2, Color32, Id, Key, KeyboardShortcut, Layout, Margin, Mesh, Modifiers, Rect,
-    RichText, ScrollArea, Sense, Shape, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
+    RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -22,6 +23,7 @@ use super::viewcube;
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Tokens, radius};
 use crate::style::widgets;
+use crate::viewport_stats::ViewportStats;
 use crate::vm::{
     DimensionLabelVm, RoomViewVm, Selection, TruncationVm, View3dVm, WorkbenchVm,
 };
@@ -169,10 +171,14 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     dimension_labels(ui, t, d, rect, view, &view.dimension_labels);
     // 虚拟孔洞选中行的标签（ADR-0031）：同一套投影与画字，单独一份名单。
     dimension_labels(ui, t, d, rect, view, &view.hole_labels);
-    // 浮层先画完再判拾取：工具栏、立方体、HUD、线框图层条盖住的这几片是控件，不是模型。
+    // 浮层先画完再判拾取：工具栏、立方体、HUD、线框图层条、渲染统计盖住的这几片是控件与读数，不是模型。
     let bar = toolbar(ui, t, d, rect, vm, response.id, cmds);
     let line_bar = line_layer_bar(ui, t, d, rect, view, response.id, cmds);
     let cube = viewcube::show(ui, t, d, view, rect, response.id, cmds);
+    // 渲染统计贴在立方体下面，所以排在它后面画；放不下就整块不画（`Rect::NOTHING`，谁也挡不住）。
+    let stats = view.stats.as_ref().map_or(Rect::NOTHING, |stats| {
+        stats_panel(ui, t, d, rect, stats, cube, [hud, bar, line_bar])
+    });
     if response.clicked_by(egui::PointerButton::Primary)
         && let Some(pointer) = response.interact_pointer_pos()
     {
@@ -189,6 +195,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             && !line_bar.contains(pointer)
             && !cube.contains(pointer)
             && !hud.contains(pointer)
+            && !stats.contains(pointer)
         {
             cmds.push(Cmd::PickViewport(pointer_texture_uv(
                 rect.size(),
@@ -209,9 +216,25 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                 && !line_bar.contains(pointer)
                 && !cube.contains(pointer)
                 && !hud.contains(pointer)
+                && !stats.contains(pointer)
         });
-    hover_pick(ui, &response, rect, view, [bar, cube, hud], zooming, cmds);
-    camera(ui, rect, view.size, [bar, cube, hud], &response, cmds);
+    hover_pick(
+        ui,
+        &response,
+        rect,
+        view,
+        [bar, cube, hud, stats],
+        zooming,
+        cmds,
+    );
+    camera(
+        ui,
+        rect,
+        view.size,
+        [bar, cube, hud, stats],
+        &response,
+        cmds,
+    );
     // 视口右键菜单：与模型树行菜单同一段构造器，内容一致（S13 稿）。作用对象
     // 是**当前选中**——视口的拾取是一次异步往返，右键当帧拿不到指针底下是谁，
     // 「先左键选中、再右键操作」与树上的习惯一致。没有选中就不摆空菜单，
@@ -269,7 +292,7 @@ fn camera(
     ui: &Ui,
     view: Rect,
     texture: Vec2,
-    blocked: [Rect; 3],
+    blocked: [Rect; 4],
     response: &egui::Response,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -559,6 +582,117 @@ fn line_layer_bar(
     out.response.rect
 }
 
+/// 渲染统计整块的宽度上限。显卡名可以很长，不封顶的话一个名字就能把面板撑过半个视口。
+const STATS_MAX_W: f32 = 340.0;
+/// 读数那一栏至少留这么宽。再窄就只剩一串省略号，不如不画。
+const STATS_MIN_VALUE_W: f32 = 96.0;
+
+/// 渲染统计（[`crate::viewport_stats`]）：视口右上角、视图立方体下面的一块读数，一行一项、左名右数。
+///
+/// 返回它占住的矩形：与工具栏、立方体、HUD 同一条规矩，点在它上面不穿成拾取，从它上面起手的拖拽不带走相机。
+///
+/// 位置贴着立方体的下沿与视口的右内缩线；立方体没画出来（视口太小）时贴上内缩线。先量字再定框，框随读数
+/// 的长短变宽窄、右沿不动。**放不下就整块不画**（回 `Rect::NOTHING`）：出了视口的内缩线、会压到 `avoid` 里哪一块
+/// 浮层（HUD、工具栏、线框图层条），或者读数那一栏窄得只剩省略号——它是读数，让给控件。
+fn stats_panel(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    view: Rect,
+    stats: &ViewportStats,
+    cube: Rect,
+    avoid: [Rect; 3],
+) -> Rect {
+    let rows = stats.rows();
+    let font = Font::mono_meta(d);
+    let inset = d.px(HUD_INSET);
+    let (pad_x, pad_y) = (d.px(10.0), d.px(7.0));
+    let (col_gap, row_gap) = (d.px(10.0), d.px(3.0));
+
+    let measure = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), t.text_primary)
+            .size()
+    };
+    let (mut label_w, mut value_w, mut row_h) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for row in &rows {
+        let (label, value) = (measure(row.label), measure(&row.value));
+        label_w = label_w.max(label.x);
+        value_w = value_w.max(value.x);
+        row_h = row_h.max(label.y).max(value.y);
+    }
+    let (label_w, row_h) = (label_w.ceil(), row_h.ceil());
+    // 整块封顶：读数那一栏放不下的截断，全文在悬停里。
+    let max_w = d.px(STATS_MAX_W).min(view.width() - inset * 2.0);
+    let value_w = value_w.ceil().min(max_w - pad_x * 2.0 - label_w - col_gap);
+    if value_w < d.px(STATS_MIN_VALUE_W) {
+        return Rect::NOTHING;
+    }
+    let n = rows.len() as f32;
+    let size = vec2(
+        pad_x * 2.0 + label_w + col_gap + value_w,
+        pad_y * 2.0 + n * row_h + (n - 1.0) * row_gap,
+    );
+    let top = if cube.is_positive() {
+        cube.bottom() + d.px(8.0)
+    } else {
+        view.top() + inset
+    };
+    let rect = Rect::from_min_size(pos2(view.right() - inset - size.x, top), size);
+    let clear = d.px(8.0);
+    if !view.shrink(inset).contains_rect(rect)
+        || avoid
+            .iter()
+            .any(|other| other.is_positive() && rect.intersects(other.expand(clear)))
+    {
+        return Rect::NOTHING;
+    }
+
+    ui.painter()
+        .rect_filled(rect, radius::MD, t.bg_elevated.gamma_multiply(0.92));
+    ui.painter().rect_stroke(
+        rect,
+        radius::MD,
+        Stroke::new(1.0, t.border),
+        StrokeKind::Inside,
+    );
+    for (i, row) in rows.iter().enumerate() {
+        let y = rect.top() + pad_y + i as f32 * (row_h + row_gap);
+        let label_rect = Rect::from_min_size(pos2(rect.left() + pad_x, y), vec2(label_w, row_h));
+        let value_rect =
+            Rect::from_min_size(pos2(label_rect.right() + col_gap, y), vec2(value_w, row_h));
+        stat_cell(ui, label_rect).add(
+            egui::Label::new(
+                RichText::new(row.label)
+                    .font(font.clone())
+                    .color(t.text_muted),
+            )
+            .selectable(false),
+        );
+        stat_cell(ui, value_rect)
+            .add(
+                egui::Label::new(
+                    RichText::new(&row.value)
+                        .font(font.clone())
+                        .color(t.text_secondary),
+                )
+                .truncate()
+                .selectable(false),
+            )
+            .on_hover_text(row.hint.as_str());
+    }
+    rect
+}
+
+/// 渲染统计里的一格：在给定矩形里靠左、竖直居中地摆一枚文字。手工排版，不动父 Ui 的游标。
+fn stat_cell(ui: &mut Ui, rect: Rect) -> Ui {
+    ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    )
+}
+
 /// 严格按修饰键匹配的一次性取键。
 ///
 /// egui 的 `consume_shortcut` 走 `matches_logically`，多按一个 Shift 也算命中，
@@ -632,7 +766,7 @@ fn hover_pick(
     response: &egui::Response,
     rect: Rect,
     view: &View3dVm,
-    overlays: [Rect; 3],
+    overlays: [Rect; 4],
     camera_busy: bool,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -737,6 +871,8 @@ fn grid_cell(vm3d: &View3dVm) -> Option<String> {
 /// 房间视图进行中时多出一段徽章（S13-B 稿的「房间视图 · R301」）和「退出」
 /// 按钮。返回占住的矩形：HUD 从此有了交互，从它上面起手的点击 / 拖拽不该
 /// 穿到拾取与相机上——与工具栏、立方体同一条规矩。
+///
+/// 接着渲染器时，格距读数后面还有一枚「统计」芯片：拨渲染统计（[`stats_panel`]）展开 / 收起。
 fn hud(
     ui: &mut Ui,
     t: &Tokens,
@@ -802,6 +938,22 @@ fn hud(
                             .color(t.text_muted),
                     )
                     .on_hover_text("地面网格的格距，随相机远近换档");
+                }
+                // 渲染统计的开关。接着渲染器才有：独立壳没有东西可量。状态跟着 Vm 走（宿主记在设置里），
+                // 这里不自己记。
+                if live {
+                    let shown = vm3d.stats.is_some();
+                    if ui
+                        .add(widgets::chip(t, d, "统计", shown))
+                        .on_hover_text(if shown {
+                            "收起渲染统计"
+                        } else {
+                            "渲染统计：显卡、帧率、三角形与网格实例的数量"
+                        })
+                        .clicked()
+                    {
+                        cmds.push(Cmd::SetViewportStats(!shown));
+                    }
                 }
                 if let Some(room) = room {
                     let (div, _) = ui.allocate_exact_size(vec2(1.0, d.px(12.0)), Sense::hover());
@@ -983,9 +1135,160 @@ mod tests {
                 hole_labels: Vec::new(),
                 background: None,
                 line_layers: crate::LineLayerVisibility::default(),
+                stats: None,
             }),
             ..Default::default()
         }
+    }
+
+    /// 一份各格都有数的渲染统计。
+    fn sample_stats() -> ViewportStats {
+        use crate::viewport_stats::{FrameStats, GpuInfo, GpuKind, SceneStats};
+        ViewportStats {
+            gpu: Some(GpuInfo {
+                name: "AMD Radeon RX 590 Series".into(),
+                backend: "Vulkan".into(),
+                kind: GpuKind::Discrete,
+                driver: "AMD proprietary driver".into(),
+                driver_info: "24.9.1".into(),
+            }),
+            gpu_memory_bytes: Some(812 << 20),
+            frames: Some(FrameStats {
+                fps: 59.8,
+                frame_ms: 16.7,
+                longest_ms: 21.3,
+                viewport_fps: 59.8,
+            }),
+            scene: Some(SceneStats {
+                instances: 24_381,
+                instances_drawn: 5_012,
+                triangles: 8_765_432,
+                triangles_drawn: 1_234_567,
+                meshes: 1_024,
+            }),
+            target: [2448, 1532],
+            target_scale: 2,
+        }
+    }
+
+    /// 视口里某一点点下去，发出几条拾取命令。`screen` 是视口（整块屏幕）的大小。
+    fn picks_at(screen: Vec2, stats: Option<ViewportStats>, spot: egui::Pos2) -> usize {
+        let mut vm = live_vm(vec2(1600.0, 900.0));
+        vm.view3d.as_mut().expect("实时视口").stats = stats;
+        viewport_cmds_sized(screen, vm, click_at(spot))
+            .iter()
+            .filter(|cmd| matches!(cmd, Cmd::PickViewport(_)))
+            .count()
+    }
+
+    /// 沿 HUD 那一行扫一遍，收下点出来的「统计」开关命令（HUD 各段的宽度随字体走，所以是扫而不是写死坐标）。
+    fn stats_toggles(vm: &dyn Fn() -> WorkbenchVm) -> Vec<bool> {
+        (20..1100)
+            .step_by(8)
+            .flat_map(|x| viewport_cmds_on(vm(), click_at(pos2(x as f32, 27.0))))
+            .filter_map(|cmd| match cmd {
+                Cmd::SetViewportStats(on) => Some(on),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// HUD 上的「统计」是把渲染统计拨到另一边：收着时点它发「开」，开着时点它发「关」。开关的状态跟着 Vm 走，
+    /// 绘制层不自己记——记了就会与设置里那一格各说各的。
+    #[test]
+    fn the_hud_stats_chip_flips_the_stats_panel() {
+        let off = stats_toggles(&|| live_vm(vec2(1600.0, 900.0)));
+        assert!(!off.is_empty(), "HUD 那一行上没有一处点得到「统计」");
+        assert!(off.iter().all(|on| *on), "收着时点它该发「开」：{off:?}");
+
+        let on = stats_toggles(&|| {
+            let mut vm = live_vm(vec2(1600.0, 900.0));
+            vm.view3d.as_mut().expect("实时视口").stats = Some(sample_stats());
+            vm
+        });
+        assert!(!on.is_empty(), "开着时 HUD 上找不到「统计」");
+        assert!(on.iter().all(|on| !*on), "开着时点它该发「关」：{on:?}");
+    }
+
+    /// 独立壳没有渲染器，没有东西可量：HUD 上不摆这枚开关，摆了也只是一枚按下去什么都不会发生的按钮。
+    #[test]
+    fn the_stats_chip_needs_a_live_renderer() {
+        let toggles = stats_toggles(&|| {
+            let mut vm = live_vm(vec2(1600.0, 900.0));
+            vm.view3d.as_mut().expect("视口").live = false;
+            vm
+        });
+        assert!(toggles.is_empty(), "独立壳里不该有「统计」：{toggles:?}");
+    }
+
+    /// 渲染统计盖住的那一片是读数，不是模型：点在上面不穿成拾取（与工具栏、立方体、HUD 同一条规矩）；
+    /// 收着时同一处照常是视口。
+    #[test]
+    fn clicking_the_stats_panel_does_not_pick_through_it() {
+        // 屏幕 1200×700：立方体距右 14、占 y 14..102，面板贴着它的下沿与视口右内缩线往下排。
+        let screen = vec2(1200.0, 700.0);
+        let spot = pos2(1100.0, 150.0);
+        assert_eq!(picks_at(screen, None, spot), 1, "收着时这里就是视口");
+        assert_eq!(
+            picks_at(screen, Some(sample_stats()), spot),
+            0,
+            "点在渲染统计上却穿成了拾取"
+        );
+    }
+
+    /// 滚轮落在渲染统计上不缩放相机——指着一行读数滚一下，模型不该跳走；旁边的空处照常缩放。
+    /// 拾取、悬停预选与相机手势挡的是同一块矩形，这一条与上一条一起把它钉住。
+    #[test]
+    fn scrolling_over_the_stats_panel_does_not_zoom_the_camera() {
+        let zooms = |spot: egui::Pos2| {
+            let mut vm = live_vm(vec2(1600.0, 900.0));
+            vm.view3d.as_mut().expect("实时视口").stats = Some(sample_stats());
+            let wheel = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 40.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            };
+            viewport_cmds_on(
+                vm,
+                vec![
+                    vec![egui::Event::PointerMoved(spot)],
+                    vec![egui::Event::PointerMoved(spot), wheel],
+                ],
+            )
+            .iter()
+            .filter(|cmd| matches!(cmd, Cmd::Camera(CameraGesture::Zoom { .. })))
+            .count()
+        };
+        assert_eq!(
+            zooms(pos2(1100.0, 150.0)),
+            0,
+            "滚轮落在渲染统计上却缩放了相机"
+        );
+        assert!(zooms(pos2(600.0, 350.0)) > 0, "空处的滚轮该照常缩放");
+    }
+
+    /// 放不下就整块不画，不压到别的浮层上：视口矮到面板会伸出底边（或压上线框图层条）时，那一片照常是视口，
+    /// 点得到模型。窄到读数那一栏只剩省略号时同理。
+    #[test]
+    fn the_stats_panel_gives_way_when_it_does_not_fit() {
+        // 200 高：立方体照画（占到 y 102），面板从 110 起要一百多点高，放不下。
+        assert_eq!(
+            picks_at(
+                vec2(1200.0, 200.0),
+                Some(sample_stats()),
+                pos2(1100.0, 150.0)
+            ),
+            1,
+            "视口太矮时渲染统计该让位"
+        );
+        // 150 宽：去掉内缩与名字那一栏，读数只剩几十点宽。点在工具栏右边、立方体下面的空处。
+        assert_eq!(
+            picks_at(vec2(150.0, 700.0), Some(sample_stats()), pos2(100.0, 150.0)),
+            1,
+            "视口太窄时渲染统计该让位"
+        );
     }
 
     /// 纹理 UV → 视口点：等比裁切裁掉的那一圈回 None，其余落在视口矩形内；与拾取那一路
@@ -1037,10 +1340,19 @@ mod tests {
 
     /// 同上，工作台 Vm 由调用方给。
     fn viewport_cmds_on(vm: WorkbenchVm, frames: Vec<Vec<egui::Event>>) -> Vec<Cmd> {
+        viewport_cmds_sized(vec2(1200.0, 700.0), vm, frames)
+    }
+
+    /// 同上，视口（整块屏幕）的大小也由调用方给——浮层放不下时让不让位，要拿小视口试。
+    fn viewport_cmds_sized(
+        screen: Vec2,
+        vm: WorkbenchVm,
+        frames: Vec<Vec<egui::Event>>,
+    ) -> Vec<Cmd> {
         let ctx = egui::Context::default();
         let t = crate::style::theme_tokens::current();
         let d = Density::Standard;
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 700.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), screen);
 
         let mut frame = |events: Vec<egui::Event>| {
             ctx.begin_pass(egui::RawInput {

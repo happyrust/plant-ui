@@ -493,6 +493,9 @@ pub struct View3dVm {
     pub background: Option<(egui::Color32, egui::Color32)>,
     /// 5 类 3D 线框图层显隐状态（轴网 / 辅助线 / 等高线 / 节点 / 中心线）。
     pub line_layers: crate::LineLayerVisibility,
+    /// 渲染统计（[`crate::viewport_stats`]）。`Some` = HUD 上的「统计」开着，视口右上角画那块读数；刚打开、
+    /// 宿主还没量满一个窗口时也是 `Some`，只是帧率与场景那几格还空着。`None` = 收着，或独立壳没有渲染器。
+    pub stats: Option<crate::viewport_stats::ViewportStats>,
 }
 
 /// 一条投影好的尺寸标注文字。

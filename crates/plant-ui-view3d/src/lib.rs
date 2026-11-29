@@ -56,6 +56,7 @@ pub mod mesh_source;
 mod render_gate;
 mod room_clip;
 mod selection_outline;
+mod stats;
 mod virtual_hole;
 
 use e3d_look::env_cube::SglEnvCube;
@@ -268,6 +269,11 @@ impl Plugin for View3dPlugin {
                     selection_outline::gate_selection_mask
                         .after(render_gate::gate_viewport_render)
                         .before(VisibilitySystems::CheckVisibility),
+                    // 渲染统计（关着时进门就走）：排在可见性检查收口之后，数的是这一帧定下来的可见性；也排在闸门
+                    // 之后，相机这一帧画不画已经定了。
+                    stats::collect_view_stats
+                        .after(render_gate::gate_viewport_render)
+                        .after(VisibilitySystems::MarkNewlyHiddenEntitiesInvisible),
                 ),
             );
         // `--look-demo` / `?look_demo=1`（E3D 外观移植计划的演示厂）：宿主插了 `LookDemo` 资源才摆场景。
@@ -462,6 +468,13 @@ pub struct View3d {
     /// 屏幕缩放（egui 的 `pixels_per_point`），宿主每帧经 [`Self::set_pixels_per_point`] 报。选中描边的宽度
     /// 按逻辑点定，乘它才是屏幕像素。
     pixels_per_point: f32,
+    /// 渲染统计量不量（设置里那一格，宿主每帧经 [`Self::set_stats_enabled`] 报）。关着时
+    /// `stats::collect_view_stats` 进门就走，下面那份读数也是空的。
+    stats_enabled: bool,
+    /// 渲染统计此刻的读数（`stats` 模块每半秒结一次账），宿主经 [`Self::stats`] 取。
+    stats: plant_ui::viewport_stats::ViewportStats,
+    /// 渲染器跑在哪块卡、哪条后端上。进程内不变，`setup` 问一次；没有渲染设备（单元测试）时为 `None`。
+    gpu: Option<plant_ui::viewport_stats::GpuInfo>,
 }
 
 impl View3d {
@@ -642,6 +655,27 @@ impl View3d {
     /// 设置里的值照存照发。
     pub fn post_effects_supported(&self) -> bool {
         self.post_effects_supported
+    }
+
+    /// 渲染统计量不量（宿主每帧报设置里那一格）。开与关都从一份空读数起：关着时不留旧数，再打开时不闪一下
+    /// 上一回的帧率与三角形数。值没变就什么都不做。
+    pub fn set_stats_enabled(&mut self, enabled: bool) {
+        if self.stats_enabled == enabled {
+            return;
+        }
+        self.stats_enabled = enabled;
+        self.stats = plant_ui::viewport_stats::ViewportStats {
+            gpu: self.gpu.clone(),
+            target: physical_size(self.size, self.image_scale, self.max_texture_dim).to_array(),
+            target_scale: self.image_scale,
+            ..Default::default()
+        };
+    }
+
+    /// 渲染统计此刻的读数；关着时是 `None`。刚打开时只有显卡与渲染目标两样：场景要等这一帧的可见性检查
+    /// 过后（下一帧就有），帧率要攒满半秒的窗口。
+    pub fn stats(&self) -> Option<&plant_ui::viewport_stats::ViewportStats> {
+        self.stats_enabled.then_some(&self.stats)
     }
 
     /// 导航历史回放：把相机送回一份记下的位姿。走 Snap 那条 0.3s 插值动画，
@@ -1452,6 +1486,11 @@ fn setup(
         hole_label_uvs: Vec::new(),
         look,
         pixels_per_point: 1.0,
+        stats_enabled: false,
+        stats: Default::default(),
+        gpu: adapter
+            .as_deref()
+            .map(|adapter| stats::gpu_info(&adapter.get_info())),
     });
     commands.insert_resource(OrbitCamera::default());
     // E3D 外观的环境立方体贴图：六张内嵌 PNG 解一次，所有 SglLookMaterial 共用。
@@ -3319,6 +3358,9 @@ pub(crate) fn blank_view() -> View3d {
         hole_label_uvs: Vec::new(),
         look: ViewportLook::default(),
         pixels_per_point: 1.0,
+        stats_enabled: false,
+        stats: Default::default(),
+        gpu: None,
     }
 }
 

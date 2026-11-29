@@ -160,6 +160,10 @@ pub struct Settings {
     /// 三维视口外观（E3D 外观移植计划）。出厂 = E3D 外观 + 出厂 E3D 3.1 预设；老 `settings.ron`
     /// 没这一格就是出厂值，于是老用户升级即切到 E3D 外观，设置窗一键切回 PBR。随本文件按机器落盘。
     pub look: ViewportLook,
+    /// 三维视口的渲染统计（显卡 / 帧率 / 三角形 / 网格实例，[`crate::viewport_stats`]）展开没有。出厂 `false`：
+    /// 它是查性能时才看的读数，不该默认压在模型上，收着时宿主也不量；老 `settings.ron` 没这一格按出厂值。
+    /// 开关只在视口 HUD 上（「统计」），设置窗不另摆一行；「恢复默认值」会把它一起恢复。
+    pub viewport_stats: bool,
 }
 
 impl Default for Settings {
@@ -175,6 +179,7 @@ impl Default for Settings {
             tree_full_names: false,
             room_view_truncate_tubes: true,
             look: ViewportLook::default(),
+            viewport_stats: false,
         }
     }
 }
@@ -216,6 +221,12 @@ impl State {
     pub fn set_room_view_truncate_tubes(&mut self, on: bool) {
         self.saved.room_view_truncate_tubes = on;
         self.draft.room_view_truncate_tubes = on;
+    }
+
+    /// 视口 HUD 上拨了「统计」。与 [`Self::set_room_view_truncate_tubes`] 同一条规矩：已存与草稿一起改，落盘归宿主。
+    pub fn set_viewport_stats(&mut self, on: bool) {
+        self.saved.viewport_stats = on;
+        self.draft.viewport_stats = on;
     }
 
     /// 草稿里此刻的网格目录。宿主拿它去校验。
@@ -800,6 +811,20 @@ mod tests {
         state.set_room_view_truncate_tubes(false);
         assert!(!state.saved.room_view_truncate_tubes);
         assert!(!state.draft.room_view_truncate_tubes);
+        assert!(state.draft.tree_full_names, "草稿里别的改动留着");
+        assert!(!state.saved.tree_full_names, "没存的改动不跟着落盘");
+    }
+
+    /// 出厂收着渲染统计；视口 HUD 上拨一下，同样是已存与草稿一起改。
+    #[test]
+    fn the_hud_stats_switch_updates_saved_and_draft_together() {
+        assert!(!Settings::default().viewport_stats);
+        let mut state = State::default();
+        state.open();
+        state.draft.tree_full_names = true;
+        state.set_viewport_stats(true);
+        assert!(state.saved.viewport_stats);
+        assert!(state.draft.viewport_stats);
         assert!(state.draft.tree_full_names, "草稿里别的改动留着");
         assert!(!state.saved.tree_full_names, "没存的改动不跟着落盘");
     }

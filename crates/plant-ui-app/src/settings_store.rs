@@ -326,6 +326,7 @@ mod tests {
                 look.hlr = true;
                 look
             },
+            viewport_stats: true,
         };
         let text =
             ron::ser::to_string_pretty(&settings, ron::ser::PrettyConfig::default()).unwrap();
@@ -335,6 +336,7 @@ mod tests {
         assert!(text.contains("preset: sgl_machine"), "{text}");
         assert!(text.contains("colour_scheme: by_type"), "{text}");
         assert!(text.contains("aa: fxaa"), "{text}");
+        assert!(text.contains("viewport_stats: true"), "{text}");
         assert_eq!(ron::from_str::<Settings>(&text).unwrap(), settings);
     }
 
@@ -415,6 +417,8 @@ mod tests {
         assert_eq!(settings.mesh_dir, "D:/models/meshes");
         // 「截断直段」是后加的一格：老文件没有它就按出厂值开着。
         assert!(settings.room_view_truncate_tubes);
+        // 渲染统计同理是后加的：老文件没有它就按出厂值收着。
+        assert!(!settings.viewport_stats);
     }
 
     #[test]
