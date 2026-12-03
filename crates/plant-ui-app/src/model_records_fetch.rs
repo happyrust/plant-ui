@@ -157,10 +157,11 @@ fn records_batch_override() -> Option<&'static str> {
 /// 后端声明了批量形（`declared_max` ≥ 2）、而且成员多于 [`RECORDS_MEMBER_BATCH_MIN_MEMBERS`] 个才打包，
 /// 否则 1（一个成员一发；旧后端、`/health` 取不到也是 1）。`override` 是 `PLANT_UI_RECORDS_BATCH`：
 /// `0` / `1` 关掉打包，别的非负整数改每发个数（不超过后端声明的上限，也不再看成员数）；乱值不理。
-pub(crate) fn records_member_batch_size(
+/// 批量大小解析：读取 `/health` 上限、环境变量覆写与默认上限，结果限制在 `1..=max`。
+fn records_batch_limit(
     declared_max: Option<u64>,
     override_value: Option<&str>,
-    members: usize,
+    default_batch: usize,
 ) -> usize {
     let max = declared_max
         .map(|declared| usize::try_from(declared).unwrap_or(usize::MAX))
@@ -174,10 +175,20 @@ pub(crate) fn records_member_batch_size(
     {
         return wanted.clamp(1, max);
     }
-    if members <= RECORDS_MEMBER_BATCH_MIN_MEMBERS {
-        return 1;
-    }
-    RECORDS_MEMBER_BATCH.min(max)
+    default_batch.clamp(1, max)
+}
+
+pub(crate) fn records_member_batch_size(
+    declared_max: Option<u64>,
+    override_value: Option<&str>,
+    members: usize,
+) -> usize {
+    let default_batch = if members <= RECORDS_MEMBER_BATCH_MIN_MEMBERS {
+        1
+    } else {
+        RECORDS_MEMBER_BATCH
+    };
+    records_batch_limit(declared_max, override_value, default_batch)
 }
 
 /// `PLANT_UI_RECORDS_BATCH=0` / `=1`：明说关掉打包，连 `/health` 都不必问。
@@ -398,6 +409,8 @@ struct Scheduler {
     regrouped: VecDeque<Vec<usize>>,
     /// 还在打包。批量请求没成或响应对不上就翻成 false，余下的一个一发。
     batching: bool,
+    /// 是否按 `RECORDS_BATCH_RAMP` 从 1 起步探路（拆顶层 SITE 成员时开启；已知多叶直查跳过爬坡）。
+    use_ramp: bool,
     /// 有成员读失败：不再派新组，在途的做完就收。
     failed: bool,
     done: usize,
@@ -465,10 +478,14 @@ impl Shared<'_> {
         }
         let fair_share = (total - sched.next).div_ceil(lanes.max(1));
         let size = if sched.batching {
-            let ramp = RECORDS_BATCH_RAMP
-                .get(sched.issued)
-                .copied()
-                .unwrap_or(batch_max);
+            let ramp = if sched.use_ramp {
+                RECORDS_BATCH_RAMP
+                    .get(sched.issued)
+                    .copied()
+                    .unwrap_or(batch_max)
+            } else {
+                batch_max
+            };
             batch_max.min(ramp).min(fair_share).max(1)
         } else {
             1
@@ -621,6 +638,7 @@ async fn fetch_members<T: RecordsTransport + ?Sized>(
     members: &[RefU64],
     options: &FetchOptions,
     batch_max: usize,
+    use_ramp: bool,
     progress: &mut (dyn FnMut(usize, usize) + Send),
 ) -> anyhow::Result<(Vec<ScopeRecords>, Tally)> {
     let total = members.len();
@@ -632,6 +650,7 @@ async fn fetch_members<T: RecordsTransport + ?Sized>(
             issued: 0,
             regrouped: VecDeque::new(),
             batching: batch_max > 1 && total > 1,
+            use_ramp,
             failed: false,
             done: 0,
             tally: Tally::default(),
@@ -702,6 +721,13 @@ async fn members_of<T: RecordsTransport + ?Sized>(
     (!members.is_empty()).then_some(members)
 }
 
+async fn health_batch_max<T: RecordsTransport + ?Sized>(transport: &T) -> Option<u64> {
+    match transport.health().await {
+        Ok(health) => health.capabilities.model_records_batch_max_roots,
+        Err(_) => None,
+    }
+}
+
 /// 这次拆成员要不要打包、一发几个。只在可能打包时才问 `/health`（成员够多，或环境变量明说了个数）；
 /// 明说关掉、成员不多、`/health` 取不到或没声明 → 1。
 async fn decide_batch<T: RecordsTransport + ?Sized>(
@@ -719,14 +745,32 @@ async fn decide_batch<T: RecordsTransport + ?Sized>(
     if members <= RECORDS_MEMBER_BATCH_MIN_MEMBERS && !override_asks_number {
         return 1;
     }
-    let declared = match transport.health().await {
-        Ok(health) => health.capabilities.model_records_batch_max_roots,
-        Err(_) => None,
-    };
+    let declared = health_batch_max(transport).await;
     records_member_batch_size(declared, override_value, members)
 }
 
-/// 一次装载：对 `scope_roots` 逐个取，列在 `split_sites` 的先拆成员；回执按 dbnum 分桶、一桶一源。
+/// 非 SITE 多根并查（如房间成员 / 多 BRANCH 选择）直接询问 `/health` 并启用批量打包，
+/// 不受顶层 `RECORDS_MEMBER_BATCH_MIN_MEMBERS` 门槛限制。
+async fn decide_direct_batch<T: RecordsTransport + ?Sized>(
+    transport: &T,
+    roots: usize,
+    options: &FetchOptions,
+) -> usize {
+    let override_value = options.batch_override.as_deref();
+    if roots < 2 || override_disables_batching(override_value) {
+        return 1;
+    }
+    let declared = health_batch_max(transport).await;
+    records_batch_limit(declared, override_value, RECORDS_MEMBER_BATCH)
+}
+
+enum RootPlan {
+    Split(Vec<ScopeRecords>),
+    Direct,
+}
+
+/// 一次装载：对 `scope_roots` 逐个取，列在 `split_sites` 的先拆成员，其余非 SITE 多根
+/// 走并发与批量合并；回执按 `scope_roots` 原序合入并按 dbnum 分桶检验同源。
 pub(crate) async fn collect<T: RecordsTransport + ?Sized>(
     transport: &T,
     req: &ModelRecordsRequest<'_>,
@@ -738,7 +782,8 @@ pub(crate) async fn collect<T: RecordsTransport + ?Sized>(
         mdb: req.mdb,
         namespace: req.namespace,
     };
-    let mut out = ModelRecordUnion::default();
+    let mut plans = Vec::with_capacity(req.scope_roots.len());
+    let mut direct_roots = Vec::new();
     let mut tally = Tally::default();
     for root in req.scope_roots {
         if req.split_sites.contains(root)
@@ -746,16 +791,63 @@ pub(crate) async fn collect<T: RecordsTransport + ?Sized>(
         {
             let batch_max = decide_batch(transport, members.len(), options).await;
             let (scopes, members_tally) =
-                fetch_members(transport, identity, &members, options, batch_max, progress).await?;
-            for scope in scopes {
-                out.extend_scope(scope.scope, scope.records)?;
-            }
+                fetch_members(transport, identity, &members, options, batch_max, true, progress)
+                    .await?;
             tally.requests += members_tally.requests;
             tally.bytes += members_tally.bytes;
+            plans.push(RootPlan::Split(scopes));
             continue;
         }
-        let scope = fetch_root(transport, identity, *root, options.page_size, &mut tally).await?;
-        out.extend_scope(scope.scope, scope.records)?;
+        direct_roots.push(*root);
+        plans.push(RootPlan::Direct);
+    }
+
+    let direct_scopes = match direct_roots.len() {
+        0 => Vec::new(),
+        1 => vec![
+            fetch_root(
+                transport,
+                identity,
+                direct_roots[0],
+                options.page_size,
+                &mut tally,
+            )
+            .await?,
+        ],
+        count => {
+            let batch_max = decide_direct_batch(transport, count, options).await;
+            let (scopes, direct_tally) = fetch_members(
+                transport,
+                identity,
+                &direct_roots,
+                options,
+                batch_max,
+                false,
+                progress,
+            )
+            .await?;
+            tally.requests += direct_tally.requests;
+            tally.bytes += direct_tally.bytes;
+            scopes
+        }
+    };
+
+    let mut out = ModelRecordUnion::default();
+    let mut direct_iter = direct_scopes.into_iter();
+    for plan in plans {
+        match plan {
+            RootPlan::Split(scopes) => {
+                for scope in scopes {
+                    out.extend_scope(scope.scope, scope.records)?;
+                }
+            }
+            RootPlan::Direct => {
+                let scope = direct_iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("直查根数量不匹配（内部错误）"))?;
+                out.extend_scope(scope.scope, scope.records)?;
+            }
+        }
     }
     Ok(ModelRecords {
         sources: out.sources(),
@@ -1718,5 +1810,49 @@ mod tests {
         assert!(split_batch_page(page(all.clone(), [2, 1, 3], false), &members).is_none());
         assert!(split_batch_page(page(all.clone(), [2, 0, 3], true), &members).is_none());
         assert!(split_batch_page(page(all, [2, 0, 3], false), &members[..2]).is_none());
+    }
+
+    /// 多个非 SITE 祖先（如房间叶列表）：直接并发打包取数，不走 64 门槛也不按 ramp 爬坡，且保序同结果。
+    #[test]
+    fn multiple_direct_roots_batch_without_ramp_and_preserve_order() {
+        let roots = names(20);
+        let rows = |n: u32| if n % 4 == 0 { 0 } else { (n % 3) as usize + 1 };
+        let fake = Fake::new(rows);
+        let (result, _) = collect_with(&fake, &roots, &[], &options(1, 5000, None));
+        let batched = result.unwrap();
+        assert_eq!(fake.batch_sizes(), vec![16, 4]);
+        assert_eq!(batched.requests, 2);
+
+        let plain = Fake::new(rows);
+        let (plain_result, _) = collect_with(&plain, &roots, &[], &options(1, 5000, Some("0")));
+        let plain_result = plain_result.unwrap();
+        assert_eq!(
+            serde_json::to_string(&batched.records).unwrap(),
+            serde_json::to_string(&plain_result.records).unwrap(),
+            "多非 SITE 根批量并查与单根逐个查询逐字节同结果"
+        );
+    }
+
+    /// 混合 `[直查根, 拆成员 SITE, 直查根]`：按原 `scope_roots` 顺序拼接，并发不破坏顺序。
+    #[test]
+    fn mixed_split_site_and_direct_roots_preserve_deterministic_order() {
+        let site = refno(SITE);
+        let site_members = names(3);
+        let direct_a = refno("6_10");
+        let direct_b = refno("6_20");
+        let fake = Fake::new(|_| 2).with_children(site, &site_members);
+        let scope_roots = [direct_a, site, direct_b];
+        let (result, _) = collect_with(&fake, &scope_roots, &[site], &options(6, 5000, None));
+        let merged = result.unwrap();
+
+        let plain = Fake::new(|_| 2).with_children(site, &site_members);
+        let (plain_result, _) =
+            collect_with(&plain, &scope_roots, &[site], &options(6, 5000, Some("0")));
+        let plain_result = plain_result.unwrap();
+        assert_eq!(
+            serde_json::to_string(&merged.records).unwrap(),
+            serde_json::to_string(&plain_result.records).unwrap(),
+        );
+        assert_eq!(merged.sources, plain_result.sources);
     }
 }
