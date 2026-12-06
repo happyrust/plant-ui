@@ -821,10 +821,10 @@ pub async fn get_children_ele_nodes(refno: RefnoEnum) -> anyhow::Result<Vec<EleT
         r#"
         select in.refno as refno, in.noun as noun, in.name as name, in.owner as owner, record::id(id)[1] as order,
                 in.op?:0 as op,
-                array::len((select value refnos from only type::record("his_pe", record::id($parent.in.refno)))?:[]) as mod_cnt,
+                NONE as mod_cnt,
                 array::len(in<-pe_owner) as children_count,
                 in.status_code as status_code
-            from {}<-pe_owner where in.id!=none and record::exists(in.id) and !in.deleted
+            from {}<-pe_owner where in.id!=none and !in.deleted
         "#,
         refno.to_pe_key()
     );
