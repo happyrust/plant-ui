@@ -25,7 +25,7 @@ DEFINE FUNCTION fn::get_uda_value($pe:record, $uda_name:string) {
 
    let $a = SELECT VALUE (
                 SELECT VALUE object::values(v) FROM ONLY udas.* WHERE u.NAME ==  $uda_name LIMIT 1
-            )[0] FROM ONLY type::thing("ATT_UDA", record::id($pe)) limit 1;
+            )[0] FROM ONLY type::record("ATT_UDA", record::id($pe)) limit 1;
     return if $a == NONE {
         let $n = fn::normal_name($uda_name);
         return select value DFLT from only UDA
@@ -73,7 +73,7 @@ DEFINE FUNCTION fn::get_uda_value($pe:record, $uda_name:string) {
 
    let $a = SELECT VALUE (
                 SELECT VALUE object::values(v) FROM ONLY udas.* WHERE u.NAME ==  $uda_name LIMIT 1
-            )[0] FROM ONLY type::thing("ATT_UDA", record::id($pe)) limit 1;
+            )[0] FROM ONLY type::record("ATT_UDA", record::id($pe)) limit 1;
     return if $a == NONE {
         let $n = fn::normal_name($uda_name);
         return select value DFLT from only UDA
@@ -112,7 +112,7 @@ DEFINE FUNCTION fn::get_world_pos($pe:record) {
     let $noun = $pe.noun;
     return
     if $noun == 'EQUI' {
-        return select value world_trans.d.translation from type::thing('cal_equi',record::id($pe))
+        return select value world_trans.d.translation from type::record('cal_equi',record::id($pe))
     } else {
         return select value array::flatten(->inst_relate.world_trans.d.translation) from $pe
     }
@@ -227,7 +227,7 @@ DEFINE FUNCTION fn::into_str($desp: float) {
 
 remove function fn::str_into_int;
 define function fn::str_into_int($input:string) {
-    return if string::is::numeric($input) {
+    return if string::is_numeric($input) {
         <int>$input
     } else {
         0

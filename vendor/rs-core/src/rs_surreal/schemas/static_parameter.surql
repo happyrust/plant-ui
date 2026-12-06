@@ -30,7 +30,7 @@ insert ignore into hvac_mat [{
 {
     key: 8,
     code: 'FP',
-}]
+}];
 
 insert ignore into hvac_pressure [{
     id: 'B',
@@ -51,7 +51,7 @@ insert ignore into hvac_pressure [{
     id: 'T',
     code: 'TP',
     name: '超高压' 
-}]
+}];
 
 //shape * 8 + mat
 insert ignore into hvac_depth [{
@@ -75,7 +75,7 @@ insert ignore into hvac_depth [{
     depth: 1.0,
 },{
     // 矩形镀锌 中低压 1400 < L
-    id: '3'
+    id: '3',
     mat: 1,
     type: 2,
     b_indoor: true,
@@ -238,7 +238,7 @@ insert ignore into hvac_depth [{
            max_length: [0, 100000],
            depth: 3
  }
-]
+];
 
 // 法兰、加强截面积和法兰宽通过型钢规格判断
 insert ignore into hvac_area [{
@@ -271,7 +271,7 @@ insert ignore into hvac_area [{
     size: 'FB60x8',
     area: 4.8,
     flan_width: 0.06
-}]
+}];
 
 
 // 加强筋规格
@@ -478,7 +478,7 @@ insert ignore into hvac_size [{
        max_length: [1400,100000],
        hvac_size: hvac_area:FB60x8
      }
-]
+];
 
 -- delete hvac_depth;
 
@@ -736,7 +736,7 @@ insert ignore into hvac_flan_size [{
         max_length: [0,1000000],
         hvac_size: hvac_area:FB60x8
 }
-]
+];
 
 //8 * shape + mat
 
@@ -744,7 +744,7 @@ let $type = 1;
 let $max_len = 800;
 let $pressure = 'B';
 
-select * from only hvac_depth where type=$type and type::thing("hvac_pressure", $pressure) in pressure and $max_len > max_length[0] and $max_len <= max_length[1] limit 1
+select * from only hvac_depth where type=$type and type::record("hvac_pressure", $pressure) in pressure and $max_len > max_length[0] and $max_len <= max_length[1] limit 1;
 
 
 -- select * from hvac_mat

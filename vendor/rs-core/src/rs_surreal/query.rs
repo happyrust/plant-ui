@@ -231,7 +231,7 @@ pub async fn get_type_names(
 #[cached(result = true)]
 pub async fn get_owner_type_name(refno: RefU64) -> anyhow::Result<String> {
     let sql = format!(
-        "return (select value owner.noun from only (type::thing('pe', {})));",
+        "return (select value owner.noun from only (type::record('pe', {})));",
         refno.to_pe_key()
     );
     let mut response = SUL_DB.query(sql).await?;
@@ -773,7 +773,7 @@ pub async fn query_filter_children(
     } else {
         let implicit_types = types
             .iter()
-            .map(|noun| format!("type::thing('{noun}', record::id(in)).id != none"))
+            .map(|noun| format!("type::record('{noun}', record::id(in)).id != none"))
             .join(" or ");
         format!(
             r#"select value in from {}<-pe_owner
@@ -819,9 +819,9 @@ pub async fn query_filter_children_atts(
 pub async fn get_children_ele_nodes(refno: RefnoEnum) -> anyhow::Result<Vec<EleTreeNode>> {
     let sql = format!(
         r#"
-        select in.refno as refno, in.noun as noun, in.name as name, in.owner as owner, record::id(in->pe_owner.id[0])[1] as order,
+        select in.refno as refno, in.noun as noun, in.name as name, in.owner as owner, record::id(id)[1] as order,
                 in.op?:0 as op,
-                array::len((select value refnos from only type::thing("his_pe", record::id(in.refno)))?:[]) as mod_cnt,
+                array::len((select value refnos from only type::record("his_pe", record::id($parent.in.refno)))?:[]) as mod_cnt,
                 array::len(in<-pe_owner) as children_count,
                 in.status_code as status_code
             from {}<-pe_owner where in.id!=none and record::exists(in.id) and !in.deleted
@@ -1060,8 +1060,8 @@ pub async fn query_group_by_cata_hash(
         let sql = format!(
             r#"
             let $a = array::flatten(select value array::flatten([id, <-pe_owner.in]) from [{}])[? noun!=NONE && !deleted];
-            select [cata_hash, type::thing('inst_info', cata_hash).id!=none,
-                    type::thing('inst_info', cata_hash).ptset] as k,
+            select [cata_hash, type::record('inst_info', cata_hash).id!=none,
+                    type::record('inst_info', cata_hash).ptset] as k,
                  array::group(id) as v
             from $a where noun not in ["BRAN", "HANG"]  group by k;
         "#,

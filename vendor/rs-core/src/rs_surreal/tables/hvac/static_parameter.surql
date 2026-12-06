@@ -30,7 +30,7 @@ insert ignore into hvac_mat [{
 {
     id: 8,
     code: 'FP',
-}]
+}];
 
 insert ignore into hvac_pressure [{
     id: 'B',
@@ -51,7 +51,7 @@ insert ignore into hvac_pressure [{
     id: 'T',
     code: 'TP',
     name: '超高压' 
-}]
+}];
 
 
 //shape * 8 + mat
@@ -98,7 +98,7 @@ insert ignore into hvac_depth [{
 },
 
 
-]
+];
 
 -- delete hvac_depth;
 
@@ -109,7 +109,7 @@ let $type = 1;
 let $max_len = 800;
 let $pressure = 'B';
 
-select * from only hvac_depth where type=$type and type::thing("hvac_pressure", $pressure) in pressure and $max_len > max_length[0] and $max_len <= max_length[1] limit 1
+select * from only hvac_depth where type=$type and type::record("hvac_pressure", $pressure) in pressure and $max_len > max_length[0] and $max_len <= max_length[1] limit 1;
 
 
 -- select * from hvac_mat

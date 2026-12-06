@@ -131,7 +131,7 @@ DEFINE FUNCTION fn::room_code($pe:record) {
     // 优先使用接口保存到 room_data 表中的房间编码。
     // room_data 与 pe 使用相同的 refno 作为记录主键，例如：
     // pe:24383_67869 -> room_data:24383_67869。
-    // 记录不存在时 type::thing 回 NONE，直接 `$saved_room_data.type` 会在 NONE 上取字段
+    // 记录不存在时 type::record 回 NONE，直接 `$saved_room_data.type` 会在 NONE 上取字段
     // 并以「Expected a record but found NONE」整条报错（2026-10-29 mem 引擎实测），
     // 所以先取记录本身再判空。
     let $room_data_id = type::record('room_data', record::id($pe_id));

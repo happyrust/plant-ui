@@ -18,7 +18,7 @@ DEFINE FUNCTION fn::dq_dz($pes: array<record>) {
         'Y' AS b_painting,
         string::split(refno.NAME, '-')[1] AS painting_color,
         fn::get_cover_info($this) AS b_cover,
-        refno.DESC == NONE ? '无' : '是' AS b_partition,
+        (IF refno.DESC == NONE { '无' } ELSE { '是' }) AS b_partition,
         refno.DESC AS partition_num,
         fn::get_spre_info($this) AS spre,
         fn::get_catr_info($this) AS catr,
@@ -43,9 +43,9 @@ DEFINE FUNCTION fn::dq_dz($pes: array<record>) {
 
 --         if string::contains(string::uppercase((select value in from only (select * from <-pe_owner[where in.noun != 'ATTA'] order by order_num) limit 1).refno.SPRE.refno.NAME),'LADDER') { '梯架' } else if string::contains(string::uppercase((select value in from only (select * from <-pe_owner[where in.noun != 'ATTA'] order by order_num) limit 1).refno.SPRE.refno.NAME),'TROUGH') { '实底托盘' } else if string::contains(string::uppercase((select value in from only (select * from <-pe_owner[where in.noun != 'ATTA'] order by order_num) limit 1).refno.SPRE.refno.NAME),'VENTILATED') { '带孔托盘' } else if string::contains(string::uppercase((select value in from only (select * from <-pe_owner[where in.noun != 'ATTA'] order by order_num) limit 1).refno.SPRE.refno.NAME),'RISER') { '竖梯' } else if string::contains(string::uppercase((select value in from only (select * from <-pe_owner[where in.noun != 'ATTA'] order by order_num) limit 1).refno.SPRE.refno.NAME),'DIVIDER') { '分隔板' } as children, // 托盘类型
 -- '碳钢Q235' as material, // 材质
--- array::first(array::first((select value (select value v from only udas.* where u.NAME=='/BranWidth' limit 1) from type::thing("ATT_UDA", record::id(id))))) as width, // 托盘宽度
--- array::first(array::first((select value (select value v from only udas.* where u.NAME=='/BranHigh' limit 1) from type::thing("ATT_UDA", record::id(id))))) as height, // 托盘高度
---         array::first(array::first((select value (select value v from only udas.* where u.NAME=='/BranWidth' limit 1) from type::thing("ATT_UDA", record::id(id))))) * array::first(array::first((select value (select value v from only udas.* where u.NAME=='/BranHigh' limit 1) from type::thing("ATT_UDA", record::id(id))))) as size_num, // 规格型号
+-- array::first(array::first((select value (select value v from only udas.* where u.NAME=='/BranWidth' limit 1) from type::record("ATT_UDA", record::id(id))))) as width, // 托盘宽度
+-- array::first(array::first((select value (select value v from only udas.* where u.NAME=='/BranHigh' limit 1) from type::record("ATT_UDA", record::id(id))))) as height, // 托盘高度
+--         array::first(array::first((select value (select value v from only udas.* where u.NAME=='/BranWidth' limit 1) from type::record("ATT_UDA", record::id(id))))) * array::first(array::first((select value (select value v from only udas.* where u.NAME=='/BranHigh' limit 1) from type::record("ATT_UDA", record::id(id))))) as size_num, // 规格型号
 --         'Y' as b_painting, // 是否刷漆
 --         string::split(refno.NAME,'-')[1] as painting_color,
 --         (select value in from only (select * from <-pe_owner[where in.noun != 'ATTA'] order by order_num) limit 1).refno.DESP as b_cover, //有无盖板
