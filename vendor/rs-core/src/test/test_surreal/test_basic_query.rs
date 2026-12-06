@@ -4,7 +4,7 @@ use crate::pdms_types::*;
 use crate::{NamedAttrMap, RefU64, rs_surreal};
 use glam::Vec3;
 use std::sync::Arc;
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId;
 
 // #[tokio::test]
 // async fn test_query_pe_by_refno() -> anyhow::Result<()> {

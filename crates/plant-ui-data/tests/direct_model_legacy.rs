@@ -48,7 +48,8 @@ async fn direct_models_follow_the_plant_ui_legacy_load_path() {
         .expect("query direct model refnos")
         .check()
         .expect("valid direct model query");
-    let raw_refnos: Vec<String> = response.take(0).expect("decode refnos");
+    use aios_core::rs_surreal::IndexedResultsSerdeExt;
+    let raw_refnos: Vec<String> = response.take_serde(0).expect("decode refnos");
     assert_eq!(raw_refnos.len(), expected, "persisted direct model count");
     let refnos = raw_refnos
         .iter()

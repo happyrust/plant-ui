@@ -129,9 +129,10 @@ once_cell = "1.18.0"
 urlencoding = "2.1.3"
 chrono = "0.4"
 
-surrealdb = { git = "https://gitee.com/happydpc/surrealdb", default-features = false, features = [
+surrealdb = { version = "3.3.5", default-features = false, features = [
     "protocol-ws",
 ] }
+surrealdb-types = "3.3.5"
 num-traits = "0.2.17"
 regex = "1.10.2"
 petgraph = { version = "0.6.4", features = ["serde-1"] }

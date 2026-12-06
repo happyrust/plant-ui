@@ -17,6 +17,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use aios_core::{RefU64, SUL_DB};
 use plant_ui_data::{NameHit, name_index};
 
@@ -180,7 +181,7 @@ async fn verify_server_side_filter(stamp: &name_index::IndexStamp, corpus: &[Nam
         .await
         .expect("整库拉取失败");
     let rows: Vec<(aios_core::RefnoEnum, String, String)> =
-        response.take(0).expect("整库反序列化失败");
+        response.take_serde(0).expect("整库反序列化失败");
     let mut client_side: Vec<RefU64> = rows
         .into_iter()
         .filter(|(_, name, _)| !name.is_empty())
@@ -218,7 +219,7 @@ async fn db_parity(index: &name_index::NameIndex, dbnums: &[u32], needle: &str) 
         .bind(("needle", needle.to_lowercase()))
         .await
         .expect("库内逐行查询失败");
-    let rows: Vec<aios_core::RefnoEnum> = response.take(0).expect("库内结果反序列化失败");
+    let rows: Vec<aios_core::RefnoEnum> = response.take_serde(0).expect("库内结果反序列化失败");
     let mut truth: Vec<RefU64> = rows.into_iter().map(|refno| refno.refno()).collect();
     truth.sort_unstable();
     println!(
@@ -244,7 +245,7 @@ async fn smallest_db(stamp: &name_index::IndexStamp) -> Option<u32> {
         .bind(("dbnums", dbnums))
         .await
         .ok()?;
-    let rows: Vec<Row> = response.take(0).ok()?;
+    let rows: Vec<Row> = response.take_serde(0).ok()?;
     rows.into_iter()
         .min_by_key(|row| row.rows)
         .map(|row| row.dbnum)

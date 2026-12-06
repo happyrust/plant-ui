@@ -20,13 +20,13 @@ use serde_with::serde_as;
 use std::collections::{BTreeMap, HashMap};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId;
 
 ///查询pbs children 数据
-pub async fn get_children_pbs_nodes(id: &Thing) -> anyhow::Result<Vec<PbsElement>> {
+pub async fn get_children_pbs_nodes(id: &RecordId) -> anyhow::Result<Vec<PbsElement>> {
     let sql = format!(
         "select *, array::len(<-pbs_owner) as children_cnt from (select value in from pbs:⟨{}⟩<-pbs_owner);",
-        id.id.to_raw()
+        crate::rs_surreal::record_id_key_to_raw(&id.key)
     );
     // dbg!(&sql);
     let mut response = SUL_DB.query(sql).await.unwrap();

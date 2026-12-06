@@ -23,7 +23,7 @@ pub struct TubiInstQuery {
     /// 口径未知），或任一实际端点已经删除。缺字段的历史行按可成管处理。
     #[serde(default)]
     pub invalid: bool,
-    pub date: Option<surrealdb::sql::Datetime>,
+    pub date: Option<surrealdb::types::Datetime>,
 }
 
 pub async fn query_tubi_insts_by_brans(
@@ -130,7 +130,7 @@ pub struct GeomInstQuery {
     /// 点集数据
     pub pts: Option<Vec<Vec3>>,
     /// 时间戳
-    pub date: Option<surrealdb::sql::Datetime>,
+    pub date: Option<surrealdb::types::Datetime>,
 }
 
 /// 布尔成品网格已经把各正/负原语的局部变换烘进顶点；显示时只能再乘构件的
@@ -168,6 +168,8 @@ pub struct GeomPtsQuery {
     /// 点集组，每组包含一个变换矩阵和可选的点集数据
     pub pts_group: Vec<(Transform, Option<Vec<DVec3>>)>,
 }
+
+crate::impl_surreal_value_via_serde!(TubiInstQuery, GeomInstQuery, GeomPtsQuery, GeneratedElement);
 
 /// 根据最新refno查询最新insts
 /// 根据构件编号查询几何实例信息
@@ -265,8 +267,9 @@ pub async fn query_insts_slim(
             (select (transform ?? trans.d) as transform, record::id(out) as geo_hash from out->geo_relate where visible && out.meshed && (transform ?? trans.d) != none && geo_type='Pos') as insts
         from {inst_keys} where aabb.d != none "#
     );
+    use crate::rs_surreal::IndexedResultsSerdeExt;
     let mut response = SUL_DB.query(sql).await?;
-    let rows: Vec<SlimInstRow> = response.take(0)?;
+    let rows: Vec<SlimInstRow> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -398,8 +401,8 @@ async fn flat_read_db() -> &'static surrealdb::Surreal<surrealdb::engine::any::A
             .use_db(&db_option.project_name)
             .await?;
         db.signin(surrealdb::opt::auth::Root {
-            username: &db_option.v_user,
-            password: &db_option.v_password,
+            username: db_option.v_user.clone(),
+            password: db_option.v_password.clone(),
         })
         .await?;
         Ok(db)
@@ -495,8 +498,9 @@ pub async fn query_insts_flat(
         "select in as refno, anc[1] as owner_packed, generic, aabb != NONE as has_aabb, \
          aabb_d, world_trans_d, insts_flat, booled_id from {inst_keys}"
     );
+    use crate::rs_surreal::IndexedResultsSerdeExt;
     let mut response = flat_read_db().await.query(sql).await?;
-    let rows: Vec<FlatInstRow> = response.take(0)?;
+    let rows: Vec<FlatInstRow> = response.take_serde(0)?;
     let mut ready = Vec::with_capacity(rows.len());
     let mut missing = Vec::new();
     for row in rows {
@@ -595,7 +599,7 @@ pub async fn query_generated_subtree_with_anc(
 }
 
 /// 一个已生成模型的元素，以及它到库顶那条祖先链上的 refno。
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GeneratedElement {
     pub refno: RefnoEnum,
     #[serde(default)]

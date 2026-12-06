@@ -452,7 +452,8 @@ pub async fn query_yk_bran_belong_gy_valv_name(
         let mut sql = format!("select id,noun ,name?:'' as name, string::contains(fn::find_ancestor_type(id,'SITE').name?:'','PIPE') as site,
                     <-pe_owner.in.filter(|$x| $x.noun == 'VALV').name as valv from {}.refno.HREF", bran.to_pe_key());
         let mut resp = SUL_DB.query(&sql).await?;
-        let r = resp.take::<Vec<BelongGyValvResponse>>(0)?;
+        use crate::rs_surreal::IndexedResultsSerdeExt;
+        let r = resp.take_serde::<Vec<BelongGyValvResponse>>(0)?;
         // 没有填href，返回的就是空
         if r.is_empty() {
             return Ok(None);

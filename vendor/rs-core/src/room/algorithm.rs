@@ -41,7 +41,8 @@ pub async fn query_all_room_name() -> anyhow::Result<HashMap<String, BTreeSet<Ro
             return select id as refno ,NAME as name from array::flatten($f) where NAME != NONE;
         "#)
         .await?;
-    let results: Vec<RoomInfo> = response.take(1)?;
+    use crate::rs_surreal::IndexedResultsSerdeExt;
+    let results: Vec<RoomInfo> = response.take_serde(1)?;
     for r in results.clone() {
         let room = r.name;
         let split = room.split("-").collect::<Vec<_>>();
@@ -81,7 +82,8 @@ pub async fn query_room_name_from_refnos(
         .join(",");
     let sql = format!("select id,fn::room_code(id)[0] as room from [{}]", owners);
     let mut response = SUL_DB.query(sql).await?;
-    let result: Vec<RoomNameQueryRequest> = response.take(0)?;
+    use crate::rs_surreal::IndexedResultsSerdeExt;
+    let result: Vec<RoomNameQueryRequest> = response.take_serde(0)?;
     let r = result
         .into_iter()
         .map(|x| (x.id, x.room.unwrap_or("".to_string())))
@@ -112,7 +114,8 @@ pub async fn query_equi_or_valv_belong_floors(
         request
     );
     let mut response = SUL_DB.query(sql).await?;
-    let result: Vec<BelongFloorResponse> = response.take(0)?;
+    use crate::rs_surreal::IndexedResultsSerdeExt;
+    let result: Vec<BelongFloorResponse> = response.take_serde(0)?;
     let r = result
         .into_iter()
         .map(|x| {

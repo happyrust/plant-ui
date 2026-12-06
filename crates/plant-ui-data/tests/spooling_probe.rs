@@ -163,13 +163,14 @@ async fn probe_spooling_queries_round_trip() {
 /// 随便取一个 PIPE 当「没有 spool 属性」的对照靶子。
 async fn first_pipe() -> Option<aios_core::RefnoEnum> {
     use aios_core::SUL_DB;
+    use aios_core::rs_surreal::IndexedResultsSerdeExt;
     let mut response = SUL_DB
         .query("SELECT VALUE id FROM pe WHERE noun = 'PIPE' AND !deleted LIMIT 1;")
         .await
         .ok()?
         .check()
         .ok()?;
-    let rows: Vec<aios_core::RefnoEnum> = response.take(0).ok()?;
+    let rows: Vec<aios_core::RefnoEnum> = response.take_serde(0).ok()?;
     rows.into_iter().next()
 }
 
@@ -218,6 +219,7 @@ async fn check_geometry_per_family() {
 /// 所以「只拿成员当锚点」这条退化实现会返回空集，而正确实现返回 10 个。
 async fn check_owner_anchor_is_required() {
     use aios_core::SUL_DB;
+    use aios_core::rs_surreal::IndexedResultsSerdeExt;
 
     // 成员自身当锚点能命中几个。
     let member_only = {
@@ -226,7 +228,7 @@ async fn check_owner_anchor_is_required() {
                    LET $u = array::distinct(array::map($mem, |$x| fn::refno_u64($x))); \
                    RETURN array::len(SELECT VALUE in FROM inst_relate WHERE anc CONTAINSANY $u);";
         let mut response = SUL_DB.query(sql).await.expect("成员锚点查询失败").check().expect("成员锚点查询失败");
-        let n: Option<usize> = response.take(2).expect("成员锚点结果反序列化失败");
+        let n: Option<usize> = response.take_serde(2).expect("成员锚点结果反序列化失败");
         n.unwrap_or(0)
     };
     // 成员的非 PIPE 父当锚点能命中几个。
@@ -237,7 +239,7 @@ async fn check_owner_anchor_is_required() {
                    LET $u = array::distinct(array::map($own, |$o| fn::refno_u64($o))); \
                    RETURN array::len(SELECT VALUE in FROM inst_relate WHERE anc CONTAINSANY $u);";
         let mut response = SUL_DB.query(sql).await.expect("父锚点查询失败").check().expect("父锚点查询失败");
-        let n: Option<usize> = response.take(3).expect("父锚点结果反序列化失败");
+        let n: Option<usize> = response.take_serde(3).expect("父锚点结果反序列化失败");
         n.unwrap_or(0)
     };
     println!("PSPOOL:2013287639_1000 锚点命中：仅成员 {member_only} / 成员非PIPE父 {owner_only}");
@@ -321,13 +323,14 @@ async fn check_non_spool_returns_empty() {
     // 走 `spool_rows` 之外的路：先拿真实 SITE 的 refno。
     let site = {
         use aios_core::SUL_DB;
+    use aios_core::rs_surreal::IndexedResultsSerdeExt;
         let mut response = SUL_DB
             .query("SELECT VALUE id FROM pe WHERE noun = 'SITE' AND !deleted LIMIT 1;")
             .await
             .expect("SITE 查询失败")
             .check()
             .expect("SITE 查询失败");
-        let rows: Vec<aios_core::RefnoEnum> = response.take(0).expect("SITE 反序列化失败");
+        let rows: Vec<aios_core::RefnoEnum> = response.take_serde(0).expect("SITE 反序列化失败");
         rows.into_iter().next()
     };
     let Some(site) = site else {

@@ -1,6 +1,7 @@
 //! plant-ui-data：SUL_DB 查询 -> Vm，不含任何绘制。
 //! 决定 3/7：不造 DTO，直接用 aios_core 类型；直连本地 SurrealDB，不做 mock。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use aios_core::{DBType, SUL_DB};
 use anyhow::Result;
 
@@ -60,7 +61,7 @@ pub async fn sample_named_elements(limit: usize) -> Result<Vec<(String, String, 
         "SELECT VALUE [record::id(id), refno.NAME, noun] FROM pe WHERE refno.NAME != NONE LIMIT {limit}"
     );
     let mut response = SUL_DB.query(&sql).await?;
-    let rows: Vec<(String, String, String)> = response.take(0)?;
+    let rows: Vec<(String, String, String)> = response.take_serde(0)?;
     Ok(rows)
 }
 
@@ -81,7 +82,7 @@ pub async fn site_nodes() -> Result<Vec<EleTreeNode>> {
         .query(EXTRA_SITE_SQL)
         .bind(("extra", extra))
         .await?;
-    let extra_nodes: Vec<EleTreeNode> = response.take(0)?;
+    let extra_nodes: Vec<EleTreeNode> = response.take_serde(0)?;
     Ok(merge_site_nodes(nodes, extra_nodes))
 }
 
@@ -392,7 +393,7 @@ async fn query_derived_insts_by_inputs(
         ))
         .await?
         .check()?;
-    Ok(response.take(0)?)
+    Ok(response.take_serde(0)?)
 }
 
 /// 非 wasm 下把查询未来包进 `tokio::spawn` 真任务：`buffered` 本身是单任务
@@ -505,7 +506,7 @@ pub async fn nouns_of(refnos: &[RefU64]) -> Result<std::collections::HashMap<Ref
         let mut response = SUL_DB
             .query(format!("select value [id, noun] from [{keys}]"))
             .await?;
-        let rows: Vec<(RefnoEnum, String)> = response.take(0)?;
+        let rows: Vec<(RefnoEnum, String)> = response.take_serde(0)?;
         out.extend(rows.into_iter().map(|(refno, noun)| (refno.refno(), noun)));
     }
     Ok(out)
@@ -587,7 +588,7 @@ async fn prefix_scan(prefix: &str, limit: usize) -> Result<Vec<NameHit>> {
         .bind(("hi", format!("{prefix}\u{10FFFF}")))
         .bind(("limit", limit))
         .await?;
-    let rows: Vec<(RefnoEnum, String, String, u32)> = response.take(0)?;
+    let rows: Vec<(RefnoEnum, String, String, u32)> = response.take_serde(0)?;
     Ok(rows.into_iter().map(into_hit).collect())
 }
 

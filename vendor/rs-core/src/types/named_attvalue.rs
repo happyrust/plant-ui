@@ -50,7 +50,7 @@ use serde::de::{self, EnumAccess, MapAccess, SeqAccess, Visitor};
 use std::fmt;
 use std::str::FromStr;
 use std::vec::Vec;
-use surrealdb::sql::{Array, Thing};
+use surrealdb::types::{Array, Kind, Number, RecordId, RecordIdKey, SurrealValue, Value, kind};
 
 use super::RefnoEnum;
 
@@ -220,55 +220,55 @@ impl Into<Value> for NamedAttrValue {
     }
 }
 
-impl From<(&str, surrealdb::sql::Value)> for NamedAttrValue {
-    fn from(tuple: (&str, surrealdb::sql::Value)) -> Self {
+impl From<(&str, Value)> for NamedAttrValue {
+    fn from(tuple: (&str, Value)) -> Self {
         let (tn, value) = tuple;
         match value {
-            surrealdb::sql::Value::Number(val) => match tn {
-                "REAL" => NamedAttrValue::F32Type(val.as_float() as _),
-                _ => NamedAttrValue::IntegerType(val.as_int() as _),
+            Value::Number(val) => match tn {
+                "REAL" => NamedAttrValue::F32Type(val.to_f64().unwrap_or_default() as _),
+                _ => NamedAttrValue::IntegerType(val.to_int().unwrap_or_default() as _),
             },
-            surrealdb::sql::Value::Bool(val) => NamedAttrValue::BoolType(val),
-            surrealdb::sql::Value::Strand(val) => NamedAttrValue::StringType(val.as_string()),
-            surrealdb::sql::Value::Array(val) => match tn {
+            Value::Bool(val) => NamedAttrValue::BoolType(val),
+            Value::String(val) => NamedAttrValue::StringType(val),
+            Value::Array(val) => match tn {
                 "REAL" | "DIR" | "POS" => NamedAttrValue::F32VecType(
                     val.into_iter()
-                        .map(|x| surrealdb::sql::Number::try_from(x).unwrap().as_float() as f32)
+                        .map(|x| x.into_t::<f32>().unwrap_or_default())
                         .collect(),
                 ),
                 "INT" => NamedAttrValue::IntArrayType(
                     val.into_iter()
-                        .map(|x| surrealdb::sql::Number::try_from(x).unwrap().as_int() as _)
+                        .map(|x| x.into_t::<i32>().unwrap_or_default())
                         .collect(),
                 ),
                 "BOOL" => NamedAttrValue::BoolArrayType(
                     val.into_iter()
-                        .map(|x| bool::try_from(x).unwrap())
+                        .map(|x| x.into_t::<bool>().unwrap_or_default())
                         .collect(),
                 ),
                 "TEXT" => NamedAttrValue::StringArrayType(
                     val.into_iter()
-                        .map(|x| String::try_from(x).unwrap())
+                        .map(|x| x.into_t::<String>().unwrap_or_default())
                         .collect(),
                 ),
 
                 "REF" => NamedAttrValue::RefU64Array(
                     val.into_iter()
-                        .map(|x| RefnoEnum::from(x.to_string().as_str()))
+                        .filter_map(|x| RefnoEnum::from_value(x).ok())
                         .collect::<Vec<_>>(),
                 ),
 
                 _ => NamedAttrValue::InvalidType,
             },
-            surrealdb::sql::Value::Thing(val) => {
-                if let surrealdb::sql::Id::Array(_) = &val.id {
+            Value::RecordId(val) => {
+                if let RecordIdKey::Array(_) = &val.key {
                     NamedAttrValue::RefnoEnumType(RefnoEnum::from(val))
                 } else {
                     NamedAttrValue::RefU64Type(RefU64::from(val))
                 }
             }
-            surrealdb::sql::Value::Object(val) => {
-                if let Some((key, v)) = val.into_iter().next() {
+            Value::Object(val) => {
+                if let Some((_key, v)) = val.into_iter().next() {
                     (tn, v).into()
                 } else {
                     NamedAttrValue::InvalidType
@@ -279,17 +279,28 @@ impl From<(&str, surrealdb::sql::Value)> for NamedAttrValue {
     }
 }
 
+impl SurrealValue for NamedAttrValue {
+    fn kind_of() -> Kind {
+        kind!(any)
+    }
+
+    fn into_value(self) -> Value {
+        surrealdb::types::SerdeWrapper(self).into_value()
+    }
+
+    fn from_value(value: Value) -> surrealdb::Result<Self> {
+        surrealdb::types::SerdeWrapper::<Self>::from_value(value).map(|w| w.0)
+    }
+}
+
 #[test]
 fn test_from_surreal() {
     let sql = vec!["17463_6376".to_string(), "17463_6379".to_string()];
-    let value = surrealdb::sql::Value::Array(Array::from(sql));
-    if let surrealdb::sql::Value::Array(value) = value {
+    let value = Value::Array(Array::from(sql));
+    if let Value::Array(value) = value {
         let r = value
             .into_iter()
-            .map(|x| match x.clone().record() {
-                None => RefnoEnum::from(x.to_string().as_str()),
-                Some(id) => RefnoEnum::from(id),
-            })
+            .filter_map(|x| RefnoEnum::from_value(x).ok())
             .collect::<Vec<_>>();
         dbg!(&r);
     }

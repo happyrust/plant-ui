@@ -90,7 +90,8 @@ pub async fn load_room_aabb_tree() -> anyhow::Result<bool> {
             start {offset} limit {page_count}"
         );
         let mut response = SUL_DB.query(&sql).await?;
-        let refno_aabbs: Vec<Option<RStarBoundingBox>> = response.take(0).unwrap();
+        use crate::rs_surreal::IndexedResultsSerdeExt;
+        let refno_aabbs: Vec<Option<RStarBoundingBox>> = response.take_serde(0).unwrap();
         if refno_aabbs.is_empty() {
             break;
         }

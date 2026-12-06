@@ -1,7 +1,7 @@
 use crate::{RefU64, rs_surreal::SUL_DB};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId;
 
 /// Represents a previous connection of a pipe element
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -24,6 +24,8 @@ pub struct NextConnection {
     pub tubi_refno: Option<RefU64>,
     pub tubi_spref: Option<String>,
 }
+
+crate::impl_surreal_value_via_serde!(PrevConnection, NextConnection);
 
 /// Get the previous connected pipe element
 ///

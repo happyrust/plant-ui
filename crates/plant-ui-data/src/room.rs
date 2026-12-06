@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
 use anyhow::Result;
 
@@ -145,7 +146,7 @@ async fn member_lineage(members: &[RefU64]) -> Result<HashMap<RefU64, Lineage>> 
     for chunk in members.chunks(LINEAGE_CHUNK) {
         let mut response = SUL_DB.query(lineage_sql(chunk)).await?.check()?;
         let rows: Vec<(RefnoEnum, Option<String>, Option<RefnoEnum>, Option<String>)> =
-            response.take(0)?;
+            response.take_serde(0)?;
         for (refno, noun, owner, owner_noun) in rows {
             lineage.insert(
                 refno.refno(),
@@ -199,7 +200,7 @@ pub async fn element_rooms(refno: RefnoEnum, noun: Option<&str>) -> Result<Eleme
     }
     let pe_key = refno.to_pe_key();
     let mut response = SUL_DB.query(element_noun_sql(&pe_key)).await?.check()?;
-    let nouns: Vec<Option<String>> = response.take(0)?;
+    let nouns: Vec<Option<String>> = response.take_serde(0)?;
     if let Some(container) = nouns
         .iter()
         .flatten()
@@ -212,7 +213,7 @@ pub async fn element_rooms(refno: RefnoEnum, noun: Option<&str>) -> Result<Eleme
         .await?
         .check()?;
     // 槛 0 / 1 是 LET $kids / LET $targets，边表在第 2 槛。
-    let rows: Vec<EdgeRow> = response.take(2)?;
+    let rows: Vec<EdgeRow> = response.take_serde(2)?;
     if rows.is_empty() {
         return Ok(ElementRooms::Edges(Vec::new()));
     }
@@ -220,7 +221,7 @@ pub async fn element_rooms(refno: RefnoEnum, noun: Option<&str>) -> Result<Eleme
 
     let panel_keys: Vec<String> = merged.iter().map(|e| e.panel.to_pe_key()).collect();
     let mut response = SUL_DB.query(panel_rooms_sql(&panel_keys)).await?.check()?;
-    let panel_rooms: Vec<(RefnoEnum, RefnoEnum, Option<String>)> = response.take(0)?;
+    let panel_rooms: Vec<(RefnoEnum, RefnoEnum, Option<String>)> = response.take_serde(0)?;
     let by_panel: HashMap<RefU64, (RefU64, Option<String>)> = panel_rooms
         .into_iter()
         .map(|(panel, room, name)| (panel.refno(), (room.refno(), name)))
@@ -269,7 +270,7 @@ pub async fn panel_room(panel: RefnoEnum) -> Result<Option<RefU64>> {
         .query(panel_room_sql(&panel.to_pe_key()))
         .await?
         .check()?;
-    let rooms: Vec<RefnoEnum> = response.take(0)?;
+    let rooms: Vec<RefnoEnum> = response.take_serde(0)?;
     Ok(rooms.into_iter().next().map(|room| room.refno()))
 }
 
@@ -279,7 +280,7 @@ pub async fn room_panels(room: RefnoEnum) -> Result<Vec<RefU64>> {
         .query(room_panels_sql(&room.to_pe_key()))
         .await?
         .check()?;
-    let panels: Vec<RefnoEnum> = response.take(0)?;
+    let panels: Vec<RefnoEnum> = response.take_serde(0)?;
     Ok(panels.into_iter().map(|panel| panel.refno()).collect())
 }
 
@@ -290,7 +291,7 @@ pub async fn room_panels(room: RefnoEnum) -> Result<Vec<RefU64>> {
 /// Vm，右键菜单就能在当帧判定，不必为每一次右键再问一趟库。
 pub async fn all_panel_rooms() -> Result<Vec<(RefU64, RefU64)>> {
     let mut response = SUL_DB.query(ALL_PANEL_ROOMS_SQL).await?.check()?;
-    let rows: Vec<PanelRoomRow> = response.take(0)?;
+    let rows: Vec<PanelRoomRow> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .map(|row| (row.out.refno(), row.room.refno()))
@@ -313,12 +314,12 @@ pub async fn room_detail(room: RefnoEnum, preview: usize) -> Result<Option<RoomD
     let room_key = room.to_pe_key();
     let mut response = SUL_DB.query(room_detail_sql(&room_key)).await?.check()?;
     // 槛 0 是 LET $panels（与 element_edges_sql 同款），从 1 起才是结果。
-    let names: Vec<Option<String>> = response.take(1)?;
+    let names: Vec<Option<String>> = response.take_serde(1)?;
     let Some(name) = names.into_iter().next().flatten() else {
         return Ok(None);
     };
-    let panels: Vec<RefnoEnum> = response.take(2)?;
-    let member_edges: Vec<MemberEdgeRow> = response.take(3)?;
+    let panels: Vec<RefnoEnum> = response.take_serde(2)?;
+    let member_edges: Vec<MemberEdgeRow> = response.take_serde(3)?;
     let panels: Vec<RefU64> = panels.into_iter().map(|p| p.refno()).collect();
 
     let mut ranked = rank_members(member_edges);
@@ -333,8 +334,8 @@ pub async fn room_detail(room: RefnoEnum, preview: usize) -> Result<Option<RoomD
             .query(detail_follow_up_sql(&ranked, &panels))
             .await?
             .check()?;
-        let names: Vec<(RefnoEnum, Option<String>, Option<String>)> = response.take(0)?;
-        let pending_hits: Vec<String> = response.take(1)?;
+        let names: Vec<(RefnoEnum, Option<String>, Option<String>)> = response.take_serde(0)?;
+        let pending_hits: Vec<String> = response.take_serde(1)?;
         let names: HashMap<RefU64, (Option<String>, Option<String>)> = names
             .into_iter()
             .map(|(refno, name, noun)| (refno.refno(), (name, noun)))
@@ -393,10 +394,10 @@ pub async fn room_detail(room: RefnoEnum, preview: usize) -> Result<Option<RoomD
 pub async fn rooms_overview() -> Result<Vec<RoomOverviewRow>> {
     let keywords = aios_core::get_db_option().get_room_key_word();
     let mut response = SUL_DB.query(overview_sql(&keywords)).await?.check()?;
-    let rooms: Vec<(RefnoEnum, String)> = response.take(0)?;
-    let room_panels: Vec<(RefnoEnum, RefnoEnum)> = response.take(1)?;
-    let panel_members: Vec<(RefnoEnum, RefnoEnum)> = response.take(2)?;
-    let pending_targets: Vec<String> = response.take(3)?;
+    let rooms: Vec<(RefnoEnum, String)> = response.take_serde(0)?;
+    let room_panels: Vec<(RefnoEnum, RefnoEnum)> = response.take_serde(1)?;
+    let panel_members: Vec<(RefnoEnum, RefnoEnum)> = response.take_serde(2)?;
+    let pending_targets: Vec<String> = response.take_serde(3)?;
 
     let mut panels_by_room: HashMap<RefU64, Vec<RefU64>> = HashMap::new();
     for (room, panel) in room_panels {

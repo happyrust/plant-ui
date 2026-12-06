@@ -38,7 +38,7 @@ use std::fmt::{Debug, Display, Pointer};
 use std::io::{Read, Write};
 use std::str::FromStr;
 use std::string::ToString;
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId;
 
 ///控制pdms显示的深度层级
 pub const LEVEL_VISBLE: u32 = 6;
@@ -324,7 +324,7 @@ pub trait PdmsNodeTrait: Default {
     }
 
     #[inline]
-    fn get_id(&self) -> Option<&Thing> {
+    fn get_id(&self) -> Option<&RecordId> {
         None
     }
 
@@ -1187,6 +1187,16 @@ pub struct RoomNodes {
     pub room_name: String,
     pub nodes: Vec<String>,
 }
+
+crate::impl_surreal_value_via_serde!(
+    EleTreeNode,
+    EleNode,
+    ChildrenNode,
+    CataHashRefnoKV,
+    PdmsElement,
+    PdmsRefno,
+    RoomNodes,
+);
 
 #[derive(PartialEq, Debug, Default, Clone, Copy, Serialize_repr, Deserialize_repr)]
 #[repr(i32)]

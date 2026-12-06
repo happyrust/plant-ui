@@ -37,6 +37,7 @@
 //! 引用属性在 `pe.refno` 指向的 noun 表记录上。PSPOOL / PPIECE / HSPOOL 在
 //! `pe_owner` 下没有子层，成员**全靠**这些引用属性。
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
 use anyhow::Result;
 
@@ -116,7 +117,7 @@ pub async fn spooling_overview() -> Result<Vec<SpoolGroup>> {
         nouns.join(", ")
     );
     let mut response = SUL_DB.query(sql).await?.check()?;
-    let rows: Vec<NounCount> = response.take(0)?;
+    let rows: Vec<NounCount> = response.take_serde(0)?;
     let counts: std::collections::HashMap<String, usize> =
         rows.into_iter().map(|row| (row.noun, row.n)).collect();
     Ok(SPOOL_GROUPS
@@ -146,7 +147,7 @@ pub async fn spool_rows(noun: &str, limit: usize) -> Result<Vec<SpoolRow>> {
          ORDER BY name LIMIT {limit};"
     );
     let mut response = SUL_DB.query(sql).await?.check()?;
-    let rows: Vec<SpoolRowRaw> = response.take(0)?;
+    let rows: Vec<SpoolRowRaw> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -197,8 +198,8 @@ pub async fn spool_members(refno: RefnoEnum) -> Result<Vec<SpoolMember>> {
     // 在它 `refno` 指向的 noun 表记录（`PSPOOL:…` / `PPIECE:…`）上，所以走 `.refno`。
     let sql = member_sql(&key);
     let mut response = SUL_DB.query(sql).await?.check()?;
-    let kids: Vec<(RefnoEnum, Option<String>, Option<String>)> = response.take(0)?;
-    let attrs: Vec<Vec<Option<Vec<RefnoEnum>>>> = response.take(1)?;
+    let kids: Vec<(RefnoEnum, Option<String>, Option<String>)> = response.take_serde(0)?;
+    let attrs: Vec<Vec<Option<Vec<RefnoEnum>>>> = response.take_serde(1)?;
 
     let mut seen: std::collections::HashSet<RefU64> = std::collections::HashSet::new();
     let mut out: Vec<SpoolMember> = Vec::new();
@@ -314,7 +315,7 @@ async fn spool_noun(refno: RefnoEnum) -> Result<String> {
         .query(format!("SELECT VALUE noun FROM ONLY {key} LIMIT 1;"))
         .await?
         .check()?;
-    let noun: Option<String> = response.take(0)?;
+    let noun: Option<String> = response.take_serde(0)?;
     Ok(noun.unwrap_or_default())
 }
 
@@ -357,7 +358,7 @@ pub async fn spool_geometry(refno: RefnoEnum) -> Result<Vec<RefU64>> {
         return Ok(Vec::new());
     };
     let mut response = SUL_DB.query(sql).await?.check()?;
-    let hits: Vec<RefnoEnum> = response.take(3)?;
+    let hits: Vec<RefnoEnum> = response.take_serde(3)?;
     Ok(sorted_unique(hits))
 }
 
@@ -393,7 +394,7 @@ async fn fill_member_identity(members: &mut [SpoolMember]) -> Result<()> {
             .collect();
         let sql = format!("SELECT VALUE [id, noun, name] FROM {};", keys.join(", "));
         let mut response = SUL_DB.query(sql).await?.check()?;
-        let rows: Vec<(RefnoEnum, String, Option<String>)> = response.take(0)?;
+        let rows: Vec<(RefnoEnum, String, Option<String>)> = response.take_serde(0)?;
         for (refno, noun, name) in rows {
             resolved.insert(refno.refno(), (noun, name.unwrap_or_default()));
         }

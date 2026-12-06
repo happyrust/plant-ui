@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, to_string_pretty};
 use serde_with::DisplayFromStr;
 use std::fmt::format;
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Resource, Default, PartialEq)]
 pub struct SPdmsElement {
@@ -30,6 +30,8 @@ pub struct SPdmsElement {
     #[serde(default)]
     pub op: EleOperation,
 }
+
+crate::impl_surreal_value_via_serde!(SPdmsElement);
 
 impl SPdmsElement {
     #[inline]

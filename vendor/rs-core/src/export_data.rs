@@ -10,7 +10,7 @@ use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, btree_map::BTreeMap};
 use std::io::Write;
-use surrealdb::sql::{Datetime, Thing};
+use surrealdb::types::{Datetime, RecordId, ToSql};
 
 pub async fn export_surreal_data(
     refno: RefU64,
@@ -94,7 +94,7 @@ pub async fn export_surreal_data(
                     for geo_rel in geo_relates {
                         meshes.insert(format!(
                             "{}.mesh",
-                            geo_rel.out.id.to_string().replace("⟨", "").replace("⟩", "")
+                            crate::rs_surreal::record_id_key_to_raw(&geo_rel.out.key)
                         ));
                         // 导出 geo_relate 本体
                         let geo_sql = export_geo_relate(&geo_rel);
@@ -241,7 +241,7 @@ fn export_tree_node(pe: &SPdmsElement) -> String {
 fn export_owner_relate(relate: OwnerRelate) -> String {
     format!(
         "INSERT RELATION INTO pe_owner {{ id: pe_owner:[{1}, {2}], in: {0}, out: {1} }}",
-        relate.r#in, relate.id.0, relate.id.1
+        relate.r#in.to_sql(), relate.id.0.to_sql(), relate.id.1
     )
 }
 
@@ -341,10 +341,12 @@ fn generate_attr_insert_sql(refno: &SPdmsElement, attmap: &NamedAttrMap) -> Stri
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct OwnerRelate {
-    pub id: (Thing, u32),
-    pub r#in: Thing,
-    pub out: Thing,
+    pub id: (RecordId, u32),
+    pub r#in: RecordId,
+    pub out: RecordId,
 }
+
+crate::impl_surreal_value_via_serde!(OwnerRelate);
 
 impl OwnerRelate {
     /// 查询指定 RefnoEnum 的所有者关系
@@ -443,13 +445,13 @@ async fn get_inst_data(refno: &SPdmsElement, mut sqls: &mut Vec<String>) -> anyh
 
         #[derive(Serialize, Deserialize, Clone, Debug)]
         struct TubiRelate {
-            pub id: Thing,
-            pub r#in: Thing,
-            pub out: Thing, // inst_geo
-            pub aabb: Thing,
-            pub world_trans: Thing,
-            pub arrive: Thing,
-            pub leave: Thing,
+            pub id: RecordId,
+            pub r#in: RecordId,
+            pub out: RecordId, // inst_geo
+            pub aabb: RecordId,
+            pub world_trans: RecordId,
+            pub arrive: RecordId,
+            pub leave: RecordId,
             #[serde(default)]
             pub bore_size: Vec<i32>,
         }
@@ -459,9 +461,10 @@ async fn get_inst_data(refno: &SPdmsElement, mut sqls: &mut Vec<String>) -> anyh
                 refno: crate::RefnoEnum,
             ) -> anyhow::Result<Vec<TubiRelate>> {
                 use crate::SUL_DB;
+                use crate::rs_surreal::IndexedResultsSerdeExt;
                 let sql = format!("select * from {}->tubi_relate;", refno.to_pe_key());
                 let mut response = SUL_DB.query(sql).await?;
-                let rows: Vec<TubiRelate> = response.take(0)?;
+                let rows: Vec<TubiRelate> = response.take_serde(0)?;
                 Ok(rows)
             }
         }
@@ -480,7 +483,7 @@ async fn get_inst_data(refno: &SPdmsElement, mut sqls: &mut Vec<String>) -> anyh
             };
             format!(
                 "INSERT IGNORE INTO tubi_relate {{ id: {}, in: {}, out: {}, aabb: {}, world_trans: {}, arrive: {}, leave: {}, bore_size: {} }};",
-                rel.id, rel.r#in, rel.out, rel.aabb, rel.world_trans, rel.arrive, rel.leave, bore
+                rel.id.to_sql(), rel.r#in.to_sql(), rel.out.to_sql(), rel.aabb.to_sql(), rel.world_trans.to_sql(), rel.arrive.to_sql(), rel.leave.to_sql(), bore
             )
         }
     }
@@ -514,16 +517,18 @@ fn extract_refnos_from_attributes(attmap: &NamedAttrMap) -> Vec<RefU64> {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct InstRelate {
-    pub id: Thing,
-    pub r#in: Thing,
-    pub out: Thing,
-    pub aabb: Option<Thing>,
-    pub world_trans: Thing,
+    pub id: RecordId,
+    pub r#in: RecordId,
+    pub out: RecordId,
+    pub aabb: Option<RecordId>,
+    pub world_trans: RecordId,
     pub generic: String,
     pub has_cata_neg: bool,
     pub solid: bool,
-    pub dt: Option<surrealdb::sql::Datetime>,
+    pub dt: Option<Datetime>,
 }
+
+crate::impl_surreal_value_via_serde!(InstRelate);
 
 impl InstRelate {
     /// 查询指定 RefnoEnum 的实例关系
@@ -544,30 +549,32 @@ impl InstRelate {
 fn export_inst_relate(relate: InstRelate) -> String {
     format!(
         "INSERT RELATION INTO inst_relate {{ id: {}, in: {}, out: {}, aabb: {}, world_trans: {}, generic: \"{}\", has_cata_neg: {}, solid: {}, dt: {} }};",
-        relate.id.clone(),
-        relate.r#in,
-        relate.out,
-        relate.aabb.unwrap_or(relate.id),
-        relate.world_trans,
+        relate.id.to_sql(),
+        relate.r#in.to_sql(),
+        relate.out.to_sql(),
+        relate.aabb.unwrap_or(relate.id).to_sql(),
+        relate.world_trans.to_sql(),
         relate.generic,
         relate.has_cata_neg,
         relate.solid,
-        relate.dt.unwrap_or(Datetime::default())
+        relate.dt.unwrap_or_default().to_sql()
     )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct TubiRelate {
-    pub id: Thing,
-    pub r#in: Thing,
-    pub out: Thing, // inst_geo
-    pub aabb: Thing,
-    pub world_trans: Thing,
-    pub arrive: Thing,
-    pub leave: Thing,
+    pub id: RecordId,
+    pub r#in: RecordId,
+    pub out: RecordId, // inst_geo
+    pub aabb: RecordId,
+    pub world_trans: RecordId,
+    pub arrive: RecordId,
+    pub leave: RecordId,
     #[serde(default)]
     pub bore_size: Vec<f32>,
 }
+
+crate::impl_surreal_value_via_serde!(TubiRelate);
 
 impl TubiRelate {
     /// 查询指定 RefnoEnum 的所有 tubi 关系（仅 BRAN 有）
@@ -594,20 +601,22 @@ fn export_tubi_relate(rel: &TubiRelate) -> String {
     };
     format!(
         "INSERT RELATION INTO tubi_relate {{ id: {}, in: {}, out: {}, aabb: {}, world_trans: {}, arrive: {}, leave: {}, bore_size: {} }};",
-        rel.id, rel.r#in, rel.out, rel.aabb, rel.world_trans, rel.arrive, rel.leave, bore
+        rel.id.to_sql(), rel.r#in.to_sql(), rel.out.to_sql(), rel.aabb.to_sql(), rel.world_trans.to_sql(), rel.arrive.to_sql(), rel.leave.to_sql(), bore
     )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Vec3Record {
-    pub id: Thing,
+    pub id: RecordId,
     pub d: serde_json::Value,
 }
 
+crate::impl_surreal_value_via_serde!(Vec3Record);
+
 impl Vec3Record {
-    pub async fn query_by_id(id: &Thing) -> anyhow::Result<Option<Vec3Record>> {
+    pub async fn query_by_id(id: &RecordId) -> anyhow::Result<Option<Vec3Record>> {
         use crate::SUL_DB;
-        let sql = format!("select * from {};", id);
+        let sql = format!("select * from {};", id.to_sql());
         let mut response = SUL_DB.query(sql).await?;
         let mut rows: Vec<Vec3Record> = response.take(0)?;
         Ok(rows.pop())
@@ -617,28 +626,30 @@ impl Vec3Record {
 fn export_vec3_record(row: &Vec3Record) -> String {
     format!(
         "INSERT IGNORE INTO vec3 {{ id: {}, d: {} }};",
-        row.id, row.d
+        row.id.to_sql(), row.d
     )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct InstGeoRecord {
-    pub id: Thing,
+    pub id: RecordId,
     #[serde(default)]
-    pub aabb: Option<Thing>,
+    pub aabb: Option<RecordId>,
     #[serde(default)]
     pub meshed: Option<bool>,
     #[serde(default)]
     pub param: Option<serde_json::Value>,
     #[serde(default)]
-    pub pts: Vec<Thing>,
+    pub pts: Vec<RecordId>,
 }
+
+crate::impl_surreal_value_via_serde!(InstGeoRecord);
 
 impl InstGeoRecord {
     /// 根据 inst_geo 主键查询行
-    pub async fn query_by_id(id: &Thing) -> anyhow::Result<Option<InstGeoRecord>> {
+    pub async fn query_by_id(id: &RecordId) -> anyhow::Result<Option<InstGeoRecord>> {
         use crate::SUL_DB;
-        let sql = format!("select * from {};", id);
+        let sql = format!("select * from {};", id.to_sql());
         let mut response = SUL_DB.query(sql).await?;
         let mut rows: Vec<InstGeoRecord> = response.take(0)?;
         Ok(rows.pop())
@@ -649,12 +660,12 @@ fn export_inst_geo_record(row: &InstGeoRecord) -> String {
     let aabb = row
         .aabb
         .clone()
-        .map(|t| t.to_string())
+        .map(|t| t.to_sql())
         .unwrap_or("NONE".into());
     let pts = row
         .pts
         .iter()
-        .map(|t| t.to_string())
+        .map(|t| t.to_sql())
         .collect::<Vec<_>>()
         .join(", ");
     let meshed = row.meshed.unwrap_or(false);
@@ -665,21 +676,23 @@ fn export_inst_geo_record(row: &InstGeoRecord) -> String {
         .unwrap_or("{}".to_string());
     format!(
         "INSERT IGNORE INTO inst_geo {{ id: {}, aabb: {}, meshed: {}, param: {}, pts: [{}] }};",
-        row.id, aabb, meshed, param, pts
+        row.id.to_sql(), aabb, meshed, param, pts
     )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct AabbRecord {
-    pub id: Thing,
+    pub id: RecordId,
     pub d: serde_json::Value,
 }
 
+crate::impl_surreal_value_via_serde!(AabbRecord);
+
 impl AabbRecord {
     /// 根据 aabb 表的主键查询整条记录，例如 aabb:⟨...⟩
-    pub async fn query_by_id(aabb_id: &Thing) -> anyhow::Result<Option<AabbRecord>> {
+    pub async fn query_by_id(aabb_id: &RecordId) -> anyhow::Result<Option<AabbRecord>> {
         use crate::SUL_DB;
-        let sql = format!("select * from {};", aabb_id);
+        let sql = format!("select * from {};", aabb_id.to_sql());
         let mut response = SUL_DB.query(sql).await?;
         let mut rows: Vec<AabbRecord> = response.take(0)?;
         Ok(rows.pop())
@@ -689,22 +702,24 @@ impl AabbRecord {
 fn export_aabb_record(row: &AabbRecord) -> String {
     format!(
         "INSERT IGNORE INTO aabb {{ id: {}, d: {} }};",
-        row.id, row.d
+        row.id.to_sql(), row.d
     )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct TransRecord {
-    pub id: Thing,
+    pub id: RecordId,
     pub d: serde_json::Value,
 }
 
+crate::impl_surreal_value_via_serde!(TransRecord);
+
 impl TransRecord {
     /// 根据 trans 表的主键查询整条记录，例如 trans:⟨...⟩
-    pub async fn query_by_id(trans_id: &Thing) -> anyhow::Result<Option<TransRecord>> {
+    pub async fn query_by_id(trans_id: &RecordId) -> anyhow::Result<Option<TransRecord>> {
         use crate::SUL_DB;
 
-        let sql = format!("select * from {};", trans_id);
+        let sql = format!("select * from {};", trans_id.to_sql());
         let mut response = SUL_DB.query(sql).await?;
         let mut rows: Vec<TransRecord> = response.take(0)?;
         Ok(rows.pop())
@@ -714,21 +729,23 @@ impl TransRecord {
 fn export_trans_record(row: &TransRecord) -> String {
     format!(
         "INSERT IGNORE INTO trans {{ id: {}, d: {} }};",
-        row.id, row.d
+        row.id.to_sql(), row.d
     )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct InstInfoRecord {
-    pub id: Thing,
+    pub id: RecordId,
     #[serde(flatten)]
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
+crate::impl_surreal_value_via_serde!(InstInfoRecord);
+
 impl InstInfoRecord {
-    pub async fn query_by_id(info_id: &Thing) -> anyhow::Result<Option<InstInfoRecord>> {
+    pub async fn query_by_id(info_id: &RecordId) -> anyhow::Result<Option<InstInfoRecord>> {
         use crate::SUL_DB;
-        let sql = format!("select * from {};", info_id);
+        let sql = format!("select * from {};", info_id.to_sql());
         let mut response = SUL_DB.query(sql).await?;
         let mut rows: Vec<InstInfoRecord> = response.take(0)?;
         Ok(rows.pop())
@@ -737,7 +754,7 @@ impl InstInfoRecord {
 
 fn export_inst_info_record(row: &InstInfoRecord) -> String {
     let mut parts = Vec::new();
-    parts.push(format!("id: {}", row.id));
+    parts.push(format!("id: {}", row.id.to_sql()));
     for (k, v) in &row.fields {
         parts.push(format!("{}: {}", k, v));
     }
@@ -746,22 +763,24 @@ fn export_inst_info_record(row: &InstInfoRecord) -> String {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct GeoRelate {
-    pub id: Thing,
-    pub r#in: Thing,
-    pub out: Thing,
+    pub id: RecordId,
+    pub r#in: RecordId,
+    pub out: RecordId,
     pub geo_type: String,
-    pub geom_refno: Thing,
+    pub geom_refno: RecordId,
     #[serde(default)]
-    pub pts: Vec<Thing>,
-    pub trans: Thing,
+    pub pts: Vec<RecordId>,
+    pub trans: RecordId,
     pub visible: bool,
 }
 
+crate::impl_surreal_value_via_serde!(GeoRelate);
+
 impl GeoRelate {
     /// 根据 inst_info ID 查询所有相关的 geo_relate 记录
-    pub async fn query_by_inst_info_id(inst_info_id: &Thing) -> anyhow::Result<Vec<GeoRelate>> {
+    pub async fn query_by_inst_info_id(inst_info_id: &RecordId) -> anyhow::Result<Vec<GeoRelate>> {
         use crate::SUL_DB;
-        let sql = format!("select * from {}->geo_relate;", inst_info_id);
+        let sql = format!("select * from {}->geo_relate;", inst_info_id.to_sql());
         let mut response = SUL_DB.query(sql).await?;
         let rows: Vec<GeoRelate> = response.take(0)?;
         Ok(rows)
@@ -772,12 +791,12 @@ fn export_geo_relate(rel: &GeoRelate) -> String {
     let pts = rel
         .pts
         .iter()
-        .map(|t| t.to_string())
+        .map(|t| t.to_sql())
         .collect::<Vec<_>>()
         .join(", ");
     format!(
         "INSERT RELATION INTO geo_relate {{ id: {}, in: {}, out: {}, geo_type: \"{}\", geom_refno: {}, pts: [{}], trans: {}, visible: {} }};",
-        rel.id, rel.r#in, rel.out, rel.geo_type, rel.geom_refno, pts, rel.trans, rel.visible
+        rel.id.to_sql(), rel.r#in.to_sql(), rel.out.to_sql(), rel.geo_type, rel.geom_refno.to_sql(), pts, rel.trans.to_sql(), rel.visible
     )
 }
 

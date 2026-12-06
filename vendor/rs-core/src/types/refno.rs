@@ -11,6 +11,7 @@ use std::hash::Hash;
 use std::ops::Deref;
 use std::str::FromStr;
 use std::{default, fmt, hash};
+use surrealdb::types::{Kind, Number, RecordId, RecordIdKey, SurrealValue, Value, kind};
 
 #[derive(Debug, PartialEq, Eq, derive_more::Display)]
 pub struct ParseRefU64Error;
@@ -71,7 +72,7 @@ impl Serialize for RefU64 {
 #[derive(Debug, Serialize)]
 // #[serde(untagged)]
 enum RefnoVariant {
-    RefThing(Thing),
+    RefThing(RecordId),
     Str(String),
     Num(u64),
 }
@@ -117,8 +118,8 @@ impl<'de> Deserialize<'de> for RefnoVariant {
             where
                 A: de::MapAccess<'de>,
             {
-                // 尝试将map反序列化为Thing
-                let thing = Thing::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                // 尝试将map反序列化为RecordId
+                let thing = RecordId::deserialize(de::value::MapAccessDeserializer::new(map))?;
                 Ok(RefnoVariant::RefThing(thing))
             }
         }
@@ -187,9 +188,40 @@ impl FromStr for RefU64 {
     }
 }
 
-impl From<Thing> for RefU64 {
-    fn from(thing: Thing) -> Self {
-        thing.id.to_raw().as_str().into()
+impl From<RecordId> for RefU64 {
+    fn from(thing: RecordId) -> Self {
+        crate::rs_surreal::record_id_key_to_raw(&thing.key)
+            .as_str()
+            .into()
+    }
+}
+
+impl SurrealValue for RefU64 {
+    fn kind_of() -> Kind {
+        kind!(string | number | record)
+    }
+
+    fn into_value(self) -> Value {
+        Value::String(self.to_string())
+    }
+
+    fn from_value(value: Value) -> surrealdb::Result<Self> {
+        match value {
+            Value::RecordId(rid) => Ok(Self::from(rid)),
+            Value::String(s) => Self::from_str(&s).map_err(|_| {
+                surrealdb::Error::internal(format!("Failed to parse RefU64 from '{s}'"))
+            }),
+            Value::Number(n) => n
+                .to_int()
+                .and_then(|i| u64::try_from(i).ok())
+                .map(Self)
+                .ok_or_else(|| {
+                    surrealdb::Error::internal(format!("Invalid RefU64 number: {n:?}"))
+                }),
+            other => Err(surrealdb::Error::internal(format!(
+                "Cannot convert {other:?} to RefU64"
+            ))),
+        }
     }
 }
 
@@ -344,8 +376,8 @@ impl RefU64 {
     }
 
     #[inline]
-    pub fn to_pe_thing(&self) -> Thing {
-        ("pe".to_string(), self.to_string()).into()
+    pub fn to_pe_thing(&self) -> RecordId {
+        RecordId::new("pe", self.to_string())
     }
 
     #[inline]
@@ -359,8 +391,8 @@ impl RefU64 {
     }
 
     #[inline]
-    pub fn to_pbs_thing(&self) -> Thing {
-        ("pbs".to_string(), self.to_string()).into()
+    pub fn to_pbs_thing(&self) -> RecordId {
+        RecordId::new("pbs", self.to_string())
     }
 
     pub fn to_type_key(&self, noun: &str) -> String {
@@ -478,7 +510,6 @@ use anyhow::anyhow;
 #[cfg(feature = "sea-orm")]
 use sea_orm::sea_query::ValueType;
 use std::string::String;
-use surrealdb::sql::Thing;
 
 impl Into<String> for RefI32Tuple {
     fn into(self) -> String {
@@ -828,20 +859,99 @@ impl From<(&str, u32)> for RefnoEnum {
     }
 }
 
-impl From<Thing> for RefnoEnum {
-    fn from(value: Thing) -> Self {
-        //检查是否是 array
-        if let surrealdb::sql::Id::Array(array) = &value.id {
-            let refno = array.get(0).cloned().unwrap_or_default().to_string();
+impl From<RecordId> for RefnoEnum {
+    fn from(value: RecordId) -> Self {
+        if let RecordIdKey::Array(array) = &value.key {
+            let refno = array
+                .first()
+                .cloned()
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s),
+                    Value::RecordId(rid) => Some(crate::rs_surreal::record_id_key_to_raw(&rid.key)),
+                    other => other.into_t::<String>().ok(),
+                })
+                .unwrap_or_default();
             let sesno: u32 = array
                 .get(1)
                 .cloned()
-                .unwrap_or_default()
-                .try_into()
+                .and_then(|v| v.into_t::<i64>().ok())
+                .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or_default();
             Self::SesRef(RefnoSesno::new(refno.into(), sesno))
         } else {
-            Self::Refno(RefU64::from_str(&value.id.to_raw()).unwrap_or_default())
+            let raw = crate::rs_surreal::record_id_key_to_raw(&value.key);
+            Self::Refno(RefU64::from_str(&raw).unwrap_or_default())
+        }
+    }
+}
+
+impl SurrealValue for RefnoSesno {
+    fn kind_of() -> Kind {
+        kind!(any)
+    }
+
+    fn into_value(self) -> Value {
+        surrealdb::types::SerdeWrapper(self).into_value()
+    }
+
+    fn from_value(value: Value) -> surrealdb::Result<Self> {
+        match value {
+            Value::RecordId(rid) => match RefnoEnum::from(rid) {
+                RefnoEnum::SesRef(s) => Ok(s),
+                RefnoEnum::Refno(r) => Ok(Self::new(r, 0)),
+            },
+            Value::String(s) => Ok(Self::from(s.as_str())),
+            other => surrealdb::types::SerdeWrapper::<Self>::from_value(other).map(|w| w.0),
+        }
+    }
+}
+
+impl SurrealValue for RefnoEnum {
+    fn kind_of() -> Kind {
+        kind!(any)
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            RefnoEnum::Refno(r) => r.into_value(),
+            RefnoEnum::SesRef(sr) => sr.into_value(),
+        }
+    }
+
+    fn from_value(value: Value) -> surrealdb::Result<Self> {
+        match value {
+            Value::RecordId(rid) => Ok(Self::from(rid)),
+            Value::String(s) => RefU64::from_str(&s).map(Self::Refno).map_err(|_| {
+                surrealdb::Error::internal(format!("Failed to parse RefnoEnum from '{s}'"))
+            }),
+            Value::Number(n) => n
+                .to_int()
+                .and_then(|i| u64::try_from(i).ok())
+                .map(|u| Self::Refno(RefU64(u)))
+                .ok_or_else(|| {
+                    surrealdb::Error::internal(format!("Invalid RefnoEnum number: {n:?}"))
+                }),
+            Value::Array(arr) => {
+                let refno = arr
+                    .first()
+                    .cloned()
+                    .and_then(|v| v.into_t::<String>().ok())
+                    .unwrap_or_default();
+                let sesno = arr
+                    .get(1)
+                    .cloned()
+                    .and_then(|v| v.into_t::<i64>().ok())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or_default();
+                Ok(Self::SesRef(RefnoSesno::new(refno.into(), sesno)))
+            }
+            Value::Object(_) => {
+                let sr = RefnoSesno::from_value(value)?;
+                Ok(Self::SesRef(sr))
+            }
+            other => Err(surrealdb::Error::internal(format!(
+                "Cannot convert {other:?} to RefnoEnum"
+            ))),
         }
     }
 }

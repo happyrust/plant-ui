@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::str::FromStr;
 use surrealdb::method::Stats;
-use surrealdb::sql::Thing;
+use surrealdb::types::{RecordId, ToSql};
 
 #[inline]
 #[cached(result = true)]
@@ -74,8 +74,8 @@ pub async fn query_deep_children_refnos(refno: RefnoEnum) -> anyhow::Result<Vec<
 }
 
 #[cached(result = true)]
-pub async fn query_deep_children_refnos_pbs(refno: Thing) -> anyhow::Result<Vec<Thing>> {
-    let pe_key = refno.to_string();
+pub async fn query_deep_children_refnos_pbs(refno: RecordId) -> anyhow::Result<Vec<RecordId>> {
+    let pe_key = refno.to_sql();
     let sql = format!(
         r#"
              return array::flatten( object::values( select
@@ -84,7 +84,7 @@ pub async fn query_deep_children_refnos_pbs(refno: Thing) -> anyhow::Result<Vec<
             "#
     );
     return match SUL_DB.query(&sql).await {
-        Ok(mut response) => match response.take::<Vec<Thing>>(0) {
+        Ok(mut response) => match response.take::<Vec<RecordId>>(0) {
             Ok(data) => Ok(data),
             Err(e) => {
                 init_deserialize_error(
@@ -145,9 +145,7 @@ pub async fn query_filter_deep_children_atts(
         // println!("query_filter_deep_children_atts sql is {}", &sql);
         match SUL_DB.query(&sql).with_stats().await {
             Ok(mut response) => {
-                if let Some((stats, Ok(value))) = response.take::<surrealdb::Value>(0) {
-                    let result: Vec<surrealdb::sql::Value> = value.into_inner().try_into().unwrap();
-                    // dbg!(result.len());
+                if let Some((_stats, Ok(result))) = response.take::<Vec<SurlValue>>(0) {
                     atts.extend(result.into_iter().map(|x| x.into()));
                 }
             }
@@ -161,11 +159,11 @@ pub async fn query_filter_deep_children_atts(
 }
 
 pub async fn query_ele_filter_deep_children_pbs(
-    refno: Thing,
+    refno: RecordId,
     nouns: &[&str],
 ) -> anyhow::Result<Vec<PbsElement>> {
     let refnos = query_deep_children_refnos_pbs(refno).await?;
-    let pe_keys = refnos.into_iter().join(",");
+    let pe_keys = refnos.into_iter().map(|id| id.to_sql()).join(",");
     let nouns_str = rs_surreal::convert_to_sql_str_array(nouns);
     let sql = format!(r#"select * from [{pe_keys}] where noun in [{nouns_str}]"#);
     // println!("sql is {}", &sql);
@@ -528,7 +526,8 @@ pub async fn query_wall_doors(
             &walls_key
         ))
         .await?;
-    let wall_names: Vec<ModelDataIndex> = name_q.take(0)?;
+    use crate::rs_surreal::IndexedResultsSerdeExt;
+    let wall_names: Vec<ModelDataIndex> = name_q.take_serde(0)?;
     let wall_names_map = wall_names
         .into_iter()
         .map(|wall| (wall.refno, wall.name))
@@ -537,7 +536,7 @@ pub async fn query_wall_doors(
     let mut fitts_q = SUL_DB
         .query(format!("fn::find_door_from_wall([{}])", walls_key))
         .await?;
-    let fitts: Vec<WallDoorResult> = fitts_q.take(0)?;
+    let fitts: Vec<WallDoorResult> = fitts_q.take_serde(0)?;
     // 将数据按墙分类
     let mut fitts_map = HashMap::new();
     for fitt in fitts {

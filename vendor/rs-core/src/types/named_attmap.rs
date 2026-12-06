@@ -29,7 +29,7 @@ use sea_query::{Alias, MysqlQueryBuilder};
 use serde_derive::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
-use surrealdb::sql::{Id, Thing};
+use surrealdb::types::{Kind, RecordIdKey, SurrealValue, Value, kind};
 
 ///带名称的属性map
 #[derive(
@@ -88,26 +88,17 @@ impl From<SurlValue> for NamedAttrMap {
     fn from(s: SurlValue) -> Self {
         let mut map = BTreeMap::default();
         //需要根据类型来判断转换成相应的类型
-        if let surrealdb::sql::Value::Object(o) = s {
-            if let Some(SurlValue::Strand(name)) = o.get("TYPE") {
-                let type_name = name.to_string().clone();
+        if let Value::Object(o) = s {
+            if let Some(SurlValue::String(name)) = o.get("TYPE") {
+                let type_name = name.clone();
                 let db_info = get_default_pdms_db_info();
                 {
-                    for (k, v) in o.0 {
-                        // if k.as_str() == "WELDTY" {
-                        //     dbg!(&k);
-                        // }
+                    for (k, v) in o {
                         //refno的页数号也要获取出来
-                        if k == "PGNO" {
+                        if k == "PGNO" || k == "SESNO" {
                             map.insert(
-                                k.clone(),
-                                NamedAttrValue::IntegerType(v.try_into().unwrap_or_default()),
-                            );
-                            continue;
-                        } else if k == "SESNO" {
-                            map.insert(
-                                k.clone(),
-                                NamedAttrValue::IntegerType(v.try_into().unwrap_or_default()),
+                                k,
+                                NamedAttrValue::IntegerType(v.into_t::<i32>().unwrap_or_default()),
                             );
                             continue;
                         }
@@ -118,8 +109,7 @@ impl From<SurlValue> for NamedAttrMap {
                         } else if let Some(val) = db_info
                             .named_attr_info_map
                             .get(&type_name)
-                            .map(|m| m.get(&k).map(|x| x.value().clone()))
-                            .flatten()
+                            .and_then(|m| m.get(&k).map(|x| x.value().clone()))
                         {
                             val.default_val
                         } else {
@@ -128,81 +118,71 @@ impl From<SurlValue> for NamedAttrMap {
                         };
                         let named_value = match default_val {
                             crate::AttrVal::IntegerType(_) => {
-                                NamedAttrValue::IntegerType(v.try_into().unwrap_or_default())
+                                NamedAttrValue::IntegerType(v.into_t::<i32>().unwrap_or_default())
                             }
                             crate::AttrVal::StringType(_) => {
-                                NamedAttrValue::StringType(v.try_into().unwrap_or_default())
+                                NamedAttrValue::StringType(v.into_t::<String>().unwrap_or_default())
                             }
-                            crate::AttrVal::WordType(_) => {
-                                // dbg!((&k, &v));
-                                let named_value = match &v {
-                                    SurlValue::Strand(s) => NamedAttrValue::WordType(s.to_string()),
-                                    SurlValue::Number(i) => NamedAttrValue::WordType(db1_dehash(
-                                        v.try_into().unwrap_or_default(),
-                                    )),
-                                    _ => NamedAttrValue::WordType("".to_string()), // Default case if type is unexpected
-                                };
-                                named_value
-                            }
+                            crate::AttrVal::WordType(_) => match &v {
+                                SurlValue::String(s) => NamedAttrValue::WordType(s.clone()),
+                                SurlValue::Number(i) => NamedAttrValue::WordType(db1_dehash(
+                                    i.to_int().unwrap_or_default() as u32,
+                                )),
+                                _ => NamedAttrValue::WordType("".to_string()),
+                            },
                             crate::AttrVal::DoubleType(_) => {
-                                NamedAttrValue::F32Type(v.try_into().unwrap_or_default())
+                                NamedAttrValue::F32Type(v.into_t::<f32>().unwrap_or_default())
                             }
                             crate::AttrVal::DoubleArrayType(_) => {
-                                let v: Vec<surrealdb::sql::Value> =
-                                    v.try_into().unwrap_or_default();
+                                let vals = v.into_t::<Vec<SurlValue>>().unwrap_or_default();
                                 NamedAttrValue::F32VecType(
-                                    v.into_iter()
-                                        .map(|x| f32::try_from(x).unwrap_or_default())
+                                    vals.into_iter()
+                                        .map(|x| x.into_t::<f32>().unwrap_or_default())
                                         .collect(),
                                 )
                             }
                             crate::AttrVal::Vec3Type(_) => {
-                                let v: Vec<surrealdb::sql::Value> =
-                                    v.try_into().unwrap_or_default();
-                                let p = v
+                                let vals = v.into_t::<Vec<SurlValue>>().unwrap_or_default();
+                                let p = vals
                                     .into_iter()
-                                    .map(|x| f32::try_from(x).unwrap_or_default())
+                                    .map(|x| x.into_t::<f32>().unwrap_or_default())
                                     .collect::<Vec<_>>();
                                 if p.len() < 3 {
-                                    //如果不够3个，就补0，错误处理？
                                     NamedAttrValue::Vec3Type(Vec3::ZERO)
                                 } else {
                                     NamedAttrValue::Vec3Type(Vec3::new(p[0], p[1], p[2]))
                                 }
                             }
                             crate::AttrVal::StringArrayType(_) => {
-                                let v: Vec<surrealdb::sql::Value> =
-                                    v.try_into().unwrap_or_default();
+                                let vals = v.into_t::<Vec<SurlValue>>().unwrap_or_default();
                                 NamedAttrValue::StringArrayType(
-                                    v.into_iter()
-                                        .map(|x| String::try_from(x).unwrap_or_default())
+                                    vals.into_iter()
+                                        .map(|x| x.into_t::<String>().unwrap_or_default())
                                         .collect(),
                                 )
                             }
                             crate::AttrVal::BoolArrayType(_) => {
-                                let v: Vec<surrealdb::sql::Value> =
-                                    v.try_into().unwrap_or_default();
+                                let vals = v.into_t::<Vec<SurlValue>>().unwrap_or_default();
                                 NamedAttrValue::BoolArrayType(
-                                    v.into_iter()
-                                        .map(|x| bool::try_from(x).unwrap_or_default())
+                                    vals.into_iter()
+                                        .map(|x| x.into_t::<bool>().unwrap_or_default())
                                         .collect(),
                                 )
                             }
                             crate::AttrVal::IntArrayType(_) => {
-                                let v: Vec<surrealdb::sql::Value> =
-                                    v.try_into().unwrap_or_default();
+                                let vals = v.into_t::<Vec<SurlValue>>().unwrap_or_default();
                                 NamedAttrValue::IntArrayType(
-                                    v.into_iter()
-                                        .map(|x| i32::try_from(x).unwrap_or_default())
+                                    vals.into_iter()
+                                        .map(|x| x.into_t::<i32>().unwrap_or_default())
                                         .collect(),
                                 )
                             }
                             crate::AttrVal::BoolType(_) => {
-                                NamedAttrValue::BoolType(v.try_into().unwrap_or_default())
+                                NamedAttrValue::BoolType(v.into_t::<bool>().unwrap_or_default())
                             }
                             crate::AttrVal::RefU64Type(_) | crate::AttrVal::ElementType(_) => {
-                                if let SurlValue::Thing(record) = v {
-                                    if matches!(record.id, Id::Array(_)) {
+                                if let SurlValue::RecordId(record) = v {
+                                    if matches!(record.key, RecordIdKey::Array(_)) {
                                         NamedAttrValue::RefnoEnumType(record.into())
                                     } else {
                                         NamedAttrValue::RefU64Type(record.into())
@@ -212,12 +192,11 @@ impl From<SurlValue> for NamedAttrMap {
                                 }
                             }
                             crate::AttrVal::RefU64Array(_) => {
-                                let v: Vec<surrealdb::sql::Value> =
-                                    v.try_into().unwrap_or_default();
+                                let vals = v.into_t::<Vec<SurlValue>>().unwrap_or_default();
                                 NamedAttrValue::RefU64Array(
-                                    v.into_iter()
+                                    vals.into_iter()
                                         .map(|x| {
-                                            if let SurlValue::Thing(id) = x {
+                                            if let SurlValue::RecordId(id) = x {
                                                 id.into()
                                             } else {
                                                 Default::default()
@@ -228,12 +207,26 @@ impl From<SurlValue> for NamedAttrMap {
                             }
                             _ => NamedAttrValue::InvalidType,
                         };
-                        map.insert(k.clone(), named_value);
+                        map.insert(k, named_value);
                     }
                 }
             }
         }
         Self { map }
+    }
+}
+
+impl SurrealValue for NamedAttrMap {
+    fn kind_of() -> Kind {
+        kind!(any)
+    }
+
+    fn into_value(self) -> Value {
+        surrealdb::types::SerdeWrapper(self).into_value()
+    }
+
+    fn from_value(value: Value) -> surrealdb::Result<Self> {
+        Ok(Self::from(value))
     }
 }
 

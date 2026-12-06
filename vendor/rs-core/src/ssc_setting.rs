@@ -31,7 +31,7 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
-use surrealdb::sql::Thing;
+use surrealdb::types::{RecordId, ToSql};
 use tokio::task;
 use tokio::task::JoinHandle;
 
@@ -72,6 +72,7 @@ pub struct PbsMajorValue {
     pub noun: String,
     pub major: String,
 }
+crate::impl_surreal_value_via_serde!(PbsMajorValue);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PbsConfig {
@@ -369,8 +370,8 @@ pub async fn get_room_level_from_excel_refactor() -> anyhow::Result<SscMajorCode
 
 #[derive(Debug)]
 struct PBSRelate {
-    pub in_id: Thing,
-    pub out_id: Thing,
+    pub in_id: RecordId,
+    pub out_id: RecordId,
     pub order_num: u32,
 }
 
@@ -378,16 +379,16 @@ impl PBSRelate {
     pub fn to_surreal_relate(self, table: &str) -> String {
         format!(
             "relate {}->{}:[{},{}]->{}",
-            self.in_id.to_raw(),
+            self.in_id.to_sql(),
             table,
-            self.out_id.to_raw(),
+            self.out_id.to_sql(),
             self.order_num,
-            self.out_id.to_raw()
+            self.out_id.to_sql()
         )
     }
 }
 
-pub static PBS_ROOT_ID: Lazy<Thing> = Lazy::new(|| Thing::from(("pbs", "0")));
+pub static PBS_ROOT_ID: Lazy<RecordId> = Lazy::new(|| RecordId::new("pbs", "0"));
 pub const PBS_STR: &'static str = "PBS";
 
 /// 生成pbs固定节点
@@ -416,8 +417,8 @@ pub async fn set_pbs_fixed_node(mut handles: &mut Vec<JoinHandle<()>>) -> anyhow
             } else {
                 0
             };
-            let cur: Thing = ("pbs".to_string(), name_hash.to_string()).into();
-            let owner: Thing = ("pbs".to_string(), owner.to_string()).into();
+            let cur: RecordId = RecordId::new("pbs", name_hash.to_string());
+            let owner: RecordId = RecordId::new("pbs", owner.to_string());
             eles.push(PbsElement {
                 id: cur.clone(),
                 noun: v.att_type.clone(),
@@ -460,19 +461,21 @@ struct PbsRoomNodeResult {
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct PbsElement {
-    pub id: Thing,
-    pub owner: Thing,
+    pub id: RecordId,
+    pub owner: RecordId,
     pub refno: Option<RefnoEnum>,
     pub name: String,
     pub noun: Option<String>,
     pub children_cnt: usize,
 }
 
+crate::impl_surreal_value_via_serde!(PbsElement);
+
 impl Default for PbsElement {
     fn default() -> Self {
         Self {
-            id: Thing::from(("pbs", "0")),
-            owner: Thing::from(("pbs", "-1")),
+            id: RecordId::new("pbs", "0"),
+            owner: RecordId::new("pbs", "-1"),
             refno: None,
             name: String::default(),
             noun: None,
@@ -489,7 +492,7 @@ impl PbsElement {
 
     pub fn gen_sur_json(&self) -> String {
         let mut json_string = serde_json::to_string_pretty(&serde_json::json!({
-            "id": self.id.id.to_raw(),
+            "id": crate::rs_surreal::record_id_key_to_raw(&self.id.key),
             "owner": self.owner,
             "refno": self.refno,
             "name": self.name,
@@ -512,7 +515,7 @@ impl PbsElement {
 
 impl PdmsNodeTrait for PbsElement {
     #[inline]
-    fn get_id(&self) -> Option<&Thing> {
+    fn get_id(&self) -> Option<&RecordId> {
         Some(&self.id)
     }
 
@@ -536,11 +539,11 @@ pub async fn set_pbs_room_node(
     let rooms = query_all_room_name().await?;
     let mut name_set = HashSet::new();
     name_set.insert("一号机组".to_string());
-    let first_jizhu: Thing = ("pbs".to_string(), PbsElement::id("一号机组").to_string()).into();
+    let first_jizhu: RecordId = RecordId::new("pbs", PbsElement::id("一号机组").to_string());
     // 将项目中所有的房间，通过厂房 、 层位 、 房间号进行排列和存储
     for (factory_idx, (factory, room)) in rooms.clone().into_iter().enumerate() {
         let factory_hash = PbsElement::id(&factory).to_string();
-        let factory_id: Thing = ("pbs".to_string(), factory_hash).into();
+        let factory_id: RecordId = RecordId::new("pbs", factory_hash);
         // 存放厂房
         result.push(PbsElement {
             id: factory_id.clone(),
@@ -559,8 +562,8 @@ pub async fn set_pbs_room_node(
         // 存放厂房下 安装层位 和 安装分区 两个固定节点
         let install_level = PbsElement::id(&format!("{}安装层位", factory)).to_string(); //将厂房放在一起hash，否则不同厂房的这两个节点会重复
         let install_area = PbsElement::id(&format!("{}安装分区", factory)).to_string();
-        let install_level_id: Thing = ("pbs".to_string(), install_level).into();
-        let install_area_id: Thing = ("pbs".to_string(), install_area).into();
+        let install_level_id: RecordId = RecordId::new("pbs", install_level);
+        let install_area_id: RecordId = RecordId::new("pbs", install_area);
         result.push(PbsElement {
             id: install_level_id.clone(),
             owner: factory_id.clone(),
@@ -598,7 +601,7 @@ pub async fn set_pbs_room_node(
             };
             // 将厂房和层位放在一起hash，单独的层位hash id会重复
             let level_hash = PbsElement::id(&format!("{}{}", factory, level)).to_string();
-            let level_id: Thing = ("pbs".to_string(), level_hash.clone()).into();
+            let level_id: RecordId = RecordId::new("pbs", level_hash.clone());
             // 层位
             if !level_map.contains(&level) {
                 result.push(PbsElement {
@@ -619,7 +622,7 @@ pub async fn set_pbs_room_node(
             }
             // 房间
             let room_hash = PbsElement::id(&r.name).to_string();
-            let room_id: Thing = ("pbs".to_string(), room_hash).into();
+            let room_id: RecordId = RecordId::new("pbs", room_hash);
             result.push(PbsElement {
                 id: room_id.clone(),
                 owner: level_id.clone(),
@@ -667,9 +670,9 @@ pub async fn set_pbs_room_major_node(
             // site 下的专业
             for (site_idx, (site_name, zones)) in pdms_level.level.iter().enumerate() {
                 let site_hash = PbsElement::id(&format!("{}{}", &r, site_name)).to_string();
-                let site_id: Thing = ("pbs".to_string(), site_hash).into();
+                let site_id: RecordId = RecordId::new("pbs", site_hash);
                 let room_hash = PbsElement::id(&r).to_string();
-                let room_id: Thing = ("pbs".to_string(), room_hash).into();
+                let room_id: RecordId = RecordId::new("pbs", room_hash);
                 let Some(site_major) = major_map.get(site_name) else {
                     continue;
                 };
@@ -690,7 +693,7 @@ pub async fn set_pbs_room_major_node(
                 // 专业下的子专业
                 for (zone_idx, zone) in zones.iter().enumerate() {
                     let zone_hash = PbsElement::id(&format!("{}{}", r, zone)).to_string(); // 避免不同专业下的子专业重复
-                    let zone_id: Thing = ("pbs".to_string(), zone_hash).into();
+                    let zone_id: RecordId = RecordId::new("pbs", zone_hash);
                     let Some(zone_major) = major_map.get(zone) else {
                         continue;
                     };
@@ -821,7 +824,7 @@ async fn set_pbs_bran_node(
         };
         let room_code = node.room_code.clone().unwrap();
         let owner = PbsElement::id(&format!("{}{}", room_code, zone.major)).to_string();
-        let owner_id: Thing = ("pbs".to_string(), owner).into();
+        let owner_id: RecordId = RecordId::new("pbs", owner);
         result.push(PbsElement {
             id: node.id.refno().to_pbs_thing(),
             refno: Some(node.id.clone()),
@@ -896,7 +899,7 @@ async fn set_pbs_equi_node(
         };
         let room_code = node.room_code.clone().unwrap();
         let owner = PbsElement::id(&format!("{}{}", room_code, zone.major)).to_string();
-        let owner_id: Thing = ("pbs".to_string(), owner).into();
+        let owner_id: RecordId = RecordId::new("pbs", owner);
         let node_id = node.id.refno().to_pbs_thing();
         result.push(PbsElement {
             id: node_id.clone(),
@@ -990,7 +993,7 @@ async fn set_pbs_supp_and_stru_node(
             };
             let room_code = node.room_code.clone().unwrap();
             let owner = PbsElement::id(&format!("{}{}", room_code, zone.major)).to_string();
-            let owner_id: Thing = ("pbs".to_string(), owner).into();
+            let owner_id: RecordId = RecordId::new("pbs", owner);
             let node_id = node.id.refno().to_pbs_thing();
             // 存放 STRU
             result.push(PbsElement {
@@ -1082,9 +1085,9 @@ async fn set_pbs_supp_and_stru_node(
                 continue;
             };
             let fixed_hash = PbsElement::id(&supp_fixed_name[0]);
-            let node_id: Thing = ("pbs".to_string(), fixed_hash.to_string()).into();
+            let node_id: RecordId = RecordId::new("pbs", fixed_hash.to_string());
             let owner = PbsElement::id(&format!("{}{}", room_code, zone.major)).to_string();
-            let owner_id: Thing = ("pbs".to_string(), owner).into();
+            let owner_id: RecordId = RecordId::new("pbs", owner);
             // 存放固定节点
             if !supp_owner_map.contains(&fixed_hash) {
                 result.push(PbsElement {
@@ -1177,6 +1180,8 @@ struct PBSRoomNode {
     pub children: Vec<PbsElement>,
 }
 
+crate::impl_surreal_value_via_serde!(PBSRoomNode);
+
 /// 查找pbs需要的pdms的节点以及房间号
 async fn query_pbs_room_nodes(refnos: &[RefnoEnum]) -> anyhow::Result<Vec<PBSRoomNode>> {
     if refnos.is_empty() {
@@ -1185,8 +1190,8 @@ async fn query_pbs_room_nodes(refnos: &[RefnoEnum]) -> anyhow::Result<Vec<PBSRoo
     let refnos = refnos.into_iter().map(|refno| refno.to_pe_key()).join(",");
     let sql = format!(
         r#"
-        select type::thing('pbs',record::id(id)) as id,name,noun,fn::room_code(id)[0] as room_code,
-            (select fn::default_name(id) as name, noun, refno, type::thing('pbs',record::id(id)) as id, type::thing('pbs',record::id(owner)) as owner,
+        select type::record('pbs',record::id(id)) as id,name,noun,fn::room_code(id)[0] as room_code,
+            (select fn::default_name(id) as name, noun, refno, type::record('pbs',record::id(id)) as id, type::record('pbs',record::id(owner)) as owner,
             array::len(<-pe_owner) as children_cnt from (select value in from <-pe_owner)
             ) as children
             from [{}]
@@ -1216,7 +1221,7 @@ async fn query_pbs_children_by_refnos(
     let mut map = HashMap::new();
     let pes = refnos.into_iter().map(|refno| refno.to_pe_key()).join(",");
     let sql = format!(
-        r#"select fn::default_name(id) as name, noun, refno, type::thing('pbs',record::id(id)) as id, type::thing('pbs',record::id(owner)) as owner, array::len(<-pe_owner) as children_cnt  from array::flatten(select value in from [{}]<-pe_owner)"#,
+        r#"select fn::default_name(id) as name, noun, refno, type::record('pbs',record::id(id)) as id, type::record('pbs',record::id(owner)) as owner, array::len(<-pe_owner) as children_cnt  from array::flatten(select value in from [{}]<-pe_owner)"#,
         pes
     );
     let mut response = SUL_DB.query(sql).await?;

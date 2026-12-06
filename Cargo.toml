@@ -75,7 +75,7 @@ serde_json = "1"
 calamine = { git = "https://gitee.com/happydpc/calamine", rev = "f35ae176fa9f763851b236f7166e38a884efc8d6" }
 # 虚拟孔洞布尔预览（ADR-0031）：原生端 CSG 内核，与 gen-model ADR-029 同款，path 钉在
 # gen-model 锁定的同一个 rev（2233c5a）。只挂非 wasm 目标，见 crates/plant-csg。
-manifold-csg = { path = "../manifold-csg/crates/manifold-csg", default-features = false }
+manifold-csg = { git = "https://github.com/zmerlynn/manifold-csg", rev = "2233c5a1162eba981e3f43efcd39a6bc25581335", default-features = false }
 js-sys = "0.3"
 web-sys = "0.3"
 wasm-bindgen-futures = "0.4"

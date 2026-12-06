@@ -21,6 +21,7 @@
 
 use std::path::{Path, PathBuf};
 
+use aios_core::rs_surreal::IndexedResultsSerdeExt;
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -190,13 +191,13 @@ pub async fn stamp(dbnums: &[u32]) -> Result<IndexStamp> {
     let mut stamp: Vec<(u32, i32, u64)> = Vec::with_capacity(wanted.len());
     for (index, dbnum) in wanted.iter().enumerate() {
         let counted: Vec<CountRow> = response
-            .take(index)
+            .take_serde(index)
             .with_context(|| format!("设计库 {dbnum} 的行数反序列化失败"))?;
         // 空库的两种回法：`IndexCountScan` 回 `{count: 0}`，没有索引时退化成的
         // 那条路回空集。都是 0 行。
         stamp.push((*dbnum, 0, counted.first().map_or(0, |row| row.count)));
     }
-    let marks: Vec<(u32, i32)> = response.take(wanted.len()).unwrap_or_default();
+    let marks: Vec<(u32, i32)> = response.take_serde(wanted.len()).unwrap_or_default();
     for (dbnum, sesno) in marks {
         if let Some(row) = stamp.iter_mut().find(|(num, _, _)| *num == dbnum) {
             row.1 = sesno;
@@ -327,7 +328,7 @@ pub async fn load_corpus(
             .await
             .with_context(|| format!("取设计库 {dbnum} 的名字失败"))?;
         let rows: Vec<(RefnoEnum, String, String)> = response
-            .take(0)
+            .take_serde(0)
             .with_context(|| format!("设计库 {dbnum} 的名字反序列化失败"))?;
         corpus.extend(rows.into_iter().map(|(refno, name, noun)| NameHit {
             refno: refno.refno(),
