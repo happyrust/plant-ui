@@ -13,7 +13,7 @@
   <body>
     <canvas id="rs-plant"></canvas>
     <script type="module">
-      import init, { start } from "./pkg/rs-plant.js";
+      import init, { preload_font, start } from "./pkg/rs-plant.js";
 
       // 鼠标侧键（button 3 / 4）归应用的导航历史，不让浏览器拿去做页面后退 / 前进。
       // Chrome 是在侧键松开那一下决定翻页的，只看 pointerup / mouseup 有没有被取消；
@@ -72,10 +72,58 @@
         return current;
       }
 
-      const [config] = await Promise.all([
-        loadConfig(),
-        init(),
-      ]);
+      function isValidFontBytes(bytes) {
+        if (!bytes || bytes.length < 12) return false;
+        const b0 = bytes[0], b1 = bytes[1], b2 = bytes[2], b3 = bytes[3];
+        if (b0 === 0x00 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) return true;
+        const tag = String.fromCharCode(b0, b1, b2, b3);
+        return tag === "OTTO" || tag === "true" || tag === "ttcf";
+      }
+
+      async function loadFontFrom(url) {
+        try {
+          const response = await fetch(url);
+          if (!response.ok) {
+            console.warn(`font fetch HTTP ${response.status}: ${url}`);
+            return null;
+          }
+          const contentType = (response.headers.get("content-type") || "").toLowerCase();
+          if (contentType.includes("text/html") || contentType.includes("application/json")) {
+            console.warn(`font fetch unexpected content-type (${contentType}): ${url}`);
+            return null;
+          }
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          if (!isValidFontBytes(bytes)) {
+            console.warn(`font payload invalid SFNT header (${bytes.length} bytes): ${url}`);
+            return null;
+          }
+          return bytes;
+        } catch (error) {
+          console.warn(`font fetch failed (${url}):`, error);
+          return null;
+        }
+      }
+
+      const defaultFontPromise = loadFontFrom("./assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf");
+      const [config] = await Promise.all([loadConfig(), init()]);
+      const customAssetsUrl = typeof config.assets_url === "string"
+        ? config.assets_url.trim().replace(/\/+$/, "")
+        : "";
+      let fontBytes = null;
+      if (
+        customAssetsUrl &&
+        customAssetsUrl !== "assets" &&
+        customAssetsUrl !== "./assets" &&
+        customAssetsUrl !== "/assets"
+      ) {
+        fontBytes = await loadFontFrom(`${customAssetsUrl}/fonts/AlibabaPuHuiTi-2-55-Regular.ttf`);
+      }
+      if (!fontBytes) {
+        fontBytes = await defaultFontPromise;
+      }
+      if (fontBytes) {
+        preload_font(fontBytes);
+      }
       start("#rs-plant", JSON.stringify(config));
     </script>
   </body>

@@ -6,7 +6,6 @@ use syn::{DeriveInput, parse_quote};  // 使用syn库中的相关类型和宏
 use quote::quote;  // 使用quote宏
 use syn::Ident;  // 使用Ident类型
 use proc_macro2::Span;  // 使用Span类型
-use crate::get_default_pdms_db_info;  // 使用get_default_pdms_db_info函数
 use crate::tool::db_tool::db1_dehash;  // 使用db1_dehash函数
 use rust_format::{Formatter, RustFmt};  // 使用Formatter和RustFmt类型
 use crate::pdms_types::AttrInfo;
@@ -30,7 +29,7 @@ fn test_gen_att_type_structs() {
         }
     };
 
-    let db_info = get_default_pdms_db_info();  // 获取默认的数据库信息
+    let db_info = crate::PdmsDatabaseInfo::default();
     let mut mods_content = vec![];
     let mut entites_content = vec![];
     let mut type_registry_content = vec![];

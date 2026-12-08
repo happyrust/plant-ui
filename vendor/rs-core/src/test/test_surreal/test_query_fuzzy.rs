@@ -1,4 +1,4 @@
-use crate::{get_db_option, get_default_pdms_db_info, query_types, RefU64};
+use crate::{get_db_option, query_types, RefU64};
 
 ///获得branch下的所有托臂
 #[tokio::test]

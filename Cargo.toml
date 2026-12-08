@@ -12,7 +12,7 @@ members = [
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.1.20"
+version = "0.1.21"
 edition = "2024"
 
 [workspace.dependencies]
@@ -33,10 +33,10 @@ plant-mbd = { path = "../vendor/plant-mbd/crates/plant-mbd" }
 
 # 三维那一半的地基。Bevy 用 crates.io 的正式版（以前是 gitee.com/happydpc/bevy 的 fork，上游 main 在
 # 2025-06 的快照）。特性按 0.20.1 重列：相机、灯光、网格、着色器、材质各成一个特性，鼠标 / 键盘 /
-# 触摸输入各是一个特性，多线程执行器（`async_executor`、`multi_threaded`）要显式开；
+# 触摸输入各是一个特性；`async_executor` 全端开启，`multi_threaded` 仅在非 wasm32 目标（`crates/plant-ui-app/Cargo.toml`）开启；
 # `bevy_anti_aliasing` 改叫 `bevy_anti_alias`（E3D 外观的 FXAA 备选），`bevy_mesh_picking_backend` 改叫 `mesh_picking`。
 bevy = { version = "0.20.1", default-features = false, features = [
-    "std", "async_executor", "multi_threaded", "bevy_log",
+    "std", "async_executor", "bevy_log",
     "bevy_asset", "bevy_window", "bevy_winit", "mouse", "keyboard", "touch",
     "bevy_color", "bevy_image", "bevy_mesh", "bevy_camera", "bevy_light", "bevy_shader", "bevy_material",
     "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_anti_alias",
@@ -48,7 +48,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
 # `manage_clipboard`：两端的复制粘贴。原生走 arboard；浏览器靠 copy/cut/paste 事件
 # + navigator.clipboard，配套的快捷键放行见 vendor 里 web_clipboard.rs 的捕获拦截。
 bevy_egui = { path = "vendor/bevy_egui", default-features = false, features = [
-    "render", "default_fonts", "manage_clipboard", "open_url",
+    "render", "manage_clipboard", "open_url",
 ] }
 # 双端 spawn：原生走 tokio、浏览器走 spawn_local（view3d-migration.md 决定 5）
 # rev 28b30f8 = 上游 51aabcb + 一处改动：`sleep_updates` 在宿主退出（`UpdateTicks` 连同
@@ -65,11 +65,11 @@ bevy-wasm-tasks = { git = "https://github.com/happyrust/bevy-wasm-tasks", rev = 
 rfd = { version = "0.15", default-features = false }
 
 # egui 0.37 起 `default_fonts` 不再是缺省特性，原先缺省字体里的两款单色 emoji 也拆成了
-# `monochrome_emoji_fonts`。两个都开：`fonts::definitions()` 是在 `FontDefinitions::default()` 上加自己的
-# 字体，后备链要与 0.35 时一样（Hack / Ubuntu-Light / NotoEmoji / emoji-icon-font）。
+# `monochrome_emoji_fonts`。非 wasm32 目标在 `crates/plant-ui/Cargo.toml` 中开启这两个特性，
+# 使桌面端后备链与 0.35 一致（Hack / Ubuntu-Light / NotoEmoji / emoji-icon-font）；wasm32 端走外置常规字体。
 # `experimental`：0.37 把文本框的内边距与最小高度挪进了主题，要钉回原值得实现 `StyleProvider`
 # （见 style/theme_tokens.rs），而这个 trait 只在该特性下公开。它只放开可见性，不改运行时行为。
-egui = { version = "0.37.0", features = ["default_fonts", "monochrome_emoji_fonts", "experimental"] }
+egui = { version = "0.37.0", features = ["experimental"] }
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit", "inspection"] }
 egui_extras = "0.37"
 egui_dock = "0.22.0"
@@ -121,3 +121,12 @@ egui-phosphor = { path = "vendor/forks/egui-phosphor" }
 # egui upstream advice: optimize deps for runtime smoothness, keep own code at 0 for fast incremental builds
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "none"
+debug = false

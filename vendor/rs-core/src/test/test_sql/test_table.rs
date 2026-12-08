@@ -1,11 +1,10 @@
-use crate::get_default_pdms_db_info;
 use crate::test::test_sql::get_version_conn;
 
 #[test]
 fn test_create_table() {
-    let db_info = get_default_pdms_db_info();
+    let db_info = crate::PdmsDatabaseInfo::default();
 
-    let create_sql = db_info.gen_create_table_sql("BOX").unwrap();
+    let create_sql = db_info.gen_create_table_sql("BOX");
     dbg!(&create_sql);
 }
 

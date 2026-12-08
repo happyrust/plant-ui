@@ -1,13 +1,10 @@
 use crate::orm::traits::*;
-use crate::tool::db_tool::db1_dehash;
-use crate::{get_default_pdms_db_info, orm};
+use crate::orm;
 use anyhow::anyhow;
 use bevy_reflect::{ReflectFromReflect, structs::DynamicStruct};
 use sea_orm::DatabaseBackend;
 
-pub fn get_all_create_table_sqls() -> anyhow::Result<Vec<String>> {
-    let db_info = get_default_pdms_db_info(); // 获取默认的数据库信息
-
+pub fn get_all_create_table_sqls(db_info: &crate::PdmsDatabaseInfo) -> anyhow::Result<Vec<String>> {
     let mut sqls = vec![gen_create_table_sql_reflect("pdms_element")?];
     let type_sqls = db_info.gen_all_create_table_sql();
     sqls.extend_from_slice(&type_sqls);
@@ -69,7 +66,8 @@ pub fn gen_insert_many_sql(
 
 #[test]
 fn test_do_op_reflect_sql() {
-    let sqls = get_all_create_table_sqls().unwrap_or_default();
+    let db_info = crate::PdmsDatabaseInfo::default();
+    let sqls = get_all_create_table_sqls(&db_info).unwrap_or_default();
     let merged_sql = sqls.join(";");
     dbg!(merged_sql);
 

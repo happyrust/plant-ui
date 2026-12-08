@@ -396,8 +396,7 @@ impl PdmsDatabaseInfo {
         }
     }
 
-    pub fn save(&self, path: Option<&str>) -> anyhow::Result<()> {
-        let path = path.unwrap_or("all_attr_info.json");
+    pub fn save(&self, path: &str) -> anyhow::Result<()> {
         let bytes = serde_json::to_string(self)?;
         let mut file = std::fs::File::create(path)?;
         let _ = file.write_all(bytes.as_bytes());

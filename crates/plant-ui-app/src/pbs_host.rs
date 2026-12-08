@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use eframe::egui;
+use egui;
 use plant_ui::pbs_tree::{
     Fed, LARGE_LOAD_CONFIRM_THRESHOLD, PbsNodeId, PbsNodesResponse, PbsPathResponse,
     PbsRebuildAccepted, PbsRefnosResponse, PbsRootsStatus, PbsTargetEye, PbsTreeAction,

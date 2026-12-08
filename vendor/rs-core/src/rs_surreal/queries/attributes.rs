@@ -151,7 +151,6 @@ impl AttributeQueryService {
     /// * 如果查询失败会返回错误
     pub async fn get_ui_named_attmap(refno_enum: RefnoEnum) -> Result<NamedAttrMap> {
         let mut attmap = Self::get_named_attmap_with_uda(refno_enum).await?;
-        attmap.fill_explicit_default_values();
         
         let mut refno_fields: Vec<RefnoEnum> = vec![];
         let mut keys = vec![];

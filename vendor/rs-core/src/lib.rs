@@ -21,6 +21,7 @@ extern crate serde_json;
 pub mod accel_tree;
 pub mod aios_db_mgr;
 pub mod aql_types;
+pub mod attr_types;
 pub mod axis_param;
 
 pub mod basic;
@@ -150,32 +151,6 @@ pub fn try_get_db_option() -> anyhow::Result<&'static DbOption> {
             .add_source(File::with_name("DbOption"))
             .build()?;
         Ok(s.try_deserialize::<DbOption>()?)
-    })
-}
-
-///获取默认的数据库属性元数据信息
-pub fn get_default_pdms_db_info() -> &'static PdmsDatabaseInfo {
-    static INSTANCE: OnceCell<PdmsDatabaseInfo> = OnceCell::new();
-    INSTANCE.get_or_init(|| {
-        //会动态维护这个json，所以需要通过文件来加载
-        //使用feature，来选择是否加载文件，还是使用include_str
-        let mut string = String::new();
-        #[cfg(feature = "load_file")]
-        {
-            let mut file = File::open("all_attr_info.json").unwrap();
-            file.read_to_string(&mut string);
-        }
-
-        #[cfg(not(feature = "load_file"))]
-        {
-            string = include_str!("../all_attr_info.json").to_string();
-        }
-
-        let mut db_info = serde_json::from_str::<PdmsDatabaseInfo>(&string).unwrap();
-        db_info.fill_named_map();
-        // dbinfo.fix();
-        // dbinfo.save(None);
-        db_info
     })
 }
 

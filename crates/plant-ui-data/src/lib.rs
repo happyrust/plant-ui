@@ -682,7 +682,7 @@ pub struct Attr {
 }
 
 /// 元素的 UI 属性表：走 `get_ui_named_attmap`（含 UDA、引用转全名、
-/// POS/ORI 转 PDMS 方位串、unset 补齐），格式化成显示串。
+/// POS/ORI 转 PDMS 方位串），格式化成显示串。
 /// BTreeMap 保证字母序，分组逻辑在 App 侧。
 ///
 /// 类型另取自 `get_named_attmap_with_uda`：UI 版会把引用和未设值都压成
@@ -695,13 +695,7 @@ pub async fn element_props(refno: RefnoEnum) -> Result<Vec<Attr>> {
         return Err(ElementDeleted(refno.refno()).into());
     }
     let attmap = aios_core::get_ui_named_attmap(refno).await?;
-    let mut raw = aios_core::get_named_attmap_with_uda(refno).await.ok();
-    // UI 版取类型之前先补了一轮字典默认值，这里不补两张表的键集就对不上：凡是取自
-    // 默认值的属性在 raw 里查不到，`map_or` 会把它们一律当成 Opaque 锁成只读。
-    // 实测一个 BRAN 有 32 个键走这条路，其中 9 个是本该可编辑的标量。
-    if let Some(raw) = &mut raw {
-        raw.fill_explicit_default_values();
-    }
+    let raw = aios_core::get_named_attmap_with_uda(refno).await.ok();
     Ok(attmap
         .map
         .iter()

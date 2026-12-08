@@ -423,7 +423,6 @@ pub async fn query_refnos_to_names_list(refnos: &[RefnoEnum]) -> anyhow::Result<
 
 pub async fn get_ui_named_attmap(refno_enum: RefnoEnum) -> anyhow::Result<NamedAttrMap> {
     let mut attmap = get_named_attmap_with_uda(refno_enum).await?;
-    attmap.fill_explicit_default_values();
     let mut refno_fields: Vec<RefnoEnum> = vec![];
     let mut keys = vec![];
     let mut unset_keys = vec![];

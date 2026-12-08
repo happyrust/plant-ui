@@ -53,7 +53,7 @@ use bevy_egui::{
 use bevy_egui::{EguiFullOutput, EguiOutput, EguiPostUpdateSet};
 use chrono::{DateTime, Utc};
 use command::ParsedCommand;
-use eframe::egui;
+use egui;
 use logs::Retry;
 use plant_ui::data_publish::{self, State as DataPublishState};
 use plant_ui::fonts;
@@ -117,6 +117,15 @@ fn main() {
 fn main() {}
 
 #[cfg(target_arch = "wasm32")]
+static WEB_ASSETS_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn preload_font(bytes: Vec<u8>) {
+    fonts::set_web_regular_font(bytes);
+}
+
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn start(canvas: String, config_json: String) -> Result<(), wasm_bindgen::JsValue> {
     if !canvas.starts_with('#') || canvas.len() < 2 {
@@ -154,10 +163,9 @@ pub fn start(canvas: String, config_json: String) -> Result<(), wasm_bindgen::Js
         .then(plant_ui::ViewportLookOverrides::from_query(&query))
         .apply(plant_ui::ViewportLook::default());
     settings_store::set_browser_look(look);
-    run(
-        &canvas,
-        config.assets_url.unwrap_or_else(|| "assets".into()),
-    );
+    let assets_url = config.assets_url.unwrap_or_else(|| "assets".into());
+    let _ = WEB_ASSETS_URL.set(assets_url.clone());
+    run(&canvas, assets_url);
     Ok(())
 }
 
@@ -722,6 +730,7 @@ fn reply_screenshot_to_egui(captured: On<ScreenshotCaptured>, replies: Query<&Sc
 fn show_app(
     mut contexts: EguiContexts,
     mut app: bevy::prelude::Local<Option<App>>,
+    #[cfg(target_arch = "wasm32")] mut web_font_applied: bevy::prelude::Local<bool>,
     mut view3d: bevy::prelude::ResMut<plant_ui_view3d::View3d>,
     tasks: bevy_wasm_tasks::Tasks,
     windows: bevy::prelude::Query<&Window, bevy::prelude::With<bevy::window::PrimaryWindow>>,
@@ -730,6 +739,47 @@ fn show_app(
     let first_frame = app.is_none();
     if first_frame {
         attach_inspection(ctx);
+        #[cfg(target_arch = "wasm32")]
+        if fonts::has_web_regular_font() {
+            *web_font_applied = true;
+        } else {
+            let ctx_clone = ctx.clone();
+            let assets_url = WEB_ASSETS_URL
+                .get()
+                .cloned()
+                .unwrap_or_else(|| "assets".into());
+            wasm_bindgen_futures::spawn_local(async move {
+                let primary = format!(
+                    "{}/fonts/AlibabaPuHuiTi-2-55-Regular.ttf",
+                    assets_url.trim_end_matches('/')
+                );
+                let fallback = "/assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf".to_owned();
+                let mut candidates = vec![primary];
+                if candidates[0] != fallback {
+                    candidates.push(fallback);
+                }
+                let mut loaded = false;
+                for url in &candidates {
+                    let mut req = ehttp::Request::get(url);
+                    req.timeout = Some(std::time::Duration::from_secs(30));
+                    if let Ok(resp) = crate::http::fetch(req).await {
+                        if resp.ok && fonts::set_web_regular_font(resp.bytes) {
+                            let (defs, _) = fonts::definitions();
+                            ctx_clone.set_fonts(defs);
+                            ctx_clone.request_repaint();
+                            loaded = true;
+                            break;
+                        }
+                    }
+                }
+                if !loaded && !fonts::has_web_regular_font() {
+                    console_warn(&format!(
+                        "常规中文字体加载失败，已尝试: {}",
+                        candidates.join(", ")
+                    ));
+                }
+            });
+        }
     }
     let app = app.get_or_insert_with(|| {
         let (defs, warnings) = fonts::definitions();
@@ -740,6 +790,13 @@ fn show_app(
         theme_tokens::apply(ctx, &Tokens::light(), Density::Standard);
         App::new(ctx.clone(), warnings, weights_ready, &tasks)
     });
+    #[cfg(target_arch = "wasm32")]
+    if !*web_font_applied && fonts::has_web_regular_font() {
+        let (defs, _) = fonts::definitions();
+        ctx.set_fonts(defs);
+        ctx.request_repaint();
+        *web_font_applied = true;
+    }
     if !first_frame && app.font_weights_pending {
         app.font_weights_pending = false;
         set_weight_families_ready(true);

@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $clang = @(
   (Get-Command clang -ErrorAction SilentlyContinue).Source
@@ -26,26 +26,41 @@ if (-not $clang) {
   $env:AR_wasm32_unknown_unknown = Join-Path (Split-Path $clang) "llvm-ar.exe"
 }
 
-cargo build -p rs-plant --target wasm32-unknown-unknown --release
+$forgeCmd = Get-Command forge -ErrorAction SilentlyContinue
+if ($forgeCmd) {
+  forge build -p rs-plant --bin rs-plant --target wasm32-unknown-unknown --profile wasm-release
+} else {
+  cargo build -p rs-plant --bin rs-plant --target wasm32-unknown-unknown --profile wasm-release
+}
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $targetDir = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).target_directory
-$wasm = Join-Path $targetDir "wasm32-unknown-unknown/release/rs-plant.wasm"
+$wasm = Join-Path $targetDir "wasm32-unknown-unknown/wasm-release/rs-plant.wasm"
 
-if (-not (Get-Command wasm-bindgen -ErrorAction SilentlyContinue)) {
-  cargo install wasm-bindgen-cli --version 0.2.130 --locked
+$requiredBindgen = "0.2.130"
+$bindgenCmd = Get-Command wasm-bindgen -ErrorAction SilentlyContinue
+if (-not $bindgenCmd) {
+  cargo install wasm-bindgen-cli --version $requiredBindgen --locked
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} else {
+  $bindgenVer = (& wasm-bindgen --version 2>&1) -join " "
+  if ($bindgenVer -notmatch [regex]::Escape($requiredBindgen)) {
+    throw "wasm-bindgen 版本不匹配：期望 $requiredBindgen，实际为 $bindgenVer"
+  }
 }
 wasm-bindgen `
   --target web `
+  --remove-name-section `
+  --remove-producers-section `
   --out-dir web/public/pkg `
   --out-name rs-plant `
   $wasm
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+$pkgDir = Join-Path $PSScriptRoot "..\web\public\pkg"
+
 # `#[wasm_bindgen(inline_js = ...)]` is emitted as a separate ES module under
 # `pkg/snippets`. Keep the published package self-contained by moving those
 # snippets into the generated entry module, then remove their staging folder.
-$pkgDir = Join-Path $PSScriptRoot "..\web\public\pkg"
 $entryPath = Join-Path $pkgDir "rs-plant.js"
 $snippetDir = Join-Path $pkgDir "snippets"
 $entry = Get-Content -LiteralPath $entryPath -Raw
