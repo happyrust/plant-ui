@@ -5786,6 +5786,47 @@ impl App {
                             data_publish::PreviewStatus::Failed("数据服务线程不可用".into());
                     }
                 }
+                Cmd::OpenMetadataDiagnose(launch) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.data_api_url.trim().is_empty() {
+                        self.logs.warn(
+                            &mut self.vm.logs,
+                            "无法打开元数据诊断页：未配置数据服务地址",
+                        );
+                    } else {
+                        match data_publish::build_metadata_diagnose_url(&self.data_api_url, &launch) {
+                            Ok(url) => {
+                                self.logs.info(
+                                    &mut self.vm.logs,
+                                    format!("已打开元数据诊断页：{url}"),
+                                );
+                                ctx.open_url(egui::OpenUrl { url, new_tab: true });
+                            }
+                            Err(reason) => {
+                                self.logs.warn(
+                                    &mut self.vm.logs,
+                                    format!("无法打开元数据诊断页：{reason}"),
+                                );
+                            }
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    match data_publish::build_metadata_diagnose_url(&self.data_api_url, &launch) {
+                        Ok(url) => {
+                            self.logs.info(
+                                &mut self.vm.logs,
+                                format!("已打开元数据诊断页：{url}"),
+                            );
+                            ctx.open_url(egui::OpenUrl { url, new_tab: true });
+                        }
+                        Err(reason) => {
+                            self.logs.warn(
+                                &mut self.vm.logs,
+                                format!("无法打开元数据诊断页：{reason}"),
+                            );
+                        }
+                    }
+                }
                 Cmd::SubmitRoomCodePublish(request) => {
                     if self
                         .bridge

@@ -735,6 +735,8 @@ pub enum Cmd {
     LookupDataPublishDeletions(data_publish::PublishRequest),
     /// 调用 rs-server `/api/metadata/previews` 只读提取预览数据。
     PreviewDataPublish(data_publish::PublishRequest),
+    /// 打开 rs-server 元数据诊断 / 步骤追踪网页，并自动带入当前提资范围。
+    OpenMetadataDiagnose(data_publish::MetadataDiagnoseLaunch),
     /// 新入口「三维数据提资」（`data_handover`）的动作：打开、提资前检查、更新到最新、预览、查待删除、
     /// 提交。旧入口「三维数据接口」照旧走上面那几条，两边的回包各落各的状态。
     DataHandover(data_handover::Action),

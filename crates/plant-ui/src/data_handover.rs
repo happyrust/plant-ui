@@ -22,8 +22,8 @@ use egui::{
 use egui_phosphor::regular as ph;
 
 use crate::data_publish::{
-    self, DeletionCandidate, DesignPhase, PreviewLayerChoice, PreviewStatus, PublishCategory,
-    PublishElement, PublishPreviewData, PublishRequest,
+    self, DeletionCandidate, PreviewLayerChoice, PreviewStatus, PublishCategory, PublishElement,
+    PublishPreviewData, PublishRequest,
 };
 use crate::data_publish_check::{self as check, Class, LibForm, LibRow, Outcome, Report, Verdict};
 use crate::model_update::Enqueued;
@@ -495,7 +495,7 @@ impl State {
         self.update_pending = false;
     }
 
-    /// 提资内容（标题、提资专业、设计阶段、提资元素）与点「提交」时记下的那一份不一样了。
+    /// 提资内容（标题、提资专业、提资元素）与点「提交」时记下的那一份不一样了。
     ///
     /// 「确认」交出去的是点「提交」那一刻的那一份（与旧入口同一个做法），而那之后表单与元素列表都还能动。
     fn content_changed(&self) -> bool {
@@ -503,7 +503,6 @@ impl State {
             let now = &self.form.request;
             sent.title != now.title
                 || sent.category != now.category
-                || sent.design_phase != now.design_phase
                 || sent.elements != now.elements
         })
     }
@@ -1463,19 +1462,6 @@ fn left_column(
                         );
                     }
                 });
-            ui.end_row();
-
-            form_label(ui, t, d, "设计阶段");
-            widgets::segmented(
-                ui,
-                t,
-                d,
-                &mut state.form.request.design_phase,
-                &[
-                    (DesignPhase::Preliminary, "初设"),
-                    (DesignPhase::Detailed, "施设"),
-                ],
-            );
             ui.end_row();
         });
 
@@ -2614,6 +2600,21 @@ fn footer_actions(
         cmds.push(own(cmd));
     }
 
+    let diag_avail = data_publish::diagnose_availability(&state.form.request);
+    let diag_btn = ui.add_enabled(
+        diag_avail.is_ok(),
+        widgets::button(t, d, "提取诊断"),
+    );
+    let diag_btn = match diag_avail {
+        Ok(()) => diag_btn.on_hover_text("在浏览器打开元数据诊断页，自动带入当前范围并加载诊断信息"),
+        Err(reason) => diag_btn.on_disabled_hover_text(reason),
+    };
+    if diag_btn.clicked() {
+        cmds.push(Cmd::OpenMetadataDiagnose(
+            data_publish::MetadataDiagnoseLaunch::from_request(state.form.request.clone()),
+        ));
+    }
+
     // 队列暂停或正在更新时，人要去的就是任务队列：给一枚直达，顺手把这扇窗收成一条、别挡着。
     let wants_queue = matches!(
         model.side,
@@ -3347,7 +3348,7 @@ mod tests {
         /// 对提资内容的一种改法。
         type Edit = fn(&mut State);
         let q = caught_up_8000();
-        let edits: [(&str, Edit); 6] = [
+        let edits: [(&str, Edit); 5] = [
             ("移出一个元素", |state: &mut State| {
                 state.remove(&[refno(2)])
             }),
@@ -3363,9 +3364,6 @@ mod tests {
             }),
             ("改提资专业", |state: &mut State| {
                 state.form.request.category = PublishCategory::Electrical;
-            }),
-            ("改设计阶段", |state: &mut State| {
-                state.form.request.design_phase = DesignPhase::Preliminary;
             }),
         ];
         for (what, edit) in edits {
@@ -4331,7 +4329,12 @@ mod tests {
         );
         assert_eq!(
             own(Cmd::SubmitDataPublish(request.clone())),
-            Cmd::DataHandover(Action::Publish(request))
+            Cmd::DataHandover(Action::Publish(request.clone()))
+        );
+        let launch = data_publish::MetadataDiagnoseLaunch::from_request(request);
+        assert_eq!(
+            own(Cmd::OpenMetadataDiagnose(launch.clone())),
+            Cmd::OpenMetadataDiagnose(launch)
         );
         assert_eq!(own(Cmd::GetWork), Cmd::GetWork);
     }

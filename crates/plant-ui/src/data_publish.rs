@@ -70,14 +70,189 @@ pub enum DesignPhase {
     Detailed,
 }
 
-impl DesignPhase {
-    pub const ALL: [Self; 2] = [Self::Preliminary, Self::Detailed];
+/// 跳转至 `rs-server` 元数据诊断 / 追踪网页的启动载荷。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataDiagnoseLaunch {
+    pub request: PublishRequest,
+    pub auto_trace: bool,
+    pub trace_refno: Option<String>,
+    pub instance_code: Option<String>,
+}
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Preliminary => "初设阶段",
-            Self::Detailed => "施设阶段",
+impl MetadataDiagnoseLaunch {
+    pub fn from_request(request: PublishRequest) -> Self {
+        Self {
+            request,
+            auto_trace: false,
+            trace_refno: None,
+            instance_code: None,
         }
+    }
+
+    pub fn for_trace(
+        request: PublishRequest,
+        trace_refno: Option<String>,
+        instance_code: Option<String>,
+    ) -> Self {
+        Self {
+            request,
+            auto_trace: true,
+            trace_refno,
+            instance_code,
+        }
+    }
+}
+
+const MAX_DEEP_LINK_REFNOS: usize = 100;
+
+fn encode_query_component(raw: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn is_refno_literal(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((left, right)) = trimmed.split_once('/') else {
+        return false;
+    };
+    !left.is_empty()
+        && !right.is_empty()
+        && left.bytes().all(|b| b.is_ascii_digit())
+        && right.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn normalize_refno_literal(raw: &str) -> Option<String> {
+    let normalized = raw.trim().replace('_', "/");
+    is_refno_literal(&normalized).then_some(normalized)
+}
+
+fn validate_http_base_url(base_url: &str) -> Result<&str, &'static str> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok("");
+    }
+    if trimmed.bytes().any(|b| {
+        b.is_ascii_whitespace() || b < 0x20 || b == 0x7f || matches!(b, b'@' | b'?' | b'#')
+    }) {
+        return Err("数据服务地址无效，仅支持不含凭据的 http/https 地址");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let after_scheme = if let Some(rest) = lower.strip_prefix("http://") {
+        &trimmed[trimmed.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("https://") {
+        &trimmed[trimmed.len() - rest.len()..]
+    } else {
+        return Err("数据服务地址无效，仅支持不含凭据的 http/https 地址");
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') {
+        return Err("数据服务地址无效，仅支持不含凭据的 http/https 地址");
+    }
+    Ok(trimmed)
+}
+
+fn route_supports_trace(discipline: &str, target: &str) -> bool {
+    matches!(
+        (discipline, target),
+        ("pipe", "bran") | ("pipe", "equi") | ("elec", "bran")
+    )
+}
+
+/// 校验当前提资请求是否可打开 `rs-server` 元数据诊断页。
+pub fn diagnose_availability(request: &PublishRequest) -> Result<(), &'static str> {
+    if request.elements.is_empty() {
+        return Err("请先添加至少一个提资元素");
+    }
+    if request.category.preview_route().is_none() {
+        return Err("当前提资类型暂不支持提取诊断页");
+    }
+    Ok(())
+}
+
+/// 按共享深链契约构造 `rs-server` 元数据诊断 / 步骤追踪页地址，打开后自动加载预览与调试信息。
+pub fn build_metadata_diagnose_url(
+    base_url: &str,
+    launch: &MetadataDiagnoseLaunch,
+) -> Result<String, &'static str> {
+    diagnose_availability(&launch.request)?;
+    let clean_base = validate_http_base_url(base_url)?;
+    let (discipline, target) = launch
+        .request
+        .category
+        .preview_route()
+        .ok_or("当前提资类型暂不支持提取诊断页")?;
+
+    let normalized_trace_refno = launch
+        .trace_refno
+        .as_deref()
+        .and_then(normalize_refno_literal);
+
+    let mut refnos = Vec::new();
+    let push_unique = |list: &mut Vec<String>, candidate: String| {
+        if candidate.is_empty() || list.iter().any(|existing| existing == &candidate) {
+            return;
+        }
+        list.push(candidate);
+    };
+    if let Some(priority) = &normalized_trace_refno {
+        push_unique(&mut refnos, priority.clone());
+    }
+    for element in &launch.request.elements {
+        if refnos.len() >= MAX_DEEP_LINK_REFNOS {
+            break;
+        }
+        push_unique(&mut refnos, element.refno.to_string().replace('_', "/"));
+    }
+
+    let encoded_refnos: Vec<String> = refnos
+        .into_iter()
+        .map(|refno| encode_query_component(&refno))
+        .collect();
+
+    let mut params = vec![
+        format!("discipline={discipline}"),
+        format!("target={target}"),
+        format!("refnos={}", encoded_refnos.join(",")),
+        "rvm=1".to_owned(),
+    ];
+    if discipline == "pipe"
+        && target == "bran"
+        && matches!(launch.request.design_phase, DesignPhase::Preliminary)
+    {
+        params.push("firstTime=1".to_owned());
+    }
+    params.push("autoPreview=1".to_owned());
+
+    if launch.auto_trace && route_supports_trace(discipline, target) {
+        params.push("autoTrace=1".to_owned());
+        if let Some(trace_refno) = normalized_trace_refno {
+            params.push(format!("traceRefno={}", encode_query_component(&trace_refno)));
+        }
+        if let Some(code) = launch
+            .instance_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params.push(format!("instanceCode={}", encode_query_component(code)));
+        }
+    } else {
+        params.push("autoDiagnose=1".to_owned());
+    }
+
+    let path = "/assets/metadata/index.html#/preview";
+    if clean_base.is_empty() {
+        Ok(format!("{path}?{}", params.join("&")))
+    } else {
+        Ok(format!("{clean_base}{path}?{}", params.join("&")))
     }
 }
 
@@ -365,7 +540,7 @@ pub fn show(
         .open(&mut window_open)
         .collapsible(false)
         .resizable(false)
-        .fixed_size([density.px(560.0), density.px(436.0)])
+        .fixed_size([density.px(560.0), density.px(400.0)])
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(space::S2, space::S2);
             let label_width = density.px(72.0);
@@ -401,19 +576,6 @@ pub fn show(
                                 );
                             }
                         });
-                    ui.end_row();
-
-                    form_label(ui, tokens, density, label_width, "设计阶段");
-                    widgets::segmented(
-                        ui,
-                        tokens,
-                        density,
-                        &mut state.request.design_phase,
-                        &[
-                            (DesignPhase::Detailed, "施设阶段"),
-                            (DesignPhase::Preliminary, "初设阶段"),
-                        ],
-                    );
                     ui.end_row();
                 });
 
@@ -537,6 +699,22 @@ pub fn show(
                     && let Some(cmd) = state.start_preview()
                 {
                     commands.push(cmd);
+                }
+                let diag_avail = diagnose_availability(&state.request);
+                let diag_btn = ui.add_enabled(
+                    diag_avail.is_ok(),
+                    widgets::button(tokens, density, "提取诊断"),
+                );
+                let diag_btn = match diag_avail {
+                    Ok(()) => diag_btn.on_hover_text(
+                        "在浏览器打开元数据诊断页，自动带入当前范围并加载诊断信息",
+                    ),
+                    Err(reason) => diag_btn.on_disabled_hover_text(reason),
+                };
+                if diag_btn.clicked() {
+                    commands.push(Cmd::OpenMetadataDiagnose(
+                        MetadataDiagnoseLaunch::from_request(state.request.clone()),
+                    ));
                 }
             });
         });
@@ -724,7 +902,7 @@ pub(crate) fn show_preview(
 ) -> Option<Cmd> {
     let mut open = state.preview_open;
     let mut close_requested = false;
-    let mut retry_cmd = None;
+    let mut action_cmd = None;
     let request = state
         .preview_request
         .clone()
@@ -781,7 +959,7 @@ pub(crate) fn show_preview(
                     ui,
                     tokens,
                     density,
-                    &format!("· {} · 已选 {} 个元素", request.design_phase.label(), request.elements.len()),
+                    &format!("· 已选 {} 个元素", request.elements.len()),
                 );
 
                 if let PreviewStatus::Ready(data) = &state.preview_status {
@@ -867,7 +1045,69 @@ pub(crate) fn show_preview(
                         )
                         .clicked()
                     {
-                        retry_cmd = state.start_preview();
+                        action_cmd = state.start_preview();
+                    }
+                    let diag_avail = diagnose_availability(&request);
+                    let diag_btn = ui.add_enabled(
+                        diag_avail.is_ok(),
+                        widgets::button(tokens, density, "提取诊断"),
+                    );
+                    let diag_btn = match diag_avail {
+                        Ok(()) => diag_btn.on_hover_text(
+                            "在浏览器打开元数据诊断页并自动加载提取诊断信息",
+                        ),
+                        Err(reason) => diag_btn.on_disabled_hover_text(reason),
+                    };
+                    if diag_btn.clicked() {
+                        action_cmd = Some(Cmd::OpenMetadataDiagnose(
+                            MetadataDiagnoseLaunch::from_request(request.clone()),
+                        ));
+                    }
+                    if let PreviewStatus::Ready(data) = &state.preview_status
+                        && let Some((discipline, target)) = request.category.preview_route()
+                        && route_supports_trace(discipline, target)
+                    {
+                        let trace_target = match state.preview_tab {
+                            PreviewTab::Instances => state.preview_selected_instance.and_then(|idx| {
+                                preview_active_layer(data, state.preview_layer)
+                                    .instances
+                                    .get(idx)
+                                    .map(|row| {
+                                        let refno = row
+                                            .refno
+                                            .as_deref()
+                                            .and_then(normalize_refno_literal);
+                                        let code = (!row.instance_code.trim().is_empty())
+                                            .then(|| row.instance_code.trim().to_owned());
+                                        (refno, code)
+                                    })
+                            }),
+                            PreviewTab::Skipped => data.skipped.first().map(|row| {
+                                let trimmed = row.refno.trim();
+                                if let Some(refno) = normalize_refno_literal(trimmed) {
+                                    (Some(refno), None)
+                                } else {
+                                    (None, (!trimmed.is_empty()).then(|| trimmed.to_owned()))
+                                }
+                            }),
+                            _ => None,
+                        };
+                        if let Some((trace_refno, instance_code)) = trace_target
+                            && ui
+                                .add(widgets::button(tokens, density, "步骤轨迹"))
+                                .on_hover_text(
+                                    "在浏览器打开提取步骤轨迹抽屉，定位选中实例或跳过节点",
+                                )
+                                .clicked()
+                        {
+                            action_cmd = Some(Cmd::OpenMetadataDiagnose(
+                                MetadataDiagnoseLaunch::for_trace(
+                                    request.clone(),
+                                    trace_refno,
+                                    instance_code,
+                                ),
+                            ));
+                        }
                     }
                 });
             });
@@ -948,9 +1188,23 @@ pub(crate) fn show_preview(
                                 .wrap(),
                             );
                             ui.add_space(space::S2);
-                            if ui.add(widgets::button(tokens, density, "重试")).clicked() {
-                                retry_cmd = state.start_preview();
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.add(widgets::button(tokens, density, "重试")).clicked() {
+                                    action_cmd = state.start_preview();
+                                }
+                                if diagnose_availability(&request).is_ok()
+                                    && ui
+                                        .add(widgets::button(tokens, density, "打开提取诊断"))
+                                        .on_hover_text(
+                                            "在浏览器打开元数据诊断页并自动加载诊断信息",
+                                        )
+                                        .clicked()
+                                {
+                                    action_cmd = Some(Cmd::OpenMetadataDiagnose(
+                                        MetadataDiagnoseLaunch::from_request(request.clone()),
+                                    ));
+                                }
+                            });
                         });
                     ui.add_space(space::S2);
                     preview_input_elements_tab(
@@ -1013,7 +1267,7 @@ pub(crate) fn show_preview(
         });
 
     state.preview_open = open && !close_requested;
-    retry_cmd
+    action_cmd
 }
 
 fn preview_active_layer<'a>(
@@ -2609,6 +2863,148 @@ mod tests {
     }
 
     #[test]
+    fn build_metadata_diagnose_url_encodes_refnos_and_flags() {
+        let empty = PublishRequest::default();
+        assert_eq!(diagnose_availability(&empty), Err("请先添加至少一个提资元素"));
+        assert!(build_metadata_diagnose_url("http://127.0.0.1:9099", &MetadataDiagnoseLaunch::from_request(empty)).is_err());
+
+        let mut room = PublishRequest::default();
+        room.category = PublishCategory::Room;
+        room.elements.push(PublishElement {
+            refno: RefU64::from_two_nums(201348705, 22),
+            name: "/R1".into(),
+        });
+        assert_eq!(diagnose_availability(&room), Err("当前提资类型暂不支持提取诊断页"));
+
+        let mut req = PublishRequest::default();
+        req.category = PublishCategory::Process;
+        req.design_phase = DesignPhase::Preliminary;
+        req.elements.push(PublishElement {
+            refno: RefU64::from_two_nums(201348705, 22),
+            name: "/B1".into(),
+        });
+        req.elements.push(PublishElement {
+            refno: RefU64::from_two_nums(201348705, 22),
+            name: "/B1-dup".into(),
+        });
+        req.elements.push(PublishElement {
+            refno: RefU64::from_two_nums(201348705, 23),
+            name: "/B2".into(),
+        });
+
+        let url = build_metadata_diagnose_url(
+            "http://127.0.0.1:9099/",
+            &MetadataDiagnoseLaunch::from_request(req.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "http://127.0.0.1:9099/assets/metadata/index.html#/preview?discipline=pipe&target=bran&refnos=201348705%2F22,201348705%2F23&rvm=1&firstTime=1&autoPreview=1&autoDiagnose=1"
+        );
+
+        let relative = build_metadata_diagnose_url(
+            "   ",
+            &MetadataDiagnoseLaunch::from_request(req),
+        )
+        .unwrap();
+        assert!(relative.starts_with("/assets/metadata/index.html#/preview?"));
+
+        let mut many = PublishRequest::default();
+        many.category = PublishCategory::Electrical;
+        for idx in 1..=120 {
+            many.elements.push(PublishElement {
+                refno: RefU64::from_two_nums(24381, idx),
+                name: format!("E{idx}"),
+            });
+        }
+        let capped = build_metadata_diagnose_url(
+            "http://127.0.0.1:9099",
+            &MetadataDiagnoseLaunch::from_request(many),
+        )
+        .unwrap();
+        let refnos_param = capped
+            .split("refnos=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        assert_eq!(refnos_param.split(',').count(), MAX_DEEP_LINK_REFNOS);
+    }
+
+    #[test]
+    fn build_metadata_diagnose_url_handles_trace_mode_and_fallback() {
+        let mut pipe_req = PublishRequest::default();
+        pipe_req.category = PublishCategory::Process;
+        pipe_req.elements.push(PublishElement {
+            refno: RefU64::from_two_nums(201348705, 22),
+            name: "/B1".into(),
+        });
+        let trace_url = build_metadata_diagnose_url(
+            "http://127.0.0.1:9099",
+            &MetadataDiagnoseLaunch::for_trace(
+                pipe_req.clone(),
+                Some("201348705_22".into()),
+                Some("1RX01-P01-B1".into()),
+            ),
+        )
+        .unwrap();
+        assert!(trace_url.contains("autoTrace=1"));
+        assert!(!trace_url.contains("autoDiagnose=1"));
+        assert!(trace_url.contains("traceRefno=201348705%2F22"));
+        assert!(trace_url.contains("instanceCode=1RX01-P01-B1"));
+
+        let bad_refno_trace = build_metadata_diagnose_url(
+            "http://127.0.0.1:9099",
+            &MetadataDiagnoseLaunch::for_trace(
+                pipe_req.clone(),
+                Some("UNMAPPED_CODE".into()),
+                Some("UNMAPPED_CODE".into()),
+            ),
+        )
+        .unwrap();
+        assert!(bad_refno_trace.contains("autoTrace=1"));
+        assert!(!bad_refno_trace.contains("traceRefno="));
+        assert!(bad_refno_trace.contains("instanceCode=UNMAPPED_CODE"));
+
+        let mut inst_req = PublishRequest::default();
+        inst_req.category = PublishCategory::Instrumentation;
+        inst_req.elements.push(PublishElement {
+            refno: RefU64::from_two_nums(24381, 9),
+            name: "/I1".into(),
+        });
+        let fallback_url = build_metadata_diagnose_url(
+            "http://127.0.0.1:9099",
+            &MetadataDiagnoseLaunch::for_trace(inst_req, Some("24381/9".into()), None),
+        )
+        .unwrap();
+        assert!(fallback_url.contains("autoDiagnose=1"));
+        assert!(!fallback_url.contains("autoTrace=1"));
+
+        assert_eq!(
+            normalize_refno_literal("201348705_22"),
+            Some("201348705/22".to_owned())
+        );
+
+        let launch = MetadataDiagnoseLaunch::from_request(pipe_req);
+        for invalid_base in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://user:pass@127.0.0.1:9099",
+            "http://127.0.0.1:9099?token=secret",
+            "http://127.0.0.1:9099#fragment",
+            "http://",
+            "http://:9099",
+        ] {
+            assert!(
+                build_metadata_diagnose_url(invalid_base, &launch).is_err(),
+                "expected invalid base_url to fail: {invalid_base}"
+            );
+        }
+        assert!(build_metadata_diagnose_url("https://host.local:8443/prefix/", &launch).is_ok());
+    }
+
+    #[test]
     fn preview_tables_support_filter_sort_and_tsv_export() {
         let inst_a = PreviewInstanceRow {
             object_model_code: "PE_SEG_PIPSEG".into(),
@@ -2802,5 +3198,67 @@ mod tests {
             c1 || c2 || c3,
             "clicking directly on truncated_cell text should trigger row click"
         );
+    }
+
+    #[test]
+    fn publish_and_preview_windows_omit_design_phase_ui() {
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let tokens = Tokens::light();
+        let density = Density::Standard;
+        let workbench = WorkbenchVm::default();
+        let mut state = State::default();
+        state.open = true;
+        state.preview_open = true;
+        state.request.title = "测试提资".into();
+        state.add_element(PublishElement {
+            refno: RefU64::from_two_nums(201348705, 22),
+            name: "/B1".into(),
+        });
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut rendered = Vec::new();
+        for _ in 0..2 {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            });
+            let _ = show(&ctx, &tokens, density, &workbench, &mut state);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            rendered.clear();
+            for clipped in &out.shapes {
+                collect_texts(&clipped.shape, &mut rendered);
+            }
+        }
+
+        let joined = rendered.join("\n");
+        assert!(joined.contains("标题"), "rendered text should contain 标题");
+        assert!(
+            joined.contains("提资内容"),
+            "rendered text should contain 提资内容"
+        );
+        assert!(
+            joined.contains("提资元素"),
+            "rendered text should contain 提资元素"
+        );
+        for forbidden in ["设计阶段", "初设阶段", "施设阶段"] {
+            assert!(
+                !joined.contains(forbidden),
+                "rendered text must not contain {forbidden}: {joined}"
+            );
+        }
+        assert_eq!(state.request.design_phase, DesignPhase::Detailed);
     }
 }
