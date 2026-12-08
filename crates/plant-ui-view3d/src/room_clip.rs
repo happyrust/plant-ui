@@ -1335,10 +1335,11 @@ fn run_of(body: &TubeBody, mesh: Option<&Mesh>, solid: &RoomSolid) -> Option<(Pr
         StraightKind::Component => {
             let mut order = [0_usize, 1, 2];
             order.sort_by(|a, b| size[*b].total_cmp(&size[*a]));
-            if !(size[order[0]] > 0.0) {
+            let longest = size[order[0]];
+            if longest.is_nan() || longest <= 0.0 {
                 return None;
             }
-            if size[order[0]] >= COMPONENT_AXIS_RATIO * size[order[1]] {
+            if longest >= COMPONENT_AXIS_RATIO * size[order[1]] {
                 return Some(planned(order[0]));
             }
             order
@@ -1382,8 +1383,8 @@ fn slice_mesh(mesh: &Mesh, axis: usize, lo: f32, hi: f32) -> Option<Slice> {
         normals: Vec::new(),
         cuts: [Vec::new(), Vec::new()],
     };
-    for triangle in indices.chunks_exact(3) {
-        let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|index| index as usize);
+    for triangle in indices.as_chunks::<3>().0 {
+        let [a, b, c] = triangle.map(|index| index as usize);
         let face = (points[b] - points[a])
             .cross(points[c] - points[a])
             .normalize_or_zero();
@@ -3046,7 +3047,7 @@ mod tests {
     fn slicing_keeps_what_lies_between_the_two_planes() {
         let duct = flanged_duct(1000.0);
         let slice = slice_mesh(&duct, 0, 30.0, 500.0).unwrap();
-        assert!(slice.positions.len() % 3 == 0 && !slice.positions.is_empty());
+        assert!(slice.positions.len().is_multiple_of(3) && !slice.positions.is_empty());
         assert!(slice.positions.iter().all(|p| p[0] >= 30.0 - 1e-4 && p[0] <= 500.0 + 1e-4));
         assert_eq!(slice.positions.len(), slice.normals.len());
         assert!(!slice.cuts[0].is_empty() && slice.cuts[0].iter().all(|p| p.x == 30.0));

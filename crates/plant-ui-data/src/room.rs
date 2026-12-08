@@ -159,6 +159,16 @@ pub fn straight_components_of(
         .collect()
 }
 
+/// [`lineage_sql`] 回来的一行：成员、它的 noun、父与父的 noun、祖父与祖父的 noun。
+type LineageRow = (
+    RefnoEnum,
+    Option<String>,
+    Option<RefnoEnum>,
+    Option<String>,
+    Option<RefnoEnum>,
+    Option<String>,
+);
+
 /// 一次直选多少个成员。大房间的成员上千，一条语句里塞几千个记录 id 既难读也难排查，按块走。
 const LINEAGE_CHUNK: usize = 1000;
 
@@ -167,14 +177,7 @@ async fn member_lineage(members: &[RefU64]) -> Result<HashMap<RefU64, Lineage>> 
     let mut lineage = HashMap::with_capacity(members.len());
     for chunk in members.chunks(LINEAGE_CHUNK) {
         let mut response = SUL_DB.query(lineage_sql(chunk)).await?.check()?;
-        let rows: Vec<(
-            RefnoEnum,
-            Option<String>,
-            Option<RefnoEnum>,
-            Option<String>,
-            Option<RefnoEnum>,
-            Option<String>,
-        )> = response.take(0)?;
+        let rows: Vec<LineageRow> = response.take(0)?;
         for (refno, noun, owner, owner_noun, grand_owner, grand_owner_noun) in rows {
             lineage.insert(
                 refno.refno(),
