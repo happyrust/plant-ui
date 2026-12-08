@@ -19,6 +19,9 @@
 //! 截断目标不只听宿主从类型上认出来的那一份（2026-12-09）：成员名下的直段与直管件也算，直段两端的构件
 //! 有一头在册的分支也算。分支名下的其它元素（路由成员：管件、阀门、支架件）不截，按位置定去留：
 //! 不是成员、又整件落在房间体外的藏起来，跨着墙的整件留着。分支出了房间，后面的就不画了。
+//!
+//! 改变换只对棱柱成立。不是棱柱、又跨着墙的直段与直管件（带法兰的风管直段、带横档的桥架）真切网格：逐三角对两个
+//! 半空间裁剪，第一截换掉子实体自己的网格，刀口的断口是截点的凸包；复原时把原来的网格换回去（[`slice`]）。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -412,6 +415,26 @@ impl Prisms {
     }
 }
 
+impl Prisms {
+    /// 直管件短而粗、从长短上判不出管轴时，问房间体：哪根棱柱轴的中线被房间体截成了几截，就沿哪根截
+    /// （2026-12-09）。方盒沿哪根轴都是棱柱，沿与墙相交的那根截，留下的就是房间体内的那一截；几根都
+    /// 被截到取最长的。直段不走这一条：它的管轴按构造就是局部 Z。
+    fn pick_by_room(&self, body: &TubeBody, solid: &RoomSolid) -> Option<Prism> {
+        if body.kind != StraightKind::Component {
+            return None;
+        }
+        self.0
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|prism| {
+                let (a, b) = axis_of(body, *prism);
+                matches!(plan_of(solid.inside_intervals(a, b)), Plan::Cut(_))
+            })
+            .max_by(|a, b| a.length().total_cmp(&b.length()))
+    }
+}
+
 /// 网格顶点在自己局部系里的包围盒；一个顶点都没有时为 `None`。
 fn local_bounds(positions: &[[f32; 3]]) -> Option<(Vec3, Vec3)> {
     let mut min = Vec3::INFINITY;
@@ -492,6 +515,11 @@ enum Outcome {
     Hidden,
     /// 补出来的兄弟段与断口。
     Cut(Vec<Entity>),
+    /// 真切过网格的：原来的网格（复原时换回去），与补出来的兄弟段和断口。
+    Sliced {
+        original: Handle<Mesh>,
+        extras: Vec<Entity>,
+    },
     Skipped,
 }
 
@@ -971,6 +999,16 @@ impl Active {
                         }
                     }
                 }
+                Outcome::Sliced { original, extras } => {
+                    if let Ok((_, _, _, _, _, mut mesh, _, _)) = tubes.get_mut(entity) {
+                        mesh.0 = original;
+                    }
+                    for extra in extras {
+                        if let Ok(mut extra) = commands.get_entity(extra) {
+                            extra.despawn();
+                        }
+                    }
+                }
                 Outcome::Whole | Outcome::Skipped => {}
             }
         }
@@ -983,6 +1021,21 @@ impl Active {
         self.restore_all(commands, tubes, parts);
         if let Ok(mut layer) = commands.get_entity(self.layer) {
             layer.despawn();
+        }
+    }
+
+    /// 截断目标名下直段两端的构件也算路由成员：数据层没给、或给不全路由成员时，至少挨着直段的管件
+    /// 能按位置定去留。在册的构件不进来，它们从不藏。
+    fn enrol_tube_ends(&mut self, root: &ModelRoot, segment: &TubeSegmentRoot) {
+        if !self.targets.contains(&root.refno) {
+            return;
+        }
+        for end in [&segment.0.from, &segment.0.to] {
+            if let Ok(end) = end.parse::<RefU64>()
+                && !self.targets.contains(&end)
+            {
+                self.route_parts.insert(end);
+            }
         }
     }
 
@@ -1062,7 +1115,9 @@ impl Active {
                         waiting.push(entity);
                         continue;
                     }
-                    PrismLookup::Found(found) => found.pick(body.kind),
+                    PrismLookup::Found(found) => found
+                        .pick(body.kind)
+                        .or_else(|| found.pick_by_room(body, solid)),
                 },
             };
             let Some(prism) = prism else {
@@ -1076,10 +1131,42 @@ impl Active {
                         self.counts.hidden += 1;
                         Outcome::Hidden
                     }
-                    Uncut::Crossing => {
-                        self.counts.skipped += 1;
-                        Outcome::Skipped
-                    }
+                    // 不是棱柱、又跨着墙：能说出管轴的真切网格，说不出的才原样画、计进「未能截断」。
+                    Uncut::Crossing => match run_of(body, meshes.get(&mesh.0), solid) {
+                        Some((run, Plan::Cut(pieces))) => {
+                            let target = CutTarget {
+                                body,
+                                model,
+                                pick: *pick,
+                                parent: child_of.parent(),
+                                mesh: &mut mesh,
+                                transform: &mut transform,
+                            };
+                            match slice(commands, meshes, section, target, run, &pieces) {
+                                Some((original, extras)) => {
+                                    self.counts.cut += 1;
+                                    Outcome::Sliced { original, extras }
+                                }
+                                None => {
+                                    self.counts.skipped += 1;
+                                    Outcome::Skipped
+                                }
+                            }
+                        }
+                        Some((_, Plan::Hidden)) => {
+                            *visibility = Visibility::Hidden;
+                            self.counts.hidden += 1;
+                            Outcome::Hidden
+                        }
+                        Some((_, Plan::Whole)) => {
+                            self.counts.whole += 1;
+                            Outcome::Whole
+                        }
+                        None => {
+                            self.counts.skipped += 1;
+                            Outcome::Skipped
+                        }
+                    },
                 };
                 self.done.insert(entity, outcome);
                 continue;
@@ -1211,6 +1298,270 @@ fn placement_of(
         (0, Plan::Hidden) => Uncut::Hidden,
         _ => Uncut::Crossing,
     }
+}
+
+/// 不是棱柱的直段 / 直管件沿哪根轴切、轴线被房间体截成什么样（2026-12-09）。管轴与两端从网格的局部包围盒读：
+/// 直段的管轴按构造是局部 Z；直管件取明显最长的那根（[`COMPONENT_AXIS_RATIO`]），判不出时取中线被房间体
+/// 截到的那根，几根都截到取最长的。说不出管轴时为 `None`。
+fn run_of(body: &TubeBody, mesh: Option<&Mesh>, solid: &RoomSolid) -> Option<(Prism, Plan)> {
+    let mesh = mesh?;
+    if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+        return None;
+    }
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return None;
+    };
+    let (min, max) = local_bounds(positions)?;
+    let size = max - min;
+    let run = |axis: usize| {
+        let mut centre = (min + max) * 0.5;
+        centre[axis] = 0.0;
+        Prism {
+            axis,
+            a0: min[axis],
+            a1: max[axis],
+            centre,
+        }
+    };
+    let planned = |axis: usize| {
+        let run = run(axis);
+        let (a, b) = axis_of(body, run);
+        (run, plan_of(solid.inside_intervals(a, b)))
+    };
+    match body.kind {
+        StraightKind::Segment => (size.z > 0.0).then(|| planned(2)),
+        StraightKind::Component => {
+            let mut order = [0_usize, 1, 2];
+            order.sort_by(|a, b| size[*b].total_cmp(&size[*a]));
+            if !(size[order[0]] > 0.0) {
+                return None;
+            }
+            if size[order[0]] >= COMPONENT_AXIS_RATIO * size[order[1]] {
+                return Some(planned(order[0]));
+            }
+            order
+                .into_iter()
+                .filter(|axis| size[*axis] > 0.0)
+                .map(planned)
+                .find(|(_, plan)| matches!(plan, Plan::Cut(_)))
+        }
+    }
+}
+
+/// 一份三角网沿局部某根轴留下 `[lo, hi]` 那一截之后的样子。
+struct Slice {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    /// 两头刀口上的截点（`lo` 一侧、`hi` 一侧），断口从它们来。
+    cuts: [Vec<Vec3>; 2],
+}
+
+impl Slice {
+    fn into_mesh(self) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
+    }
+}
+
+/// 真切网格（ADR-0028 2026-12-09 修订）：逐个三角形对 `axis ≥ lo`、`axis ≤ hi` 两个半空间裁剪，法线沿边
+/// 线性插值（网格没带法线就用面法线）。不是棱柱的直段只能这么截：改变换会把法兰、横档压扁。一片三角都
+/// 没留下时为 `None`。
+fn slice_mesh(mesh: &Mesh, axis: usize, lo: f32, hi: f32) -> Option<Slice> {
+    let (points, indices) = triangles_of(mesh)?;
+    let normals = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+        Some(VertexAttributeValues::Float32x3(normals)) if normals.len() == points.len() => {
+            Some(normals)
+        }
+        _ => None,
+    };
+    let mut slice = Slice {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        cuts: [Vec::new(), Vec::new()],
+    };
+    for triangle in indices.chunks_exact(3) {
+        let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|index| index as usize);
+        let face = (points[b] - points[a])
+            .cross(points[c] - points[a])
+            .normalize_or_zero();
+        let corner = |index: usize| {
+            let normal = normals.map_or(face, |normals| Vec3::from(normals[index]));
+            (points[index], normal)
+        };
+        let polygon = [corner(a), corner(b), corner(c)];
+        let polygon = clip_polygon(&polygon, axis, lo, true, &mut slice.cuts[0]);
+        let polygon = clip_polygon(&polygon, axis, hi, false, &mut slice.cuts[1]);
+        for k in 1..polygon.len().saturating_sub(1) {
+            for (point, normal) in [polygon[0], polygon[k], polygon[k + 1]] {
+                slice.positions.push(point.to_array());
+                slice.normals.push(normal.normalize_or_zero().to_array());
+            }
+        }
+    }
+    (!slice.positions.is_empty()).then_some(slice)
+}
+
+/// 一刀（Sutherland–Hodgman）：留下 `axis` 坐标在 `bound` 这一侧的部分，`keep_above` 留不小于它的那一侧。
+/// 新生的交点记进 `cuts`。
+fn clip_polygon(
+    polygon: &[(Vec3, Vec3)],
+    axis: usize,
+    bound: f32,
+    keep_above: bool,
+    cuts: &mut Vec<Vec3>,
+) -> Vec<(Vec3, Vec3)> {
+    let inside = |point: Vec3| {
+        if keep_above {
+            point[axis] >= bound
+        } else {
+            point[axis] <= bound
+        }
+    };
+    let mut kept = Vec::with_capacity(polygon.len() + 1);
+    for (index, &(point, normal)) in polygon.iter().enumerate() {
+        let (next, next_normal) = polygon[(index + 1) % polygon.len()];
+        if inside(point) {
+            kept.push((point, normal));
+        }
+        if inside(point) != inside(next) {
+            let t = (bound - point[axis]) / (next[axis] - point[axis]);
+            let mut crossing = point.lerp(next, t);
+            crossing[axis] = bound;
+            cuts.push(crossing);
+            kept.push((crossing, normal.lerp(next_normal, t)));
+        }
+    }
+    kept
+}
+
+/// 刀口上的断口：截点在刀面上的凸包，按扇形三角化，正反两面都给。薄壁风管、带横档的桥架截面是空心的，
+/// 断口照样盖满：它说的是「在这里被截断」，不是截面的形状。截点不足三个或共线时没有断口。
+fn cap_mesh(points: &[Vec3], axis: usize) -> Option<Mesh> {
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+    let level = points.first()?[axis];
+    let mut flat: Vec<(f32, f32)> = points.iter().map(|point| (point[u], point[v])).collect();
+    flat.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    flat.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-4 && (a.1 - b.1).abs() <= 1e-4);
+    if flat.len() < 3 {
+        return None;
+    }
+    let turn = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| {
+        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+    };
+    // 单调链：先下凸壳再上凸壳，每半条收尾时去掉与下半条重复的那个端点。
+    let mut hull: Vec<(f32, f32)> = Vec::with_capacity(flat.len() + 1);
+    for upper in [false, true] {
+        let start = hull.len();
+        let mut extend = |point: (f32, f32)| {
+            while hull.len() >= start + 2
+                && turn(hull[hull.len() - 2], hull[hull.len() - 1], point) <= 0.0
+            {
+                hull.pop();
+            }
+            hull.push(point);
+        };
+        if upper {
+            flat.iter().rev().copied().for_each(&mut extend);
+        } else {
+            flat.iter().copied().for_each(&mut extend);
+        }
+        hull.pop();
+    }
+    if hull.len() < 3 {
+        return None;
+    }
+    let lift = |(a, b): (f32, f32)| {
+        let mut point = Vec3::ZERO;
+        point[axis] = level;
+        point[u] = a;
+        point[v] = b;
+        point.to_array()
+    };
+    let mut facing = Vec3::ZERO;
+    facing[axis] = 1.0;
+    let mut positions = Vec::with_capacity((hull.len() - 2) * 6);
+    let mut normals = Vec::with_capacity(positions.capacity());
+    for k in 1..hull.len() - 1 {
+        for (corners, normal) in [([0, k, k + 1], facing), ([0, k + 1, k], -facing)] {
+            for corner in corners {
+                positions.push(lift(hull[corner]));
+                normals.push(normal.to_array());
+            }
+        }
+    }
+    Some(
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals),
+    )
+}
+
+/// 真切一件不是棱柱的直段 / 直管件：第一截换掉子实体自己的网格，其余每截补一个兄弟实体，每个落在管端之间的
+/// 刀口盖一片断口。变换不动。交回原来的网格（复原时换回去）与补出来的实体；网格读不出来、或哪一截切不出
+/// 东西时为 `None`，什么都不动。
+fn slice(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    section: &Handle<StandardMaterial>,
+    target: CutTarget<'_>,
+    run: Prism,
+    pieces: &[[f64; 2]],
+) -> Option<(Handle<Mesh>, Vec<Entity>)> {
+    let CutTarget {
+        body,
+        model,
+        pick,
+        parent,
+        mesh,
+        transform: _,
+    } = target;
+    let original = mesh.0.clone();
+    let source = meshes.get(&original)?;
+    let mut built = Vec::with_capacity(pieces.len());
+    for &[t0, t1] in pieces {
+        let lo = run.a0 + t0 as f32 * run.length();
+        let hi = run.a0 + t1 as f32 * run.length();
+        let piece = slice_mesh(source, run.axis, lo, hi)?;
+        let caps: Vec<Mesh> = [(t0, 0), (t1, 1)]
+            .into_iter()
+            .filter(|(t, _)| *t > 0.0 && *t < 1.0)
+            .filter_map(|(_, side)| cap_mesh(&piece.cuts[side], run.axis))
+            .collect();
+        built.push((piece.into_mesh(), caps));
+    }
+    let mut extras = Vec::new();
+    for (index, (piece, caps)) in built.into_iter().enumerate() {
+        let piece = meshes.add(piece);
+        if index == 0 {
+            mesh.0 = piece;
+        } else {
+            let sibling = commands.spawn((
+                Mesh3d(piece),
+                body.base,
+                model.clone(),
+                pick,
+                TubeExtra,
+                ChildOf(parent),
+            ));
+            extras.push(sibling.id());
+        }
+        for cap in caps {
+            let cap = commands.spawn((
+                Mesh3d(meshes.add(cap)),
+                MeshMaterial3d(section.clone()),
+                body.base,
+                pick,
+                TubeExtra,
+                NotShadowCaster,
+                ChildOf(parent),
+            ));
+            extras.push(cap.id());
+        }
+    }
+    Some((original, extras))
 }
 
 /// 一段要截的直段：子实体上截断要读写的那几样。
@@ -1391,6 +1742,9 @@ pub(crate) fn advance_room_clip(
             for (root, segment) in &segments {
                 active.adopt_branch(root, segment);
             }
+            for (root, segment) in &segments {
+                active.enrol_tube_ends(root, segment);
+            }
             for (entity, _, model, ..) in &tubes {
                 if active.targets.contains(&model.refno) && active.known.insert(entity) {
                     active.queue.push_back(entity);
@@ -1405,6 +1759,7 @@ pub(crate) fn advance_room_clip(
             // 重画 / 取回工作之后新装进来的直段与管件：接着按这间房来。
             for (root, segment) in &added_segments {
                 active.adopt_branch(root, segment);
+                active.enrol_tube_ends(root, segment);
             }
             for entity in &added {
                 if let Ok((_, _, model, ..)) = tubes.get(entity)
@@ -2025,9 +2380,10 @@ mod tests {
         assert_eq!(app.world().resource::<View3d>().room_clip_status(), None);
     }
 
-    /// 网格不是沿局部 Z 的棱柱、又穿着墙：不截，原样画，计进「未能截断」。
+    /// 网格不是沿局部 Z 的棱柱、又穿着墙：变换不动，真切网格，只留墙内那一截，刀口盖一片断口。
+    /// 关掉截断，原来的网格换回来。
     #[test]
-    fn a_non_prism_tube_is_left_alone_and_counted() {
+    fn a_non_prism_tube_is_cut_through_its_mesh() {
         let bran = RefU64::from(11);
         let mut app = test_app();
         let mut odd = cylinder_v3();
@@ -2042,20 +2398,29 @@ mod tests {
             &mut app,
             bran,
             tube_root(Vec3::new(500.0, 500.0, 500.0), Vec3::new(1500.0, 500.0, 500.0)),
-            odd,
+            odd.clone(),
             false,
         );
         app.update();
         app.update();
         assert_eq!(transform_of(&app, tube), Transform::IDENTITY);
-        assert_eq!(status(&app).skipped, 1);
+        let receipt = status(&app);
+        assert_eq!((receipt.cut, receipt.skipped), (1, 0));
+        let (_, max) = mesh_bounds(&app, tube);
+        assert!((max.z - 0.5).abs() < 1e-5, "原型 z ∈ [0, 1]，墙在一半处：{max:?}");
+        assert_eq!(extras(&mut app), (0, 1), "一截、一片断口");
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .set_room_truncation(false);
+        app.update();
+        assert_eq!(app.world().entity(tube).get::<Mesh3d>().unwrap().0, odd);
+        assert_eq!(extras(&mut app), (0, 0));
     }
 
-    /// 判不出管轴的件（R220 的电缆桥架直段那样，800 × 500 × 75 的扁方盒）按包围盒定去向：整件在
-    /// 房里记整段在内，整件在房外照样不画，只有穿着墙的原样画、计进「未能截断」。关掉截断，
-    /// 藏起来的那件复原。
+    /// 从长短上判不出管轴的件（R220 的电缆桥架直段那样，800 × 500 × 75 的扁方盒）：整件在房里记整段
+    /// 在内，整件在房外不画；穿着墙的问房间体，沿中线被墙截到的那根轴截断。关掉截断，藏起来的那件复原。
     #[test]
-    fn uncuttable_pieces_wholly_inside_or_outside_count_as_whole_or_hidden() {
+    fn a_stubby_straight_component_is_cut_along_the_axis_the_room_crosses() {
         let parts = [RefU64::from(31), RefU64::from(32), RefU64::from(33)];
         let mut app = test_app();
         let flat = prism_mesh(
@@ -2068,20 +2433,22 @@ mod tests {
         let at = |x: f32| Vec3::new(x, 400.0, 400.0);
         let inside = spawn_component(&mut app, parts[0], at(100.0), tray.clone());
         let outside = spawn_component(&mut app, parts[1], at(1100.0), tray.clone());
-        let crossing = spawn_component(&mut app, parts[2], at(600.0), tray);
+        let crossing = spawn_component(&mut app, parts[2], at(500.0), tray);
         app.update();
         app.update();
 
         let status = status(&app);
         assert_eq!(
             (status.cut, status.hidden, status.whole, status.skipped),
-            (0, 1, 1, 1)
+            (1, 1, 1, 0)
         );
-        assert_eq!(extras(&mut app), (0, 0), "一件都没截");
+        assert_eq!(extras(&mut app), (0, 1), "一截、一片断口");
         assert_eq!(visibility_of(&app, outside), Visibility::Hidden);
         assert_ne!(visibility_of(&app, inside), Visibility::Hidden);
         assert_ne!(visibility_of(&app, crossing), Visibility::Hidden);
-        assert_eq!(transform_of(&app, crossing), Transform::IDENTITY);
+        // 盒子沿 X 长 800、从 500 摆到 1300，墙在 1000：留下 5/8。
+        let kept = transform_of(&app, crossing);
+        assert!((kept.scale.x - 0.625).abs() < 1e-6, "{kept:?}");
 
         app.world_mut()
             .resource_mut::<View3d>()
@@ -2636,5 +3003,149 @@ mod tests {
         assert!((kept.scale.z - 0.5).abs() < 1e-6, "{kept:?}");
         assert_eq!(transform_of(&app, stranger), Transform::IDENTITY);
         assert_eq!(status(&app).cut, 1);
+    }
+
+    /// 这个子实体此刻挂着的网格在自己局部系里的包围盒。
+    fn mesh_bounds(app: &App, entity: Entity) -> (Vec3, Vec3) {
+        let handle = &app.world().entity(entity).get::<Mesh3d>().unwrap().0;
+        let mesh = app.world().resource::<Assets<Mesh>>().get(handle).unwrap();
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("网格没有顶点");
+        };
+        local_bounds(positions).unwrap()
+    }
+
+    /// 把两份三角网并成一份：顶点接在后面，索引顺移。
+    fn merged(a: Mesh, b: Mesh) -> Mesh {
+        let (mut points, mut indices) = triangles_of(&a).unwrap();
+        let (more, more_indices) = triangles_of(&b).unwrap();
+        let shift = points.len() as u32;
+        points.extend(more);
+        indices.extend(more_indices.into_iter().map(|index| index + shift));
+        let positions: Vec<[f32; 3]> = points.into_iter().map(|point| point.to_array()).collect();
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+            .with_inserted_indices(Indices::U32(indices))
+    }
+
+    /// 带法兰的风管直段：管身 x ∈ [0, length]、100 见方，起点一圈 60 厚、140 见方的法兰。法兰的顶点落在
+    /// x = 60 处，哪根轴都不是棱柱。
+    fn flanged_duct(length: f32) -> Mesh {
+        let square = |half: f32| [[-half, -half], [half, -half], [half, half], [-half, half]];
+        merged(
+            turned(prism_mesh(&square(50.0), 0.0, length), 0),
+            turned(prism_mesh(&square(70.0), 0.0, 60.0), 0),
+        )
+    }
+
+    /// 一刀留下的三角形都在区间里，刀口上的截点都在刀面上；区间盖住整份网格时一个截点都没有；区间在网格
+    /// 之外时什么都不剩。
+    #[test]
+    fn slicing_keeps_what_lies_between_the_two_planes() {
+        let duct = flanged_duct(1000.0);
+        let slice = slice_mesh(&duct, 0, 30.0, 500.0).unwrap();
+        assert!(slice.positions.len() % 3 == 0 && !slice.positions.is_empty());
+        assert!(slice.positions.iter().all(|p| p[0] >= 30.0 - 1e-4 && p[0] <= 500.0 + 1e-4));
+        assert_eq!(slice.positions.len(), slice.normals.len());
+        assert!(!slice.cuts[0].is_empty() && slice.cuts[0].iter().all(|p| p.x == 30.0));
+        assert!(!slice.cuts[1].is_empty() && slice.cuts[1].iter().all(|p| p.x == 500.0));
+        // 下刀处还在法兰里：截点外沿是法兰的 70，不是管身的 50。
+        let reach = slice.cuts[0].iter().map(|p| p.y.abs()).fold(0.0, f32::max);
+        assert!((reach - 70.0).abs() < 1e-4, "{reach}");
+        let whole = slice_mesh(&duct, 0, -1.0, 1001.0).unwrap();
+        assert!(whole.cuts.iter().all(Vec::is_empty));
+        assert!(slice_mesh(&duct, 0, 2000.0, 3000.0).is_none());
+    }
+
+    /// 断口是截点的凸包，正反两面：四个角点（外加重复点与边上的点）给两片三角×两面；共线的点没有断口。
+    #[test]
+    fn a_cap_is_the_convex_hull_of_the_cut_points() {
+        let at = |y: f32, z: f32| Vec3::new(500.0, y, z);
+        let points = [
+            at(-50.0, -50.0),
+            at(50.0, -50.0),
+            at(50.0, 50.0),
+            at(-50.0, 50.0),
+            at(50.0, 50.0),
+            at(0.0, -50.0),
+        ];
+        let cap = cap_mesh(&points, 0).unwrap();
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            cap.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("断口没有顶点");
+        };
+        assert_eq!(positions.len(), 12);
+        assert!(positions.iter().all(|p| p[0] == 500.0));
+        let (min, max) = local_bounds(positions).unwrap();
+        assert_eq!((min.y, min.z, max.y, max.z), (-50.0, -50.0, 50.0, 50.0));
+        assert!(cap_mesh(&[at(0.0, 0.0), at(1.0, 1.0), at(2.0, 2.0)], 0).is_none());
+        assert!(cap_mesh(&[], 0).is_none());
+    }
+
+    /// 带法兰的风管直段穿墙：哪根轴都不是棱柱，按最长的那根真切网格。墙内那一截留着（法兰没被压扁），
+    /// 刀口一片断口；关掉截断，原来的网格换回来。
+    #[test]
+    fn a_flanged_duct_is_cut_through_its_mesh_and_restored() {
+        let strt = RefU64::from(51);
+        let mut app = test_app();
+        let duct = add_mesh(&mut app, flanged_duct(1000.0));
+        activate_with(&mut app, vec![room_box()], &[], &[strt], true);
+        let piece = spawn_component(&mut app, strt, Vec3::new(500.0, 300.0, 500.0), duct.clone());
+        app.update();
+        app.update();
+        let receipt = status(&app);
+        assert_eq!(
+            (receipt.cut, receipt.hidden, receipt.whole, receipt.skipped),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(transform_of(&app, piece), Transform::IDENTITY, "变换不动，切的是网格");
+        let (min, max) = mesh_bounds(&app, piece);
+        assert!((max.x - 500.0).abs() < 1e-3, "墙在局部 x = 500 处：{max:?}");
+        assert!((min.y + 70.0).abs() < 1e-3, "法兰还是 70 宽：{min:?}");
+        assert_eq!(extras(&mut app), (0, 1), "一截、一片断口");
+
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .set_room_truncation(false);
+        app.update();
+        assert_eq!(app.world().entity(piece).get::<Mesh3d>().unwrap().0, duct);
+        assert_eq!(extras(&mut app), (0, 0));
+    }
+
+    /// 截断目标名下直段两端的构件算路由成员：数据层没给路由成员，墙外那一头的管件照样不画；在册的
+    /// 那一头不藏。
+    #[test]
+    fn the_fittings_at_a_target_tube_ends_are_placed_by_position() {
+        let (bran, inner, outer) = (RefU64::from(11), RefU64::from(21), RefU64::from(22));
+        let mut app = test_app();
+        let cylinder = add_mesh(&mut app, cylinder_v3());
+        let fitting = add_mesh(&mut app, part_box());
+        activate(&mut app, vec![room_box()], &[bran], true);
+        enrol(&mut app, &[inner], &[]);
+        let tube = spawn_tube(
+            &mut app,
+            bran,
+            tube_root(Vec3::new(500.0, 500.0, 500.0), Vec3::new(1500.0, 500.0, 500.0)),
+            cylinder,
+            false,
+        );
+        let tube_root_entity = app.world().entity(tube).get::<ChildOf>().unwrap().parent();
+        app.world_mut()
+            .entity_mut(tube_root_entity)
+            .insert(TubeSegmentRoot(plant_ui::TubeSegment {
+                ordinal: 0,
+                from: inner.to_string(),
+                to: outer.to_string(),
+            }));
+        let inner = spawn_part(&mut app, inner, Vec3::new(450.0, 500.0, 500.0), fitting.clone());
+        let outer = spawn_part(&mut app, outer, Vec3::new(1550.0, 500.0, 500.0), fitting);
+        app.update();
+        app.update();
+        assert_eq!(visibility_of(&app, outer), Visibility::Hidden);
+        assert_eq!(visibility_of(&app, inner), Visibility::Inherited);
+        assert_eq!(status(&app).parts_hidden, 1);
     }
 }
