@@ -938,6 +938,7 @@ fn truncation_vm(status: &plant_ui_view3d::RoomClipStatus) -> TruncationVm {
             carriers: status.carriers,
             components: status.components,
             found: status.found,
+            parts_hidden: status.parts_hidden,
         },
         RoomClipPhase::Unavailable(reason) => TruncationVm::Unavailable(reason.clone()),
     }
@@ -945,7 +946,7 @@ fn truncation_vm(status: &plant_ui_view3d::RoomClipStatus) -> TruncationVm {
 
 /// 截断做完那一句日志的正文。一段都没找到时不报一串零，说候选几根、为什么没截到。
 fn truncation_summary(status: &plant_ui_view3d::RoomClipStatus) -> String {
-    if status.carriers == 0 && status.components == 0 {
+    if status.carriers == 0 && status.components == 0 && status.found == 0 {
         return "没有可截的直段：这间房的成员里既没有挂直段的分支，也没有直管件".to_owned();
     }
     let candidates = format!(
@@ -963,8 +964,13 @@ fn truncation_summary(status: &plant_ui_view3d::RoomClipStatus) -> String {
     } else {
         String::new()
     };
+    let parts = if status.parts_hidden > 0 {
+        format!(" · 房间外管件 {} 件不画", status.parts_hidden)
+    } else {
+        String::new()
+    };
     format!(
-        "截断 {} 段 · 房间外 {} 段不画 · 整段在内 {} 段{skipped}（{candidates}）",
+        "截断 {} 段 · 房间外 {} 段不画 · 整段在内 {} 段{skipped}{parts}（{candidates}）",
         status.cut, status.hidden, status.whole
     )
 }
@@ -2723,17 +2729,17 @@ fn expand_room_model_targets(
     expanded
 }
 
-/// 房间视图的隔离指令（直段截断计划 §4.4）。
+/// 房间视图的隔离指令（直段截断计划 §4.4；2026-12-09 起由「只显示本房间」定，不再跟着截断开关走）。
 ///
-/// - 截断开：只认 refno。成员与截断候选（BRAN / HANG）进来，不按 owner 展开，也不并已加载范围。
-///   墙外的管件因此不再跟着整根分支亮起来，候选分支的直段交给视口截断。
-/// - 截断关：原来的口径，成员经已加载范围展开，refno 或 owner 命中都留。
+/// - 只显示本房间：只认 refno。成员与截断候选（路由容器）进来，不按 owner 展开，也不并已加载范围。
+/// - 关着（出厂）：成员经已加载范围展开，refno 或 owner 命中都留，同一装载范围里不属于这间房的
+///   模型照常显示。这间房的分支出了房间之后的那一截由视口按位置藏（直段截断、管件整件在外的不画）。
 ///
 /// 面板默认不进来：房间体图层已经把墙画成半透明，场景里的实体面板再亮，就是米色墙叠着蓝色墙。
 /// 房间体取不到时（`with_panels`）面板照旧进来，至少看得见墙。
 fn room_view_isolate(
     detail: &plant_ui_data::room::RoomDetail,
-    truncate: bool,
+    only_room: bool,
     scopes: &HashMap<RefU64, Vec<RefU64>>,
     with_panels: bool,
 ) -> plant_ui::ModelAction {
@@ -2741,7 +2747,7 @@ fn room_view_isolate(
     let wanted = |refno: &RefU64| with_panels || !panels.contains(refno);
     let mut seen = HashSet::new();
     let panel_seed = detail.panels.iter().filter(|_| with_panels);
-    if truncate {
+    if only_room {
         let refnos = panel_seed
             .chain(&detail.member_refnos)
             .chain(&detail.tube_carriers)
@@ -5974,6 +5980,7 @@ impl App {
                 Cmd::ShowPipeDimensions(refno) => self.show_pipe_dimensions(refno),
                 Cmd::ClearPipeDimensions => self.clear_pipe_dimensions(),
                 Cmd::SetTubeTruncation(on) => self.set_tube_truncation(on),
+                Cmd::SetRoomViewOnlyRoom(on) => self.set_room_view_only_room(on),
                 Cmd::SetViewportStats(on) => self.set_viewport_stats(on),
                 Cmd::FocusPane(pane) => self.state.focus(pane),
                 Cmd::ToggleDock(side) => self.state.toggle_dock(side),
@@ -7789,6 +7796,10 @@ impl App {
     fn truncate_tubes(&self) -> bool {
         self.settings_state.saved.room_view_truncate_tubes
     }
+    /// 「只显示本房间」开关此刻的值（设置里那一格）。
+    fn only_room(&self) -> bool {
+        self.settings_state.saved.room_view_only_room
+    }
 
     /// 房间视图的下半程（详情回来之后）：按开关隔离、去取房间体、挂 HUD。
     ///
@@ -7807,31 +7818,43 @@ impl App {
             return;
         }
         let truncate = self.truncate_tubes();
+        let only_room = self.only_room();
         // 换一间房：上一间的房间体整层撤掉，直段先复原，再按这一间截。
         self.pending_room_volume.push(RoomVolumeUpdate::Clear);
         self.room_view_epoch = self.room_view_epoch.wrapping_add(1);
         let epoch = self.room_view_epoch;
         self.view3d_commands.push(Cmd::Model(room_view_isolate(
             &detail,
-            truncate,
+            only_room,
             &self.model_scopes,
             false,
         )));
         self.logs.info(
             &mut self.vm.logs,
             format!(
-                "房间视图：{} · 面板 {} · 成员 {} · 截断直段 {}",
+                "房间视图：{} · 面板 {} · 成员 {} · 截断直段 {} · 只显示本房间 {}",
                 detail.room_num,
                 detail.panels.len(),
                 detail.member_count,
                 if truncate { "开" } else { "关" },
+                if only_room { "开" } else { "关" },
             ),
         );
+        if let Some(error) = &detail.route_members_error {
+            self.logs.warn(
+                &mut self.vm.logs,
+                format!(
+                    "房间 {} 的分支成员没取到：{error}；分支出了房间之后的管件这次藏不掉",
+                    detail.room_num
+                ),
+            );
+        }
         self.vm.room_view = Some(RoomViewVm {
             room,
             room_num: detail.room_num.clone(),
             member_count: detail.member_count,
             truncate,
+            only_room,
             truncation: TruncationVm::Loading { done: 0, total: 0 },
         });
         let unsent = if detail.panels.is_empty() {
@@ -7885,6 +7908,7 @@ impl App {
             }
         };
         let truncate = self.truncate_tubes();
+        let only_room = self.only_room();
         // 这一次的房间体要不要动相机：只有进视图那一下登记过账才算。这一句在帧号早退与兜底
         // 分流之后，过期回包走不到这里，账不会被吃掉。
         let frame = self
@@ -7908,7 +7932,7 @@ impl App {
         if std::mem::take(&mut ctx.volume_failed) {
             self.view3d_commands.push(Cmd::Model(room_view_isolate(
                 &ctx.detail,
-                truncate,
+                only_room,
                 &self.model_scopes,
                 false,
             )));
@@ -7926,6 +7950,8 @@ impl App {
                 panels: records,
                 carriers: ctx.detail.tube_carriers.clone(),
                 components: ctx.detail.straight_components.clone(),
+                members: ctx.detail.member_refnos.clone(),
+                route_members: ctx.detail.route_members.clone(),
                 truncate,
                 unavailable,
             }));
@@ -7935,6 +7961,7 @@ impl App {
     /// 取景账还立着才退回面板与成员的并集。
     fn room_volume_fallback(&mut self, reason: String) {
         let truncate = self.truncate_tubes();
+        let only_room = self.only_room();
         let Some(room) = self.room_view.as_ref().map(|ctx| ctx.room) else {
             return;
         };
@@ -7951,7 +7978,7 @@ impl App {
         ctx.announced = Some(truncate);
         self.view3d_commands.push(Cmd::Model(room_view_isolate(
             &ctx.detail,
-            truncate,
+            only_room,
             &self.model_scopes,
             true,
         )));
@@ -7978,6 +8005,7 @@ impl App {
     /// 视口复原或截断。
     fn set_tube_truncation(&mut self, on: bool) {
         self.settings_state.set_room_view_truncate_tubes(on);
+        let only_room = self.only_room();
         let saved = self.settings_state.saved.clone();
         self.persist_settings(&saved);
         let Some(ctx) = self.room_view.as_mut() else {
@@ -7987,7 +8015,7 @@ impl App {
         let volume_failed = ctx.volume_failed;
         self.view3d_commands.push(Cmd::Model(room_view_isolate(
             &ctx.detail,
-            on,
+            only_room,
             &self.model_scopes,
             volume_failed,
         )));
@@ -8008,6 +8036,33 @@ impl App {
         );
     }
 
+    /// HUD 上拨了「只显示本房间」：记进设置（桌面端落盘），正在进行的房间视图按新口径重新隔离。
+    /// 截断不受影响：这间房的分支照旧在墙上截断。
+    fn set_room_view_only_room(&mut self, on: bool) {
+        self.settings_state.set_room_view_only_room(on);
+        let saved = self.settings_state.saved.clone();
+        self.persist_settings(&saved);
+        let Some(ctx) = self.room_view.as_ref() else {
+            return;
+        };
+        self.view3d_commands.push(Cmd::Model(room_view_isolate(
+            &ctx.detail,
+            on,
+            &self.model_scopes,
+            ctx.volume_failed,
+        )));
+        if let Some(view) = self.vm.room_view.as_mut() {
+            view.only_room = on;
+        }
+        self.logs.info(
+            &mut self.vm.logs,
+            if on {
+                "只显示本房间已开：场景里只留这间房的成员与它们所在的分支"
+            } else {
+                "只显示本房间已关：同一装载范围里的其它模型照常显示"
+            },
+        );
+    }
     /// 视口 HUD 上拨了「统计」：记进设置（桌面端落盘）。视口量不量由 `show_app` 每帧照这一格报
     /// （`View3d::set_stats_enabled`），这里不另发命令；展开与收起也不写日志——面板自己看得见。
     fn set_viewport_stats(&mut self, on: bool) {
@@ -8067,13 +8122,13 @@ impl App {
     /// 整场重装之后还在房间视图里：隔离被冲掉了，按同一口径再隔离一次（快照只记第一次，退出照旧
     /// 回到进房间之前）；房间体也重取一次。新装进来的直段在新房间体到之前，照旧按旧的那层截。
     fn reapply_room_view_after_reload(&mut self) {
-        let truncate = self.truncate_tubes();
+        let only_room = self.only_room();
         let Some(ctx) = self.room_view.as_mut() else {
             return;
         };
         self.view3d_commands.push(Cmd::Model(room_view_isolate(
             &ctx.detail,
-            truncate,
+            only_room,
             &self.model_scopes,
             ctx.volume_failed,
         )));
@@ -10560,6 +10615,8 @@ mod tests {
             pending_recalc: false,
             tube_carriers: refnos(carriers),
             straight_components: Vec::new(),
+            route_members: Vec::new(),
+            route_members_error: None,
         }
     }
 
@@ -10630,6 +10687,7 @@ mod tests {
             carriers: 4,
             components: 2,
             found: 15 + skipped,
+            parts_hidden: 0,
         };
         assert_eq!(
             truncation_vm(&status(RoomClipPhase::Ready, 0)),
@@ -10641,6 +10699,7 @@ mod tests {
                 carriers: 4,
                 components: 2,
                 found: 15,
+                parts_hidden: 0,
             }
         );
         assert_eq!(

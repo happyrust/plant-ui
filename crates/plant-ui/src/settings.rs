@@ -157,6 +157,10 @@ pub struct Settings {
     /// 没这一格按出厂值。开关只在房间视图的 HUD 上，设置窗不另摆一行；「恢复默认值」会把它一起
     /// 恢复。
     pub room_view_truncate_tubes: bool,
+    /// 房间视图里只显示这间房的模型，还是连同一装载范围里的其它模型一起显示（`CONTEXT.md`
+    /// 「房间视图」）。出厂 `false`：别的管线照常显示，只有这间房的分支在墙上截断。老 `settings.ron`
+    /// 没这一格按出厂值。开关只在房间视图的 HUD 上。
+    pub room_view_only_room: bool,
     /// 三维视口外观（E3D 外观移植计划）。出厂 = E3D 外观 + 出厂 E3D 3.1 预设；老 `settings.ron`
     /// 没这一格就是出厂值，于是老用户升级即切到 E3D 外观，设置窗一键切回 PBR。随本文件按机器落盘。
     pub look: ViewportLook,
@@ -178,6 +182,7 @@ impl Default for Settings {
             mesh_dir: String::new(),
             tree_full_names: false,
             room_view_truncate_tubes: true,
+            room_view_only_room: false,
             look: ViewportLook::default(),
             viewport_stats: false,
         }
@@ -221,6 +226,13 @@ impl State {
     pub fn set_room_view_truncate_tubes(&mut self, on: bool) {
         self.saved.room_view_truncate_tubes = on;
         self.draft.room_view_truncate_tubes = on;
+    }
+
+    /// 房间视图 HUD 上拨了「只显示本房间」。与 [`Self::set_room_view_truncate_tubes`] 同一条规矩：已存与草稿
+    /// 一起改，落盘归宿主。
+    pub fn set_room_view_only_room(&mut self, on: bool) {
+        self.saved.room_view_only_room = on;
+        self.draft.room_view_only_room = on;
     }
 
     /// 视口 HUD 上拨了「统计」。与 [`Self::set_room_view_truncate_tubes`] 同一条规矩：已存与草稿一起改，落盘归宿主。
@@ -811,6 +823,10 @@ mod tests {
         state.set_room_view_truncate_tubes(false);
         assert!(!state.saved.room_view_truncate_tubes);
         assert!(!state.draft.room_view_truncate_tubes);
+        // 「只显示本房间」出厂关着，拨一下同样已存与草稿一起改。
+        assert!(!Settings::default().room_view_only_room);
+        state.set_room_view_only_room(true);
+        assert!(state.saved.room_view_only_room && state.draft.room_view_only_room);
         assert!(state.draft.tree_full_names, "草稿里别的改动留着");
         assert!(!state.saved.tree_full_names, "没存的改动不跟着落盘");
     }

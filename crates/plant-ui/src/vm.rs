@@ -1237,6 +1237,8 @@ pub struct RoomViewVm {
     pub member_count: usize,
     /// 「截断直段」开关此刻的值（设置里那一格）。
     pub truncate: bool,
+    /// 「只显示本房间」开关此刻的值（设置里那一格）。关着时同一装载范围里的其它模型照常显示。
+    pub only_room: bool,
     /// 房间体与截断走到哪一步了。截断关着时也照样走，房间体照样画成半透明。
     pub truncation: TruncationVm,
 }
@@ -1264,6 +1266,8 @@ pub enum TruncationVm {
         components: usize,
         /// 场景里找到的候选直段与直管件。截断开着而它为 0，就什么都没截到，HUD 说原因。
         found: usize,
+        /// 这间房的分支出了房间之后、整件在房间外而不画的管件网格数。
+        parts_hidden: usize,
     },
     /// 房间体取不全，这次不截断。带原因，HUD 与日志照原样说。
     Unavailable(String),

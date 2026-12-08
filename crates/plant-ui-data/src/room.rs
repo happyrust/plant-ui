@@ -69,28 +69,41 @@ pub struct RoomDetail {
     /// 参考号，以所属分支的 refno 渲染，所以截断只动这些分支名下的直段。第二部分不能省：旧的全量
     /// 重建路径不测直段，一根只有管件在册的分支得靠成员的父才认得出来。
     pub tube_carriers: Vec<RefU64>,
-    /// 直段截断要截的直管件（FTUB / STRT），按成员强度序去重。它们有自己的参考号、网格挂在
+    /// 直段截断要截的直管件（FTUB / STRT / CTSTRA），按成员强度序去重。它们有自己的参考号、网格挂在
     /// 自己名下，不随分支走。
     pub straight_components: Vec<RefU64>,
+    /// 路由成员：[`Self::tube_carriers`] 名下带模型的全部元素，首见去重。截断开着时，它们当中不是
+    /// 成员、又整件落在房间体外的不显示（分支出了房间之后的管件不画）。
+    pub route_members: Vec<RefU64>,
+    /// 路由成员没取到时的原因。取不到不算房间详情失败：直段照样截，只是房间外的管件藏不掉，
+    /// 宿主要把这句话说出来。
+    pub route_members_error: Option<String>,
 }
 
-/// 一个成员往上一层的身份：自己的 noun、父的 refno 与 noun（截断候选的归并材料）。
+/// 一个成员往上两层的身份：自己的 noun、父与祖父的 refno 与 noun（截断候选的归并材料）。
+/// 祖父那一层是为桥架留的：桥架件挂在 CTMTRL 下，路由容器 CWBRAN 还在上一层。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Lineage {
     pub noun: Option<String>,
     pub owner: Option<RefU64>,
     pub owner_noun: Option<String>,
+    pub grand_owner: Option<RefU64>,
+    pub grand_owner_noun: Option<String>,
 }
 
-/// 直段挂在谁名下：E3D 里带隐含直管的只有管道分支与支吊架分支。
+/// 路由容器：名下的元素沿一条路径排着的那一级。管道与风管的分支（BRAN）、支吊架分支（HANG）
+/// 带隐含直段；桥架分支（CWBRAN）没有隐含直段，它的直段是有参考号的 CTSTRA。
 fn is_tube_carrier(noun: Option<&str>) -> bool {
-    noun.map(str::trim)
-        .is_some_and(|noun| noun.eq_ignore_ascii_case("BRAN") || noun.eq_ignore_ascii_case("HANG"))
+    noun.map(str::trim).is_some_and(|noun| {
+        ["BRAN", "HANG", "CWBRAN"]
+            .iter()
+            .any(|carrier| noun.eq_ignore_ascii_case(carrier))
+    })
 }
 
 /// 截断候选的归并（[`RoomDetail::tube_carriers`] 的口径）。按 `members` 的顺序走、首见去重：
-/// 成员本身是 BRAN / HANG 的收自己，成员的父是 BRAN / HANG 的收那个父。`lineage` 里没有的成员
-/// （库里查不到的陈旧边）跳过。
+/// 成员本身是路由容器的收自己，成员的父是路由容器的收那个父；父不是而祖父是的收祖父（桥架件
+/// 隔着一层 CTMTRL）。`lineage` 里没有的成员（库里查不到的陈旧边）跳过。
 pub fn tube_carriers_of(members: &[RefU64], lineage: &HashMap<RefU64, Lineage>) -> Vec<RefU64> {
     let mut seen = HashSet::new();
     let mut carriers = Vec::new();
@@ -101,20 +114,30 @@ pub fn tube_carriers_of(members: &[RefU64], lineage: &HashMap<RefU64, Lineage>) 
         if is_tube_carrier(line.noun.as_deref()) && seen.insert(*member) {
             carriers.push(*member);
         }
-        if let Some(owner) = line.owner
-            && is_tube_carrier(line.owner_noun.as_deref())
-            && seen.insert(owner)
+        if is_tube_carrier(line.owner_noun.as_deref()) {
+            if let Some(owner) = line.owner
+                && seen.insert(owner)
+            {
+                carriers.push(owner);
+            }
+        } else if let Some(grand) = line.grand_owner
+            && is_tube_carrier(line.grand_owner_noun.as_deref())
+            && seen.insert(grand)
         {
-            carriers.push(owner);
+            carriers.push(grand);
         }
     }
     carriers
 }
 
-/// 直管件：有自己参考号的直管构件，E3D 的 FTUB（定长直管）与 STRT（风管等的直段）。
+/// 直管件：有自己参考号的直管构件，E3D 的 FTUB（定长直管）、STRT（风管等的直段）与 CTSTRA
+/// （桥架直段）。
 fn is_straight_component(noun: Option<&str>) -> bool {
-    noun.map(str::trim)
-        .is_some_and(|noun| noun.eq_ignore_ascii_case("FTUB") || noun.eq_ignore_ascii_case("STRT"))
+    noun.map(str::trim).is_some_and(|noun| {
+        ["FTUB", "STRT", "CTSTRA"]
+            .iter()
+            .any(|straight| noun.eq_ignore_ascii_case(straight))
+    })
 }
 
 /// 成员里的直管件（[`RoomDetail::straight_components`] 的口径），按 `members` 的顺序首见去重。
@@ -144,20 +167,52 @@ async fn member_lineage(members: &[RefU64]) -> Result<HashMap<RefU64, Lineage>> 
     let mut lineage = HashMap::with_capacity(members.len());
     for chunk in members.chunks(LINEAGE_CHUNK) {
         let mut response = SUL_DB.query(lineage_sql(chunk)).await?.check()?;
-        let rows: Vec<(RefnoEnum, Option<String>, Option<RefnoEnum>, Option<String>)> =
-            response.take(0)?;
-        for (refno, noun, owner, owner_noun) in rows {
+        let rows: Vec<(
+            RefnoEnum,
+            Option<String>,
+            Option<RefnoEnum>,
+            Option<String>,
+            Option<RefnoEnum>,
+            Option<String>,
+        )> = response.take(0)?;
+        for (refno, noun, owner, owner_noun, grand_owner, grand_owner_noun) in rows {
             lineage.insert(
                 refno.refno(),
                 Lineage {
                     noun,
                     owner: owner.map(|owner| owner.refno()),
                     owner_noun,
+                    grand_owner: grand_owner.map(|owner| owner.refno()),
+                    grand_owner_noun,
                 },
             );
         }
     }
     Ok(lineage)
+}
+
+/// 一次问多少个路由容器的后代。每个容器一句，一趟发一块。
+const ROUTE_MEMBER_CHUNK: usize = 200;
+
+/// 路由成员（[`RoomDetail::route_members`] 的口径）：每个路由容器名下带模型的全部元素，按容器的
+/// 次序、首见去重。容器自己不算。
+async fn route_members_of(carriers: &[RefU64]) -> Result<Vec<RefU64>> {
+    let own: HashSet<RefU64> = carriers.iter().copied().collect();
+    let mut seen = HashSet::new();
+    let mut members = Vec::new();
+    for chunk in carriers.chunks(ROUTE_MEMBER_CHUNK) {
+        let mut response = SUL_DB.query(route_members_sql(chunk)).await?.check()?;
+        for slot in 0..chunk.len() {
+            let kids: Vec<RefnoEnum> = response.take(slot)?;
+            for kid in kids {
+                let kid = kid.refno();
+                if !own.contains(&kid) && seen.insert(kid) {
+                    members.push(kid);
+                }
+            }
+        }
+    }
+    Ok(members)
 }
 
 /// 房间浏览器的一行（S14）。
@@ -366,6 +421,10 @@ pub async fn room_detail(room: RefnoEnum, preview: usize) -> Result<Option<RoomD
             straight_components_of(&member_refnos, &lineage),
         )
     };
+    let (route_members, route_members_error) = match route_members_of(&tube_carriers).await {
+        Ok(members) => (members, None),
+        Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+    };
 
     let room_num = room_num_of_name(&name);
     Ok(Some(RoomDetail {
@@ -380,6 +439,8 @@ pub async fn room_detail(room: RefnoEnum, preview: usize) -> Result<Option<RoomD
         pending_recalc,
         tube_carriers,
         straight_components,
+        route_members,
+        route_members_error,
     }))
 }
 
@@ -688,15 +749,34 @@ fn detail_follow_up_sql(ranked: &[(RefU64, Option<u8>, Option<f32>)], panels: &[
     )
 }
 
-/// 一块成员往上一层的身份：自己的 noun、父、父的 noun。按记录 id 直选（`FROM pe:a, pe:b`），
-/// 不写 `FROM pe WHERE id IN [...]`，理由见 [`detail_follow_up_sql`]。调用方保证 `members` 非空。
+/// 一块成员往上两层的身份：自己的 noun、父与父的 noun、祖父与祖父的 noun。按记录 id 直选
+/// （`FROM pe:a, pe:b`），不写 `FROM pe WHERE id IN [...]`，理由见 [`detail_follow_up_sql`]。
+/// 调用方保证 `members` 非空。
 fn lineage_sql(members: &[RefU64]) -> String {
     let keys = members
         .iter()
         .map(|refno| refno.to_pe_key())
         .collect::<Vec<_>>()
         .join(", ");
-    format!("SELECT VALUE [id, noun, owner, owner.noun] FROM {keys};")
+    format!(
+        "SELECT VALUE [id, noun, owner, owner.noun, owner.owner, owner.owner.noun] FROM {keys};"
+    )
+}
+
+/// 每个路由容器一句，问它名下带模型的全部元素。写法与 [`element_edges_sql`] 里取后代的那一句
+/// 相同：`inst_relate.anc CONTAINS <容器>`，走 `idx_inst_relate_anc`；不沿 `pe_owner` 找，那只到
+/// 直接子层，平表化库里还是空的。第 N 句的结果在第 N 槛。调用方保证 `carriers` 非空。
+fn route_members_sql(carriers: &[RefU64]) -> String {
+    carriers
+        .iter()
+        .map(|carrier| {
+            format!(
+                "SELECT VALUE in FROM inst_relate WHERE anc CONTAINS {};",
+                carrier.0
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn overview_sql(keywords: &[String]) -> String {
@@ -1012,7 +1092,48 @@ mod tests {
             noun: Some(noun.to_string()),
             owner: owner.map(|(refno_of_owner, _)| refno(refno_of_owner)),
             owner_noun: owner.map(|(_, owner_noun)| owner_noun.to_string()),
+            grand_owner: None,
+            grand_owner_noun: None,
         }
+    }
+
+    fn lineage_under(noun: &str, owner: (u64, &str), grand: (u64, &str)) -> Lineage {
+        Lineage {
+            grand_owner: Some(refno(grand.0)),
+            grand_owner_noun: Some(grand.1.to_string()),
+            ..lineage(noun, Some(owner))
+        }
+    }
+
+    /// 桥架件挂在 CTMTRL 下，路由容器 CWBRAN 在祖父那一层：收祖父。父已经是路由容器的不再往上
+    /// 收（弯头的父是 BRAN、祖父是 PIPE；支吊架件的父是 HANG，HANG 所在的管道分支不因此进来）。
+    #[test]
+    fn a_cable_tray_piece_brings_in_its_cableway_branch() {
+        let (tray, bend, elbo, clamp) = (refno(70), refno(71), refno(10), refno(21));
+        let lineage = HashMap::from([
+            (tray, lineage_under("CTSTRA", (80, "CTMTRL"), (81, "CWBRAN"))),
+            (bend, lineage_under("CTBEND", (80, "CTMTRL"), (81, "cwbran"))),
+            (elbo, lineage_under("ELBO", (11, "BRAN"), (12, "PIPE"))),
+            (clamp, lineage_under("PCLA", (20, "HANG"), (11, "BRAN"))),
+        ]);
+        let members = vec![tray, bend, elbo, clamp];
+        assert_eq!(
+            tube_carriers_of(&members, &lineage),
+            vec![refno(81), refno(11), refno(20)]
+        );
+        assert_eq!(straight_components_of(&members, &lineage), vec![tray]);
+    }
+
+    /// 每个路由容器一句、按后代链取，槛位与容器一一对应。
+    #[test]
+    fn route_members_sql_asks_each_carrier_for_its_modelled_descendants() {
+        let sql = route_members_sql(&[refno(0x1_0000_0002), refno(0x3_0000_0004)]);
+        assert_eq!(
+            sql,
+            "SELECT VALUE in FROM inst_relate WHERE anc CONTAINS 4294967298; \
+             SELECT VALUE in FROM inst_relate WHERE anc CONTAINS 12884901892;"
+        );
+        assert!(!sql.contains("pe_owner"), "{sql}");
     }
 
     /// 截断候选 = 成员里的 BRAN / HANG ∪ 成员的 BRAN / HANG 父，按成员强度序首见去重。
@@ -1067,11 +1188,16 @@ mod tests {
         assert!(straight_components_of(&[], &lineage).is_empty());
     }
 
-    /// 直选按记录 id，不回退成整表扫；四格顺序就是反序列化的元组顺序。
+    /// 直选按记录 id，不回退成整表扫；六格顺序就是反序列化的元组顺序。
     #[test]
     fn lineage_sql_selects_members_by_record_id() {
         let sql = lineage_sql(&[refno(0x1_0000_0002), refno(0x3_0000_0004)]);
-        assert!(sql.starts_with("SELECT VALUE [id, noun, owner, owner.noun] FROM "), "{sql}");
+        assert!(
+            sql.starts_with(
+                "SELECT VALUE [id, noun, owner, owner.noun, owner.owner, owner.owner.noun] FROM "
+            ),
+            "{sql}"
+        );
         assert!(!sql.contains("WHERE"), "{sql}");
         assert_eq!(sql.matches("pe:").count(), 2, "{sql}");
     }

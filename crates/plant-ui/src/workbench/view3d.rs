@@ -976,6 +976,14 @@ fn hud(
                     {
                         cmds.push(Cmd::SetTubeTruncation(!room.truncate));
                     }
+                    let (scope_label, scope_hint) = room_scope_chip(room.only_room);
+                    if ui
+                        .add(widgets::chip(t, d, scope_label, room.only_room))
+                        .on_hover_text(scope_hint)
+                        .clicked()
+                    {
+                        cmds.push(Cmd::SetRoomViewOnlyRoom(!room.only_room));
+                    }
                     if ui
                         .add(widgets::chip(t, d, "退出", false))
                         .on_hover_text("退出房间视图，恢复隔离前的可见性")
@@ -987,6 +995,21 @@ fn hud(
             });
         });
     frame.response.rect
+}
+
+/// 房间视图 HUD 上那枚「只显示本房间」芯片的字与悬停说明。状态写在字上，点一下拨到另一边。
+fn room_scope_chip(only_room: bool) -> (&'static str, &'static str) {
+    if only_room {
+        (
+            "只显示本房间 开",
+            "场景里只留这间房的成员与它们所在的分支。\n点击关闭：同一装载范围里的其它模型照常显示。",
+        )
+    } else {
+        (
+            "只显示本房间 关",
+            "同一装载范围里不属于这间房的模型照常显示，只有这间房的分支在墙上截断。\n点击开启：只留这间房的模型。",
+        )
+    }
 }
 
 /// 房间视图 HUD 上那枚「截断直段」芯片：字、激活态与悬停说明（2026-09-29 直段截断计划 §4.6）。
@@ -1037,10 +1060,11 @@ fn truncation_chip(room: &RoomViewVm) -> TruncationChip {
                 carriers,
                 components,
                 found,
+                parts_hidden,
             },
             true,
         ) => {
-            let state = if *carriers == 0 && *components == 0 {
+            let state = if *carriers == 0 && *components == 0 && *found == 0 {
                 "这间房的成员里既没有挂直段的分支，也没有直管件，没有可截的直段。".to_owned()
             } else if *found == 0 {
                 format!(
@@ -1053,9 +1077,14 @@ fn truncation_chip(room: &RoomViewVm) -> TruncationChip {
                 } else {
                     String::new()
                 };
+                let parts = if *parts_hidden > 0 {
+                    format!(" · 房间外管件 {parts_hidden} 件不画")
+                } else {
+                    String::new()
+                };
                 format!(
                     "只画直段与直管件在房间体内的那一截，房间外的管件不显示。\n\
-                     截断 {cut} 段 · 房间外 {hidden} 段不画 · 整段在内 {whole} 段{skipped}。\n\
+                     截断 {cut} 段 · 房间外 {hidden} 段不画 · 整段在内 {whole} 段{skipped}{parts}。\n\
                      候选分支 {carriers} 根、直管件 {components} 件。"
                 )
             };
@@ -1616,6 +1645,7 @@ mod tests {
             room_num: "R301".into(),
             member_count: 128,
             truncate,
+            only_room: false,
             truncation,
         }
     }
@@ -1629,6 +1659,7 @@ mod tests {
             carriers: 2,
             components: 1,
             found: cut + hidden + whole + skipped,
+            parts_hidden: 0,
         }
     }
 
@@ -1642,6 +1673,7 @@ mod tests {
             carriers,
             components,
             found: 0,
+            parts_hidden: 0,
         }
     }
 
@@ -1954,6 +1986,38 @@ mod tests {
         assert!(
             !body.contains("cmds.push(Cmd::Model(action))"),
             "工具栏 / 快捷键不许绕过 model_cmd 直推 ModelAction"
+        );
+    }
+
+    /// 「只显示本房间」两态写在字上，悬停说清这一态留下什么、点一下变成什么。
+    #[test]
+    fn the_room_scope_chip_says_its_state_in_words() {
+        let (off, off_hint) = room_scope_chip(false);
+        assert_eq!(off, "只显示本房间 关");
+        assert!(off_hint.contains("不属于这间房的模型照常显示"), "{off_hint}");
+        let (on, on_hint) = room_scope_chip(true);
+        assert_eq!(on, "只显示本房间 开");
+        assert!(on_hint.contains("只留这间房的成员"), "{on_hint}");
+    }
+
+    /// 分支出了房间之后不画的管件，芯片的悬停说明里有数；一件都没有时不提。
+    #[test]
+    fn the_truncation_chip_counts_the_parts_hidden_outside_the_room() {
+        let quiet = truncation_chip(&room_view(true, ready(3, 5, 7, 0)));
+        assert!(!quiet.hint.contains("房间外管件"), "{}", quiet.hint);
+        let TruncationVm::Ready { cut, hidden, whole, skipped, carriers, components, found, .. } =
+            ready(3, 5, 7, 0)
+        else {
+            unreachable!()
+        };
+        let counted = truncation_chip(&room_view(
+            true,
+            TruncationVm::Ready { cut, hidden, whole, skipped, carriers, components, found, parts_hidden: 4 },
+        ));
+        assert!(
+            counted.hint.contains("整段在内 7 段 · 房间外管件 4 件不画"),
+            "{}",
+            counted.hint
         );
     }
 }

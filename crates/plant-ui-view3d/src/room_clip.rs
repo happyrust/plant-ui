@@ -15,6 +15,10 @@
 //!
 //! 截断只动截断目标：宿主给的候选分支（BRAN / HANG）名下的直段，与宿主给的直管件。每帧限量处理，
 //! 重装进来的自动补截。关掉、换房间、退出都先整批复原：变换还原、隐藏撤销、补出来的实体撤掉。
+//!
+//! 截断目标不只听宿主从类型上认出来的那一份（2026-12-09）：成员名下的直段与直管件也算，直段两端的构件
+//! 有一头在册的分支也算。分支名下的其它元素（路由成员：管件、阀门、支架件）不截，按位置定去留：
+//! 不是成员、又整件落在房间体外的藏起来，跨着墙的整件留着。分支出了房间，后面的就不画了。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -28,8 +32,8 @@ use bevy::render::render_resource::Face;
 use plant_room::{RoomSolid, panel_tri_mesh};
 
 use super::{
-    ModelMesh, ModelPickTarget, View3d, fallback_line_material, invalid_tubi_fallback_line_mesh,
-    mesh_source, scene_bounds_from_mm, scene_transform,
+    ModelMesh, ModelPickTarget, ModelRoot, TubeSegmentRoot, View3d, fallback_line_material,
+    invalid_tubi_fallback_line_mesh, mesh_source, scene_bounds_from_mm, scene_transform,
 };
 
 /// 断口的厚度（mm）：薄到读作一个面，又厚到在任何观察距离上都不与墙面、管壁争深度。
@@ -67,8 +71,13 @@ pub struct RoomVolumeBatch {
     pub panels: Vec<GeomInstQuery>,
     /// 截断候选：直段挂在它们名下的 BRAN / HANG。
     pub carriers: Vec<RefU64>,
-    /// 截断候选里的直管件（FTUB / STRT）：网格挂在它们自己名下。
+    /// 截断候选里的直管件（FTUB / STRT / CTSTRA）：网格挂在它们自己名下。
     pub components: Vec<RefU64>,
+    /// 这间房的全部成员。成员名下的直段与直管件也是截断目标：直段以所属分支的 refno 渲染，分支
+    /// 自己在册就够认，不必等宿主从类型上认出它是分支。
+    pub members: Vec<RefU64>,
+    /// 路由成员：截断候选分支名下带模型的全部元素。其中不是成员、又整件在房间体外的不显示。
+    pub route_members: Vec<RefU64>,
     /// 「截断直段」开关此刻的值。
     pub truncate: bool,
     /// 宿主已经认定房间体不全时带上原因（例如有的在册面板没有模型）。照样画半透明，但不截断。
@@ -109,6 +118,8 @@ pub struct RoomClipStatus {
     /// 场景里找到的、挂在候选名下的直段与直管件网格。截断开着、房间体就绪而它为 0，就是候选
     /// 一个都没装进场景（所在的 SITE / ZONE 没打开），什么都截不到。
     pub found: usize,
+    /// 路由成员里不是成员、整件在房间体外而不画的网格数（分支出了房间之后的管件）。
+    pub parts_hidden: usize,
 }
 
 /// 宿主交来的房间体指令，由 [`apply_room_clip_ops`] 按序执行。
@@ -172,10 +183,12 @@ pub(crate) enum StraightKind {
     Component,
 }
 
-/// 直管件的类型名：FTUB（定长直管）与 STRT（风管等的直段）。
+/// 直管件的类型名：FTUB（定长直管）、STRT（风管等的直段）与 CTSTRA（桥架直段）。
 pub(crate) fn is_straight_component(generic: &str) -> bool {
     let generic = generic.trim();
-    generic.eq_ignore_ascii_case("FTUB") || generic.eq_ignore_ascii_case("STRT")
+    ["FTUB", "STRT", "CTSTRA"]
+        .iter()
+        .any(|straight| generic.eq_ignore_ascii_case(straight))
 }
 
 /// 一段直段或一件直管件的网格子实体（`load_models` 挂上）。截断与复原都从这里记下的原样出发。
@@ -221,7 +234,7 @@ impl TubeBody {
 
 /// 截断时补出来的兄弟段与断口。复原时整批撤掉。
 #[derive(Component)]
-struct TubeExtra;
+pub(crate) struct TubeExtra;
 
 /// 房间体图层根。与 `SceneRoot` 平级，隔离、显示 / 隐藏、整场重装都碰不到它。
 #[derive(Component)]
@@ -634,6 +647,15 @@ struct Active {
     known: HashSet<Entity>,
     done: HashMap<Entity, Outcome>,
     counts: Counts,
+    /// 这间房的成员。直段两端的构件有一头在册，那根分支也算截断目标（[`Active::adopt_branch`]）。
+    members: HashSet<RefU64>,
+    /// 路由成员里不是成员的那些：整件在房间体外的藏起来。
+    route_parts: HashSet<RefU64>,
+    part_queue: VecDeque<Entity>,
+    /// 排过队或处理过的路由成员网格，同一件不排两次。
+    part_known: HashSet<Entity>,
+    /// 被藏起来的路由成员网格子实体，复原时照这张单子撤销。
+    parts_hidden: Vec<Entity>,
 }
 
 #[derive(Resource, Default)]
@@ -642,6 +664,25 @@ pub(crate) struct RoomClip {
     /// 原型网格 → 沿三根轴的棱柱判定。网格文件名是内容哈希，同一个资产的判定不会变。
     prisms: HashMap<AssetId<Mesh>, Prisms>,
 }
+
+/// 路由成员里不是直段的网格子实体（管件、阀门、支架件）：只读它在哪，只改它画不画。
+type Parts<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static ModelMesh,
+        &'static ChildOf,
+        &'static Mesh3d,
+        &'static Transform,
+        &'static mut Visibility,
+    ),
+    (Without<TubeBody>, Without<TubeExtra>),
+>;
+
+/// 模型根的变换（`world_trans`，毫米、PDMS 世界系）：路由成员的网格靠它换算到世界系。
+type PartRoots<'w, 's> =
+    Query<'w, 's, &'static Transform, (With<ModelRoot>, Without<TubeBody>, Without<ModelMesh>)>;
 
 /// 直段网格子实体上截断要读写的那几样。
 type Tubes<'w, 's> = Query<
@@ -690,6 +731,43 @@ impl Active {
             known: HashSet::new(),
             done: HashMap::new(),
             counts: Counts::default(),
+            members: HashSet::new(),
+            route_parts: HashSet::new(),
+            part_queue: VecDeque::new(),
+            part_known: HashSet::new(),
+            parts_hidden: Vec::new(),
+        }
+    }
+
+    /// 带上这间房的成员与路由成员。成员名下的直段、直管件并入截断目标；路由成员里不是成员的记作
+    /// 按位置定去留的件。成员从不藏：归属说它在这间房里，就画。
+    fn with_members(
+        mut self,
+        members: impl IntoIterator<Item = RefU64>,
+        route_members: impl IntoIterator<Item = RefU64>,
+    ) -> Self {
+        self.members = members.into_iter().collect();
+        self.targets.extend(self.members.iter().copied());
+        self.route_parts = route_members
+            .into_iter()
+            .filter(|refno| !self.targets.contains(refno))
+            .collect();
+        self
+    }
+
+    /// 直段两端的构件有一头是这间房的成员：这根分支在这间房里有东西，它的直段也是截断目标。
+    /// 宿主从类型上没认出来的分支（库里查不到它的类型）靠这一条补上。直段记录不带身份的老供数
+    /// 没有这一条。
+    fn adopt_branch(&mut self, root: &ModelRoot, segment: &TubeSegmentRoot) {
+        if self.targets.contains(&root.refno) {
+            return;
+        }
+        let touches_member = [&segment.0.from, &segment.0.to]
+            .into_iter()
+            .filter_map(|end| end.parse::<RefU64>().ok())
+            .any(|end| self.members.contains(&end));
+        if touches_member {
+            self.targets.insert(root.refno);
         }
     }
 
@@ -743,6 +821,7 @@ impl Active {
             batch.truncate,
             batch.unavailable,
         )
+        .with_members(batch.members, batch.route_members)
     }
 
     fn status(&self) -> RoomClipStatus {
@@ -752,10 +831,15 @@ impl Active {
                 total: self.panels.len(),
             },
             Solid::Unavailable(reason) => RoomClipPhase::Unavailable(reason.clone()),
-            Solid::Ready(_) if self.truncate && (self.enqueue_all || !self.queue.is_empty()) => {
+            Solid::Ready(_)
+                if self.truncate
+                    && (self.enqueue_all
+                        || !self.queue.is_empty()
+                        || !self.part_queue.is_empty()) =>
+            {
                 RoomClipPhase::Computing {
                     done: self.done.len(),
-                    total: self.done.len() + self.queue.len(),
+                    total: self.done.len() + self.queue.len() + self.part_queue.len(),
                 }
             }
             Solid::Ready(_) => RoomClipPhase::Ready,
@@ -771,6 +855,7 @@ impl Active {
             carriers: self.carriers,
             components: self.components,
             found: self.known.len(),
+            parts_hidden: self.parts_hidden.len(),
         }
     }
 
@@ -856,7 +941,14 @@ impl Active {
     }
 
     /// 把处理过的直段整批复原：变换还原、隐藏撤销、补出来的实体撤掉。排着队的一并作废。
-    fn restore_all(&mut self, commands: &mut Commands, tubes: &mut Tubes) {
+    fn restore_all(&mut self, commands: &mut Commands, tubes: &mut Tubes, parts: &mut Parts) {
+        for entity in self.parts_hidden.drain(..) {
+            if let Ok((.., mut visibility)) = parts.get_mut(entity) {
+                *visibility = Visibility::Inherited;
+            }
+        }
+        self.part_queue.clear();
+        self.part_known.clear();
         for (entity, outcome) in self.done.drain() {
             match outcome {
                 Outcome::Hidden => {
@@ -887,11 +979,54 @@ impl Active {
         self.counts = Counts::default();
     }
 
-    fn teardown(&mut self, commands: &mut Commands, tubes: &mut Tubes) {
-        self.restore_all(commands, tubes);
+    fn teardown(&mut self, commands: &mut Commands, tubes: &mut Tubes, parts: &mut Parts) {
+        self.restore_all(commands, tubes, parts);
         if let Ok(mut layer) = commands.get_entity(self.layer) {
             layer.despawn();
         }
+    }
+
+    /// 定这一拍配额内的路由成员的去留：整件在房间体外的藏起来，在内的、跨着墙的原样画。网格还没
+    /// 加载完的留到下一拍，没加载成的不动。
+    fn process_parts(
+        &mut self,
+        parts: &mut Parts,
+        roots: &PartRoots,
+        meshes: &Assets<Mesh>,
+        assets: &AssetServer,
+    ) {
+        let Solid::Ready(solid) = &self.solid else {
+            return;
+        };
+        let budget = TUBES_PER_FRAME.min(self.part_queue.len());
+        let mut waiting = Vec::new();
+        for _ in 0..budget {
+            let Some(entity) = self.part_queue.pop_front() else {
+                break;
+            };
+            let Ok((_, _, child_of, mesh, base, mut visibility)) = parts.get_mut(entity) else {
+                // 这件已经随模型卸掉了。
+                self.part_known.remove(&entity);
+                continue;
+            };
+            let Ok(root) = roots.get(child_of.parent()) else {
+                continue;
+            };
+            let Some(loaded) = meshes.get(&mesh.0) else {
+                if matches!(
+                    assets.get_load_state(&mesh.0),
+                    Some(LoadState::Loading | LoadState::NotLoaded)
+                ) {
+                    waiting.push(entity);
+                }
+                continue;
+            };
+            if matches!(placement_of(root, base, Some(loaded), solid), Uncut::Hidden) {
+                *visibility = Visibility::Hidden;
+                self.parts_hidden.push(entity);
+            }
+        }
+        self.part_queue.extend(waiting);
     }
 
     /// 截这一拍配额内的直段。网格还没加载完的留到下一拍。
@@ -1029,6 +1164,16 @@ enum Uncut {
 /// 角全在外、中线也整段在外，才算在外。中线补的是角看不出的那种：两头都在房外、中间穿过房间的
 /// 长件。
 fn uncut_of(body: &TubeBody, mesh: Option<&Mesh>, solid: &RoomSolid) -> Uncut {
+    placement_of(&body.root, &body.base, mesh, solid)
+}
+
+/// 一件网格落在房间体哪一侧：`root` 是模型根的变换，`base` 是网格子实体自己的。判法见 [`uncut_of`]。
+fn placement_of(
+    root: &Transform,
+    base: &Transform,
+    mesh: Option<&Mesh>,
+    solid: &RoomSolid,
+) -> Uncut {
     let bounds = mesh.and_then(|mesh| match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
         Some(VertexAttributeValues::Float32x3(positions)) => local_bounds(positions),
         _ => None,
@@ -1036,11 +1181,7 @@ fn uncut_of(body: &TubeBody, mesh: Option<&Mesh>, solid: &RoomSolid) -> Uncut {
     let Some((min, max)) = bounds else {
         return Uncut::Crossing;
     };
-    let world = |p: Vec3| {
-        body.root
-            .transform_point(body.base.transform_point(p))
-            .as_dvec3()
-    };
+    let world = |p: Vec3| root.transform_point(base.transform_point(p)).as_dvec3();
     let inside = (0..8_u32)
         .filter(|&corner| {
             let pick = |axis: usize| {
@@ -1187,6 +1328,7 @@ pub(crate) fn apply_room_clip_ops(
     assets: Res<AssetServer>,
     materials: Res<RoomVolumeMaterials>,
     mut tubes: Tubes,
+    mut parts: Parts,
 ) {
     if view.room_clip_ops.is_empty() {
         return;
@@ -1196,7 +1338,7 @@ pub(crate) fn apply_room_clip_ops(
         match op {
             RoomClipOp::Set(batch) => {
                 if let Some(mut old) = clip.active.take() {
-                    old.teardown(&mut commands, &mut tubes);
+                    old.teardown(&mut commands, &mut tubes, &mut parts);
                 }
                 clip.active = Some(Active::spawn(&mut commands, &assets, &materials, batch));
             }
@@ -1204,14 +1346,14 @@ pub(crate) fn apply_room_clip_ops(
                 if let Some(active) = clip.active.as_mut()
                     && active.truncate != on
                 {
-                    active.restore_all(&mut commands, &mut tubes);
+                    active.restore_all(&mut commands, &mut tubes, &mut parts);
                     active.truncate = on;
                     active.enqueue_all = on && matches!(active.solid, Solid::Ready(_));
                 }
             }
             RoomClipOp::Clear => {
                 if let Some(mut old) = clip.active.take() {
-                    old.teardown(&mut commands, &mut tubes);
+                    old.teardown(&mut commands, &mut tubes, &mut parts);
                 }
             }
         }
@@ -1232,6 +1374,11 @@ pub(crate) fn advance_room_clip(
     materials: Res<RoomVolumeMaterials>,
     added: Query<Entity, Added<TubeBody>>,
     mut tubes: Tubes,
+    added_parts: Query<Entity, Added<ModelMesh>>,
+    mut parts: Parts,
+    part_roots: PartRoots,
+    segments: Query<(&ModelRoot, &TubeSegmentRoot)>,
+    added_segments: Query<(&ModelRoot, &TubeSegmentRoot), Added<TubeSegmentRoot>>,
 ) {
     let RoomClip { active, prisms } = &mut *clip;
     let Some(active) = active.as_mut() else {
@@ -1241,19 +1388,38 @@ pub(crate) fn advance_room_clip(
     active.settle_solid(&assets, &meshes);
     if active.truncate && matches!(active.solid, Solid::Ready(_)) {
         if std::mem::take(&mut active.enqueue_all) {
+            for (root, segment) in &segments {
+                active.adopt_branch(root, segment);
+            }
             for (entity, _, model, ..) in &tubes {
                 if active.targets.contains(&model.refno) && active.known.insert(entity) {
                     active.queue.push_back(entity);
                 }
             }
+            for (entity, model, ..) in &parts {
+                if active.route_parts.contains(&model.refno) && active.part_known.insert(entity) {
+                    active.part_queue.push_back(entity);
+                }
+            }
         } else {
-            // 重画 / 取回工作之后新装进来的直段：接着按这间房截。
+            // 重画 / 取回工作之后新装进来的直段与管件：接着按这间房来。
+            for (root, segment) in &added_segments {
+                active.adopt_branch(root, segment);
+            }
             for entity in &added {
                 if let Ok((_, _, model, ..)) = tubes.get(entity)
                     && active.targets.contains(&model.refno)
                     && active.known.insert(entity)
                 {
                     active.queue.push_back(entity);
+                }
+            }
+            for entity in &added_parts {
+                if let Ok((_, model, ..)) = parts.get(entity)
+                    && active.route_parts.contains(&model.refno)
+                    && active.part_known.insert(entity)
+                {
+                    active.part_queue.push_back(entity);
                 }
             }
         }
@@ -1265,6 +1431,7 @@ pub(crate) fn advance_room_clip(
             prisms,
             &section.0,
         );
+        active.process_parts(&mut parts, &part_roots, &meshes, &assets);
     }
     view.room_clip_status = Some(active.status());
 }
@@ -2048,6 +2215,8 @@ mod tests {
             panels: records,
             carriers: Vec::new(),
             components: Vec::new(),
+            members: Vec::new(),
+            route_members: Vec::new(),
             truncate: true,
             unavailable: None,
         });
@@ -2080,6 +2249,8 @@ mod tests {
                 panels: vec![record],
                 carriers: Vec::new(),
                 components: Vec::new(),
+                members: Vec::new(),
+                route_members: Vec::new(),
                 truncate: true,
                 unavailable: None,
             });
@@ -2308,5 +2479,162 @@ mod tests {
                 "点断口选中所属分支"
             );
         }
+    }
+
+    /// 一件 100 mm 见方的管件网格：不是直段，不挂 `TubeBody`。
+    fn part_box() -> Mesh {
+        prism_mesh(
+            &[[-50.0, -50.0], [50.0, -50.0], [50.0, 50.0], [-50.0, 50.0]],
+            -50.0,
+            50.0,
+        )
+    }
+
+    /// 放一件管件：模型根在 `at`，网格子实体不另加变换。
+    fn spawn_part(app: &mut App, refno: RefU64, at: Vec3, mesh: Handle<Mesh>) -> Entity {
+        let world = app.world_mut();
+        let parent = world
+            .spawn((
+                Transform::from_translation(at),
+                Visibility::Visible,
+                ModelRoot { refno, owner: refno },
+            ))
+            .id();
+        world
+            .spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d::<StandardMaterial>(Handle::default()),
+                Transform::IDENTITY,
+                ModelMesh {
+                    refno,
+                    owner: refno,
+                    colour: [0; 4],
+                    line: false,
+                    room_shell: false,
+                },
+                ModelPickTarget { refno },
+                ChildOf(parent),
+            ))
+            .id()
+    }
+
+    /// 给装好的这间房带上成员与路由成员（`activate` 之后调）。
+    fn enrol(app: &mut App, members: &[RefU64], route_members: &[RefU64]) {
+        let mut clip = app.world_mut().resource_mut::<RoomClip>();
+        let active = clip.active.take().expect("先装房间");
+        clip.active = Some(active.with_members(
+            members.iter().copied(),
+            route_members.iter().copied(),
+        ));
+    }
+
+    /// 成员名下的直段与直管件就是截断目标，不必宿主另外点名：分支自己在册、直管件自己在册都算。
+    #[test]
+    fn straight_pieces_under_a_member_are_cut_without_being_listed() {
+        let (bran, strt) = (RefU64::from(11), RefU64::from(51));
+        let mut app = test_app();
+        let cylinder = add_mesh(&mut app, cylinder_v3());
+        let duct = add_mesh(&mut app, ftub_box(1000.0));
+        activate(&mut app, vec![room_box()], &[], true);
+        enrol(&mut app, &[bran, strt], &[]);
+        let tube = spawn_tube(
+            &mut app,
+            bran,
+            tube_root(Vec3::new(500.0, 500.0, 500.0), Vec3::new(1500.0, 500.0, 500.0)),
+            cylinder,
+            false,
+        );
+        spawn_component(&mut app, strt, Vec3::new(500.0, 300.0, 500.0), duct);
+        app.update();
+        app.update();
+        let kept = transform_of(&app, tube);
+        assert!((kept.scale.z - 0.5).abs() < 1e-6, "{kept:?}");
+        let status = status(&app);
+        assert_eq!((status.cut, status.hidden, status.whole, status.skipped), (2, 0, 0, 0));
+    }
+
+    /// 分支名下的管件按位置定去留：不是成员、整件在房间体外的藏起来；在内的、跨着墙的原样；成员哪怕
+    /// 在外面也不藏；不属于这间房分支的不碰。根的可见性不动。关掉截断全部复原。
+    #[test]
+    fn route_members_wholly_outside_the_room_are_hidden_and_come_back() {
+        let bran = RefU64::from(11);
+        let refnos = [21_u64, 22, 23, 24, 25].map(RefU64::from);
+        let [inside, crossing, outside, member_outside, foreign] = refnos;
+        let mut app = test_app();
+        let fitting = add_mesh(&mut app, part_box());
+        activate(&mut app, vec![room_box()], &[bran], true);
+        enrol(
+            &mut app,
+            &[member_outside],
+            &[inside, crossing, outside, member_outside],
+        );
+        let at = |x: f32, y: f32| Vec3::new(x, y, 500.0);
+        let inside = spawn_part(&mut app, inside, at(500.0, 500.0), fitting.clone());
+        let crossing = spawn_part(&mut app, crossing, at(1000.0, 500.0), fitting.clone());
+        let outside = spawn_part(&mut app, outside, at(1500.0, 500.0), fitting.clone());
+        let member_outside = spawn_part(&mut app, member_outside, at(1500.0, 300.0), fitting.clone());
+        let foreign = spawn_part(&mut app, foreign, at(1500.0, 700.0), fitting);
+        app.update();
+        app.update();
+        assert_eq!(visibility_of(&app, outside), Visibility::Hidden);
+        for kept in [inside, crossing, member_outside, foreign] {
+            assert_eq!(visibility_of(&app, kept), Visibility::Inherited);
+        }
+        let outside_root = app.world().entity(outside).get::<ChildOf>().unwrap().parent();
+        assert_eq!(
+            app.world().entity(outside_root).get::<Visibility>(),
+            Some(&Visibility::Visible),
+            "根不动：eye 与隔离快照照旧"
+        );
+        let receipt = status(&app);
+        assert_eq!(receipt.phase, RoomClipPhase::Ready);
+        assert_eq!(receipt.parts_hidden, 1);
+
+        app.world_mut().resource_mut::<View3d>().set_room_truncation(false);
+        app.update();
+        assert_eq!(visibility_of(&app, outside), Visibility::Inherited);
+        assert_eq!(status(&app).parts_hidden, 0);
+    }
+
+    /// 直段两端的构件有一头在册：这根分支没被点名、自己也不在册，它的直段照样截。两头都不在册的不碰。
+    #[test]
+    fn a_tube_touching_a_member_fitting_makes_its_branch_a_target() {
+        let (bran, other, elbo) = (RefU64::from(11), RefU64::from(12), RefU64::from(21));
+        let mut app = test_app();
+        let cylinder = add_mesh(&mut app, cylinder_v3());
+        activate(&mut app, vec![room_box()], &[], true);
+        enrol(&mut app, &[elbo], &[]);
+        let identify = |app: &mut App, tube: Entity, from: RefU64, to: RefU64| {
+            let root = app.world().entity(tube).get::<ChildOf>().unwrap().parent();
+            app.world_mut()
+                .entity_mut(root)
+                .insert(TubeSegmentRoot(plant_ui::TubeSegment {
+                    ordinal: 0,
+                    from: from.to_string(),
+                    to: to.to_string(),
+                }));
+        };
+        let adopted = spawn_tube(
+            &mut app,
+            bran,
+            tube_root(Vec3::new(500.0, 500.0, 500.0), Vec3::new(1500.0, 500.0, 500.0)),
+            cylinder.clone(),
+            false,
+        );
+        identify(&mut app, adopted, elbo, RefU64::from(31));
+        let stranger = spawn_tube(
+            &mut app,
+            other,
+            tube_root(Vec3::new(500.0, 700.0, 500.0), Vec3::new(1500.0, 700.0, 500.0)),
+            cylinder,
+            false,
+        );
+        identify(&mut app, stranger, RefU64::from(32), RefU64::from(33));
+        app.update();
+        app.update();
+        let kept = transform_of(&app, adopted);
+        assert!((kept.scale.z - 0.5).abs() < 1e-6, "{kept:?}");
+        assert_eq!(transform_of(&app, stranger), Transform::IDENTITY);
+        assert_eq!(status(&app).cut, 1);
     }
 }

@@ -317,6 +317,7 @@ mod tests {
             mesh_dir: "D:/models/meshes".into(),
             tree_full_names: true,
             room_view_truncate_tubes: false,
+            room_view_only_room: true,
             look: {
                 // 故意每一格都离开出厂位：枚举字面要是 RON 认得出的标识符（下划线，不是连字符）。
                 let mut look = plant_ui::ViewportLook::default();
