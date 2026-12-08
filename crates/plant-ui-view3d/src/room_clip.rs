@@ -783,20 +783,22 @@ impl Active {
         self
     }
 
+    fn is_tube_target(&self, refno: RefU64) -> bool {
+        self.targets.contains(&refno) || self.route_parts.contains(&refno)
+    }
+
     /// 直段两端的构件有一头是这间房的成员：这根分支在这间房里有东西，它的直段也是截断目标。
     /// 宿主从类型上没认出来的分支（库里查不到它的类型）靠这一条补上。直段记录不带身份的老供数
     /// 没有这一条。
-    fn adopt_branch(&mut self, root: &ModelRoot, segment: &TubeSegmentRoot) {
+    fn adopt_branch(&mut self, root: &ModelRoot, segment: &TubeSegmentRoot) -> bool {
         if self.targets.contains(&root.refno) {
-            return;
+            return false;
         }
         let touches_member = [&segment.0.from, &segment.0.to]
             .into_iter()
             .filter_map(|end| end.parse::<RefU64>().ok())
             .any(|end| self.members.contains(&end));
-        if touches_member {
-            self.targets.insert(root.refno);
-        }
+        touches_member && self.targets.insert(root.refno)
     }
 
     /// 生成房间体图层：每块面板一个挂点，每个网格实例一个壳、壳下背面与正面两片填充。特征边线
@@ -1026,17 +1028,19 @@ impl Active {
 
     /// 截断目标名下直段两端的构件也算路由成员：数据层没给、或给不全路由成员时，至少挨着直段的管件
     /// 能按位置定去留。在册的构件不进来，它们从不藏。
-    fn enrol_tube_ends(&mut self, root: &ModelRoot, segment: &TubeSegmentRoot) {
+    fn enrol_tube_ends(&mut self, root: &ModelRoot, segment: &TubeSegmentRoot) -> bool {
         if !self.targets.contains(&root.refno) {
-            return;
+            return false;
         }
+        let mut added = false;
         for end in [&segment.0.from, &segment.0.to] {
             if let Ok(end) = end.parse::<RefU64>()
                 && !self.targets.contains(&end)
             {
-                self.route_parts.insert(end);
+                added |= self.route_parts.insert(end);
             }
         }
+        added
     }
 
     /// 定这一拍配额内的路由成员的去留：整件在房间体外的藏起来，在内的、跨着墙的原样画。网格还没
@@ -1385,16 +1389,30 @@ fn slice_mesh(mesh: &Mesh, axis: usize, lo: f32, hi: f32) -> Option<Slice> {
     };
     for triangle in indices.as_chunks::<3>().0 {
         let [a, b, c] = triangle.map(|index| index as usize);
-        let face = (points[b] - points[a])
-            .cross(points[c] - points[a])
-            .normalize_or_zero();
-        let corner = |index: usize| {
-            let normal = normals.map_or(face, |normals| Vec3::from(normals[index]));
-            (points[index], normal)
+        let (Some(&pa), Some(&pb), Some(&pc)) = (points.get(a), points.get(b), points.get(c))
+        else {
+            continue;
         };
-        let polygon = [corner(a), corner(b), corner(c)];
-        let polygon = clip_polygon(&polygon, axis, lo, true, &mut slice.cuts[0]);
-        let polygon = clip_polygon(&polygon, axis, hi, false, &mut slice.cuts[1]);
+        let face = (pb - pa).cross(pc - pa).normalize_or_zero();
+        let corner = |index: usize, point: Vec3| {
+            let normal = normals.map_or(face, |normals| Vec3::from(normals[index]));
+            (point, normal)
+        };
+        let initial = [corner(a, pa), corner(b, pb), corner(c, pc)];
+        let clipped_lo;
+        let clipped_hi;
+        let after_lo: &[(Vec3, Vec3)] = if lo.is_finite() {
+            clipped_lo = clip_polygon(&initial, axis, lo, true, &mut slice.cuts[0]);
+            &clipped_lo
+        } else {
+            &initial
+        };
+        let polygon: &[(Vec3, Vec3)] = if hi.is_finite() {
+            clipped_hi = clip_polygon(after_lo, axis, hi, false, &mut slice.cuts[1]);
+            &clipped_hi
+        } else {
+            after_lo
+        };
         for k in 1..polygon.len().saturating_sub(1) {
             for (point, normal) in [polygon[0], polygon[k], polygon[k + 1]] {
                 slice.positions.push(point.to_array());
@@ -1523,8 +1541,16 @@ fn slice(
     let source = meshes.get(&original)?;
     let mut built = Vec::with_capacity(pieces.len());
     for &[t0, t1] in pieces {
-        let lo = run.a0 + t0 as f32 * run.length();
-        let hi = run.a0 + t1 as f32 * run.length();
+        let lo = if t0 <= 0.0 {
+            f32::NEG_INFINITY
+        } else {
+            run.a0 + t0 as f32 * run.length()
+        };
+        let hi = if t1 >= 1.0 {
+            f32::INFINITY
+        } else {
+            run.a0 + t1 as f32 * run.length()
+        };
         let piece = slice_mesh(source, run.axis, lo, hi)?;
         let caps: Vec<Mesh> = [(t0, 0), (t1, 1)]
             .into_iter()
@@ -1747,7 +1773,7 @@ pub(crate) fn advance_room_clip(
                 active.enrol_tube_ends(root, segment);
             }
             for (entity, _, model, ..) in &tubes {
-                if active.targets.contains(&model.refno) && active.known.insert(entity) {
+                if active.is_tube_target(model.refno) && active.known.insert(entity) {
                     active.queue.push_back(entity);
                 }
             }
@@ -1757,25 +1783,52 @@ pub(crate) fn advance_room_clip(
                 }
             }
         } else {
-            // 重画 / 取回工作之后新装进来的直段与管件：接着按这间房来。
+            // 重画 / 取回工作之后新装进来的直段与管件：先收编分支再登端点，新收编的分支还要补扫
+            // 更早帧已在场景里的直段与管件。
+            let mut targets_grew = false;
             for (root, segment) in &added_segments {
-                active.adopt_branch(root, segment);
-                active.enrol_tube_ends(root, segment);
+                targets_grew |= active.adopt_branch(root, segment);
             }
-            for entity in &added {
-                if let Ok((_, _, model, ..)) = tubes.get(entity)
-                    && active.targets.contains(&model.refno)
-                    && active.known.insert(entity)
-                {
-                    active.queue.push_back(entity);
+            let mut parts_grew = false;
+            for (root, segment) in &added_segments {
+                parts_grew |= active.enrol_tube_ends(root, segment);
+            }
+            if targets_grew {
+                for (root, segment) in &segments {
+                    parts_grew |= active.enrol_tube_ends(root, segment);
                 }
             }
-            for entity in &added_parts {
-                if let Ok((_, model, ..)) = parts.get(entity)
-                    && active.route_parts.contains(&model.refno)
-                    && active.part_known.insert(entity)
-                {
-                    active.part_queue.push_back(entity);
+            if targets_grew || parts_grew {
+                for (entity, _, model, ..) in &tubes {
+                    if active.is_tube_target(model.refno) && active.known.insert(entity) {
+                        active.queue.push_back(entity);
+                    }
+                }
+            } else {
+                for entity in &added {
+                    if let Ok((_, _, model, ..)) = tubes.get(entity)
+                        && active.is_tube_target(model.refno)
+                        && active.known.insert(entity)
+                    {
+                        active.queue.push_back(entity);
+                    }
+                }
+            }
+            if parts_grew {
+                for (entity, model, ..) in &parts {
+                    if active.route_parts.contains(&model.refno) && active.part_known.insert(entity)
+                    {
+                        active.part_queue.push_back(entity);
+                    }
+                }
+            } else {
+                for entity in &added_parts {
+                    if let Ok((_, model, ..)) = parts.get(entity)
+                        && active.route_parts.contains(&model.refno)
+                        && active.part_known.insert(entity)
+                    {
+                        active.part_queue.push_back(entity);
+                    }
                 }
             }
         }
@@ -3148,5 +3201,113 @@ mod tests {
         assert_eq!(visibility_of(&app, outer), Visibility::Hidden);
         assert_eq!(visibility_of(&app, inner), Visibility::Inherited);
         assert_eq!(status(&app).parts_hidden, 1);
+    }
+
+    #[test]
+    fn out_of_room_straight_components_on_a_branch_are_hidden_and_restored() {
+        let (bran, outer_ctstra) = (RefU64::from(11), RefU64::from(52));
+        let mut app = test_app();
+        let duct = add_mesh(&mut app, ftub_box(1000.0));
+        activate(&mut app, vec![room_box()], &[bran], true);
+        enrol(&mut app, &[], &[outer_ctstra]);
+        let piece = spawn_component(&mut app, outer_ctstra, Vec3::new(1500.0, 500.0, 500.0), duct);
+        app.update();
+        app.update();
+        assert_eq!(visibility_of(&app, piece), Visibility::Hidden);
+
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .set_room_truncation(false);
+        app.update();
+        assert_eq!(visibility_of(&app, piece), Visibility::Inherited);
+    }
+
+    #[test]
+    fn incremental_segment_adopts_branch_and_hides_earlier_loaded_fitting_and_tube() {
+        let (bran, member_end, outside_end) =
+            (RefU64::from(11), RefU64::from(21), RefU64::from(22));
+        let mut app = test_app();
+        let cylinder = add_mesh(&mut app, cylinder_v3());
+        let fitting = add_mesh(&mut app, part_box());
+        activate(&mut app, vec![room_box()], &[], true);
+        enrol(&mut app, &[member_end], &[]);
+        app.update();
+        app.update();
+
+        let attach_ends = |app: &mut App, tube: Entity, from: RefU64, to: RefU64| {
+            let root = app.world().entity(tube).get::<ChildOf>().unwrap().parent();
+            app.world_mut()
+                .entity_mut(root)
+                .insert(TubeSegmentRoot(plant_ui::TubeSegment {
+                    ordinal: 0,
+                    from: from.to_string(),
+                    to: to.to_string(),
+                }));
+        };
+        let far_tube = spawn_tube(
+            &mut app,
+            bran,
+            tube_root(Vec3::new(500.0, 500.0, 500.0), Vec3::new(1500.0, 500.0, 500.0)),
+            cylinder.clone(),
+            false,
+        );
+        attach_ends(&mut app, far_tube, RefU64::from(31), outside_end);
+        let outside_fitting =
+            spawn_part(&mut app, outside_end, Vec3::new(1550.0, 500.0, 500.0), fitting);
+        app.update();
+        assert_eq!(transform_of(&app, far_tube), Transform::IDENTITY);
+        assert_eq!(visibility_of(&app, outside_fitting), Visibility::Inherited);
+
+        let touching_tube = spawn_tube(
+            &mut app,
+            bran,
+            tube_root(Vec3::new(200.0, 500.0, 500.0), Vec3::new(400.0, 500.0, 500.0)),
+            cylinder,
+            false,
+        );
+        attach_ends(&mut app, touching_tube, member_end, RefU64::from(31));
+        app.update();
+        assert!((transform_of(&app, far_tube).scale.z - 0.5).abs() < 1e-6);
+        assert_eq!(visibility_of(&app, outside_fitting), Visibility::Hidden);
+    }
+
+    #[test]
+    fn slice_mesh_ignores_out_of_bounds_triangle_indices() {
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [0.0, 100.0, 0.0]],
+            )
+            .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 1, 99]));
+        let slice = slice_mesh(&mesh, 0, 20.0, f32::INFINITY).unwrap();
+        assert_eq!(slice.positions.len(), 3);
+    }
+
+    #[test]
+    fn slice_preserves_uncut_end_face_under_f32_rounding() {
+        let square = [[-50.0, -50.0], [50.0, -50.0], [50.0, 50.0], [-50.0, 50.0]];
+        let body = turned(prism_mesh(&square, -1000.3_f32, 0.1_f32), 0);
+        let flange = turned(prism_mesh(&[[-70.0, -70.0], [70.0, -70.0], [70.0, 70.0], [-70.0, 70.0]], -1000.3_f32, -940.0_f32), 0);
+        let combined = merged(body, flange);
+
+        let mut app = test_app();
+        let strt = RefU64::from(53);
+        let handle = add_mesh(&mut app, combined);
+        activate_with(&mut app, vec![room_box()], &[], &[strt], true);
+        let piece = spawn_component(
+            &mut app,
+            strt,
+            Vec3::new(500.0, 500.0, 500.0),
+            handle.clone(),
+        );
+        app.update();
+        app.update();
+        assert_eq!(status(&app).cut, 1);
+        assert_ne!(app.world().entity(piece).get::<Mesh3d>().unwrap().0, handle);
+        let (_, max) = mesh_bounds(&app, piece);
+        assert!(
+            (max.x - 0.1_f32).abs() < 1e-6,
+            "未截端面 x = 0.1 应完整保留，实际 {max:?}"
+        );
     }
 }

@@ -1064,8 +1064,17 @@ fn truncation_chip(room: &RoomViewVm) -> TruncationChip {
             },
             true,
         ) => {
-            let state = if *carriers == 0 && *components == 0 && *found == 0 {
+            let state = if *carriers == 0
+                && *components == 0
+                && *found == 0
+                && *parts_hidden == 0
+            {
                 "这间房的成员里既没有挂直段的分支，也没有直管件，没有可截的直段。".to_owned()
+            } else if *found == 0 && *parts_hidden > 0 {
+                format!(
+                    "房间外管件 {parts_hidden} 件不画；场景里没有找到直段或直管件。\n\
+                     候选分支 {carriers} 根、直管件 {components} 件。"
+                )
             } else if *found == 0 {
                 format!(
                     "候选分支 {carriers} 根、直管件 {components} 件，场景里一段都没找到：\
@@ -2018,6 +2027,24 @@ mod tests {
             counted.hint.contains("整段在内 7 段 · 房间外管件 4 件不画"),
             "{}",
             counted.hint
+        );
+        let parts_only = truncation_chip(&room_view(
+            true,
+            TruncationVm::Ready {
+                cut: 0,
+                hidden: 0,
+                whole: 0,
+                skipped: 0,
+                carriers: 2,
+                components: 1,
+                found: 0,
+                parts_hidden: 3,
+            },
+        ));
+        assert!(
+            parts_only.hint.contains("房间外管件 3 件不画；场景里没有找到直段或直管件"),
+            "{}",
+            parts_only.hint
         );
     }
 }

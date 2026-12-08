@@ -946,7 +946,11 @@ fn truncation_vm(status: &plant_ui_view3d::RoomClipStatus) -> TruncationVm {
 
 /// 截断做完那一句日志的正文。一段都没找到时不报一串零，说候选几根、为什么没截到。
 fn truncation_summary(status: &plant_ui_view3d::RoomClipStatus) -> String {
-    if status.carriers == 0 && status.components == 0 && status.found == 0 {
+    if status.carriers == 0
+        && status.components == 0
+        && status.found == 0
+        && status.parts_hidden == 0
+    {
         return "没有可截的直段：这间房的成员里既没有挂直段的分支，也没有直管件".to_owned();
     }
     let candidates = format!(
@@ -954,6 +958,12 @@ fn truncation_summary(status: &plant_ui_view3d::RoomClipStatus) -> String {
         status.carriers, status.components
     );
     if status.found == 0 {
+        if status.parts_hidden > 0 {
+            return format!(
+                "没有截到直段 · 房间外管件 {} 件不画（{candidates}）",
+                status.parts_hidden
+            );
+        }
         return format!(
             "没有截到直段：{candidates}，场景里一段都没找到\
              （所在的 SITE / ZONE 没打开，或者这些分支没有直段）"
@@ -8001,25 +8011,17 @@ impl App {
         );
     }
 
-    /// HUD 上拨了「截断直段」：记进设置（桌面端落盘），正在进行的房间视图按新口径重新隔离，
-    /// 视口复原或截断。
+    /// HUD 上拨了「截断直段」：记进设置（桌面端落盘），视口复原或截断。只改直段与路由成员，
+    /// 不重发隔离。
     fn set_tube_truncation(&mut self, on: bool) {
         self.settings_state.set_room_view_truncate_tubes(on);
-        let only_room = self.only_room();
         let saved = self.settings_state.saved.clone();
         self.persist_settings(&saved);
         let Some(ctx) = self.room_view.as_mut() else {
             return;
         };
         ctx.announced = None;
-        let volume_failed = ctx.volume_failed;
-        self.view3d_commands.push(Cmd::Model(room_view_isolate(
-            &ctx.detail,
-            only_room,
-            &self.model_scopes,
-            volume_failed,
-        )));
-        if !volume_failed {
+        if !ctx.volume_failed {
             self.pending_room_volume
                 .push(RoomVolumeUpdate::Truncate(on));
         }
@@ -10732,6 +10734,14 @@ mod tests {
             "{summary}"
         );
         assert!(summary.contains("SITE / ZONE"), "{summary}");
+        let parts_only = RoomClipStatus {
+            parts_hidden: 3,
+            ..nothing_found.clone()
+        };
+        assert_eq!(
+            truncation_summary(&parts_only),
+            "没有截到直段 · 房间外管件 3 件不画（候选分支 4 根、直管件 2 件）"
+        );
         let no_candidates = RoomClipStatus {
             carriers: 0,
             components: 0,
