@@ -2229,7 +2229,7 @@ fn load_models(
         && all_max.is_finite()
         && let Ok((mut camera, mut projection)) = camera.single_mut()
     {
-        frame_bounds(all_min, all_max, &mut orbit, &mut camera, &mut projection);
+        frame_initial_scene_bounds(all_min, all_max, &mut orbit, &mut camera, &mut projection);
     }
     if replace {
         for entity in &roots {
@@ -2771,7 +2771,11 @@ fn apply_commands(
                     }
                     if min.is_finite() && max.is_finite() {
                         focus = (min + max) * 0.5;
-                        dist = (max - min).length().max(0.1) * 0.5 * 2.8;
+                        let radius = (max - min).length().max(0.1) * 0.5;
+                        if let Projection::Perspective(projection) = &mut *projection {
+                            projection.far = projection.far.max(radius * 4.0);
+                        }
+                        dist = radius * 2.8;
                     }
                 }
                 orbit.focus = focus;
@@ -3041,11 +3045,19 @@ fn zoom_camera(camera: &mut Transform, focus: Vec3, amount: f32) {
 }
 
 fn orbit_camera(camera: &mut Transform, focus: Vec3, x: f32, y: f32) {
-    // 视图采用“拖动场景”的 CAD 手感：右键向右拖时，相机沿 -X 绕焦点运动。
+    // 视图采用“拖动场景”的 CAD 手感：右键向右拖时，相机沿 -X 绕焦点运动；
+    // 俯仰夹在 [-π/2, +π/2] 内，防止跨过 Z 极点把画面翻成倒立。
+    let back = camera.back().as_vec3();
+    let up = camera.up().as_vec3();
+    let current_pitch = back.y.atan2(up.y);
+    let raw_pitch_delta = -y * 0.005;
+    let target_pitch = (current_pitch - raw_pitch_delta).clamp(-FRAC_PI_2, FRAC_PI_2);
+    let pitch_delta = current_pitch - target_pitch;
     let yaw = Quat::from_rotation_y(-x * 0.005);
     let right = camera.rotation * Vec3::X;
-    let pitch = Quat::from_axis_angle(right, -y * 0.005);
+    let pitch = Quat::from_axis_angle(right, pitch_delta);
     camera.rotate_around(focus, yaw * pitch);
+    camera.rotation = camera.rotation.normalize();
 }
 
 /// 全场材质刷新：选择集 / X-Ray / 外观变了，或有新的 `ModelMesh` 出生（装模型、房间截断补的兄弟段），
@@ -3229,6 +3241,21 @@ fn scene_bounds_from_mm(min_mm: [f32; 3], max_mm: [f32; 3]) -> Option<(Vec3, Vec
     out_min.is_finite().then_some((out_min, out_max))
 }
 
+const DEFAULT_FRAME_DIRECTION: Vec3 = Vec3::new(0.6, 0.4, 0.7);
+
+fn frame_initial_scene_bounds(
+    min: Vec3,
+    max: Vec3,
+    orbit: &mut OrbitCamera,
+    camera: &mut Transform,
+    projection: &mut Projection,
+) {
+    if camera.back().y <= 0.0 {
+        camera.look_to(-DEFAULT_FRAME_DIRECTION.normalize(), Vec3::Y);
+    }
+    frame_bounds(min, max, orbit, camera, projection);
+}
+
 fn frame_bounds(
     min: Vec3,
     max: Vec3,
@@ -3241,9 +3268,15 @@ fn frame_bounds(
     if let Projection::Perspective(projection) = projection {
         projection.far = projection.far.max(radius * 4.0);
     }
-    let direction = (camera.translation - orbit.focus).normalize_or(Vec3::new(0.6, 0.4, 0.7));
+    let direction = camera.back().as_vec3().normalize_or(DEFAULT_FRAME_DIRECTION);
+    let up = if direction.y.abs() > 0.99 {
+        let current_up = camera.up().as_vec3();
+        (current_up - direction * current_up.dot(direction)).normalize_or(Vec3::NEG_Z)
+    } else {
+        Vec3::Y
+    };
     camera.translation = orbit.focus + direction * radius * 2.8;
-    camera.look_at(orbit.focus, Vec3::Y);
+    camera.look_at(orbit.focus, up);
 }
 
 /// 拾取：屏幕上一点 → 命中的模型 refno 与落点。`quiet` = 不打诊断日志——悬停是连续动作，
@@ -3646,6 +3679,61 @@ mod tests {
             camera.translation.x < 0.0,
             "dragging right should orbit the camera toward -X, got {:?}",
             camera.translation
+        );
+    }
+
+    #[test]
+    fn orbit_camera_clamps_pitch_at_z_poles_and_never_inverts_camera_up() {
+        let focus = Vec3::ZERO;
+        let mut camera = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(focus, Vec3::Y);
+
+        orbit_camera(&mut camera, focus, 0.0, 2000.0);
+        assert!(
+            camera.up().y >= -1e-5 && camera.back().y > 0.999,
+            "dragging past top pole should clamp at +Y: up={:?}, back={:?}",
+            camera.up(),
+            camera.back()
+        );
+
+        orbit_camera(&mut camera, focus, 0.0, -4000.0);
+        assert!(
+            camera.up().y >= -1e-5 && camera.back().y < -0.999,
+            "dragging past bottom pole should clamp at -Y: up={:?}, back={:?}",
+            camera.up(),
+            camera.back()
+        );
+
+        let mut top_cam = Transform::from_xyz(0.0, 10.0, 0.0).looking_at(focus, Vec3::NEG_Z);
+        orbit_camera(&mut top_cam, focus, 0.0, 200.0);
+        assert!(
+            top_cam.up().y >= -1e-5,
+            "dragging past top pole from top view inverted camera up: {:?}",
+            top_cam.up()
+        );
+
+        let mut top_cam_away = Transform::from_xyz(0.0, 10.0, 0.0).looking_at(focus, Vec3::NEG_Z);
+        orbit_camera(&mut top_cam_away, focus, 0.0, -100.0);
+        assert!(
+            top_cam_away.up().y > 0.1,
+            "dragging away from top pole should tilt cleanly: {:?}",
+            top_cam_away.up()
+        );
+
+        let mut bottom_cam = Transform::from_xyz(0.0, -10.0, 0.0).looking_at(focus, Vec3::NEG_Z);
+        orbit_camera(&mut bottom_cam, focus, 0.0, -200.0);
+        assert!(
+            bottom_cam.up().y >= -1e-5,
+            "dragging past bottom pole from bottom view inverted camera up: {:?}",
+            bottom_cam.up()
+        );
+
+        let mut bottom_cam_away =
+            Transform::from_xyz(0.0, -10.0, 0.0).looking_at(focus, Vec3::NEG_Z);
+        orbit_camera(&mut bottom_cam_away, focus, 0.0, 100.0);
+        assert!(
+            bottom_cam_away.up().y > 0.1,
+            "dragging away from bottom pole should tilt cleanly: {:?}",
+            bottom_cam_away.up()
         );
     }
 
@@ -4292,6 +4380,101 @@ mod tests {
                 .dot((orbit.focus - camera.translation).normalize())
                 > 0.999
         );
+    }
+
+    #[test]
+    fn frame_bounds_preserves_elevated_view_direction_instead_of_looking_from_underneath() {
+        let mut orbit = OrbitCamera::default();
+        let mut camera = Transform::from_xyz(8.0, 6.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
+        let expected_dir = camera.back().as_vec3();
+        let mut projection = Projection::Perspective(PerspectiveProjection::default());
+
+        let (r420_min, r420_max) =
+            scene_bounds_from_mm([1518.0, -23304.0, 3650.0], [23391.0, 13421.0, 6750.0]).unwrap();
+        frame_bounds(r420_min, r420_max, &mut orbit, &mut camera, &mut projection);
+        assert!(
+            camera.translation.y > orbit.focus.y,
+            "R420 camera placed below focus: cam={:?}, focus={:?}",
+            camera.translation,
+            orbit.focus
+        );
+        assert!(camera.up().y > 0.0, "camera up inverted: {:?}", camera.up());
+        assert!(
+            camera.back().dot(expected_dir) > 0.999,
+            "view direction drifted: back={:?}, expected={:?}",
+            camera.back(),
+            expected_dir
+        );
+
+        let (l582_min, l582_max) =
+            scene_bounds_from_mm([-2950.0, 44050.0, -12750.0], [-250.0, 51250.0, -8750.0]).unwrap();
+        frame_bounds(l582_min, l582_max, &mut orbit, &mut camera, &mut projection);
+        assert!(
+            camera.translation.y > orbit.focus.y,
+            "L582 camera placed below focus: cam={:?}, focus={:?}",
+            camera.translation,
+            orbit.focus
+        );
+        assert!(camera.up().y > 0.0);
+
+        let (high_min, high_max) =
+            scene_bounds_from_mm([0.0, 0.0, 15000.0], [10000.0, 10000.0, 25000.0]).unwrap();
+        frame_bounds(high_min, high_max, &mut orbit, &mut camera, &mut projection);
+        assert!(
+            camera.translation.y > orbit.focus.y,
+            "high floor camera placed below focus after low room: cam={:?}, focus={:?}",
+            camera.translation,
+            orbit.focus
+        );
+        assert!(camera.up().y > 0.0);
+    }
+
+    #[test]
+    fn frame_bounds_from_top_view_stays_finite_and_preserves_north_up() {
+        let mut orbit = OrbitCamera::default();
+        let mut camera = Transform::from_xyz(0.0, 10.0, 0.0).looking_at(Vec3::ZERO, Vec3::NEG_Z);
+        let mut projection = Projection::Perspective(PerspectiveProjection::default());
+
+        frame_bounds(
+            Vec3::new(100.0, 50.0, -40.0),
+            Vec3::new(120.0, 70.0, -20.0),
+            &mut orbit,
+            &mut camera,
+            &mut projection,
+        );
+
+        assert!(camera.translation.is_finite());
+        assert!(camera.rotation.is_finite());
+        assert!(
+            camera.back().dot(Vec3::Y) > 0.999,
+            "top view lost +Y back: {:?}",
+            camera.back()
+        );
+        assert!(
+            camera.up().dot(Vec3::NEG_Z) > 0.999,
+            "top view lost north (-Z) up: {:?}",
+            camera.up()
+        );
+        assert!(camera.translation.y > orbit.focus.y);
+    }
+
+    #[test]
+    fn initial_scene_frame_resets_underside_camera_to_e3d_front_right_top() {
+        let mut orbit = OrbitCamera::default();
+        let mut camera = Transform::from_xyz(0.0, -10.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y);
+        assert!(camera.back().y < 0.0);
+        let mut projection = Projection::Perspective(PerspectiveProjection::default());
+
+        frame_initial_scene_bounds(
+            Vec3::new(10.0, 40.0, -30.0),
+            Vec3::new(50.0, 80.0, 10.0),
+            &mut orbit,
+            &mut camera,
+            &mut projection,
+        );
+
+        assert!(camera.translation.y > orbit.focus.y);
+        assert!(camera.up().y > 0.0);
     }
 
     /// 并集缓存与直接遍历 `bounds` 求的并一致：增量扩、删（含 owner 盒）、清空、清空后再装。
