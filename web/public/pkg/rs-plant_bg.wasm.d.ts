@@ -3,7 +3,7 @@
 export const memory: WebAssembly.Memory;
 export const preload_font: (a: number, b: number) => void;
 export const start: (a: number, b: number, c: number, d: number) => [number, number];
-export const main: () => number;
+export const main: (a: number, b: number) => number;
 export const ring_core_0_17_14__bn_mul_mont: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
 export const wasm_bindgen_f0d53086f261df39___convert__closures_____invoke___js_sys_e8079c621d0886ad___Array__web_sys_8debc8a910f8ecda___features__gen_ResizeObserver__ResizeObserver______true_: (a: number, b: number, c: any, d: any) => void;
 export const wasm_bindgen_f0d53086f261df39___convert__closures_____invoke___js_sys_e8079c621d0886ad___Function_fn_wasm_bindgen_f0d53086f261df39___JsValue_____wasm_bindgen_f0d53086f261df39___sys__Undefined___js_sys_e8079c621d0886ad___Function_fn_wasm_bindgen_f0d53086f261df39___JsValue_____wasm_bindgen_f0d53086f261df39___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
