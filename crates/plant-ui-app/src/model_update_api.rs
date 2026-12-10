@@ -936,7 +936,7 @@ fn execute_body(project: &str, mdb: &str, namespace: &str, dbnums: Option<&[u32]
 ///
 /// 分工是定死的——**排队与运行中的行以 `/queue` 为准**（那一份不封顶，287 行也全在），
 /// `/tasks` 只补计时、单元计数与终态历史，它服务端那边 `limit` 钳到 200。
-pub async fn poll_queue(base: &str) -> anyhow::Result<Poll> {
+pub async fn poll_queue(base: &str, skip_pending: bool) -> anyhow::Result<Poll> {
     let queue: QueueSnapshot = get(base, "/api/v1/queue").await?;
     // `/tasks` 之后的几份取不到都不该让整次轮询作废：队列行已经在手上了。
     // 任务表失败只退化计时与终态历史（沿用上一份快照，`Vm::adopt` 负责保留），
@@ -949,13 +949,17 @@ pub async fn poll_queue(base: &str) -> anyhow::Result<Poll> {
     let health = get::<Health>(base, "/api/v1/health").await.ok();
     // 欠账表有三种答案，不是两种。取到了是一种；**服务端没有这个端点**是另一种
     // ——那不是「暂时取不到」，是这一档在服务端已经不存在（gen-model 2026-09-08 起
-    // 模型工作内联进 dbnum 任务，欠账表退役）。把它按失败处理，界面会把上一份快照
-    // 冻在那儿当成实况，越冻越旧。所以：端点不在 = 答案已知且为空，另记一格让界面
-    // 整段不画；只有真取不到（超时 / 500）才沿用上一份。
-    let pending = get::<PendingUnits>(base, "/api/v1/update/pending-units").await;
-    let pending_unsupported = pending.as_ref().err().is_some_and(pending_endpoint_retired);
-    let pending_known = pending.is_ok() || pending_unsupported;
-    let pending = pending.map(|p| p.units).unwrap_or_default();
+    // 模型工作内联进 dbnum 任务，欠账表退役）。一旦探测到退役，后续对同一接入点的
+    // 轮询由调用方传入 `skip_pending = true`，直接按「可信的空」处理并停止重复 404 请求。
+    let (pending, pending_known, pending_unsupported) = if skip_pending {
+        (Vec::new(), true, true)
+    } else {
+        let pending = get::<PendingUnits>(base, "/api/v1/update/pending-units").await;
+        let pending_unsupported = pending.as_ref().err().is_some_and(pending_endpoint_retired);
+        let pending_known = pending.is_ok() || pending_unsupported;
+        let pending = pending.map(|p| p.units).unwrap_or_default();
+        (pending, pending_known, pending_unsupported)
+    };
     // `/dbnums` 要重扫项目目录，是这四个里最慢的一个；取不到就少画「本期不执行」
     // 那一格，不该拖垮整次轮询。
     let dbnums = get::<DbnumReport>(base, "/api/v1/dbnums")
@@ -3128,6 +3132,69 @@ mod tests {
                 trn_mesh.count_vertices(),
                 total_pipe_verts
             );
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn poll_queue_stops_requesting_retired_pending_units_when_skipped() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = format!("http://{}", listener.local_addr().expect("local addr"));
+        let pending_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pending_hits);
+
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body) = if path.starts_with("/api/v1/update/pending-units") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    ("404 Not Found", r#"{"error":"retired"}"#)
+                } else if path.starts_with("/api/v1/queue") {
+                    ("200 OK", r#"{"rows":[],"paused":false}"#)
+                } else if path.starts_with("/api/v1/tasks") {
+                    ("200 OK", r#"{"tasks":[],"has_more":false}"#)
+                } else if path.starts_with("/api/v1/dbnums") {
+                    ("200 OK", r#"{"dbnums":[]}"#)
+                } else {
+                    ("404 Not Found", r#"{}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let first = poll_queue(&addr, false).await.expect("first poll");
+            assert!(first.pending_known);
+            assert!(first.pending_unsupported);
+            assert_eq!(pending_hits.load(Ordering::SeqCst), 1);
+
+            let second = poll_queue(&addr, true).await.expect("second poll");
+            assert!(second.pending_known);
+            assert!(second.pending_unsupported);
+            assert!(second.pending.is_empty());
+            assert_eq!(pending_hits.load(Ordering::SeqCst), 1);
         });
     }
 }

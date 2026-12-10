@@ -101,6 +101,35 @@ fn is_tube_carrier(noun: Option<&str>) -> bool {
     })
 }
 
+/// 在房间树上属于分组容器、不计入归属构件数与预览列表的类型（与 `gen-model` `TUBE_UNIT_NOUNS` 同口径）。
+const TUBE_UNIT_NOUNS: &[&str] = &["BRAN"];
+
+fn is_negative_noun(noun: &str) -> bool {
+    let noun = noun.trim();
+    aios_core::pdms_types::TOTAL_NEG_NOUN_NAMES
+        .iter()
+        .any(|neg| noun.eq_ignore_ascii_case(neg))
+}
+
+/// 与服务端 `spatial_room_counts::count_room_members` 一致的成员计数口径：
+/// 排除本房自身面板、缺失/空 `noun`、管道分支容器（`BRAN`）与负实体（`TOTAL_NEG_NOUN_NAMES`）。
+pub fn is_countable_room_member(
+    refno: RefU64,
+    noun: Option<&str>,
+    panels: &HashSet<RefU64>,
+) -> bool {
+    if panels.contains(&refno) {
+        return false;
+    }
+    let Some(noun) = noun.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !TUBE_UNIT_NOUNS
+        .iter()
+        .any(|unit| noun.eq_ignore_ascii_case(unit))
+        && !is_negative_noun(noun)
+}
+
 /// 截断候选的归并（[`RoomDetail::tube_carriers`] 的口径）。按 `members` 的顺序走、首见去重：
 /// 成员本身是路由容器的收自己，成员的父是路由容器的收那个父；父不是而祖父是的收祖父（桥架件
 /// 隔着一层 CTMTRL）。`lineage` 里没有的成员（库里查不到的陈旧边）跳过。
@@ -380,8 +409,23 @@ pub async fn room_detail(room: RefnoEnum, preview: usize) -> Result<Option<RoomD
     let panels: Vec<RefU64> = panels.into_iter().map(|p| p.refno()).collect();
 
     let mut ranked = rank_members(member_edges);
+    let raw_member_refnos: Vec<RefU64> = ranked.iter().map(|(refno, _, _)| *refno).collect();
+    let lineage = if raw_member_refnos.is_empty() {
+        HashMap::new()
+    } else {
+        member_lineage(&raw_member_refnos).await?
+    };
+    // 截断候选先从原始成员收，保证只靠 BRAN 挂进房间的分支也进候选集。
+    let tube_carriers = tube_carriers_of(&raw_member_refnos, &lineage);
+
+    let panel_set: HashSet<RefU64> = panels.iter().copied().collect();
+    ranked.retain(|(refno, _, _)| {
+        let noun = lineage.get(refno).and_then(|line| line.noun.as_deref());
+        is_countable_room_member(*refno, noun, &panel_set)
+    });
     let member_count = ranked.len();
     let member_refnos: Vec<RefU64> = ranked.iter().map(|(refno, _, _)| *refno).collect();
+    let straight_components = straight_components_of(&member_refnos, &lineage);
     ranked.truncate(preview);
 
     let (member_names, pending_recalc) = if ranked.is_empty() && panels.is_empty() {
@@ -415,15 +459,6 @@ pub async fn room_detail(room: RefnoEnum, preview: usize) -> Result<Option<RoomD
         })
         .collect();
 
-    let (tube_carriers, straight_components) = if member_refnos.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        let lineage = member_lineage(&member_refnos).await?;
-        (
-            tube_carriers_of(&member_refnos, &lineage),
-            straight_components_of(&member_refnos, &lineage),
-        )
-    };
     let (route_members, route_members_error) = match route_members_of(&tube_carriers).await {
         Ok(members) => (members, None),
         Err(error) => (Vec::new(), Some(format!("{error:#}"))),
@@ -459,7 +494,7 @@ pub async fn rooms_overview() -> Result<Vec<RoomOverviewRow>> {
     let mut response = SUL_DB.query(overview_sql(&keywords)).await?.check()?;
     let rooms: Vec<(RefnoEnum, String)> = response.take(0)?;
     let room_panels: Vec<(RefnoEnum, RefnoEnum)> = response.take(1)?;
-    let panel_members: Vec<(RefnoEnum, RefnoEnum)> = response.take(2)?;
+    let panel_members: Vec<(RefnoEnum, RefnoEnum, Option<String>)> = response.take(2)?;
     let pending_targets: Vec<String> = response.take(3)?;
 
     let mut panels_by_room: HashMap<RefU64, Vec<RefU64>> = HashMap::new();
@@ -469,12 +504,12 @@ pub async fn rooms_overview() -> Result<Vec<RoomOverviewRow>> {
             .or_default()
             .push(panel.refno());
     }
-    let mut members_by_panel: HashMap<RefU64, Vec<RefU64>> = HashMap::new();
-    for (panel, member) in panel_members {
+    let mut members_by_panel: HashMap<RefU64, Vec<(RefU64, Option<String>)>> = HashMap::new();
+    for (panel, member, noun) in panel_members {
         members_by_panel
             .entry(panel.refno())
             .or_default()
-            .push(member.refno());
+            .push((member.refno(), noun));
     }
     let pending: HashSet<String> = pending_targets.into_iter().collect();
 
@@ -483,12 +518,17 @@ pub async fn rooms_overview() -> Result<Vec<RoomOverviewRow>> {
         .map(|(room, name)| {
             let room = room.refno();
             let panels = panels_by_room.get(&room).map(Vec::as_slice).unwrap_or(&[]);
-            let members: HashSet<RefU64> = panels
+            let panel_set: HashSet<RefU64> = panels.iter().copied().collect();
+            let mut seen: HashSet<RefU64> = HashSet::new();
+            let member_count = panels
                 .iter()
                 .filter_map(|panel| members_by_panel.get(panel))
                 .flatten()
-                .copied()
-                .collect();
+                .filter(|(member, noun)| {
+                    seen.insert(*member)
+                        && is_countable_room_member(*member, noun.as_deref(), &panel_set)
+                })
+                .count();
             let room_num = room_num_of_name(&name);
             RoomOverviewRow {
                 room,
@@ -497,7 +537,7 @@ pub async fn rooms_overview() -> Result<Vec<RoomOverviewRow>> {
                 room_num,
                 name,
                 panel_count: panels.len(),
-                member_count: members.len(),
+                member_count,
                 pending_recalc: panels
                     .iter()
                     .any(|panel| pending.contains(&panel.to_pdms_str())),
@@ -717,7 +757,7 @@ fn room_detail_sql(room_key: &str) -> String {
          SELECT VALUE name FROM {room_key}; \
          SELECT VALUE out FROM room_panel_relate WHERE in = {room_key}; \
          SELECT VALUE [out, inside_count, center_dist] \
-         FROM array::flatten(SELECT VALUE ->room_relate FROM $panels);"
+         FROM array::flatten(SELECT VALUE ->room_relate FROM $panels) WHERE out.deleted != true;"
     )
 }
 
@@ -791,7 +831,7 @@ fn overview_sql(keywords: &[String]) -> String {
     format!(
         "SELECT VALUE [id, name] FROM pe WHERE noun = 'FRMW' AND ({filter}); \
          SELECT VALUE [in, out] FROM room_panel_relate; \
-         SELECT VALUE [in, out] FROM room_relate; \
+         SELECT VALUE [in, out, out.noun] FROM room_relate WHERE out.deleted != true; \
          SELECT VALUE target_refno FROM model_update_pending WHERE action = 'room_recalc_panel' \
          AND status IN ['pending', 'failed'] AND (attempts?:0) < 5;"
     )
@@ -1050,7 +1090,7 @@ mod tests {
         assert!(
             detail.contains(
                 "SELECT VALUE [out, inside_count, center_dist] \
-                 FROM array::flatten(SELECT VALUE ->room_relate FROM $panels);"
+                 FROM array::flatten(SELECT VALUE ->room_relate FROM $panels) WHERE out.deleted != true;"
             ),
             "{detail}"
         );
@@ -1079,7 +1119,21 @@ mod tests {
         let overview = overview_sql(&["-RM".to_string()]);
         assert!(overview.contains("noun = 'FRMW'"));
         assert!(overview.contains("string::contains(name, '-RM')"));
-        assert!(overview.contains("SELECT VALUE [in, out] FROM room_relate"));
+        assert!(overview.contains("SELECT VALUE [in, out, out.noun] FROM room_relate WHERE out.deleted != true"));
+    }
+
+    #[test]
+    fn countable_room_member_matches_backend_count_exclusions() {
+        let panels = HashSet::from([refno(10)]);
+        assert!(is_countable_room_member(refno(1), Some("VALV"), &panels));
+        assert!(is_countable_room_member(refno(2), Some(" ftub "), &panels));
+        assert!(!is_countable_room_member(refno(10), Some("PANE"), &panels));
+        assert!(!is_countable_room_member(refno(3), Some("BRAN"), &panels));
+        assert!(!is_countable_room_member(refno(4), Some("bran"), &panels));
+        assert!(!is_countable_room_member(refno(5), Some("NBOX"), &panels));
+        assert!(!is_countable_room_member(refno(6), Some("ncyl"), &panels));
+        assert!(!is_countable_room_member(refno(7), None, &panels));
+        assert!(!is_countable_room_member(refno(8), Some("   "), &panels));
     }
 
     #[test]

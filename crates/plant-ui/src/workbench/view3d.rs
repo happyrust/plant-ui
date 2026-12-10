@@ -172,12 +172,19 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     // 虚拟孔洞选中行的标签（ADR-0031）：同一套投影与画字，单独一份名单。
     dimension_labels(ui, t, d, rect, view, &view.hole_labels);
     // 浮层先画完再判拾取：工具栏、立方体、HUD、线框图层条、渲染统计盖住的这几片是控件与读数，不是模型。
-    let bar = toolbar(ui, t, d, rect, vm, response.id, cmds);
+    let hud_bottom = if hud[1].is_positive() {
+        hud[1].bottom()
+    } else if hud[0].is_positive() {
+        hud[0].bottom()
+    } else {
+        rect.top()
+    };
+    let bar = toolbar(ui, t, d, rect, hud_bottom, vm, response.id, cmds);
     let line_bar = line_layer_bar(ui, t, d, rect, view, response.id, cmds);
     let cube = viewcube::show(ui, t, d, view, rect, response.id, cmds);
     // 渲染统计贴在立方体下面，所以排在它后面画；放不下就整块不画（`Rect::NOTHING`，谁也挡不住）。
     let stats = view.stats.as_ref().map_or(Rect::NOTHING, |stats| {
-        stats_panel(ui, t, d, rect, stats, cube, [hud, bar, line_bar])
+        stats_panel(ui, t, d, rect, stats, cube, [hud[0], hud[1], bar, line_bar])
     });
     if response.clicked_by(egui::PointerButton::Primary)
         && let Some(pointer) = response.interact_pointer_pos()
@@ -194,7 +201,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
         if !bar.contains(pointer)
             && !line_bar.contains(pointer)
             && !cube.contains(pointer)
-            && !hud.contains(pointer)
+            && !hud.iter().any(|r| r.contains(pointer))
             && !stats.contains(pointer)
         {
             cmds.push(Cmd::PickViewport(pointer_texture_uv(
@@ -215,7 +222,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             !bar.contains(pointer)
                 && !line_bar.contains(pointer)
                 && !cube.contains(pointer)
-                && !hud.contains(pointer)
+                && !hud.iter().any(|r| r.contains(pointer))
                 && !stats.contains(pointer)
         });
     hover_pick(
@@ -223,7 +230,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
         &response,
         rect,
         view,
-        [bar, cube, hud, stats],
+        [bar, cube, hud[0], hud[1], stats],
         zooming,
         cmds,
     );
@@ -231,7 +238,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
         ui,
         rect,
         view.size,
-        [bar, cube, hud, stats],
+        [bar, cube, hud[0], hud[1], stats],
         &response,
         cmds,
     );
@@ -292,7 +299,7 @@ fn camera(
     ui: &Ui,
     view: Rect,
     texture: Vec2,
-    blocked: [Rect; 4],
+    blocked: [Rect; 5],
     response: &egui::Response,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -432,6 +439,7 @@ fn toolbar(
     t: &Tokens,
     d: Density,
     view: Rect,
+    hud_bottom: f32,
     vm: &WorkbenchVm,
     viewport: Id,
     cmds: &mut Vec<Cmd>,
@@ -439,7 +447,7 @@ fn toolbar(
     let btn = d.px(30.0);
     let pad = d.px(4.0);
     let gap = d.px(4.0);
-    let top = view.top() + d.px(HUD_INSET) * 2.0 + hud_h(d);
+    let top = hud_bottom + d.px(HUD_INSET);
     let bottom = view.bottom() - d.px(12.0);
     let n = Tool::BAR.len() as f32;
 
@@ -601,7 +609,7 @@ fn stats_panel(
     view: Rect,
     stats: &ViewportStats,
     cube: Rect,
-    avoid: [Rect; 3],
+    avoid: [Rect; 4],
 ) -> Rect {
     let rows = stats.rows();
     let font = Font::mono_meta(d);
@@ -766,7 +774,7 @@ fn hover_pick(
     response: &egui::Response,
     rect: Rect,
     view: &View3dVm,
-    overlays: [Rect; 4],
+    overlays: [Rect; 5],
     camera_busy: bool,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -866,6 +874,114 @@ fn grid_cell(vm3d: &View3dVm) -> Option<String> {
     })
 }
 
+const ROOM_HUD_SINGLE_ROW_MIN_W: f32 = 860.0;
+
+fn hud_base_controls(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    vm3d: &View3dVm,
+    include_room: Option<&RoomViewVm>,
+    cmds: &mut Vec<Cmd>,
+) {
+    let live = vm3d.live;
+    let (dot, _) = ui.allocate_exact_size(egui::Vec2::splat(d.px(6.0)), Sense::hover());
+    ui.painter().circle_filled(
+        dot.center(),
+        d.px(3.0),
+        if live { t.success } else { t.text_muted },
+    );
+    ui.label(
+        RichText::new(if live {
+            "实时模型"
+        } else {
+            "占位纹理 · 未接渲染器"
+        })
+        .font(Font::mono_meta(d))
+        .color(t.text_secondary),
+    );
+    let (div, _) = ui.allocate_exact_size(vec2(1.0, d.px(12.0)), Sense::hover());
+    ui.painter().rect_filled(div, 0, t.border);
+    ui.label(
+        RichText::new(if live {
+            "相机渲染目标"
+        } else {
+            "实时视口尚未接入"
+        })
+        .font(Font::mono_meta(d))
+        .color(t.text_muted),
+    );
+    // 比例读数：地面网格一格多长。没有它，网格与三轴只是一组好看的
+    // 线——看得见疏密，读不出尺寸，而它们恰恰是视口里唯一的长度参照。
+    if let Some(cell) = grid_cell(vm3d) {
+        let (div, _) = ui.allocate_exact_size(vec2(1.0, d.px(12.0)), Sense::hover());
+        ui.painter().rect_filled(div, 0, t.border);
+        ui.label(
+            RichText::new(format!("一格 {cell}"))
+                .font(Font::mono_meta(d))
+                .color(t.text_muted),
+        )
+        .on_hover_text("地面网格的格距，随相机远近换档");
+    }
+    // 渲染统计的开关。接着渲染器才有：独立壳没有东西可量。状态跟着 Vm 走（宿主记在设置里），
+    // 这里不自己记。
+    if live {
+        let shown = vm3d.stats.is_some();
+        if ui
+            .add(widgets::chip(t, d, "统计", shown))
+            .on_hover_text(if shown {
+                "收起渲染统计"
+            } else {
+                "渲染统计：显卡、帧率、三角形与网格实例的数量"
+            })
+            .clicked()
+        {
+            cmds.push(Cmd::SetViewportStats(!shown));
+        }
+    }
+    if let Some(room) = include_room {
+        let (div, _) = ui.allocate_exact_size(vec2(1.0, d.px(12.0)), Sense::hover());
+        ui.painter().rect_filled(div, 0, t.border);
+        hud_room_controls(ui, t, d, room, cmds);
+    }
+}
+
+fn hud_room_controls(ui: &mut Ui, t: &Tokens, d: Density, room: &RoomViewVm, cmds: &mut Vec<Cmd>) {
+    ui.label(
+        RichText::new(format!(
+            "{} 房间视图 · {} · 成员 {}",
+            ph::DOOR_OPEN,
+            room.room_num,
+            room.member_count
+        ))
+        .font(Font::mono_meta(d))
+        .color(t.accent_strong),
+    );
+    let chip = truncation_chip(room);
+    if ui
+        .add(widgets::chip(t, d, &chip.label, chip.active))
+        .on_hover_text(chip.hint)
+        .clicked()
+    {
+        cmds.push(Cmd::SetTubeTruncation(!room.truncate));
+    }
+    let (scope_label, scope_hint) = room_scope_chip(room.only_room);
+    if ui
+        .add(widgets::chip(t, d, scope_label, room.only_room))
+        .on_hover_text(scope_hint)
+        .clicked()
+    {
+        cmds.push(Cmd::SetRoomViewOnlyRoom(!room.only_room));
+    }
+    if ui
+        .add(widgets::chip(t, d, "退出", false))
+        .on_hover_text("退出房间视图，恢复隔离前的可见性")
+        .clicked()
+    {
+        cmds.push(Cmd::Model(ModelAction::ExitIsolate));
+    }
+}
+
 /// 左上角的 HUD（S1 的「HUD状态」位置与规格：距边 14、高 26、bg-elevated + 1px 边）。
 ///
 /// 房间视图进行中时多出一段徽章（S13-B 稿的「房间视图 · R301」）和「退出」
@@ -881,120 +997,103 @@ fn hud(
     vm3d: &View3dVm,
     room: Option<&RoomViewVm>,
     cmds: &mut Vec<Cmd>,
-) -> Rect {
+) -> [Rect; 2] {
     let live = vm3d.live;
     let inset = d.px(HUD_INSET);
+    let min_span = viewcube::min_view_span(d);
+    let cube_visible = live && view.width() >= min_span && view.height() >= min_span;
+    let row1_max_right = if cube_visible {
+        (view.right() - viewcube::reserved_right(d)).max(view.left() + inset)
+    } else {
+        (view.right() - inset).max(view.left() + inset)
+    };
+    let avail_w = (row1_max_right - (view.left() + inset)).max(0.0);
+    // 立方体占去右上角后左侧不足 100px 时，整条 HUD 让位（与立方体、统计面板同一规矩）。
+    if cube_visible && avail_w < d.px(100.0) {
+        return [Rect::NOTHING, Rect::NOTHING];
+    }
+    let split_room_row = room.is_some() && avail_w < d.px(ROOM_HUD_SINGLE_ROW_MIN_W);
+    let wrap_row1 = avail_w < d.px(if live { 340.0 } else { 380.0 });
+    let pad_x = d.px(10.0);
+
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(
                 view.min + vec2(inset, inset),
-                view.max - vec2(inset, inset),
+                pos2(row1_max_right, view.max.y - inset),
             ))
-            .layout(egui::Layout::left_to_right(egui::Align::Min)),
+            .layout(if wrap_row1 {
+                egui::Layout::top_down(egui::Align::Min)
+            } else {
+                egui::Layout::left_to_right(egui::Align::Min)
+            }),
     );
     let frame = egui::Frame::new()
         .fill(t.bg_elevated)
         .stroke(Stroke::new(1.0, t.border))
         .corner_radius(radius::MD)
-        .inner_margin(egui::Margin::symmetric(d.px(10.0) as i8, 0))
+        .inner_margin(egui::Margin::symmetric(
+            pad_x as i8,
+            if wrap_row1 { d.px(4.0) as i8 } else { 0 },
+        ))
         .show(&mut child, |ui| {
-            ui.set_height(hud_h(d));
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = d.px(10.0);
-                let (dot, _) = ui.allocate_exact_size(egui::Vec2::splat(d.px(6.0)), Sense::hover());
-                ui.painter().circle_filled(
-                    dot.center(),
-                    d.px(3.0),
-                    if live { t.success } else { t.text_muted },
-                );
-                ui.label(
-                    RichText::new(if live {
-                        "实时模型"
-                    } else {
-                        "占位纹理 · 未接渲染器"
-                    })
-                    .font(Font::mono_meta(d))
-                    .color(t.text_secondary),
-                );
-                let (div, _) = ui.allocate_exact_size(vec2(1.0, d.px(12.0)), Sense::hover());
-                ui.painter().rect_filled(div, 0, t.border);
-                ui.label(
-                    RichText::new(if live {
-                        "相机渲染目标"
-                    } else {
-                        "实时视口尚未接入"
-                    })
-                    .font(Font::mono_meta(d))
-                    .color(t.text_muted),
-                );
-                // 比例读数：地面网格一格多长。没有它，网格与三轴只是一组好看的
-                // 线——看得见疏密，读不出尺寸，而它们恰恰是视口里唯一的长度参照。
-                if let Some(cell) = grid_cell(vm3d) {
-                    let (div, _) = ui.allocate_exact_size(vec2(1.0, d.px(12.0)), Sense::hover());
-                    ui.painter().rect_filled(div, 0, t.border);
-                    ui.label(
-                        RichText::new(format!("一格 {cell}"))
-                            .font(Font::mono_meta(d))
-                            .color(t.text_muted),
-                    )
-                    .on_hover_text("地面网格的格距，随相机远近换档");
-                }
-                // 渲染统计的开关。接着渲染器才有：独立壳没有东西可量。状态跟着 Vm 走（宿主记在设置里），
-                // 这里不自己记。
-                if live {
-                    let shown = vm3d.stats.is_some();
-                    if ui
-                        .add(widgets::chip(t, d, "统计", shown))
-                        .on_hover_text(if shown {
-                            "收起渲染统计"
-                        } else {
-                            "渲染统计：显卡、帧率、三角形与网格实例的数量"
-                        })
-                        .clicked()
-                    {
-                        cmds.push(Cmd::SetViewportStats(!shown));
-                    }
-                }
-                if let Some(room) = room {
-                    let (div, _) = ui.allocate_exact_size(vec2(1.0, d.px(12.0)), Sense::hover());
-                    ui.painter().rect_filled(div, 0, t.border);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} 房间视图 · {} · 成员 {}",
-                            ph::DOOR_OPEN,
-                            room.room_num,
-                            room.member_count
-                        ))
-                        .font(Font::mono_meta(d))
-                        .color(t.accent_strong),
-                    );
-                    let chip = truncation_chip(room);
-                    if ui
-                        .add(widgets::chip(t, d, &chip.label, chip.active))
-                        .on_hover_text(chip.hint)
-                        .clicked()
-                    {
-                        cmds.push(Cmd::SetTubeTruncation(!room.truncate));
-                    }
-                    let (scope_label, scope_hint) = room_scope_chip(room.only_room);
-                    if ui
-                        .add(widgets::chip(t, d, scope_label, room.only_room))
-                        .on_hover_text(scope_hint)
-                        .clicked()
-                    {
-                        cmds.push(Cmd::SetRoomViewOnlyRoom(!room.only_room));
-                    }
-                    if ui
-                        .add(widgets::chip(t, d, "退出", false))
-                        .on_hover_text("退出房间视图，恢复隔离前的可见性")
-                        .clicked()
-                    {
-                        cmds.push(Cmd::Model(ModelAction::ExitIsolate));
-                    }
-                }
-            });
+            let inline_room = if !split_room_row { room } else { None };
+            if wrap_row1 {
+                ui.set_max_width((avail_w - pad_x * 2.0).max(0.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(d.px(8.0), d.px(4.0));
+                    hud_base_controls(ui, t, d, vm3d, inline_room, cmds);
+                });
+            } else {
+                ui.set_height(hud_h(d));
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = d.px(10.0);
+                    hud_base_controls(ui, t, d, vm3d, inline_room, cmds);
+                });
+            }
         });
-    frame.response.rect
+    let row1_rect = frame.response.rect;
+    let row2_rect = if split_room_row && let Some(room) = room {
+        let drop_below_cube = cube_visible && avail_w < d.px(180.0);
+        let row2_top = if drop_below_cube {
+            row1_rect
+                .bottom()
+                .max(view.top() + viewcube::reserved_bottom(d))
+                + d.px(6.0)
+        } else {
+            row1_rect.bottom() + d.px(6.0)
+        };
+        let row2_max_right = if drop_below_cube {
+            (view.right() - inset).max(view.left() + inset)
+        } else {
+            row1_max_right
+        };
+        let row2_avail_w = (row2_max_right - (view.left() + inset)).max(0.0);
+        let mut child2 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_max(
+                    pos2(view.left() + inset, row2_top),
+                    pos2(row2_max_right, view.max.y - inset),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let frame2 = egui::Frame::new()
+            .fill(t.bg_elevated)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(radius::MD)
+            .inner_margin(egui::Margin::symmetric(pad_x as i8, d.px(4.0) as i8))
+            .show(&mut child2, |ui| {
+                ui.set_max_width((row2_avail_w - pad_x * 2.0).max(0.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(d.px(8.0), d.px(4.0));
+                    hud_room_controls(ui, t, d, room, cmds);
+                });
+            });
+        frame2.response.rect
+    } else {
+        Rect::NOTHING
+    };
+    [row1_rect, row2_rect]
 }
 
 /// 房间视图 HUD 上那枚「只显示本房间」芯片的字与悬停说明。状态写在字上，点一下拨到另一边。
@@ -2046,5 +2145,161 @@ mod tests {
             "{}",
             parts_only.hint
         );
+    }
+
+    #[test]
+    fn narrow_viewport_splits_room_hud_without_overlapping_viewcube() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 700.0));
+        let mut vm = live_vm(screen.size());
+        vm.room_view = Some(room_view(true, ready(2, 4, 6, 0)));
+
+        let ctx = egui::Context::default();
+        let t = crate::style::theme_tokens::current();
+        let d = Density::Standard;
+        let mut hud_rects = [Rect::NOTHING; 2];
+        let mut cube_rect = Rect::NOTHING;
+
+        for _ in 0..2 {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            });
+            egui::Area::new(egui::Id::unique("test-narrow-hud"))
+                .fixed_pos(screen.min)
+                .show(&ctx, |ui| {
+                    ui.set_min_size(screen.size());
+                    ui.set_max_size(screen.size());
+                    let mut cmds = Vec::new();
+                    let v3 = vm.view3d.as_ref().unwrap();
+                    hud_rects = hud(ui, &t, d, screen, v3, vm.room_view.as_ref(), &mut cmds);
+                    cube_rect = viewcube::show(
+                        ui,
+                        &t,
+                        d,
+                        v3,
+                        screen,
+                        egui::Id::unique("vp"),
+                        &mut cmds,
+                    );
+                });
+            ctx.end_pass().textures_delta.clear();
+        }
+
+        assert!(hud_rects[0].is_positive() && hud_rects[1].is_positive());
+        assert!(cube_rect.is_positive());
+        for rect in hud_rects {
+            assert!(rect.right() <= screen.right(), "HUD 超出视口右缘：{rect:?}");
+            assert!(!rect.intersects(cube_rect), "HUD 与立方体重叠：{rect:?} vs {cube_rect:?}");
+        }
+
+        let mut hit_truncation = false;
+        let mut hit_exit = false;
+        let y_mid = hud_rects[1].center().y;
+        let mut x = hud_rects[1].left() + 8.0;
+        while x <= hud_rects[1].right() - 8.0 {
+            let mut test_vm = live_vm(screen.size());
+            test_vm.room_view = Some(room_view(true, ready(2, 4, 6, 0)));
+            let cmds = viewport_cmds_sized(screen.size(), test_vm, click_at(pos2(x, y_mid)));
+            assert!(
+                !cmds.iter().any(|cmd| matches!(cmd, Cmd::PickViewport(_))),
+                "点击第二行房间 HUD ({x}, {y_mid}) 穿透成了拾取：{cmds:?}"
+            );
+            if cmds.contains(&Cmd::SetTubeTruncation(false)) {
+                hit_truncation = true;
+            }
+            if cmds.contains(&Cmd::Model(ModelAction::ExitIsolate)) {
+                hit_exit = true;
+            }
+            x += 12.0;
+        }
+        assert!(hit_truncation, "窄视口第二行点不到「截断直段」");
+        assert!(hit_exit, "窄视口第二行点不到「退出」");
+    }
+
+    #[test]
+    fn room_hud_and_toolbar_stay_clear_across_short_critical_and_ultra_narrow_viewports() {
+        let measure = |width: f32, height: f32, room_num: &str, trunc: TruncationVm| {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+            let mut vm = live_vm(screen.size());
+            let mut rv = room_view(true, trunc);
+            rv.room_num = room_num.into();
+            rv.member_count = 1548;
+            vm.room_view = Some(rv);
+
+            let ctx = egui::Context::default();
+            let t = crate::style::theme_tokens::current();
+            let d = Density::Standard;
+            let mut hud_rects = [Rect::NOTHING; 2];
+            let mut cube_rect = Rect::NOTHING;
+            let mut bar_rect = Rect::NOTHING;
+
+            for _ in 0..2 {
+                ctx.begin_pass(egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                });
+                egui::Area::new(egui::Id::unique("test-hud-boundaries"))
+                    .fixed_pos(screen.min)
+                    .show(&ctx, |ui| {
+                        ui.set_min_size(screen.size());
+                        ui.set_max_size(screen.size());
+                        let mut cmds = Vec::new();
+                        let v3 = vm.view3d.as_ref().unwrap();
+                        hud_rects = hud(ui, &t, d, screen, v3, vm.room_view.as_ref(), &mut cmds);
+                        let hud_bottom = if hud_rects[1].is_positive() {
+                            hud_rects[1].bottom()
+                        } else {
+                            hud_rects[0].bottom()
+                        };
+                        bar_rect =
+                            toolbar(ui, &t, d, screen, hud_bottom, &vm, egui::Id::unique("tb"), &mut cmds);
+                        cube_rect =
+                            viewcube::show(ui, &t, d, v3, screen, egui::Id::unique("vc"), &mut cmds);
+                    });
+                ctx.end_pass().textures_delta.clear();
+            }
+            (screen, hud_rects, bar_rect, cube_rect)
+        };
+
+        // 1. 矮视口：toolbar 不得压到第二行 HUD。
+        let (_, short_hud, short_bar, _) =
+            measure(600.0, 310.0, "R420", ready(2, 4, 6, 0));
+        assert!(short_hud[1].is_positive());
+        if short_bar.is_positive() {
+            for r in short_hud {
+                assert!(!short_bar.intersects(r), "矮视口 toolbar 与 HUD 重叠：{short_bar:?} vs {r:?}");
+            }
+        }
+
+        // 2. 临界宽视口（920px，长房号 + Unavailable）：必须拆两行，不碰 ViewCube。
+        let (crit_screen, crit_hud, _, crit_cube) = measure(
+            920.0,
+            700.0,
+            "R1024",
+            TruncationVm::Unavailable("房间体缺 2 块面板网格".into()),
+        );
+        assert!(crit_hud[1].is_positive(), "临界宽视口应自动拆行");
+        for r in crit_hud {
+            assert!(r.right() <= crit_screen.right());
+            assert!(!r.intersects(crit_cube), "临界宽视口 HUD 撞到 ViewCube：{r:?} vs {crit_cube:?}");
+        }
+
+        // 3. 极窄视口：260x500 两枚 HUD 均不碰 ViewCube 且不越出视口右缘；180x500（不足 100px 净宽）整体让位不撞 ViewCube。
+        let (ultra_screen, ultra_hud, _, ultra_cube) =
+            measure(260.0, 500.0, "R420", ready(2, 4, 6, 0));
+        assert!(ultra_hud[0].is_positive() && ultra_hud[1].is_positive());
+        for r in ultra_hud {
+            assert!(r.right() <= ultra_screen.right(), "极窄视口 260 HUD 超出右缘：{r:?}");
+            assert!(
+                !r.intersects(ultra_cube),
+                "极窄视口 260 HUD 撞到 ViewCube：{r:?} vs {ultra_cube:?}"
+            );
+        }
+        let (_, tiny_hud, _, tiny_cube) = measure(180.0, 500.0, "R420", ready(2, 4, 6, 0));
+        assert!(tiny_cube.is_positive());
+        for r in tiny_hud {
+            assert!(!r.is_positive(), "极窄 180 视口下 HUD 应让位：{r:?}");
+            assert!(!r.intersects(tiny_cube));
+        }
     }
 }

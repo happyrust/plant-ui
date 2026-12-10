@@ -26,6 +26,18 @@ use crate::vm::View3dVm;
 /// 部件占位与视口边距，取 S1-B 稿的「88×88 · inset 14」。
 const SIZE: f32 = 88.0;
 const INSET: f32 = 14.0;
+
+pub(super) fn min_view_span(d: Density) -> f32 {
+    d.px(SIZE + INSET * 2.0)
+}
+
+pub(super) fn reserved_right(d: Density) -> f32 {
+    d.px(INSET + SIZE + 8.0)
+}
+
+pub(super) fn reserved_bottom(d: Density) -> f32 {
+    d.px(INSET + SIZE)
+}
 /// 非激活态整体透明度（S1-C 规格行）。
 const IDLE_ALPHA: f32 = 0.6;
 /// 单位立方体半对角线 √3 ≈ 1.732，投影比例按它把立方体装进 88 框再留一圈呼吸。

@@ -22,17 +22,25 @@ use crate::{Cmd, IsolateMatching, ModelAction};
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
     match &vm.rooms {
         RoomVm::Uninit => {
-            note(
-                ui,
-                t,
-                d,
-                PaneState::Uninit,
-                ph::CURSOR_CLICK,
-                "在模型树中选中元素查看房间归属",
-            );
+            if matches!(vm.room_detail, RoomDetailVm::Uninit) {
+                note(
+                    ui,
+                    t,
+                    d,
+                    PaneState::Uninit,
+                    ph::CURSOR_CLICK,
+                    "在模型树中选中元素查看房间归属",
+                );
+            } else {
+                detail_only(ui, t, d, vm, cmds);
+            }
         }
         RoomVm::Loading(None) => {
-            note(ui, t, d, PaneState::Loading, ph::SPINNER, "归属加载中…");
+            if matches!(vm.room_detail, RoomDetailVm::Uninit) {
+                note(ui, t, d, PaneState::Loading, ph::SPINNER, "归属加载中…");
+            } else {
+                detail_only(ui, t, d, vm, cmds);
+            }
         }
         // 上一份数据撑住布局防闪烁；房间是全局对象，点击动作对着房间 refno 走，
         // 不会像属性编辑那样落错元素，所以命令不拦。
@@ -44,13 +52,21 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             reason,
             partial,
         } if partial.is_empty() => {
-            if note_with_retry(ui, t, d, ph::HOURGLASS, reason) {
-                cmds.push(Cmd::RetryRooms(*refno));
+            if matches!(vm.room_detail, RoomDetailVm::Uninit) {
+                if note_with_retry(ui, t, d, ph::HOURGLASS, reason) {
+                    cmds.push(Cmd::RetryRooms(*refno));
+                }
+            } else {
+                detail_only(ui, t, d, vm, cmds);
             }
         }
         RoomVm::Unavailable { refno, reason } => {
-            if note_with_retry(ui, t, d, ph::INFO, reason) {
-                cmds.push(Cmd::RetryRooms(*refno));
+            if matches!(vm.room_detail, RoomDetailVm::Uninit) {
+                if note_with_retry(ui, t, d, ph::INFO, reason) {
+                    cmds.push(Cmd::RetryRooms(*refno));
+                }
+            } else {
+                detail_only(ui, t, d, vm, cmds);
             }
         }
         // 还没算完但已经读到几行（spec 045 FR-110）：照画，顶上写明可能不全或已过时。
@@ -60,10 +76,14 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             partial,
         } => list(ui, t, d, vm, partial, Some((*refno, reason.as_str())), cmds),
         RoomVm::Failed(reason) => {
-            if note(ui, t, d, PaneState::Error, ph::WARNING, reason)
-                && let Some(refno) = vm.selection.primary()
-            {
-                cmds.push(Cmd::RetryRooms(refno));
+            if matches!(vm.room_detail, RoomDetailVm::Uninit) {
+                if note(ui, t, d, PaneState::Error, ph::WARNING, reason)
+                    && let Some(refno) = vm.selection.primary()
+                {
+                    cmds.push(Cmd::RetryRooms(refno));
+                }
+            } else {
+                detail_only(ui, t, d, vm, cmds);
             }
         }
     }
@@ -78,6 +98,10 @@ fn ready(
     cmds: &mut Vec<Cmd>,
 ) {
     if data.relations.is_empty() {
+        if !matches!(vm.room_detail, RoomDetailVm::Uninit) {
+            detail_only(ui, t, d, vm, cmds);
+            return;
+        }
         // 无房间归属是常态（场地、支架、跨房间的管道都不在任何一间房里），
         // 所以这里只是一句中性陈述，不是告警也不是错误。
         note(
@@ -93,6 +117,31 @@ fn ready(
     list(ui, t, d, vm, &data.relations, None, cmds);
 }
 
+fn scroll_pane(ui: &mut Ui, t: &Tokens, body: impl FnOnce(&mut Ui)) {
+    egui::Frame::new().fill(t.bg_panel).show(ui, |ui| {
+        ui.set_min_size(ui.available_size());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                body(ui);
+            });
+    });
+}
+
+fn detail_only(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    let live = vm.view3d.as_ref().is_some_and(|v| v.live);
+    scroll_pane(ui, t, |ui| {
+        banner(ui, t, d, &vm.room_detail, cmds);
+        summary(ui, t, d, &vm.room_detail, &[], live, cmds);
+        if let Some(det) = detail_data(&vm.room_detail) {
+            composition(ui, t, d, det);
+            members(ui, t, d, det, cmds);
+        }
+    });
+}
+
 /// 归属列表连同聚焦房间的详情。`unsettled` 是「还没算完」时的构件号与原因：这时列表只是答复里
 /// 已经读到的那部分，顶上写明可能不全或已过时并给「重试」，首行不标主归属（spec 045 FR-110）。
 fn list(
@@ -106,35 +155,28 @@ fn list(
 ) {
     let live = vm.view3d.as_ref().is_some_and(|v| v.live);
     let focused = detail_data(&vm.room_detail).map(|det| det.room);
-    egui::Frame::new().fill(t.bg_panel).show(ui, |ui| {
-        ui.set_min_size(ui.available_size());
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if let Some((refno, reason)) = unsettled
-                    && unsettled_banner(ui, t, d, reason)
-                {
-                    cmds.push(Cmd::RetryRooms(refno));
-                }
-                banner(ui, t, d, &vm.room_detail, cmds);
-                summary(ui, t, d, &vm.room_detail, relations, live, cmds);
-                let title = if unsettled.is_some() {
-                    "已查到的归属"
-                } else {
-                    "全部归属"
-                };
-                section_header(ui, t, d, title, &relations.len().to_string());
-                for (i, rel) in relations.iter().enumerate() {
-                    let strongest = i == 0 && unsettled.is_none();
-                    relation_row(ui, t, d, strongest, focused == rel.room, rel, cmds);
-                }
-                if let Some(det) = detail_data(&vm.room_detail) {
-                    composition(ui, t, d, det);
-                    members(ui, t, d, det, cmds);
-                }
-            });
+    scroll_pane(ui, t, |ui| {
+        if let Some((refno, reason)) = unsettled
+            && unsettled_banner(ui, t, d, reason)
+        {
+            cmds.push(Cmd::RetryRooms(refno));
+        }
+        banner(ui, t, d, &vm.room_detail, cmds);
+        summary(ui, t, d, &vm.room_detail, relations, live, cmds);
+        let title = if unsettled.is_some() {
+            "已查到的归属"
+        } else {
+            "全部归属"
+        };
+        section_header(ui, t, d, title, &relations.len().to_string());
+        for (i, rel) in relations.iter().enumerate() {
+            let strongest = i == 0 && unsettled.is_none();
+            relation_row(ui, t, d, strongest, focused == rel.room, rel, cmds);
+        }
+        if let Some(det) = detail_data(&vm.room_detail) {
+            composition(ui, t, d, det);
+            members(ui, t, d, det, cmds);
+        }
     });
 }
 
@@ -228,17 +270,22 @@ fn summary(
         RoomDetailVm::Uninit => hint_row(ui, t, d, "点击下方房间查看详情，双入口：右键菜单同款"),
         RoomDetailVm::Loading(None) => hint_row(ui, t, d, "房间详情加载中…"),
         RoomDetailVm::Failed(reason) => {
-            let (rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), d.px(28.0)), Sense::hover());
-            if ui.is_rect_visible(rect) {
-                ui.painter().text(
-                    rect.left_center() + vec2(d.px(space::S3), 0.0),
-                    Align2::LEFT_CENTER,
-                    format!("{}  {reason}", ph::WARNING),
-                    Font::meta(d),
-                    t.danger,
-                );
-            }
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(
+                    d.px(space::S3) as i8,
+                    d.px(space::S2) as i8,
+                ))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(0.0));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{}  {reason}", ph::WARNING))
+                                .font(Font::meta(d))
+                                .color(t.danger),
+                        )
+                        .wrap(),
+                    );
+                });
         }
         RoomDetailVm::Ready(det) | RoomDetailVm::Loading(Some(det)) => {
             egui::Frame::new()
@@ -247,7 +294,7 @@ fn summary(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing = vec2(d.px(8.0), d.px(8.0));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(ph::DOOR_OPEN)
                                 .font(Font::title(d))
@@ -281,7 +328,7 @@ fn summary(
                         .font(Font::mono_meta(d))
                         .color(t.text_secondary),
                     );
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         // 「在房间树查看」（plant3d-web 关联房间浮窗的同名入口）：切到房间树页签取这间房的
                         // 层级并展开。不吃 live 门禁——它是数据浏览，不是模型动作。
                         if ui
@@ -357,7 +404,37 @@ fn relation_row(
         }
         let pad = d.px(space::S3);
         let icon_color = if focused { t.accent } else { t.text_muted };
-        p.text(
+        let top_right = p.layout_no_wrap(
+            format!("顶点 {}", format_inside(rel.inside_count)),
+            Font::mono_micro(d),
+            t.text_secondary,
+        );
+        let bottom_right = p.layout_no_wrap(
+            rel.center_dist.map_or_else(|| MISSING.to_owned(), format_dist),
+            Font::mono_micro(d),
+            t.text_muted,
+        );
+        let top_right_x = rect.right() - pad - top_right.size().x;
+        let bottom_right_x = rect.right() - pad - bottom_right.size().x;
+        let top_limit = (top_right_x - d.px(6.0)).max(rect.left() + pad + d.px(20.0));
+        let bottom_limit = (bottom_right_x - d.px(6.0)).max(rect.left() + pad + d.px(20.0));
+
+        p.galley(
+            egui::pos2(top_right_x, rect.top() + d.px(14.0) - top_right.size().y / 2.0),
+            top_right,
+            t.text_secondary,
+        );
+        p.galley(
+            egui::pos2(bottom_right_x, rect.top() + d.px(31.0) - bottom_right.size().y / 2.0),
+            bottom_right,
+            t.text_muted,
+        );
+
+        let top_p = p.with_clip_rect(
+            egui::Rect::from_min_max(rect.min, egui::pos2(top_limit, rect.bottom()))
+                .intersect(p.clip_rect()),
+        );
+        top_p.text(
             egui::pos2(rect.left() + pad, rect.top() + d.px(14.0)),
             Align2::LEFT_CENTER,
             ph::DOOR_OPEN,
@@ -365,50 +442,53 @@ fn relation_row(
             icon_color,
         );
         let mut x = rect.left() + pad + d.px(20.0);
-        let title = p.layout_no_wrap(rel.room_num.clone(), Font::strong(d), t.text_primary);
-        p.galley(
+        let title = top_p.layout_no_wrap(rel.room_num.clone(), Font::strong(d), t.text_primary);
+        top_p.galley(
             egui::pos2(x, rect.top() + d.px(14.0) - title.size().y / 2.0),
             title.clone(),
             t.text_primary,
         );
         x += title.size().x + d.px(6.0);
-        for (show, text, color) in [
-            (strongest, "主归属", t.success),
-            (rel.via_member, "来自成员", t.text_muted),
-        ] {
-            if !show {
-                continue;
-            }
-            let g = p.layout_no_wrap(text.to_owned(), Font::micro(d), color);
-            p.galley(
+        if strongest {
+            let g = top_p.layout_no_wrap("主归属".to_owned(), Font::micro(d), t.success);
+            top_p.galley(
                 egui::pos2(x, rect.top() + d.px(14.0) - g.size().y / 2.0),
                 g.clone(),
-                color,
+                t.success,
             );
             x += g.size().x + d.px(6.0);
         }
-        p.text(
+        let mut via_moved_down = false;
+        if rel.via_member {
+            let g = top_p.layout_no_wrap("来自成员".to_owned(), Font::micro(d), t.text_muted);
+            if x + g.size().x <= top_limit {
+                top_p.galley(
+                    egui::pos2(x, rect.top() + d.px(14.0) - g.size().y / 2.0),
+                    g,
+                    t.text_muted,
+                );
+            } else {
+                via_moved_down = true;
+            }
+        }
+        let code_text = match (rel.room_code.as_deref(), rel.room) {
+            (Some(code), _) => code.to_owned(),
+            (None, Some(_)) => "房间码算不出".to_owned(),
+            (None, None) => "房间不明（面板不在册或共用墙）".to_owned(),
+        };
+        let bottom_text = if via_moved_down {
+            format!("{code_text} · 来自成员")
+        } else {
+            code_text
+        };
+        let bottom_p = p.with_clip_rect(
+            egui::Rect::from_min_max(rect.min, egui::pos2(bottom_limit, rect.bottom()))
+                .intersect(p.clip_rect()),
+        );
+        bottom_p.text(
             egui::pos2(rect.left() + pad + d.px(20.0), rect.top() + d.px(31.0)),
             Align2::LEFT_CENTER,
-            match (rel.room_code.as_deref(), rel.room) {
-                (Some(code), _) => code,
-                (None, Some(_)) => "房间码算不出",
-                (None, None) => "房间不明（面板不在册或共用墙）",
-            },
-            Font::mono_micro(d),
-            t.text_muted,
-        );
-        p.text(
-            egui::pos2(rect.right() - pad, rect.top() + d.px(14.0)),
-            Align2::RIGHT_CENTER,
-            format!("顶点 {}", format_inside(rel.inside_count)),
-            Font::mono_micro(d),
-            t.text_secondary,
-        );
-        p.text(
-            egui::pos2(rect.right() - pad, rect.top() + d.px(31.0)),
-            Align2::RIGHT_CENTER,
-            rel.center_dist.map_or_else(|| MISSING.to_owned(), format_dist),
+            bottom_text,
             Font::mono_micro(d),
             t.text_muted,
         );
@@ -538,17 +618,18 @@ fn section_header(ui: &mut Ui, t: &Tokens, d: Density, title: &str, count: &str)
 
 /// 一行弱化提示（空态 / 截断说明用）。
 fn hint_row(ui: &mut Ui, t: &Tokens, d: Density, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), d.px(28.0)), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    ui.painter().text(
-        rect.left_center() + vec2(d.px(space::S3), 0.0),
-        Align2::LEFT_CENTER,
-        text,
-        Font::micro(d),
-        t.text_muted,
-    );
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(
+            d.px(space::S3) as i8,
+            d.px(space::S2) as i8,
+        ))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(0.0));
+            ui.add(
+                egui::Label::new(RichText::new(text).font(Font::micro(d)).color(t.text_muted))
+                    .wrap(),
+            );
+        });
 }
 
 /// 答不出的强度格显示成这个，不显示 0（老边没有 `inside_count` / `center_dist`）。
@@ -692,5 +773,175 @@ mod tests {
         for absent in ["已查到的归属", "可能不全", "没有房间归属"] {
             assert!(!text.contains(absent), "不该有「{absent}」：\n{text}");
         }
+    }
+
+    #[test]
+    fn narrow_relation_row_avoids_overlapping_vertex_count() {
+        let mut rel = relation(710, "R710", true);
+        rel.room_code = Some("1RX-R710".into());
+        rel.center_dist = Some(6600.0);
+
+        let ctx = egui::Context::default();
+        let t = crate::style::theme_tokens::current();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(220.0, 200.0));
+        let mut boxes: Vec<(String, egui::Rect)> = Vec::new();
+
+        fn collect_boxes(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    out.push((text.galley.text().to_owned(), rect));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect_boxes(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for _ in 0..3 {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            });
+            egui::Area::new(egui::Id::unique("narrow-relation-test"))
+                .fixed_pos(screen.min)
+                .show(&ctx, |ui| {
+                    ui.set_min_size(screen.size());
+                    ui.set_max_size(screen.size());
+                    relation_row(ui, &t, Density::Standard, true, false, &rel, &mut Vec::new());
+                });
+            let mut output = ctx.end_pass();
+            boxes.clear();
+            for clipped in &output.shapes {
+                collect_boxes(&clipped.shape, &mut boxes);
+            }
+            output.textures_delta.clear();
+        }
+
+        let find = |needle: &str| {
+            boxes
+                .iter()
+                .find(|(text, _)| text.contains(needle))
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("缺「{needle}」：{boxes:?}"))
+        };
+        let vertex_rect = find("顶点 8/8");
+        let dist_rect = find("6.6 m");
+        let room_rect = find("R710");
+        let primary_rect = find("主归属");
+        let member_rect = find("来自成员");
+        let code_rect = find("1RX-R710");
+
+        for left in [room_rect, primary_rect, member_rect] {
+            assert!(
+                !left.intersects(vertex_rect),
+                "左侧标签与右侧顶点数重叠：{left:?} vs {vertex_rect:?}"
+            );
+        }
+        assert!(
+            !code_rect.intersects(dist_rect),
+            "左侧房间码与距离重叠：{code_rect:?} vs {dist_rect:?}"
+        );
+    }
+
+    #[test]
+    fn empty_relations_with_room_detail_renders_detail_card() {
+        let mut vm = WorkbenchVm {
+            rooms: RoomVm::Ready(RoomsDataVm {
+                refno: RefU64(5012),
+                relations: Vec::new(),
+            }),
+            room_detail: RoomDetailVm::Ready(RoomDetailDataVm {
+                room: RefU64(5012),
+                name: "/1LR-RM05-L582".into(),
+                room_num: "L582".into(),
+                room_code: Some("1LR-L582".into()),
+                panels: vec![RefU64(5014)],
+                member_count: 3,
+                member_refnos: vec![RefU64(15189)],
+                members: Vec::new(),
+                pending_recalc: false,
+            }),
+            ..Default::default()
+        };
+        vm.view3d = Some(crate::vm::View3dVm {
+            texture: egui::TextureId::User(0),
+            size: vec2(800.0, 600.0),
+            live: true,
+            measurement_active: false,
+            camera_rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            axis_labels: [None; 3],
+            grid_cell_mm: 1_000.0,
+            dimension_labels: Vec::new(),
+            hole_labels: Vec::new(),
+            background: None,
+            line_layers: crate::LineLayerVisibility::default(),
+            stats: None,
+        });
+        let t = crate::style::theme_tokens::current();
+        let text = super::super::painted_text(|ui| show(ui, &t, Density::Standard, &vm, &mut Vec::new()));
+        for expected in ["L582", "面板数", "成员数", "显示房间模型"] {
+            assert!(text.contains(expected), "缺「{expected}」：\n{text}");
+        }
+        assert!(!text.contains("该元素没有房间归属"), "{text}");
+    }
+
+    #[test]
+    fn unavailable_or_empty_pending_with_room_detail_renders_detail_card() {
+        let detail = RoomDetailVm::Ready(RoomDetailDataVm {
+            room: RefU64(5012),
+            name: "/1LR-RM05-L582".into(),
+            room_num: "L582".into(),
+            room_code: Some("1LR-L582".into()),
+            panels: vec![RefU64(5014)],
+            member_count: 3,
+            member_refnos: vec![RefU64(15189)],
+            members: Vec::new(),
+            pending_recalc: false,
+        });
+        let t = crate::style::theme_tokens::current();
+        for rooms in [
+            RoomVm::Uninit,
+            RoomVm::Unavailable {
+                refno: RefU64(5012),
+                reason: "没查到房间边".into(),
+            },
+            RoomVm::Pending {
+                refno: RefU64(5012),
+                reason: "还没算完".into(),
+                partial: Vec::new(),
+            },
+            RoomVm::Failed("归属查询失败".into()),
+        ] {
+            let vm = WorkbenchVm {
+                rooms,
+                room_detail: detail.clone(),
+                ..Default::default()
+            };
+            let text =
+                super::super::painted_text(|ui| show(ui, &t, Density::Standard, &vm, &mut Vec::new()));
+            for expected in ["L582", "面板数", "成员数"] {
+                assert!(text.contains(expected), "缺「{expected}」：\n{text}");
+            }
+            for hidden in ["在模型树中选中元素查看房间归属", "重试"] {
+                assert!(!text.contains(hidden), "不应被「{hidden}」遮蔽：\n{text}");
+            }
+        }
+
+        let failed_vm = WorkbenchVm {
+            rooms: RoomVm::Ready(RoomsDataVm {
+                refno: RefU64(5012),
+                relations: Vec::new(),
+            }),
+            room_detail: RoomDetailVm::Failed("房间详情查询失败：很长一段用于验证折行的报错说明".into()),
+            ..Default::default()
+        };
+        let failed_text = super::super::painted_text(|ui| {
+            show(ui, &t, Density::Standard, &failed_vm, &mut Vec::new())
+        });
+        assert!(failed_text.contains("很长一段用于验证折行的报错说明"), "{failed_text}");
     }
 }

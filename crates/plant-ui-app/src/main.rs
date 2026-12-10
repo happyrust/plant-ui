@@ -1774,6 +1774,8 @@ struct App {
     queue_feed: Option<model_update_ws::Feed>,
     last_queue_poll: Instant,
     queue_poll_pending: bool,
+    queue_poll_base: Option<String>,
+    pending_units_retired_base: Option<String>,
     source_versions: source_versions::SourceVersions,
     /// 已经见过终态的数据批次。轮询靠它认出「这一拍新跑完了哪几个」——
     /// 终态之后快照还会带着它们好几拍，每拍都刷一次就是反复拆装同一批几何。
@@ -1855,6 +1857,10 @@ struct App {
     /// 「房间」页签当前聚焦的房间。与上面那个分开：视口那半回包即清（一次性
     /// 动作），页签这半要一直立着——切换选中或重连才归零。
     room_pane_focus: Option<RefU64>,
+    /// 本次聚焦的房间详情是否来自「选中房间 FRMW 时的自动预取」：镜像不可用时静默撤销，不把正常浏览刷成红错。
+    room_pane_focus_auto: bool,
+    /// 当前数据源无直连镜像能力，后续被动选中房间 FRMW 不再发必败的 `Req::RoomDetail`。
+    room_detail_mirror_unavailable: bool,
     /// 导航历史栈（S1-D）：一条 = 选择集 + 相机位姿 + 激活页签（+ 房间聚焦）。
     /// 记录点只有两处——`set_selection` 换了主选中、`focus_room` 聚焦了一间房。
     nav: nav_history::NavHistory,
@@ -2828,6 +2834,7 @@ fn room_view_isolate(
     } else {
         let seed: Vec<RefU64> = panel_seed
             .chain(&detail.member_refnos)
+            .chain(&detail.tube_carriers)
             .copied()
             .filter(|refno| seen.insert(*refno))
             .collect();
@@ -3231,6 +3238,8 @@ impl App {
                 .checked_sub(QUEUE_POLL_BUSY)
                 .unwrap_or_else(Instant::now),
             queue_poll_pending: false,
+            queue_poll_base: None,
+            pending_units_retired_base: None,
             source_versions: source_versions::SourceVersions::default(),
             queue_finished: HashSet::new(),
             refresh_anchors: HashSet::new(),
@@ -3258,6 +3267,8 @@ impl App {
             panel_room_asked: None,
             pending_room_frame: None,
             room_pane_focus: None,
+            room_pane_focus_auto: false,
+            room_detail_mirror_unavailable: false,
             nav: nav_history::NavHistory::default(),
             camera_pose: None,
             dimensions_epoch: 0,
@@ -3678,8 +3689,10 @@ impl App {
                     let epoch_before = self.room_view_epoch;
                     match result {
                         Ok(Some(detail)) => {
+                            self.room_detail_mirror_unavailable = false;
                             self.room_panel_cache.insert(room, detail.panels.clone());
                             if for_pane {
+                                self.room_pane_focus_auto = false;
                                 self.vm.room_detail =
                                     RoomDetailVm::Ready(build_room_detail(&detail));
                             }
@@ -3699,6 +3712,7 @@ impl App {
                                 self.xray_room_pending = None;
                             }
                             if for_pane {
+                                self.room_pane_focus_auto = false;
                                 self.vm.room_detail = RoomDetailVm::Failed(format!(
                                     "房间 {room} 在库里查不到，可能已被删除"
                                 ));
@@ -3712,14 +3726,46 @@ impl App {
                             if for_xray.is_some() {
                                 self.xray_room_pending = None;
                             }
-                            if for_pane {
-                                self.vm.room_detail = RoomDetailVm::Failed(format!(
-                                    "房间详情查询失败：{}",
-                                    logs::error_chain(&e)
-                                ));
+                            let mirror_unavail =
+                                e.downcast_ref::<data::MirrorFeatureUnavailable>().is_some();
+                            if mirror_unavail {
+                                self.room_detail_mirror_unavailable = true;
                             }
-                            self.logs
-                                .error(&mut self.vm.logs, "房间详情查询失败", &e, None);
+                            let text = logs::error_chain(&e);
+                            if mirror_unavail
+                                && !for_viewport
+                                && for_pane
+                                && self.room_pane_focus_auto
+                            {
+                                self.room_pane_focus = None;
+                                self.room_pane_focus_auto = false;
+                                self.vm.room_detail = RoomDetailVm::Uninit;
+                                let key = format!("房间详情镜像不可用|{text}");
+                                if self.mirror_error_said.as_deref() != Some(key.as_str()) {
+                                    self.logs.warn(
+                                        &mut self.vm.logs,
+                                        format!("当前接入点未开通直连镜像，房间详情暂不可自动展示：{text}"),
+                                    );
+                                    self.mirror_error_said = Some(key);
+                                }
+                            } else {
+                                if for_pane {
+                                    self.room_pane_focus_auto = false;
+                                    self.vm.room_detail = RoomDetailVm::Failed(format!(
+                                        "房间详情查询失败：{text}"
+                                    ));
+                                }
+                                let key = format!("房间详情查询失败|{text}");
+                                if !mirror_unavail
+                                    || self.mirror_error_said.as_deref() != Some(key.as_str())
+                                {
+                                    self.logs
+                                        .error(&mut self.vm.logs, "房间详情查询失败", &e, None);
+                                    if mirror_unavail {
+                                        self.mirror_error_said = Some(key);
+                                    }
+                                }
+                            }
                         }
                     }
                     // 帧号没变 = 这一趟没进成视图（含空房壳、没有实时渲染器）：
@@ -5050,8 +5096,14 @@ impl App {
                 }
                 data::Evt::QueuePoll(result) => {
                     self.queue_poll_pending = false;
+                    let polled_base = self.queue_poll_base.take();
                     match result {
                         Ok(poll) => {
+                            if poll.pending_unsupported
+                                && polled_base.as_deref() == Some(self.model_api_url.as_str())
+                            {
+                                self.pending_units_retired_base = Some(self.model_api_url.clone());
+                            }
                             let source_changed = self.source_versions.observe(&poll.dbnums);
                             let (data_applied, mut fresh, task_ids) = self.newly_finished(&poll);
                             fresh.extend(settled_pending_roots(
@@ -7477,12 +7529,24 @@ impl App {
         }
         match self.vm.selection.primary() {
             Some(refno) if before != Some(refno) => {
+                let auto_room = should_auto_fetch_room_detail(
+                    self.vm.room_refnos.contains(&refno),
+                    self.room_detail_mirror_unavailable,
+                );
+                if auto_room {
+                    self.vm.rooms = RoomVm::Uninit;
+                }
                 self.refetch_props(refno);
                 self.refetch_rooms(refno);
-                // 换了元素，上一个元素聚焦的房间不再作数——详情回到「还没点
-                // 过房间」，页签只画新元素的归属列表。
-                self.room_pane_focus = None;
-                self.vm.room_detail = RoomDetailVm::Uninit;
+                if auto_room {
+                    self.auto_select_room_detail(refno);
+                } else {
+                    // 换了元素，上一个元素聚焦的房间不再作数——详情回到「还没点
+                    // 过房间」，页签只画新元素的归属列表。
+                    self.room_pane_focus = None;
+                    self.room_pane_focus_auto = false;
+                    self.vm.room_detail = RoomDetailVm::Uninit;
+                }
                 // 主选中换了 = 到了一个新地方，导航历史记一条。所有入口
                 // （树 / 视口拾取 / 搜索 / 日志 / 房间成员 / 命令行）都汇到这里。
                 self.record_nav();
@@ -7492,6 +7556,7 @@ impl App {
                 self.vm.props = PropsVm::Uninit;
                 self.vm.rooms = RoomVm::Uninit;
                 self.room_pane_focus = None;
+                self.room_pane_focus_auto = false;
                 self.vm.room_detail = RoomDetailVm::Uninit;
             }
             _ => {}
@@ -7809,6 +7874,18 @@ impl App {
         }
         self.panel_rooms = panels.into_iter().collect();
         self.ask_panel_room();
+        if self.room_pane_focus.is_none()
+            && let Some(primary) = self.vm.selection.primary()
+            && should_auto_fetch_room_detail(
+                self.vm.room_refnos.contains(&primary),
+                self.room_detail_mirror_unavailable,
+            )
+        {
+            if matches!(self.vm.rooms, RoomVm::Loading(Some(_))) {
+                self.vm.rooms = RoomVm::Loading(None);
+            }
+            self.auto_select_room_detail(primary);
+        }
     }
 
     fn ask_panel_room(&mut self) {
@@ -7891,6 +7968,7 @@ impl App {
         self.focus_room_pending = Some(room);
         self.focus_room_frame = Some(room);
         self.room_pane_focus = Some(room);
+        self.room_pane_focus_auto = false;
         self.vm.room_detail.begin_query();
         let _ = self.bridge.req.send(data::Req::RoomDetail(room));
         // 聚焦一间房也是「到了一个地方」：同一个选中换了房间算另一条历史。
@@ -8256,7 +8334,7 @@ impl App {
         let entry = nav_history::NavEntry {
             selection: self.vm.selection.clone(),
             pane: self.state.active_pane(),
-            room: self.room_pane_focus,
+            room: recorded_nav_room(self.room_pane_focus, self.room_pane_focus_auto),
             camera: self.camera_pose,
         };
         self.nav.record(entry, self.camera_pose);
@@ -8283,7 +8361,9 @@ impl App {
         if let Some(pane) = entry.pane {
             self.state.focus(pane);
         }
-        if let Some(room) = entry.room {
+        if let Some(room) = entry.room
+            && self.room_pane_focus != Some(room)
+        {
             self.restore_room_detail(room);
         }
         if let Some(camera) = entry.camera {
@@ -8299,6 +8379,19 @@ impl App {
     /// 只把「房间」页签的详情还回去，不动视口。与 [`Self::focus_room`] 的分别就是
     /// 不置 `focus_room_pending`——回包到了只喂页签那一半。
     fn restore_room_detail(&mut self, room: RefU64) {
+        self.room_pane_focus_auto = false;
+        self.restore_room_detail_inner(room);
+    }
+
+    fn auto_select_room_detail(&mut self, room: RefU64) {
+        if self.room_detail_mirror_unavailable {
+            return;
+        }
+        self.room_pane_focus_auto = true;
+        self.restore_room_detail_inner(room);
+    }
+
+    fn restore_room_detail_inner(&mut self, room: RefU64) {
         self.room_pane_focus = Some(room);
         self.vm.room_detail.begin_query();
         let _ = self.bridge.req.send(data::Req::RoomDetail(room));
@@ -8944,6 +9037,10 @@ impl App {
     /// 和属性仍在说旧模型已经就绪。
     fn reset_for_reconnect(&mut self) {
         self.clear_room_xray();
+        self.pending_units_retired_base = None;
+        self.queue_poll_base = None;
+        self.room_detail_mirror_unavailable = false;
+        self.room_pane_focus_auto = false;
         self.room_panel_cache.clear();
         self.focus_bounds_request.cancel();
         self.model_scope_epoch = self.model_scope_epoch.wrapping_add(1);
@@ -9156,10 +9253,16 @@ impl App {
         if self.queue_poll_pending || self.last_queue_poll.elapsed() < every {
             return;
         }
+        let skip_pending = should_skip_pending_units(
+            self.pending_units_retired_base.as_deref(),
+            &self.model_api_url,
+        );
         self.last_queue_poll = Instant::now();
         self.queue_poll_pending = true;
+        self.queue_poll_base = Some(self.model_api_url.clone());
         let _ = self.bridge.req.send(data::Req::QueuePoll {
             base: self.model_api_url.clone(),
+            skip_pending,
         });
     }
 
@@ -14366,6 +14469,10 @@ impl App {
             // 换了服务地址，那条长连接还挂在旧地址上——不重开的话队列明细会一直
             // 指着一台没人管的服务。
             if moved {
+                self.pending_units_retired_base = None;
+                self.queue_poll_base = None;
+                self.room_detail_mirror_unavailable = false;
+                self.room_pane_focus_auto = false;
                 self.vm.versions.backend_version.clear();
                 self.vm.versions.backend_build_id.clear();
                 self.vm.versions.backend_e3d_model_build_id.clear();
@@ -14454,9 +14561,48 @@ impl App {
     }
 }
 
+fn should_skip_pending_units(retired_base: Option<&str>, current_base: &str) -> bool {
+    retired_base == Some(current_base)
+}
+
+fn should_auto_fetch_room_detail(in_registry: bool, mirror_unavailable: bool) -> bool {
+    in_registry && !mirror_unavailable
+}
+
+fn recorded_nav_room(focus: Option<RefU64>, auto: bool) -> Option<RefU64> {
+    (!auto).then_some(focus).flatten()
+}
+
 #[cfg(test)]
 mod deleted_selection_tests {
     use super::*;
+    #[test]
+    fn auto_fetch_room_detail_respects_registry_and_mirror_capability() {
+        assert!(should_auto_fetch_room_detail(true, false));
+        assert!(!should_auto_fetch_room_detail(false, false));
+        assert!(!should_auto_fetch_room_detail(true, true));
+    }
+    #[test]
+    fn recorded_nav_room_excludes_auto_prefetch_so_back_navigation_never_forces_red_error() {
+        let room = RefU64(5012);
+        assert_eq!(recorded_nav_room(Some(room), true), None);
+        assert_eq!(recorded_nav_room(Some(room), false), Some(room));
+        assert_eq!(recorded_nav_room(None, false), None);
+        // 无直连镜像时，经 set_selection 回退到房间节点仍保持关闭，不再重发必败请求。
+        assert!(!should_auto_fetch_room_detail(true, true));
+    }
+    #[test]
+    fn skipping_pending_units_matches_only_the_retired_base() {
+        assert!(!should_skip_pending_units(None, "http://127.0.0.1:53373"));
+        assert!(should_skip_pending_units(
+            Some("http://127.0.0.1:53373"),
+            "http://127.0.0.1:53373"
+        ));
+        assert!(!should_skip_pending_units(
+            Some("http://127.0.0.1:53373"),
+            "http://127.0.0.1:53374"
+        ));
+    }
     #[test]
     fn deleting_primary_clears_selection_before_property_reload() {
         let selected = Selection::single(RefU64(26291));
