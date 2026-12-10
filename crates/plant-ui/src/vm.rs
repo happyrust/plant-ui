@@ -966,6 +966,14 @@ pub struct RoomTreeDataVm {
     pub filter: String,
     /// 是否过滤空房间（无边界面板或 0 构件）。
     pub hide_empty: bool,
+    /// 厂房筛选（`None` 表示全部厂房）。
+    pub building_filter: Option<String>,
+    /// 楼层筛选（`None` 表示全部楼层）。
+    pub floor_filter: Option<String>,
+    /// 当前可筛选的厂房清单（自然序）。
+    pub building_options: Vec<String>,
+    /// 当前可筛选的楼层清单（随 `building_filter` 联动，自然序）。
+    pub floor_options: Vec<String>,
     /// `degraded` 时服务端给的原因，跟在状态行后面。
     pub note: Option<String>,
     /// 取树 / 补叶子失败的节点，逐条列在树上方。

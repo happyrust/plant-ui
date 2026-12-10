@@ -9340,6 +9340,10 @@ impl App {
                     matched: self.room_tree.filtered_roots().len(),
                     filter: self.room_tree.filter.clone(),
                     hide_empty: self.room_tree.hide_empty,
+                    building_filter: self.room_tree.building_filter.clone(),
+                    floor_filter: self.room_tree.floor_filter.clone(),
+                    building_options: self.room_tree.available_buildings(),
+                    floor_options: self.room_tree.available_floors(),
                     note,
                     errors: self.room_tree.errors_vm(),
                     reveal: self.room_tree_reveal.clone(),
@@ -9521,8 +9525,13 @@ impl App {
         match action {
             RoomTreeAction::Load => self.room_tree_load(false),
             RoomTreeAction::Refresh => self.room_tree_load(true),
-            RoomTreeAction::SetFilter(text) => self.room_tree.filter = text,
-            RoomTreeAction::SetHideEmpty(hide) => self.room_tree.hide_empty = hide,
+            RoomTreeAction::SetFilter(text) => self.room_tree.set_filter(text),
+            RoomTreeAction::SetHideEmpty(hide) => self.room_tree.set_hide_empty(hide),
+            RoomTreeAction::SetBuildingFilter(building) => {
+                self.room_tree.set_building_filter(building);
+            }
+            RoomTreeAction::SetFloorFilter(floor) => self.room_tree.set_floor_filter(floor),
+            RoomTreeAction::ClearFilters => self.room_tree.clear_filters(),
             RoomTreeAction::ToggleExpand(id) => match self.room_tree.toggle_expand(&id) {
                 Some(ExpandNeed::Tree(room)) => self.ensure_room_tree(room),
                 Some(ExpandNeed::Leaves(node, selector)) => self.ensure_room_leaves(node, selector),
@@ -9612,7 +9621,9 @@ impl App {
     /// 按 `unit=` / `other_noun=` 补一组未内联的叶子。同（房间、选择器）已有一条在途（同名 noun 在另一个专业的
     ///「其他构件」下）时只把这个节点挂进在途集一起等，不再发第二条 HTTP——回包落地时 `loading_nodes_for` 把两个都找回来。
     fn ensure_room_leaves(&mut self, id: RoomNodeId, selector: LeafSelector) {
-        let room = id.room();
+        let Some(room) = id.room() else {
+            return;
+        };
         if self.room_tree.loading.contains(&id) || !self.room_tree.is_fetched(room) {
             return;
         }
@@ -9641,7 +9652,9 @@ impl App {
     /// 房间树上的动作要等数据到齐（计划 D7）：房间根没取过树先取；叶子未内联的组先补（最多 64 组，
     /// 照来源 `collectRefnos`）；到齐了再执行，没到齐先挂着，回包落地时由 `settle_room_tree_deferred` 结算。
     fn run_room_tree_action(&mut self, id: RoomNodeId, action: RoomTreeDeferred) {
-        let room = id.room();
+        let Some(room) = id.room() else {
+            return;
+        };
         if self.room_tree.needs_tree(room)
             || self.room_tree.loading.contains(&RoomNodeId::Room(room))
         {
@@ -9679,7 +9692,9 @@ impl App {
     fn settle_room_tree_deferred(&mut self) {
         let deferred = std::mem::take(&mut self.room_tree_deferred);
         for entry in deferred {
-            let room = entry.id.room();
+            let Some(room) = entry.id.room() else {
+                continue;
+            };
             let root = RoomNodeId::Room(room);
             let pending = self.room_tree.pending_leaf_nodes_under(&entry.id);
             let step = deferred_step(
@@ -9734,7 +9749,7 @@ impl App {
             .room_tree
             .node(&id)
             .map(|node| node.label.clone())
-            .unwrap_or_else(|| id.room().to_slash_string());
+            .unwrap_or_else(|| id.room().map(|r| r.to_slash_string()).unwrap_or_default());
         match action {
             RoomTreeDeferred::SetVisible(visible) => {
                 // 直段行只动这一段（阶段四），不扩到所属 BRAN。

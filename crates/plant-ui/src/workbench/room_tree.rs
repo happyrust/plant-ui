@@ -8,7 +8,7 @@
 //!
 //! 库供数 / 老服务端 / 房间体制未就绪都是一句明白的注释态（`RoomTreeVm::Unavailable`），不是灰页。
 
-use egui::{Id, Margin, RichText, ScrollArea, TextEdit, Ui, UiBuilder};
+use egui::{ComboBox, Id, Margin, RichText, ScrollArea, TextEdit, Ui, UiBuilder};
 use egui_phosphor::regular as ph;
 
 use super::Pane;
@@ -127,7 +127,7 @@ fn header(
             ui.horizontal(|ui| {
                 let tool_w = d.px(26.0);
                 let tools = if state.draft.is_empty() { 1.0 } else { 2.0 };
-                let hint = format!("搜索房间号 / 名称（在册 {} 间）", data.total);
+                let hint = format!("搜索厂房 / 楼层 / 房间号 / 名称（在册 {} 间）", data.total);
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.draft)
                         .id(Id::unique("room-tree-search"))
@@ -161,6 +161,77 @@ fn header(
                     cmds.push(Cmd::RoomTree(RoomTreeAction::Refresh));
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = d.px(6.0);
+                let mut hide_empty = data.hide_empty;
+                if ui
+                    .checkbox(
+                        &mut hide_empty,
+                        RichText::new("过滤空房间")
+                            .font(Font::micro(d))
+                            .color(t.text_secondary),
+                    )
+                    .on_hover_text("隐藏无边界面板或 0 构件的空房间")
+                    .changed()
+                {
+                    cmds.push(Cmd::RoomTree(RoomTreeAction::SetHideEmpty(hide_empty)));
+                }
+                if !data.building_options.is_empty() {
+                    let b_label = match &data.building_filter {
+                        Some(b) => format!("厂房：{b}"),
+                        None => "厂房：全部".to_owned(),
+                    };
+                    let mut selected_b = data.building_filter.clone();
+                    let b_resp = ComboBox::from_id_salt("room-tree-building-filter")
+                        .selected_text(RichText::new(b_label).font(Font::micro(d)))
+                        .width(d.px(88.0))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut selected_b, None, "全部厂房");
+                            for b in &data.building_options {
+                                ui.selectable_value(&mut selected_b, Some(b.clone()), b);
+                            }
+                        });
+                    if b_resp.inner.is_some() && selected_b != data.building_filter {
+                        cmds.push(Cmd::RoomTree(RoomTreeAction::SetBuildingFilter(selected_b)));
+                    }
+
+                    let f_label = match &data.floor_filter {
+                        Some(f) => format!("楼层：{f}"),
+                        None => "楼层：全部".to_owned(),
+                    };
+                    let mut selected_f = data.floor_filter.clone();
+                    let f_resp = ComboBox::from_id_salt("room-tree-floor-filter")
+                        .selected_text(RichText::new(f_label).font(Font::micro(d)))
+                        .width(d.px(78.0))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut selected_f, None, "全部楼层");
+                            for f in &data.floor_options {
+                                ui.selectable_value(&mut selected_f, Some(f.clone()), f);
+                            }
+                        });
+                    if f_resp.inner.is_some() && selected_f != data.floor_filter {
+                        cmds.push(Cmd::RoomTree(RoomTreeAction::SetFloorFilter(selected_f)));
+                    }
+                }
+                let has_active_filters = !data.filter.trim().is_empty()
+                    || data.hide_empty
+                    || data.building_filter.is_some()
+                    || data.floor_filter.is_some();
+                if has_active_filters
+                    && ui
+                        .add(egui::Button::new(
+                            RichText::new("重置")
+                                .font(Font::micro(d))
+                                .color(t.text_muted),
+                        ))
+                        .on_hover_text("清空搜索与厂房/楼层/空房筛选")
+                        .clicked()
+                {
+                    state.draft.clear();
+                    state.synced.clear();
+                    cmds.push(Cmd::RoomTree(RoomTreeAction::ClearFilters));
+                }
+            });
             let status = if data.matched == data.total {
                 format!("在册 {} 间房", data.total)
             } else {
@@ -181,23 +252,10 @@ fn header(
                     );
                 }
                 ui.label(
-                    RichText::new("· 展开一间房看 专业 → 最小交付单元 → 构件")
+                    RichText::new("· 厂房 → 楼层 → 房间 → 专业 → 最小交付单元 → 构件")
                         .font(Font::micro(d))
                         .color(t.text_muted),
                 );
-                let mut hide_empty = data.hide_empty;
-                if ui
-                    .checkbox(
-                        &mut hide_empty,
-                        RichText::new("过滤空房间")
-                            .font(Font::micro(d))
-                            .color(t.text_secondary),
-                    )
-                    .on_hover_text("隐藏无边界面板或 0 构件的空房间")
-                    .changed()
-                {
-                    cmds.push(Cmd::RoomTree(RoomTreeAction::SetHideEmpty(hide_empty)));
-                }
             });
             for error in &data.errors {
                 let line = format!("{}：{}", error.label, error.message);
@@ -258,6 +316,8 @@ fn body(
 
 fn row_icon(row: &RoomTreeRowVm) -> &'static str {
     match row.kind {
+        RoomNodeKind::Building => ph::BUILDINGS,
+        RoomNodeKind::Floor => ph::STACK,
         RoomNodeKind::Room => ph::DOOR_OPEN,
         RoomNodeKind::Spec => ph::FOLDER,
         RoomNodeKind::UnitType => ph::SQUARES_FOUR,
@@ -390,6 +450,7 @@ fn row_menu(ui: &mut Ui, d: Density, row: &RoomTreeRowVm, live: bool, cmds: &mut
     ui.set_min_width(d.px(200.0));
     let id = row.id.clone();
     let is_tube = row.kind == RoomNodeKind::Tube;
+    let is_group_container = row.kind.is_group_container();
     let mut grouped = false;
     if let Some(open) = row.expandable {
         let (icon, label) = if open {
@@ -403,7 +464,7 @@ fn row_menu(ui: &mut Ui, d: Density, row: &RoomTreeRowVm, live: bool, cmds: &mut
         }
         grouped = true;
     }
-    if live {
+    if live && !is_group_container {
         if grouped {
             ui.separator();
         }

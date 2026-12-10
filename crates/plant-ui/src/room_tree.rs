@@ -246,8 +246,46 @@ pub enum LeafSelector {
 
 // ---------------------------------------------------------------- 节点
 
+pub const UNKNOWN_BUILDING: &str = "未知厂房";
+pub const UNKNOWN_FLOOR: &str = "未知楼层";
+
+/// 房间号按第一个点号（`.` 或 `·`）切分出来的展示分组：点号前为厂房，点号后前两位 ASCII 数字为楼层。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RoomGroupKey {
+    pub building: String,
+    pub floor: String,
+}
+
+/// 按房间号里的第一个点号（`.` 或 `·`）分割：点号前为厂房，点号后前两个 ASCII 数字为楼层；
+/// 任一段缺失或格式不符时分别归入「未知厂房」/「未知楼层」，确保所有房间都挂在厂房 → 楼层下。
+pub fn parse_room_num_group(room_num: &str) -> RoomGroupKey {
+    let trimmed = room_num.trim();
+    let Some((raw_bldg, raw_after)) = trimmed.split_once(|c| c == '.' || c == '·') else {
+        return RoomGroupKey {
+            building: UNKNOWN_BUILDING.to_owned(),
+            floor: UNKNOWN_FLOOR.to_owned(),
+        };
+    };
+    let bldg = raw_bldg.trim();
+    let building = if bldg.is_empty() {
+        UNKNOWN_BUILDING.to_owned()
+    } else {
+        bldg.to_owned()
+    };
+    let after = raw_after.trim();
+    let bytes = after.as_bytes();
+    let floor = if bytes.len() >= 2 && bytes[0].is_ascii_digit() && bytes[1].is_ascii_digit() {
+        after[..2].to_owned()
+    } else {
+        UNKNOWN_FLOOR.to_owned()
+    };
+    RoomGroupKey { building, floor }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoomNodeKind {
+    Building,
+    Floor,
     Room,
     Spec,
     UnitType,
@@ -258,11 +296,24 @@ pub enum RoomNodeKind {
     Tube,
 }
 
-/// 节点身份。照来源的字符串 id（`room:<a_b>` / `spec:<房间>:<spec>` / `utype:…` / `others:…` /
-/// `unit:<房间>:<a_b>` / `onoun:…` / `elem:<房间>:<a_b>` / `tube:<房间>:<单元>#<from>-<to>#<ordinal>`）
+impl RoomNodeKind {
+    /// 厂房 / 楼层仅为显示聚合层：不加载、不切显隐、不进全局选中。
+    pub fn is_group_container(self) -> bool {
+        matches!(self, Self::Building | Self::Floor)
+    }
+}
+
+/// 节点身份。照来源的字符串 id（`bldg:<厂房>` / `floor:<厂房>:<楼层>` / `room:<a_b>` /
+/// `spec:<房间>:<spec>` / `utype:…` / `others:…` / `unit:<房间>:<a_b>` / `onoun:…` /
+/// `elem:<房间>:<a_b>` / `tube:<房间>:<单元>#<from>-<to>#<ordinal>`）
 /// 改成枚举：同一构件在两间房下各有一个节点（id 带房间），与来源一致。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RoomNodeId {
+    Building(String),
+    Floor {
+        building: String,
+        floor: String,
+    },
     Room(RefU64),
     Spec {
         room: RefU64,
@@ -301,9 +352,10 @@ pub enum RoomNodeId {
 }
 
 impl RoomNodeId {
-    /// 所属房间。
-    pub fn room(&self) -> RefU64 {
+    /// 所属房间（厂房 / 楼层聚合层没有所属房间，回 `None`）。
+    pub fn room(&self) -> Option<RefU64> {
         match self {
+            Self::Building(_) | Self::Floor { .. } => None,
             Self::Room(room)
             | Self::Spec { room, .. }
             | Self::UnitType { room, .. }
@@ -311,12 +363,14 @@ impl RoomNodeId {
             | Self::Unit { room, .. }
             | Self::OtherNoun { room, .. }
             | Self::Element { room, .. }
-            | Self::Tube { room, .. } => *room,
+            | Self::Tube { room, .. } => Some(*room),
         }
     }
 
     pub fn kind(&self) -> RoomNodeKind {
         match self {
+            Self::Building(_) => RoomNodeKind::Building,
+            Self::Floor { .. } => RoomNodeKind::Floor,
             Self::Room(_) => RoomNodeKind::Room,
             Self::Spec { .. } => RoomNodeKind::Spec,
             Self::UnitType { .. } => RoomNodeKind::UnitType,
@@ -943,6 +997,18 @@ pub fn compare_rooms(a: &RoomListItem, b: &RoomListItem) -> Ordering {
         .then_with(|| a.refno.cmp(&b.refno))
 }
 
+fn compare_group_label(a: &str, b: &str, unknown_label: &str) -> Ordering {
+    if a != b {
+        if a == unknown_label {
+            return Ordering::Greater;
+        }
+        if b == unknown_label {
+            return Ordering::Less;
+        }
+    }
+    natural_cmp(a, b).then_with(|| a.cmp(b))
+}
+
 fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut xa = a.chars().peekable();
     let mut xb = b.chars().peekable();
@@ -1017,6 +1083,12 @@ pub enum RoomTreeAction {
     SetFilter(String),
     /// 顶部过滤选项：隐藏空房间（无边界面板或 0 构件）。
     SetHideEmpty(bool),
+    /// 顶部筛选：按厂房过滤（`None` 表示全部厂房）。
+    SetBuildingFilter(Option<String>),
+    /// 顶部筛选：按楼层过滤（`None` 表示全部楼层）。
+    SetFloorFilter(Option<String>),
+    /// 清空搜索词、空房开关、厂房/楼层筛选。
+    ClearFilters,
     /// 点箭头 / 双击行：房间根第一次展开去取它的树，叶子未内联的单元 / noun 组展开时补叶子。
     ToggleExpand(RoomNodeId),
     /// 点行：树内选中，并把能落到 refno 上的那部分写进全局选择集（直段行 = 所属 BRAN）。
@@ -1093,24 +1165,33 @@ pub struct RoomTreeModel {
     trees: HashMap<RefU64, TreeResponse>,
     fetched: HashSet<RefU64>,
     pub expanded: HashSet<RoomNodeId>,
+    /// 搜索 / 筛选态下用户手动收起的厂房 / 楼层，以及该折叠集对应的 `(filter, building_filter, floor_filter)` 键。
+    search_collapsed: HashSet<RoomNodeId>,
+    search_collapsed_key: (String, Option<String>, Option<String>),
     /// 正在取树 / 补叶子的节点。
     pub loading: HashSet<RoomNodeId>,
     errors: Vec<(RoomNodeId, String)>,
     pub filter: String,
     pub hide_empty: bool,
+    pub building_filter: Option<String>,
+    pub floor_filter: Option<String>,
     /// 树内选中的行（点选顺序）；最后一次单点 / Ctrl 点的那一行是锚（Shift 区间的另一端）。
     selected: Vec<RoomNodeId>,
     anchor: Option<RoomNodeId>,
 }
 
 impl RoomTreeModel {
-    /// 全部清掉（刷新 / 换项目 / 重连）。过滤词与过滤开关留着：那是用户设的，不是数据。
+    /// 全部清掉（刷新 / 换项目 / 重连）。过滤条件留着：那是用户设的，不是数据。
     pub fn clear(&mut self) {
         let filter = std::mem::take(&mut self.filter);
         let hide_empty = self.hide_empty;
+        let building_filter = self.building_filter.take();
+        let floor_filter = self.floor_filter.take();
         *self = Self {
             filter,
             hide_empty,
+            building_filter,
+            floor_filter,
             ..Self::default()
         };
     }
@@ -1152,6 +1233,16 @@ impl RoomTreeModel {
             }
         }
         self.roots = rooms;
+        if let Some(building) = &self.building_filter
+            && !self.available_buildings().contains(building)
+        {
+            self.building_filter = None;
+        }
+        if let Some(floor) = &self.floor_filter
+            && !self.available_floors().contains(floor)
+        {
+            self.floor_filter = None;
+        }
         self.status = RootsStatus::Ready {
             note: (response.status == STATUS_DEGRADED).then(|| {
                 response
@@ -1292,7 +1383,7 @@ impl RoomTreeModel {
             .collect()
     }
 
-    /// 按 id 找节点（在它所属房间的树里走一遍）。
+    /// 按 id 找节点（在它所属房间的树里走一遍；厂房 / 楼层聚合层没有常驻节点）。
     pub fn node(&self, id: &RoomNodeId) -> Option<&RoomTreeNode> {
         fn find<'a>(node: &'a RoomTreeNode, id: &RoomNodeId) -> Option<&'a RoomTreeNode> {
             if &node.id == id {
@@ -1300,10 +1391,11 @@ impl RoomTreeModel {
             }
             node.children.iter().find_map(|child| find(child, id))
         }
-        find(self.nodes.get(&id.room())?, id)
+        let room = id.room()?;
+        find(self.nodes.get(&room)?, id)
     }
 
-    /// 从根到 `id` 的父链（不含自身）；节点不在树里回空。
+    /// 从根（厂房 → 楼层 → 房间…）到 `id` 的父链（不含自身）；节点不在树里回空。
     pub fn ancestors(&self, id: &RoomNodeId) -> Vec<RoomNodeId> {
         fn path(node: &RoomTreeNode, id: &RoomNodeId, trail: &mut Vec<RoomNodeId>) -> bool {
             if &node.id == id {
@@ -1318,15 +1410,159 @@ impl RoomTreeModel {
             trail.pop();
             false
         }
-        let mut trail = Vec::new();
-        match self.nodes.get(&id.room()) {
-            Some(root) if path(root, id, &mut trail) => trail,
-            _ => Vec::new(),
+        match id {
+            RoomNodeId::Building(_) => Vec::new(),
+            RoomNodeId::Floor { building, .. } => vec![RoomNodeId::Building(building.clone())],
+            _ => {
+                let Some(room) = id.room() else {
+                    return Vec::new();
+                };
+                let mut inner = Vec::new();
+                let Some(root) = self.nodes.get(&room) else {
+                    return Vec::new();
+                };
+                if !path(root, id, &mut inner) {
+                    return Vec::new();
+                }
+                let mut trail = Vec::new();
+                if let Some(item) = self.root(room) {
+                    let group = parse_room_num_group(&item.room_num);
+                    trail.push(RoomNodeId::Building(group.building.clone()));
+                    trail.push(RoomNodeId::Floor {
+                        building: group.building,
+                        floor: group.floor,
+                    });
+                }
+                trail.extend(inner);
+                trail
+            }
+        }
+    }
+
+    pub fn set_filter(&mut self, text: String) {
+        if self.filter != text {
+            self.filter = text;
+            self.search_collapsed.clear();
+            self.search_collapsed_key = (String::new(), None, None);
+        }
+    }
+
+    pub fn set_hide_empty(&mut self, hide: bool) {
+        self.hide_empty = hide;
+    }
+
+    pub fn set_building_filter(&mut self, building: Option<String>) {
+        let normalized = building.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        if self.building_filter != normalized {
+            self.building_filter = normalized;
+            self.search_collapsed.clear();
+            self.search_collapsed_key = (String::new(), None, None);
+            if let Some(floor) = &self.floor_filter
+                && !self.available_floors().contains(floor)
+            {
+                self.floor_filter = None;
+            }
+        }
+    }
+
+    pub fn set_floor_filter(&mut self, floor: Option<String>) {
+        let normalized = floor.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        if self.floor_filter != normalized {
+            self.floor_filter = normalized;
+            self.search_collapsed.clear();
+            self.search_collapsed_key = (String::new(), None, None);
+        }
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.filter.clear();
+        self.hide_empty = false;
+        self.building_filter = None;
+        self.floor_filter = None;
+        self.search_collapsed.clear();
+        self.search_collapsed_key = (String::new(), None, None);
+    }
+
+    pub fn available_buildings(&self) -> Vec<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        for room in &self.roots {
+            seen.insert(parse_room_num_group(&room.room_num).building);
+        }
+        let mut out: Vec<String> = seen.into_iter().collect();
+        out.sort_by(|a, b| compare_group_label(a, b, UNKNOWN_BUILDING));
+        out
+    }
+
+    pub fn available_floors(&self) -> Vec<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        for room in &self.roots {
+            let group = parse_room_num_group(&room.room_num);
+            if self
+                .building_filter
+                .as_deref()
+                .is_some_and(|wanted| group.building != wanted)
+            {
+                continue;
+            }
+            seen.insert(group.floor);
+        }
+        let mut out: Vec<String> = seen.into_iter().collect();
+        out.sort_by(|a, b| compare_group_label(a, b, UNKNOWN_FLOOR));
+        out
+    }
+
+    pub fn has_active_filters(&self) -> bool {
+        !self.filter.trim().is_empty()
+            || self.hide_empty
+            || self.building_filter.is_some()
+            || self.floor_filter.is_some()
+    }
+
+    fn auto_expand_groups(&self) -> bool {
+        !self.filter.trim().is_empty()
+            || self.building_filter.is_some()
+            || self.floor_filter.is_some()
+    }
+
+    fn group_filter_key(&self) -> (String, Option<String>, Option<String>) {
+        (
+            self.filter.clone(),
+            self.building_filter.clone(),
+            self.floor_filter.clone(),
+        )
+    }
+
+    fn is_group_open(&self, id: &RoomNodeId, auto_expand: bool) -> bool {
+        if auto_expand && id.kind().is_group_container() {
+            if self.search_collapsed_key == self.group_filter_key() {
+                !self.search_collapsed.contains(id)
+            } else {
+                true
+            }
+        } else {
+            self.expanded.contains(id)
         }
     }
 
     /// 展开 / 折叠。展开时回「还要去取什么」。
     pub fn toggle_expand(&mut self, id: &RoomNodeId) -> Option<ExpandNeed> {
+        if self.auto_expand_groups() && id.kind().is_group_container() {
+            let key = self.group_filter_key();
+            if self.search_collapsed_key != key {
+                self.search_collapsed.clear();
+                self.search_collapsed_key = key;
+            }
+            if !self.search_collapsed.remove(id) {
+                self.search_collapsed.insert(id.clone());
+            }
+            return None;
+        }
         if self.expanded.remove(id) {
             return None;
         }
@@ -1383,7 +1619,7 @@ impl RoomTreeModel {
         out
     }
 
-    /// 过滤后的根清单（按空房过滤 + 房间号 / 名字 / refno 的子串，不分大小写；refno 认 `a_b` 与 `a/b`）。
+    /// 过滤后的根清单（按空房过滤 + 厂房筛选 + 楼层筛选 + 关键字子串，不分大小写；refno 认 `a_b` 与 `a/b`）。
     pub fn filtered_roots(&self) -> Vec<&RoomListItem> {
         let q = self.filter.trim().to_lowercase();
         self.roots
@@ -1392,8 +1628,23 @@ impl RoomTreeModel {
                 if self.hide_empty && (room.panel_count == 0 || room.member_count == Some(0)) {
                     return false;
                 }
-                q.is_empty()
-                    || room.room_num.to_lowercase().contains(&q)
+                let group = parse_room_num_group(&room.room_num);
+                if let Some(wanted_bldg) = self.building_filter.as_deref()
+                    && group.building != wanted_bldg
+                {
+                    return false;
+                }
+                if let Some(wanted_floor) = self.floor_filter.as_deref()
+                    && group.floor != wanted_floor
+                {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                let matches_group =
+                    group.building.to_lowercase().contains(&q) || group.floor.to_lowercase().contains(&q);
+                room.room_num.to_lowercase().contains(&q)
                     || room
                         .name
                         .as_deref()
@@ -1402,16 +1653,20 @@ impl RoomTreeModel {
                         .contains(&q)
                     || room.refno.contains(&q)
                     || room.refno.replace('_', "/").contains(&q)
+                    || matches_group
             })
             .collect()
     }
 
-    /// 按展开状态展平成行。`eyes.model` 按 refno 给实际可见性；父节点按子节点聚合（全 / 半 / 无），
-    /// BRAN 单元另算上它自己（直管挂在它名下）；直段行按 `eyes.tube` 逐段给（阶段四），已装进场景的
-    /// 直段也计入所属 BRAN 单元的聚合，没装的不计（否则老服务端的整根已显示会被说成半可见）。
+    /// 按展开状态展平成行：全量房间统一按「厂房 depth 0 → 楼层 depth 1 → 房间 depth 2 → …」分组，
+    /// 缺少信息时归入「未知厂房」/「未知楼层」排在末尾；有搜索词或厂房/楼层筛选时厂房与楼层自动展开。
     pub fn rows(&self, eyes: &EyeSource<'_>) -> Vec<RoomTreeRowVm> {
         let mut rows = Vec::new();
         let primary = self.anchor.as_ref();
+        let auto_expand = self.auto_expand_groups();
+
+        let mut by_building: HashMap<String, HashMap<String, Vec<&RoomTreeNode>>> = HashMap::new();
+
         for room in self.filtered_roots() {
             let Some(refno) = parse_refno(&room.refno) else {
                 continue;
@@ -1419,7 +1674,95 @@ impl RoomTreeModel {
             let Some(node) = self.nodes.get(&refno) else {
                 continue;
             };
-            self.walk(node, 0, eyes, primary, &mut rows);
+            let group = parse_room_num_group(&room.room_num);
+            by_building
+                .entry(group.building)
+                .or_default()
+                .entry(group.floor)
+                .or_default()
+                .push(node);
+        }
+
+        let mut building_entries: Vec<_> = by_building.into_iter().collect();
+        building_entries.sort_by(|(a, _), (b, _)| compare_group_label(a, b, UNKNOWN_BUILDING));
+
+        for (building, floors_map) in building_entries {
+            let b_id = RoomNodeId::Building(building.clone());
+            let b_open = self.is_group_open(&b_id, auto_expand);
+
+            let mut floor_entries: Vec<_> = floors_map.into_iter().collect();
+            floor_entries.sort_by(|(a, _), (b, _)| compare_group_label(a, b, UNKNOWN_FLOOR));
+            let b_room_count: usize = floor_entries.iter().map(|(_, list)| list.len()).sum();
+
+            rows.push(RoomTreeRowVm {
+                id: b_id.clone(),
+                kind: RoomNodeKind::Building,
+                depth: 0,
+                label: building.clone(),
+                meta: format!("{} 层 · {} 间房", floor_entries.len(), b_room_count),
+                hover: format!(
+                    "厂房 {building} · {} 个楼层 · {b_room_count} 间房",
+                    floor_entries.len()
+                ),
+                noun: String::new(),
+                tags: vec![RoomTreeTagVm {
+                    text: "厂房".to_owned(),
+                    tone: Status::Neutral,
+                }],
+                expandable: Some(b_open),
+                loading: false,
+                visibility: None,
+                next_visible: true,
+                selected: self.selected.contains(&b_id),
+                primary: primary == Some(&b_id),
+                refno: None,
+                count: None,
+            });
+
+            if !b_open {
+                continue;
+            }
+
+            for (floor, floor_rooms) in floor_entries {
+                let f_id = RoomNodeId::Floor {
+                    building: building.clone(),
+                    floor: floor.clone(),
+                };
+                let f_open = self.is_group_open(&f_id, auto_expand);
+
+                rows.push(RoomTreeRowVm {
+                    id: f_id.clone(),
+                    kind: RoomNodeKind::Floor,
+                    depth: 1,
+                    label: floor.clone(),
+                    meta: format!("{} 间房", floor_rooms.len()),
+                    hover: format!(
+                        "厂房 {building} · 楼层 {floor} · {} 间房",
+                        floor_rooms.len()
+                    ),
+                    noun: String::new(),
+                    tags: vec![RoomTreeTagVm {
+                        text: "楼层".to_owned(),
+                        tone: Status::Neutral,
+                    }],
+                    expandable: Some(f_open),
+                    loading: false,
+                    visibility: None,
+                    next_visible: true,
+                    selected: self.selected.contains(&f_id),
+                    primary: primary == Some(&f_id),
+                    refno: None,
+                    count: None,
+                });
+
+                if !f_open {
+                    continue;
+                }
+
+                for node in floor_rooms {
+                    self.walk(node, 2, eyes, primary, &mut rows);
+                }
+            }
         }
         rows
     }
@@ -1562,7 +1905,10 @@ impl RoomTreeModel {
             let replace = match &hit {
                 None => true,
                 Some(prev) => {
-                    expanded_here && !self.expanded.contains(&RoomNodeId::Room(prev.room()))
+                    expanded_here
+                        && !prev
+                            .room()
+                            .is_some_and(|r| self.expanded.contains(&RoomNodeId::Room(r)))
                 }
             };
             if replace {
@@ -1570,7 +1916,11 @@ impl RoomTreeModel {
             }
         }
         let hit = hit?;
+        let clear_search = self.search_collapsed_key == self.group_filter_key();
         for ancestor in self.ancestors(&hit) {
+            if clear_search {
+                self.search_collapsed.remove(&ancestor);
+            }
             self.expanded.insert(ancestor);
         }
         self.selected = vec![hit.clone()];
@@ -1578,18 +1928,36 @@ impl RoomTreeModel {
         Some(hit)
     }
 
-    /// 「在房间树查看」一间房：过滤词把它挡住就清过滤，展开它、单选它。不在册回 `None`；
+    /// 「在房间树查看」一间房：过滤条件把它挡住就清过滤，展开厂房 / 楼层 / 房间、单选它。不在册回 `None`；
     /// 树还没取时由调用方按 [`Self::needs_tree`] 去取。
     pub fn reveal_room(&mut self, room: RefU64) -> Option<RoomNodeId> {
-        self.root(room)?;
-        if !self.filter.is_empty()
-            && !self
-                .filtered_roots()
-                .iter()
-                .any(|item| parse_refno(&item.refno) == Some(room))
+        let room_num = self.root(room)?.room_num.clone();
+        if !self
+            .filtered_roots()
+            .iter()
+            .any(|item| parse_refno(&item.refno) == Some(room))
         {
             self.filter.clear();
+            self.building_filter = None;
+            self.floor_filter = None;
+            if self.is_empty_room(room) {
+                self.hide_empty = false;
+            }
+            self.search_collapsed.clear();
+            self.search_collapsed_key = (String::new(), None, None);
         }
+        let group = parse_room_num_group(&room_num);
+        let b_id = RoomNodeId::Building(group.building.clone());
+        let f_id = RoomNodeId::Floor {
+            building: group.building,
+            floor: group.floor,
+        };
+        if self.search_collapsed_key == self.group_filter_key() {
+            self.search_collapsed.remove(&b_id);
+            self.search_collapsed.remove(&f_id);
+        }
+        self.expanded.insert(b_id);
+        self.expanded.insert(f_id);
         let id = RoomNodeId::Room(room);
         self.expanded.insert(id.clone());
         self.selected = vec![id.clone()];
@@ -1896,6 +2264,11 @@ mod tests {
         let room = r(1, 100);
         model.set_tree(room, sample_tree()).unwrap();
         for id in [
+            RoomNodeId::Building(UNKNOWN_BUILDING.into()),
+            RoomNodeId::Floor {
+                building: UNKNOWN_BUILDING.into(),
+                floor: UNKNOWN_FLOOR.into(),
+            },
             RoomNodeId::Room(room),
             RoomNodeId::Spec { room, spec: 1 },
             RoomNodeId::UnitType {
@@ -2162,9 +2535,17 @@ mod tests {
         model.set_tree(room, sample_tree()).unwrap();
         let rows = model.rows(&eyes(&unloaded));
         let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
-        assert_eq!(labels, ["R101 · 控制室", "管道系统", "结构系统"]);
-        assert_eq!(rows[0].expandable, Some(true));
-        assert_eq!(rows[0].visibility, Some(RowVisibility::Unloaded));
+        assert_eq!(
+            labels,
+            ["未知厂房", "未知楼层", "R101 · 控制室", "管道系统", "结构系统"]
+        );
+        let room_row = rows
+            .iter()
+            .find(|row| row.kind == RoomNodeKind::Room)
+            .unwrap();
+        assert_eq!(room_row.depth, 2);
+        assert_eq!(room_row.expandable, Some(true));
+        assert_eq!(room_row.visibility, Some(RowVisibility::Unloaded));
         // 展开到 BRAN：构件行与直段行都出来；直段行的眼睛按逐段账给（这里没装 = 未加载）、refno 指向所属 BRAN。
         model.toggle_expand(&RoomNodeId::Spec { room, spec: 1 });
         model.toggle_expand(&RoomNodeId::UnitType {
@@ -2191,7 +2572,7 @@ mod tests {
             .unwrap();
         assert_eq!(tube_row.visibility, Some(RowVisibility::Unloaded));
         assert_eq!(tube_row.refno, Some(r(1, 10)));
-        assert_eq!(tube_row.depth, 4);
+        assert_eq!(tube_row.depth, 6);
         let elbo = rows
             .iter()
             .find(|row| row.refno == Some(r(1, 11)) && row.kind == RoomNodeKind::Element)
@@ -2207,7 +2588,11 @@ mod tests {
             Some(RowVisibility::Partial),
             "一个显示、一个没加载、BRAN 自己没加载 = 半可见"
         );
-        assert_eq!(rows[0].visibility, Some(RowVisibility::Partial));
+        let room_row = rows
+            .iter()
+            .find(|row| row.kind == RoomNodeKind::Room)
+            .unwrap();
+        assert_eq!(room_row.visibility, Some(RowVisibility::Partial));
     }
 
     #[test]
@@ -2250,6 +2635,11 @@ mod tests {
         let room = r(1, 100);
         model.set_tree(room, sample_tree()).unwrap();
         for id in [
+            RoomNodeId::Building(UNKNOWN_BUILDING.into()),
+            RoomNodeId::Floor {
+                building: UNKNOWN_BUILDING.into(),
+                floor: UNKNOWN_FLOOR.into(),
+            },
             RoomNodeId::Room(room),
             RoomNodeId::Spec { room, spec: 1 },
             RoomNodeId::UnitType {
@@ -2330,7 +2720,7 @@ mod tests {
         for ancestor in model.ancestors(&hit) {
             assert!(model.expanded.contains(&ancestor), "{ancestor:?} 该展开");
         }
-        assert_eq!(model.ancestors(&hit).len(), 4);
+        assert_eq!(model.ancestors(&hit).len(), 6);
         let rows = model.rows(&eyes(&unloaded));
         assert!(
             rows.iter()
@@ -2450,5 +2840,444 @@ mod tests {
                 (r(24381, 35844), r(24381, 35842)),
             ]
         );
+    }
+
+    #[test]
+    fn parse_room_num_group_splits_building_and_floor_at_dot() {
+        assert_eq!(
+            parse_room_num_group("UJA10.30001"),
+            RoomGroupKey {
+                building: "UJA10".into(),
+                floor: "30".into(),
+            }
+        );
+        assert_eq!(
+            parse_room_num_group("UJA10·30001"),
+            RoomGroupKey {
+                building: "UJA10".into(),
+                floor: "30".into(),
+            }
+        );
+        assert_eq!(
+            parse_room_num_group(" 1RX.0402A "),
+            RoomGroupKey {
+                building: "1RX".into(),
+                floor: "04".into(),
+            }
+        );
+        assert_eq!(
+            parse_room_num_group("2BX.12"),
+            RoomGroupKey {
+                building: "2BX".into(),
+                floor: "12".into(),
+            }
+        );
+        assert_eq!(
+            parse_room_num_group("1UX.01.02"),
+            RoomGroupKey {
+                building: "1UX".into(),
+                floor: "01".into(),
+            }
+        );
+        assert_eq!(
+            parse_room_num_group("1UX.A"),
+            RoomGroupKey {
+                building: "1UX".into(),
+                floor: UNKNOWN_FLOOR.into(),
+            }
+        );
+        assert_eq!(
+            parse_room_num_group("1UX.1"),
+            RoomGroupKey {
+                building: "1UX".into(),
+                floor: UNKNOWN_FLOOR.into(),
+            }
+        );
+        assert_eq!(
+            parse_room_num_group("1UX."),
+            RoomGroupKey {
+                building: "1UX".into(),
+                floor: UNKNOWN_FLOOR.into(),
+            }
+        );
+        assert_eq!(
+            parse_room_num_group("R432"),
+            RoomGroupKey {
+                building: UNKNOWN_BUILDING.into(),
+                floor: UNKNOWN_FLOOR.into(),
+            }
+        );
+        assert_eq!(
+            parse_room_num_group(".0101"),
+            RoomGroupKey {
+                building: UNKNOWN_BUILDING.into(),
+                floor: "01".into(),
+            }
+        );
+        assert_eq!(
+            parse_room_num_group(""),
+            RoomGroupKey {
+                building: UNKNOWN_BUILDING.into(),
+                floor: UNKNOWN_FLOOR.into(),
+            }
+        );
+    }
+
+    #[test]
+    fn building_and_floor_rows_group_sort_filter_and_reveal() {
+        let mut model = RoomTreeModel::default();
+        model.set_roots(RoomsResponse {
+            status: STATUS_READY.into(),
+            reason: None,
+            definition_version: None,
+            rooms: vec![
+                room_item("1_1", "10UX.0101", None, 2),
+                room_item("1_2", "2BX.0102", None, 2),
+                room_item("1_3", "1UX.0201", None, 2),
+                room_item("1_4", "1UX.0101", None, 2),
+                room_item("1_7", "1UX.X", None, 2),
+                room_item("1_6", "UJA10·30001", None, 2),
+                room_item("1_5", "R432", None, 0),
+            ],
+        });
+
+        let rows = model.rows(&eyes(&unloaded));
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|r| (r.kind, r.depth, r.label.as_str(), r.visibility))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (RoomNodeKind::Building, 0, "1UX", None),
+                (RoomNodeKind::Building, 0, "2BX", None),
+                (RoomNodeKind::Building, 0, "10UX", None),
+                (RoomNodeKind::Building, 0, "UJA10", None),
+                (RoomNodeKind::Building, 0, UNKNOWN_BUILDING, None),
+            ]
+        );
+
+        let b_1ux = RoomNodeId::Building("1UX".into());
+        let f_1ux_01 = RoomNodeId::Floor {
+            building: "1UX".into(),
+            floor: "01".into(),
+        };
+        assert_eq!(model.toggle_expand(&b_1ux), None);
+        let rows = model.rows(&eyes(&unloaded));
+        let floor_labels: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == RoomNodeKind::Floor)
+            .map(|r| (r.depth, r.label.as_str(), r.visibility))
+            .collect();
+        assert_eq!(
+            floor_labels,
+            [(1, "01", None), (1, "02", None), (1, UNKNOWN_FLOOR, None)]
+        );
+        assert_eq!(model.toggle_expand(&f_1ux_01), None);
+
+        // 选中厂房/楼层不回场景 refno
+        let order: Vec<_> = model
+            .rows(&eyes(&unloaded))
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert!(
+            model
+                .select(&b_1ux, SelectModifiers::default(), &order)
+                .is_empty()
+        );
+        assert!(
+            model
+                .select(&f_1ux_01, SelectModifiers::default(), &order)
+                .is_empty()
+        );
+
+        // 过滤：支持厂房名、楼层名与过滤空房，且搜索时自动展开厂房与楼层
+        model.hide_empty = true;
+        model.filter = "R432".into();
+        assert!(model.rows(&eyes(&unloaded)).is_empty(), "空房已被隐藏");
+        model.filter = "02".into();
+        let filtered: Vec<_> = model
+            .rows(&eyes(&unloaded))
+            .into_iter()
+            .map(|r| (r.kind, r.depth, r.label))
+            .collect();
+        assert_eq!(
+            filtered,
+            [
+                (RoomNodeKind::Building, 0, "1UX".into()),
+                (RoomNodeKind::Floor, 1, "02".into()),
+                (RoomNodeKind::Room, 2, "1UX.0201".into()),
+                (RoomNodeKind::Building, 0, "2BX".into()),
+                (RoomNodeKind::Floor, 1, "01".into()),
+                (RoomNodeKind::Room, 2, "2BX.0102".into()),
+            ]
+        );
+
+        // reveal_room 与 reveal_refno 对带点号房间自动展开厂房、楼层与房间
+        let mut model2 = RoomTreeModel::default();
+        model2.set_roots(RoomsResponse {
+            status: STATUS_READY.into(),
+            reason: None,
+            definition_version: None,
+            rooms: vec![room_item("1_100", "UJA10.30001", Some("/1LR-R-UJA10.30001"), 6)],
+        });
+        let hit = model2.reveal_room(r(1, 100)).unwrap();
+        assert_eq!(hit, RoomNodeId::Room(r(1, 100)));
+        assert!(model2.expanded.contains(&RoomNodeId::Building("UJA10".into())));
+        assert!(model2.expanded.contains(&RoomNodeId::Floor {
+            building: "UJA10".into(),
+            floor: "30".into(),
+        }));
+        let rows = model2.rows(&eyes(&unloaded));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].id, hit);
+        assert_eq!(rows[2].depth, 2);
+
+        model2.set_tree(r(1, 100), sample_tree()).unwrap();
+        model2.expanded.remove(&RoomNodeId::Building("UJA10".into()));
+        let elem_hit = model2.reveal_refno(r(1, 12)).unwrap();
+        assert_eq!(model2.ancestors(&elem_hit).len(), 6);
+        assert!(model2.expanded.contains(&RoomNodeId::Building("UJA10".into())));
+        assert!(model2.expanded.contains(&RoomNodeId::Floor {
+            building: "UJA10".into(),
+            floor: "30".into(),
+        }));
+
+        // 搜索态下点击折叠只写临时搜索折叠集，可收起再重展，且清空/换过滤词后恢复原展开态
+        model.filter = "02".into();
+        let expanded_before_search = model.expanded.clone();
+        assert_eq!(model.toggle_expand(&b_1ux), None);
+        assert_eq!(model.expanded, expanded_before_search);
+        let collapsed_rows: Vec<_> = model
+            .rows(&eyes(&unloaded))
+            .into_iter()
+            .map(|r| (r.kind, r.label))
+            .collect();
+        assert_eq!(
+            collapsed_rows,
+            [
+                (RoomNodeKind::Building, "1UX".into()),
+                (RoomNodeKind::Building, "2BX".into()),
+                (RoomNodeKind::Floor, "01".into()),
+                (RoomNodeKind::Room, "2BX.0102".into()),
+            ]
+        );
+        assert_eq!(model.toggle_expand(&b_1ux), None);
+        assert_eq!(
+            model
+                .rows(&eyes(&unloaded))
+                .iter()
+                .filter(|r| r.kind == RoomNodeKind::Room)
+                .count(),
+            2
+        );
+
+        let b_2bx = RoomNodeId::Building("2BX".into());
+        assert_eq!(model.toggle_expand(&b_2bx), None);
+        assert!(!model.expanded.contains(&b_2bx));
+        model.filter.clear();
+        let after_clear: Vec<_> = model
+            .rows(&eyes(&unloaded))
+            .into_iter()
+            .filter(|r| r.kind == RoomNodeKind::Building)
+            .map(|r| (r.label, r.expandable))
+            .collect();
+        assert!(after_clear.contains(&("2BX".into(), Some(false))));
+        assert!(after_clear.contains(&("1UX".into(), Some(true))));
+
+        // 搜索态下被折起的厂房，reveal_room / reveal_refno 会重新打开它
+        model2.filter = "UJA10".into();
+        assert_eq!(model2.toggle_expand(&RoomNodeId::Building("UJA10".into())), None);
+        assert_eq!(model2.rows(&eyes(&unloaded)).len(), 1);
+        model2.reveal_refno(r(1, 12)).unwrap();
+        assert!(model2.rows(&eyes(&unloaded)).len() >= 3);
+        assert_eq!(model2.toggle_expand(&RoomNodeId::Building("UJA10".into())), None);
+        model2.reveal_room(r(1, 100)).unwrap();
+        assert!(model2.rows(&eyes(&unloaded)).len() >= 3);
+
+        // natural_cmp 平手（大小写或前导零不同）时多次 rows() 保持确定顺序
+        let mut tie_model = RoomTreeModel::default();
+        tie_model.set_roots(RoomsResponse {
+            status: STATUS_READY.into(),
+            reason: None,
+            definition_version: None,
+            rooms: vec![
+                room_item("1_1", "uja10.30001", None, 1),
+                room_item("1_2", "UJA10.30002", None, 1),
+                room_item("1_3", "01UX.0101", None, 1),
+                room_item("1_4", "1UX.0102", None, 1),
+            ],
+        });
+        let expected_order = vec!["01UX", "1UX", "UJA10", "uja10"];
+        for _ in 0..8 {
+            let got: Vec<String> = tie_model
+                .rows(&eyes(&unloaded))
+                .into_iter()
+                .map(|r| r.label)
+                .collect();
+            assert_eq!(got, expected_order);
+        }
+    }
+
+    #[test]
+    fn filter_by_empty_building_floor_cascade_and_reset_works_on_dotted_rooms() {
+        let mut empty_members = room_item("24381_5028", "UJA10.40009", Some("/1LR-R-UJA10.40009"), 1);
+        empty_members.member_count = Some(0);
+        let mut flat_empty = room_item("24381_5099", "L574", Some("/1LR-RM05-L574"), 1);
+        flat_empty.member_count = Some(0);
+
+        let mut model = RoomTreeModel::default();
+        model.set_roots(RoomsResponse {
+            status: STATUS_READY.into(),
+            reason: None,
+            definition_version: None,
+            rooms: vec![
+                room_item("24381_5112", "UJA10.30001", Some("/1LR-R-UJA10.30001"), 1),
+                room_item("24381_5052", "UJA10.30002", Some("/1LR-R-UJA10.30002"), 1),
+                room_item("24381_5136", "UJA10.40001", Some("/1LR-R-UJA10.40001"), 1),
+                empty_members,
+                room_item("24381_5147", "UJB20.10001", Some("/1LR-R-UJB20.10001"), 1),
+                room_item("24381_5096", "UJB20.20001", Some("/1LR-R-UJB20.20001"), 0),
+                room_item("24381_6001", "UJA12·30101", Some("/03UJA12-R-UJA12.30101"), 1),
+                room_item("24381_5110", "L509", Some("/1LR-RM05-L509"), 1),
+                flat_empty,
+            ],
+        });
+
+        assert_eq!(
+            model.available_buildings(),
+            vec!["UJA10", "UJA12", "UJB20", UNKNOWN_BUILDING]
+        );
+        assert_eq!(
+            model.available_floors(),
+            vec!["10", "20", "30", "40", UNKNOWN_FLOOR]
+        );
+        assert!(!model.has_active_filters());
+
+        // 按未知厂房 / 未知楼层筛选可命中默认无点号房间
+        model.set_building_filter(Some(UNKNOWN_BUILDING.into()));
+        assert_eq!(model.available_floors(), vec![UNKNOWN_FLOOR]);
+        let unknown_rooms: Vec<_> = model
+            .rows(&eyes(&unloaded))
+            .into_iter()
+            .filter(|r| r.kind == RoomNodeKind::Room)
+            .map(|r| r.label)
+            .collect();
+        assert_eq!(
+            unknown_rooms,
+            vec!["L509 · /1LR-RM05-L509", "L574 · /1LR-RM05-L574"]
+        );
+        model.set_building_filter(None);
+
+        // 过滤空房间同时挡掉 panel_count=0 与 member_count=Some(0)
+        model.set_hide_empty(true);
+        assert!(model.has_active_filters());
+        let non_empty: Vec<_> = model
+            .filtered_roots()
+            .into_iter()
+            .map(|r| r.room_num.as_str())
+            .collect();
+        assert_eq!(non_empty.len(), 6);
+        assert!(!non_empty.contains(&"UJA10.40009"));
+        assert!(!non_empty.contains(&"UJB20.20001"));
+        assert!(!non_empty.contains(&"L574"));
+
+        // 按楼层筛选：跨厂房筛 30 层
+        model.set_hide_empty(false);
+        model.set_floor_filter(Some("30".into()));
+        let floor_30: Vec<_> = model
+            .rows(&eyes(&unloaded))
+            .into_iter()
+            .filter(|r| r.kind == RoomNodeKind::Room)
+            .map(|r| r.label)
+            .collect();
+        assert_eq!(
+            floor_30,
+            vec![
+                "UJA10.30001 · /1LR-R-UJA10.30001",
+                "UJA10.30002 · /1LR-R-UJA10.30002",
+                "UJA12·30101 · /03UJA12-R-UJA12.30101",
+            ]
+        );
+
+        // 切厂房 UJB20 时联动清空不属 UJB20 的楼层 30
+        model.set_building_filter(Some("UJB20".into()));
+        assert_eq!(model.floor_filter, None);
+        assert_eq!(model.available_floors(), vec!["10", "20"]);
+        let b_ujb20: Vec<_> = model
+            .rows(&eyes(&unloaded))
+            .into_iter()
+            .filter(|r| r.kind == RoomNodeKind::Room)
+            .map(|r| r.label)
+            .collect();
+        assert_eq!(
+            b_ujb20,
+            vec![
+                "UJB20.10001 · /1LR-R-UJB20.10001",
+                "UJB20.20001 · /1LR-R-UJB20.20001",
+            ]
+        );
+
+        // 组合：厂房 UJA10 + 楼层 40 + 过滤空房间 → 仅 UJA10.40001
+        model.set_building_filter(Some("UJA10".into()));
+        assert_eq!(model.available_floors(), vec!["30", "40"]);
+        model.set_floor_filter(Some("40".into()));
+        model.set_hide_empty(true);
+        let combo: Vec<_> = model
+            .rows(&eyes(&unloaded))
+            .into_iter()
+            .map(|r| (r.kind, r.label))
+            .collect();
+        assert_eq!(
+            combo,
+            vec![
+                (RoomNodeKind::Building, "UJA10".into()),
+                (RoomNodeKind::Floor, "40".into()),
+                (
+                    RoomNodeKind::Room,
+                    "UJA10.40001 · /1LR-R-UJA10.40001".into()
+                ),
+            ]
+        );
+
+        // set_filter 清空后再次输入同一关键词，不复用旧的 search_collapsed
+        model.clear_filters();
+        model.set_filter("UJA10".into());
+        assert_eq!(
+            model.toggle_expand(&RoomNodeId::Building("UJA10".into())),
+            None
+        );
+        assert_eq!(model.rows(&eyes(&unloaded)).len(), 1);
+        model.set_filter(String::new());
+        model.set_filter("UJA10".into());
+        assert!(model.rows(&eyes(&unloaded)).len() >= 3);
+
+        // reveal_room 命中被过滤条件挡住的空房时清空阻挡条件
+        model.set_hide_empty(true);
+        model.set_building_filter(Some("UJB20".into()));
+        assert_eq!(
+            model.reveal_room(r(24381, 5028)),
+            Some(RoomNodeId::Room(r(24381, 5028)))
+        );
+        assert!(!model.hide_empty);
+        assert_eq!(model.building_filter, None);
+
+        // set_roots 刷新后自动剪掉已不存在的厂房/楼层筛选
+        model.set_building_filter(Some("UJA10".into()));
+        model.set_floor_filter(Some("40".into()));
+        model.set_roots(RoomsResponse {
+            status: STATUS_READY.into(),
+            reason: None,
+            definition_version: None,
+            rooms: vec![room_item(
+                "24381_5147",
+                "UJB20.10001",
+                Some("/1LR-R-UJB20.10001"),
+                1,
+            )],
+        });
+        assert_eq!(model.building_filter, None);
+        assert_eq!(model.floor_filter, None);
     }
 }
