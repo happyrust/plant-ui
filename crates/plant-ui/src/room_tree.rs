@@ -564,6 +564,17 @@ fn shared_tag(shared: u32) -> RoomTreeTagVm {
     }
 }
 
+fn resolved_room_num(primary: &str, fallback: Option<&str>, refno: &str) -> String {
+    let primary = primary.trim();
+    if !primary.is_empty() {
+        return primary.to_owned();
+    }
+    if let Some(alt) = fallback.map(str::trim).filter(|s| !s.is_empty()) {
+        return alt.to_owned();
+    }
+    refno.to_owned()
+}
+
 /// 在册房间清单里的一间 → 页签根节点（树未取回：`count` None、没有子层、`leaves_inline` false
 /// 表示还要取）。`panel_count == 0` 或 `member_count == Some(0)` 的在册房没有构件：
 /// 直接标成叶子（`count: 0`），不给展开钮、不发请求。
@@ -573,11 +584,8 @@ pub fn room_root_node(room: &RoomListItem) -> Option<RoomTreeNode> {
     let no_members = room.member_count == Some(0);
     let empty = no_panels || no_members;
     let name = name_or_none(room.name.as_ref());
-    let mut node = RoomTreeNode::bare(
-        RoomNodeId::Room(refno),
-        join(&[Some(room.room_num.clone()), name.clone()]),
-        "ROOM",
-    );
+    let room_num = resolved_room_num(&room.room_num, None, &room.refno);
+    let mut node = RoomTreeNode::bare(RoomNodeId::Room(refno), room_num.clone(), "ROOM");
     node.refno = Some(refno);
     node.count = empty.then_some(0);
     node.leaves_inline = empty;
@@ -589,9 +597,9 @@ pub fn room_root_node(room: &RoomListItem) -> Option<RoomTreeNode> {
         String::new()
     };
     node.hover = join(&[
-        Some(room.room_num.clone()),
+        Some(room_num.clone()),
         name,
-        Some(room.refno.clone()),
+        (room_num != room.refno).then(|| room.refno.clone()),
         room.dbnum.map(|dbnum| format!("库 {dbnum}")),
         Some(if no_panels {
             "空房间（无边界面板）".to_owned()
@@ -737,28 +745,24 @@ pub fn flatten_room_tree(
         .iter()
         .find(|entry| parse_refno(&entry.refno) == Some(room))
         .or_else(|| tree.rooms.first())?;
-    let room_num = if entry.room_num.is_empty() {
-        root.map(|root| root.room_num.clone())
-            .unwrap_or_else(|| room.to_string())
-    } else {
-        entry.room_num.clone()
-    };
+    let refno_str = room.to_string();
+    let room_num = resolved_room_num(
+        &entry.room_num,
+        root.map(|r| r.room_num.as_str()),
+        &refno_str,
+    );
     let name = name_or_none(entry.name.as_ref())
         .or_else(|| root.and_then(|root| name_or_none(root.name.as_ref())));
-    let mut node = RoomTreeNode::bare(
-        RoomNodeId::Room(room),
-        join(&[Some(room_num.clone()), name.clone()]),
-        "ROOM",
-    );
+    let mut node = RoomTreeNode::bare(RoomNodeId::Room(room), room_num.clone(), "ROOM");
     node.refno = Some(room);
     node.count = Some(entry.count);
     node.tube_count = entry.tube_count;
     node.leaves_inline = entry.specs.iter().all(spec_inline);
     node.meta = count_phrase(entry.count, entry.tube_count);
     node.hover = join(&[
-        Some(room_num),
+        Some(room_num.clone()),
         name,
-        Some(room.to_string()),
+        (room_num != refno_str).then_some(refno_str),
         Some(count_phrase(entry.count, entry.tube_count)),
         (!tree.leaves_inline).then(|| {
             format!(
@@ -2368,7 +2372,8 @@ mod tests {
     #[test]
     fn the_hierarchy_is_room_spec_type_unit_leaf_with_tubes_after_leaves() {
         let root = flatten_room_tree(r(1, 100), &sample_tree(), None).unwrap();
-        assert_eq!(root.label, "R101 · 控制室");
+        assert_eq!(root.label, "R101");
+        assert!(root.hover.contains("控制室"));
         assert_eq!(root.meta, "5 个构件 · 2 条直段");
         assert!(!root.leaves_inline, "EQUI 单元的叶子没内联，整房就不算内联");
         let specs: Vec<_> = root.children.iter().map(|s| s.label.as_str()).collect();
@@ -2537,7 +2542,7 @@ mod tests {
         let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
         assert_eq!(
             labels,
-            ["未知厂房", "未知楼层", "R101 · 控制室", "管道系统", "结构系统"]
+            ["未知厂房", "未知楼层", "R101", "管道系统", "结构系统"]
         );
         let room_row = rows
             .iter()
@@ -3164,10 +3169,7 @@ mod tests {
             .filter(|r| r.kind == RoomNodeKind::Room)
             .map(|r| r.label)
             .collect();
-        assert_eq!(
-            unknown_rooms,
-            vec!["L509 · /1LR-RM05-L509", "L574 · /1LR-RM05-L574"]
-        );
+        assert_eq!(unknown_rooms, vec!["L509", "L574"]);
         model.set_building_filter(None);
 
         // 过滤空房间同时挡掉 panel_count=0 与 member_count=Some(0)
@@ -3194,11 +3196,7 @@ mod tests {
             .collect();
         assert_eq!(
             floor_30,
-            vec![
-                "UJA10.30001 · /1LR-R-UJA10.30001",
-                "UJA10.30002 · /1LR-R-UJA10.30002",
-                "UJA12·30101 · /03UJA12-R-UJA12.30101",
-            ]
+            vec!["UJA10.30001", "UJA10.30002", "UJA12·30101"]
         );
 
         // 切厂房 UJB20 时联动清空不属 UJB20 的楼层 30
@@ -3211,13 +3209,7 @@ mod tests {
             .filter(|r| r.kind == RoomNodeKind::Room)
             .map(|r| r.label)
             .collect();
-        assert_eq!(
-            b_ujb20,
-            vec![
-                "UJB20.10001 · /1LR-R-UJB20.10001",
-                "UJB20.20001 · /1LR-R-UJB20.20001",
-            ]
-        );
+        assert_eq!(b_ujb20, vec!["UJB20.10001", "UJB20.20001"]);
 
         // 组合：厂房 UJA10 + 楼层 40 + 过滤空房间 → 仅 UJA10.40001
         model.set_building_filter(Some("UJA10".into()));
@@ -3234,10 +3226,7 @@ mod tests {
             vec![
                 (RoomNodeKind::Building, "UJA10".into()),
                 (RoomNodeKind::Floor, "40".into()),
-                (
-                    RoomNodeKind::Room,
-                    "UJA10.40001 · /1LR-R-UJA10.40001".into()
-                ),
+                (RoomNodeKind::Room, "UJA10.40001".into()),
             ]
         );
 
@@ -3279,5 +3268,38 @@ mod tests {
         });
         assert_eq!(model.building_filter, None);
         assert_eq!(model.floor_filter, None);
+    }
+
+    #[test]
+    fn room_nodes_omit_name_keep_hover_and_fallback_when_room_num_is_blank() {
+        let root_item = room_item("1_100", "R101", Some("控制室"), 6);
+        let root_node = room_root_node(&root_item).unwrap();
+        assert_eq!(root_node.label, "R101");
+        assert!(root_node.hover.contains("控制室"));
+
+        let blank_root = room_root_node(&room_item("1_100", "   ", Some("控制室"), 6)).unwrap();
+        assert_eq!(blank_root.label, "1_100");
+        assert_eq!(blank_root.hover, "1_100 · 控制室 · 库 1 · 6 块面板");
+
+        let mut tree = sample_tree();
+        tree.rooms[0].room_num = "  ".into();
+        tree.rooms[0].name = None;
+        let refno_str = r(1, 100).to_string();
+        let from_root = flatten_room_tree(r(1, 100), &tree, Some(&root_item)).unwrap();
+        assert_eq!(from_root.label, "R101");
+        assert!(
+            from_root
+                .hover
+                .starts_with(&format!("R101 · 控制室 · {refno_str} · 5 个构件"))
+        );
+
+        let blank_root_item = room_item("1_100", "", Some("控制室"), 6);
+        let from_refno = flatten_room_tree(r(1, 100), &tree, Some(&blank_root_item)).unwrap();
+        assert_eq!(from_refno.label, refno_str);
+        assert!(
+            from_refno
+                .hover
+                .starts_with(&format!("{refno_str} · 控制室 · 5 个构件"))
+        );
     }
 }
