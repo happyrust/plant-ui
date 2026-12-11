@@ -1703,9 +1703,9 @@ impl RoomTreeModel {
                 kind: RoomNodeKind::Building,
                 depth: 0,
                 label: building.clone(),
-                meta: format!("{} 层 · {} 间房", floor_entries.len(), b_room_count),
+                meta: format!("{} 层 · 共计 {b_room_count} 个房间", floor_entries.len()),
                 hover: format!(
-                    "厂房 {building} · {} 个楼层 · {b_room_count} 间房",
+                    "厂房 {building} · {} 个楼层 · 共计 {b_room_count} 个房间",
                     floor_entries.len()
                 ),
                 noun: String::new(),
@@ -1739,9 +1739,9 @@ impl RoomTreeModel {
                     kind: RoomNodeKind::Floor,
                     depth: 1,
                     label: floor.clone(),
-                    meta: format!("{} 间房", floor_rooms.len()),
+                    meta: format!("共计 {} 个房间", floor_rooms.len()),
                     hover: format!(
-                        "厂房 {building} · 楼层 {floor} · {} 间房",
+                        "厂房 {building} · 楼层 {floor} · 共计 {} 个房间",
                         floor_rooms.len()
                     ),
                     noun: String::new(),
@@ -2961,6 +2961,7 @@ mod tests {
                 (RoomNodeKind::Building, 0, UNKNOWN_BUILDING, None),
             ]
         );
+        assert_eq!(rows[0].meta, "3 层 · 共计 3 个房间");
 
         let b_1ux = RoomNodeId::Building("1UX".into());
         let f_1ux_01 = RoomNodeId::Floor {
@@ -2978,6 +2979,11 @@ mod tests {
             floor_labels,
             [(1, "01", None), (1, "02", None), (1, UNKNOWN_FLOOR, None)]
         );
+        let floor_01 = rows
+            .iter()
+            .find(|r| r.kind == RoomNodeKind::Floor && r.label == "01")
+            .expect("1UX 的 01 层");
+        assert_eq!(floor_01.meta, "共计 1 个房间");
         assert_eq!(model.toggle_expand(&f_1ux_01), None);
 
         // 选中厂房/楼层不回场景 refno
