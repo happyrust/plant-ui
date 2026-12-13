@@ -1703,11 +1703,8 @@ impl RoomTreeModel {
                 kind: RoomNodeKind::Building,
                 depth: 0,
                 label: building.clone(),
-                meta: format!("{} 层 · 共计 {b_room_count} 个房间", floor_entries.len()),
-                hover: format!(
-                    "厂房 {building} · {} 个楼层 · 共计 {b_room_count} 个房间",
-                    floor_entries.len()
-                ),
+                meta: String::new(),
+                hover: format!("共计 {b_room_count} 个房间"),
                 noun: String::new(),
                 tags: vec![RoomTreeTagVm {
                     text: "厂房".to_owned(),
@@ -1739,11 +1736,8 @@ impl RoomTreeModel {
                     kind: RoomNodeKind::Floor,
                     depth: 1,
                     label: floor.clone(),
-                    meta: format!("共计 {} 个房间", floor_rooms.len()),
-                    hover: format!(
-                        "厂房 {building} · 楼层 {floor} · 共计 {} 个房间",
-                        floor_rooms.len()
-                    ),
+                    meta: String::new(),
+                    hover: format!("共计 {} 个房间", floor_rooms.len()),
                     noun: String::new(),
                     tags: vec![RoomTreeTagVm {
                         text: "楼层".to_owned(),
@@ -2961,7 +2955,8 @@ mod tests {
                 (RoomNodeKind::Building, 0, UNKNOWN_BUILDING, None),
             ]
         );
-        assert_eq!(rows[0].meta, "3 层 · 共计 3 个房间");
+        assert!(rows[0].meta.is_empty());
+        assert_eq!(rows[0].hover, "共计 3 个房间");
 
         let b_1ux = RoomNodeId::Building("1UX".into());
         let f_1ux_01 = RoomNodeId::Floor {
@@ -2983,7 +2978,8 @@ mod tests {
             .iter()
             .find(|r| r.kind == RoomNodeKind::Floor && r.label == "01")
             .expect("1UX 的 01 层");
-        assert_eq!(floor_01.meta, "共计 1 个房间");
+        assert!(floor_01.meta.is_empty());
+        assert_eq!(floor_01.hover, "共计 1 个房间");
         assert_eq!(model.toggle_expand(&f_1ux_01), None);
 
         // 选中厂房/楼层不回场景 refno
@@ -3194,8 +3190,23 @@ mod tests {
         // 按楼层筛选：跨厂房筛 30 层
         model.set_hide_empty(false);
         model.set_floor_filter(Some("30".into()));
-        let floor_30: Vec<_> = model
-            .rows(&eyes(&unloaded))
+        let rows = model.rows(&eyes(&unloaded));
+        // 两座厂房同名楼层分别计数；只统计筛选结果，不在行尾常显。
+        let groups: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind.is_group_container())
+            .map(|r| (r.label.as_str(), r.meta.as_str(), r.hover.as_str()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("UJA10", "", "共计 2 个房间"),
+                ("30", "", "共计 2 个房间"),
+                ("UJA12", "", "共计 1 个房间"),
+                ("30", "", "共计 1 个房间"),
+            ]
+        );
+        let floor_30: Vec<_> = rows
             .into_iter()
             .filter(|r| r.kind == RoomNodeKind::Room)
             .map(|r| r.label)
