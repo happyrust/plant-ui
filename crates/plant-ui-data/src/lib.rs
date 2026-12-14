@@ -112,23 +112,55 @@ pub fn extra_element_dbnums() -> Vec<u32> {
                     .ok()
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| "DbOption".to_owned());
-                let read = config::Config::builder()
-                    .add_source(config::File::with_name(&name).required(false))
-                    .build()
-                    .and_then(|config| config.try_deserialize::<ExtraElementDbnums>());
-                match read {
-                    Ok(fields) => normalise_dbnums(fields.extra_element_dbnums),
-                    Err(error) => {
-                        eprintln!("⚠ 读取 extra_element_dbnums 失败（{name}）：{error}，模型树不追加补充库");
-                        Vec::new()
-                    }
-                }
+                read_extra_element_dbnums(&name)
             })
             .clone()
     }
     #[cfg(target_arch = "wasm32")]
     {
         Vec::new()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_toml_path(stem: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(stem);
+    if path.is_file() {
+        return path.to_path_buf();
+    }
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    {
+        return path.to_path_buf();
+    }
+    std::path::PathBuf::from(format!("{stem}.toml"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_extra_element_dbnums(stem: &str) -> Vec<u32> {
+    let resolved = resolve_toml_path(stem);
+    let text = match std::fs::read_to_string(&resolved) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            eprintln!(
+                "⚠ 读取 extra_element_dbnums 失败（{}）：{error}，模型树不追加补充库",
+                resolved.display()
+            );
+            return Vec::new();
+        }
+    };
+    match toml::from_str::<ExtraElementDbnums>(&text) {
+        Ok(fields) => normalise_dbnums(fields.extra_element_dbnums),
+        Err(error) => {
+            eprintln!(
+                "⚠ 解析 extra_element_dbnums 失败（{}）：{error}，模型树不追加补充库",
+                resolved.display()
+            );
+            Vec::new()
+        }
     }
 }
 
@@ -867,5 +899,32 @@ mod tests {
             !sql.contains("STYP = $db_type"),
             "整数比那一句还留着：{sql}"
         );
+    }
+
+    #[test]
+    fn extra_element_dbnums_handles_missing_and_toml_paths() {
+        let missing = resolve_toml_path("db_options/does_not_exist.toml");
+        assert_eq!(missing, std::path::PathBuf::from("db_options/does_not_exist.toml"));
+        assert!(read_extra_element_dbnums("db_options/does_not_exist.toml").is_empty());
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("plant_ui_extra_dbnums_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("DbOption.custom.toml");
+        std::fs::write(
+            &file,
+            "project_code = 1516\nextra_element_dbnums = [251095, 251137, 251095]\n",
+        )
+        .unwrap();
+
+        let with_ext = file.to_string_lossy().into_owned();
+        let without_ext = dir.join("DbOption.custom").to_string_lossy().into_owned();
+        assert_eq!(read_extra_element_dbnums(&with_ext), vec![251095, 251137]);
+        assert_eq!(read_extra_element_dbnums(&without_ext), vec![251095, 251137]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5,7 +5,7 @@ use crate::ref64vec::RefU64Vec;
 use bevy_ecs::component::Component;
 use bevy_reflect::Reflect;
 use glam::{Vec3, bool, f32, f64, i32};
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 #[derive(
     Default,

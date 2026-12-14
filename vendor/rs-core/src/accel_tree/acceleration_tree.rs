@@ -11,7 +11,7 @@ use parry3d::query::{Ray, RayCast};
 use parry3d::shape::TriMesh;
 use parry3d::shape::TriMeshFlags;
 use rstar::Envelope;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_with::{As, FromInto, serde_as};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

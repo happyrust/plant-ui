@@ -16,7 +16,6 @@ use itertools::Itertools;
 use log::LevelFilter;
 use parry3d::simba::scalar::SupersetOf;
 use serde::{Deserialize, Serialize};
-use simplelog::{ColorChoice, CombinedLogger, Config, TermLogger, TerminalMode, WriteLogger};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::str::FromStr;

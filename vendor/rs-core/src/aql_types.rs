@@ -1,5 +1,5 @@
 use crate::types::*;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 /// 只存储 _from 和 _to 的信息 不加其他边界信息
 #[derive(Serialize, Deserialize, Clone, Default)]

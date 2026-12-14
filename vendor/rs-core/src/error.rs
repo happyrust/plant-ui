@@ -1,8 +1,5 @@
-use log::{LevelFilter, error};
-use simplelog::{CombinedLogger, Config, WriteLogger};
+use log::error;
 use std::collections::HashMap;
-use std::fs::File;
-use std::path::PathBuf;
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone)]
@@ -28,13 +25,13 @@ pub enum HandleError {
         position: String,
     },
     // 查询为空异常
-    #[error("Query Null: {0} , at {position}")]
+    #[error("Query Null: {sql} , at {position}")]
     QueryNullErr { sql: String, position: String },
-    #[error("Failed to save: {0} , at {position}")]
+    #[error("Failed to save: {sql} , at {position}")]
     SaveDatabaseErr { sql: String, position: String },
     #[error("Surreal Database Error: {msg}")]
     SurrealError { msg: String },
-    #[error("Invalid Error: {0} \n , at {position}")]
+    #[error("Invalid Error: {msg} \n , at {position}")]
     InvalidErr { msg: String, position: String },
 }
 
@@ -100,19 +97,8 @@ fn create_error() -> Result<(), HandleError> {
 
 #[test]
 fn test_err() -> anyhow::Result<()> {
-    // 配置日志文件
-    let log_file = File::create("error.log")?;
-
-    // 初始化日志系统
-    CombinedLogger::init(vec![WriteLogger::new(
-        LevelFilter::Error,
-        Config::default(),
-        log_file,
-    )])
-    .unwrap();
-
-    // create_error()?;
     let json = "[]";
-    let r = serde_json::from_str::<HashMap<String, String>>(json).unwrap();
+    let r = serde_json::from_str::<Vec<HashMap<String, String>>>(json)?;
+    assert!(r.is_empty());
     Ok(())
 }

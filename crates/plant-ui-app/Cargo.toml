@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["virtual-hole-csg"]
-# 虚拟孔洞布尔预览（ADR-0031）：原生端 manifold-csg 内核，默认开启。
+default = []
+# 虚拟孔洞布尔预览（ADR-0031）：原生端 manifold-csg 内核，默认关闭；需要时显式开启。
 virtual-hole-csg = ["plant-ui-view3d/virtual-hole-csg"]
 # `--look-demo` / `?look_demo=1` 的演示厂：debug 构建总带着，release 构建要它时开这个。
 look-demo = ["plant-ui-view3d/look-demo"]
@@ -45,7 +45,7 @@ eframe.workspace = true
 bevy = { workspace = true, features = ["multi_threaded"] }
 bevy_egui = { workspace = true, features = ["default_fonts"] }
 bevy-wasm-tasks = { workspace = true, features = ["tokio"] }
-config.workspace = true
+toml.workspace = true
 rfd.workspace = true
 # 对拍探针（`--read-face-parity`）无头跑，没有 Bevy 替它起运行时，自己起一个。
 # 界面那条路仍由 bevy-wasm-tasks 驱动，这里不另开第二条数据线程。

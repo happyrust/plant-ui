@@ -1,6 +1,6 @@
 use crate::types::*;
 use bevy_ecs::prelude::{Component, Event, Message};
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RefnoStatusInfo {

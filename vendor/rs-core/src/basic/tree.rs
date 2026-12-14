@@ -4,7 +4,7 @@ use bevy_ecs::component::Component;
 use derive_more::{Deref, DerefMut};
 use glam::{bool, u32};
 use id_tree::Tree;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Read, Write};
 use surrealdb::sql::Thing;

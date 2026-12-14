@@ -1,4 +1,5 @@
 use crate::aios_db_mgr::aios_mgr::AiosDBMgr;
+#[cfg(feature = "excel")]
 use crate::material::dq::save_dq_material;
 use crate::material::gps::save_gps_material_dzcl;
 use crate::material::gy::{save_gy_material_dzcl, save_gy_material_equi, save_gy_material_valv};
@@ -8,6 +9,7 @@ use crate::material::tf::{define_tf_surreal_functions, save_tf_material_hvac};
 use crate::material::tx::save_tx_material_equi;
 use crate::material::yk::{save_yk_material_dzcl, save_yk_material_equi, save_yk_material_pipe};
 use crate::pdms_user::RefnoMajor;
+#[cfg(feature = "excel")]
 use crate::ssc_setting::{gen_pdms_major_table, query_all_site_with_major, set_pdms_major_code};
 use crate::{RefU64, SUL_DB, query_filter_ancestors};
 use std::collections::HashMap;
@@ -93,6 +95,7 @@ mod tests {
 }
 
 /// 保存所有的材料表单数据
+#[cfg(feature = "excel")]
 pub async fn save_all_material_data() -> anyhow::Result<()> {
     // 生成专业代码
     // set_pdms_major_code(&aios_mgr).await?;

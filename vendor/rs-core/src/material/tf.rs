@@ -8,7 +8,7 @@ use crate::init_test_surreal;
 use crate::{
     NamedAttrValue, RefU64, get_pe, insert_into_table_with_chunks, query_ele_filter_deep_children,
 };
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_with::DisplayFromStr;
 use serde_with::serde_as;
 use std::collections::HashMap;

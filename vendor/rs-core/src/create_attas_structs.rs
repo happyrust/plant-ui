@@ -2,7 +2,7 @@ use crate::data_center::RawHoleData;
 use bevy_ecs::prelude::Resource;
 use glam::Vec3;
 use nom::character::streaming::char;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 //显示需创建ATTA的refno及name

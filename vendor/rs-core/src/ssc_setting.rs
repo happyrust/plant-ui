@@ -15,6 +15,7 @@ use crate::{
 };
 use anyhow::anyhow;
 use bevy_ecs::resource::Resource;
+#[cfg(feature = "excel")]
 use calamine::{RangeDeserializerBuilder, Reader, Xlsx, open_workbook};
 use dashmap::DashMap;
 use itertools::Itertools;
@@ -73,6 +74,7 @@ pub struct PbsMajorValue {
     pub major: String,
 }
 
+#[cfg(feature = "excel")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PbsConfig {
     pub code: Option<String>,
@@ -85,6 +87,7 @@ pub struct PbsConfig {
     pub zone_pdms_name: Option<String>,
 }
 
+#[cfg(feature = "excel")]
 impl PbsConfig {
     #[inline]
     pub fn is_valid(&self) -> bool {
@@ -92,6 +95,7 @@ impl PbsConfig {
     }
 }
 
+#[cfg(feature = "excel")]
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub(crate) struct SscLevel {
     pub name: Option<String>,
@@ -99,6 +103,7 @@ pub(crate) struct SscLevel {
     pub owner: Option<String>,
 }
 
+#[cfg(feature = "excel")]
 impl SscLevel {
     pub fn is_valid(&self) -> bool {
         if self.name.is_none() || self.att_type.is_none() {
@@ -121,6 +126,7 @@ pub enum SaveDatabaseChannelMsg {
 }
 
 /// 设置site和zone所属的专业
+#[cfg(feature = "excel")]
 pub async fn gen_pdms_major_table() -> anyhow::Result<()> {
     // 读取专业配置表
     let major_codes = get_room_level_from_excel_refactor().await?.name_code_map;
@@ -189,6 +195,7 @@ pub async fn gen_pdms_major_table() -> anyhow::Result<()> {
 }
 
 /// 设置site和zone所属的专业
+#[cfg(feature = "excel")]
 pub async fn set_pdms_major_code(aios_mgr: &AiosDBMgr) -> anyhow::Result<()> {
     // 读取专业配置表
     let major_codes = get_room_level_from_excel_refactor().await?.name_code_map;
@@ -262,6 +269,7 @@ pub async fn set_pdms_major_code(aios_mgr: &AiosDBMgr) -> anyhow::Result<()> {
 }
 
 /// ssc专业配置excel表 返回的对应数据
+#[cfg(feature = "excel")]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SscMajorCodeConfig {
     /// key : site 的 name (中文名) value : site 下对应的zone 的 name
@@ -284,6 +292,7 @@ pub struct PbsMajorCode {
 }
 
 /// 读取 专业分类 excel表 ，返回需要的值
+#[cfg(feature = "excel")]
 pub async fn get_room_level_from_excel_refactor() -> anyhow::Result<SscMajorCodeConfig> {
     let mut level: Vec<(String, Vec<String>)> = Vec::new();
     let mut name_map = DashMap::new();
@@ -391,6 +400,7 @@ pub static PBS_ROOT_ID: Lazy<Thing> = Lazy::new(|| Thing::from(("pbs", "0")));
 pub const PBS_STR: &'static str = "PBS";
 
 /// 生成pbs固定节点
+#[cfg(feature = "excel")]
 pub async fn set_pbs_fixed_node(mut handles: &mut Vec<JoinHandle<()>>) -> anyhow::Result<()> {
     let mut eles = Vec::new();
     let mut edge_results = Vec::new();
@@ -652,6 +662,7 @@ pub async fn set_pbs_room_node(
 }
 
 /// 保存房间下的专业
+#[cfg(feature = "excel")]
 pub async fn set_pbs_room_major_node(
     rooms: &HashMap<String, BTreeSet<RoomInfo>>,
     mut handles: &mut Vec<JoinHandle<()>>,
@@ -1278,6 +1289,7 @@ pub fn find_supp_fix_room_code(name: &str) -> Option<[String; 2]> {
     }
 }
 
+#[cfg(all(test, feature = "excel"))]
 #[tokio::test]
 async fn test_set_pbs_fixed_node() -> anyhow::Result<()> {
     let aios_mgr = AiosDBMgr::init_from_db_option().await?;

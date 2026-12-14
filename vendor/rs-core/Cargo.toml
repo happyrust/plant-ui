@@ -1,21 +1,21 @@
 [package]
 name = "aios_core"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 resolver = "2"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [features]
 default = [
-    "occ",
     "gen_model",
-    "sql",
     # "debug_spatial",
-] #"occ", "gen_model", "sql"
+]
 occ = ["dep:opencascade"]
 # 网格转换（PlantMesh -> bevy Mesh）。Bevy 0.17 起 Mesh 在 bevy_mesh、RenderAssetUsages 在 bevy_asset，
 # 不必再拖整个 bevy_render。
 render = ["dep:bevy_mesh", "dep:bevy_asset"]
 manifold = ["dep:manifold-sys"]
+# 启用 excel 特性以支持读取 Excel 配置：ssc_setting::set_pdms_major_code、set_pbs_fixed_node、set_pbs_room_major_node、material::save_all_material_data、material::dq::save_dq_material（default 与 gen_model 已包含；default-features = false 的下游若调用需显式开启 excel）。
+excel = ["dep:calamine"]
 truck = [
     # "dep:truck-base",
     # "dep:truck-geotrait",
@@ -26,12 +26,12 @@ truck = [
     # "dep:truck-meshalgo",
     # "dep:truck-stepio",
 ]
-gen_model = ["manifold"]
+gen_model = ["excel"]
 debug_expr = []
 debug_wire = []
 debug_spatial = []
 web = ["render"]
-sql = []
+sql = ["dep:sqlx"]
 hh = []
 
 
@@ -39,7 +39,6 @@ hh = []
 e3d-attlib = { git = "https://github.com/happyrust/e3d-attlib", rev = "e1fc4e58adb25fbf789b2f90c661f34576d9c5f4" }
 strum = { version = "0.25.0", features = ["derive"] }
 strum_macros = "0.25"
-deku = "0.16.0"
 smol_str = { version = "0.3.2", features = ["serde"] }
 # 跟 Bevy 0.20 钉的 glam 0.33 走（Transform 的字段就是这一版的类型）。glam 0.30 起的 `rkyv` feature
 # 对应 rkyv 0.8，这里不开：本仓的 rkyv 0.7 归档布局是契约，由 `rkyv_glam` 模块按原布局包装。
@@ -75,7 +74,7 @@ itertools = "0.13.0"
 flate2 = "1.1.1"
 lazy_static = "1.4.0"
 smallvec = "1.8.0"
-derive_more = { version = "1.0.0", features = ["deref", "deref_mut", "display"] }
+derive_more = { version = "2", features = ["deref", "deref_mut", "display"] }
 bitflags = "2.4.0"
 ordered-float = "4.2.0"
 phf = { version = "0.11.2", features = ["macros"] }
@@ -85,14 +84,13 @@ dyn-clone = "1.0.9"
 # fork 转 path：与 crates-io rstar 0.11.0（geo 传递依赖）同名同版本，git 源会让 cargo vendor 报 duplicate
 rstar = { path = "../forks/rstar", features = ["serde"] }
 uuid = "1.3.0"
-config = "0.14.1"
+toml = "1"
 # 与根 Cargo.toml 钉同一个 rev：带 rev 与不带 rev 在 cargo 眼里是两个 git 源，同一个提交各来一份，
 # cargo vendor 会报 duplicate。
-calamine = { git = "https://gitee.com/happydpc/calamine", rev = "f35ae176fa9f763851b236f7166e38a884efc8d6" }
+calamine = { git = "https://gitee.com/happydpc/calamine", rev = "f35ae176fa9f763851b236f7166e38a884efc8d6", optional = true }
 
-thiserror = "1.0.60"
+thiserror = "2"
 log = "0.4.21"
-simplelog = "0.12.2"
 
 
 # Bevy 用 crates.io 的正式版（以前是 gitee.com/happydpc/bevy 的 fork）。fork 给 Transform 加的两样东西收回本仓：
@@ -106,11 +104,9 @@ bevy_asset = { version = "0.20.1", optional = true }
 
 base64 = "0.22.0"
 serde = { version = "1.0.133", features = ["derive"] }
-serde_derive = "1.0.133"
 serde_json = { version = "1.0" }
 hash32 = "0.3.0"
 bincode = "1.3.3"
-clap = { version = "^4.0", features = ["derive"] }
 
 # truck-base = { version = "0.4.0", path = "../truck/truck-base", optional = true }
 # truck-geotrait = { version = "0.3.0", path = "../truck/truck-geotrait", optional = true }
@@ -129,9 +125,6 @@ cavalier_contours = { git = "https://gitee.com/happydpc/cavalier_contours", feat
     "serde",
 ] }
 indexmap = { version = "2.0.0", features = ["serde"] }
-pretty-hex = "0.4.0"
-once_cell_serde = "1.17.1"
-jsonxf = "1.1.1"
 once_cell = "1.18.0"
 #sea-orm = { version = "0.12.4"}
 urlencoding = "2.1.3"
@@ -148,7 +141,7 @@ async-recursion = "1.0.5"
 async-trait = "0.1.78"
 num_enum = "0.7.1"
 tokio = { version = "1", features = ["rt", "sync"] }
-downcast-rs = "1.2.0"
+downcast-rs = "2"
 futures = "0.3.30"
 evalexpr = "12.0.1"
 serde_repr = "0.1.19"
@@ -156,10 +149,9 @@ rust-ploop-processor = { git = "https://github.com/happyrust/rust-ploop-processo
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }
-redb = "1.4.0"
 manifold-sys = { git = "https://gitee.com/happydpc/manifold-sys", optional = true }
 opencascade = { git = "https://gitee.com/happydpc/occt-rs", optional = true }
-sqlx = { version = "0.7.4", default-features = false, features = [
+sqlx = { version = "0.7.4", optional = true, default-features = false, features = [
     "runtime-async-std-rustls",
     "rust_decimal",
     "mysql",

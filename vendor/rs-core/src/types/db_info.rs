@@ -6,7 +6,7 @@ use dashmap::DashMap;
 use glam::i32;
 #[cfg(feature = "sea-orm")]
 use sea_query::*;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
 
@@ -356,8 +356,7 @@ impl PdmsDatabaseInfo {
         if let Ok(obj) = serde_json::from_str::<serde_json::Map<String, Value>>(&json) {
             return Some(obj);
         } else {
-            let pretty_json = jsonxf::minimize(&json).unwrap();
-            dbg!(&pretty_json);
+            log::warn!("parse schema json failed for {}: {}", type_name, json);
         }
         None
     }

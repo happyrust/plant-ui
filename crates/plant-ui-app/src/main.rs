@@ -300,9 +300,60 @@ fn configure_native_access_point() -> anyhow::Result<std::path::PathBuf> {
 
     let legacy_path = asset_root.join(startup::LEGACY_PROJECT_CONFIG);
     if legacy_path.exists() {
+        fn de_opt_scalar_string<'de, D>(
+            deserializer: D,
+        ) -> std::result::Result<Option<String>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct OptScalarVisitor;
+            impl<'de> serde::de::Visitor<'de> for OptScalarVisitor {
+                type Value = Option<String>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an optional string or scalar")
+                }
+                fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
+                }
+                fn visit_str<E: serde::de::Error>(
+                    self,
+                    v: &str,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(Some(v.to_string()))
+                }
+                fn visit_string<E: serde::de::Error>(
+                    self,
+                    v: String,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(Some(v))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                    Ok(Some(v.to_string()))
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                    Ok(Some(v.to_string()))
+                }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                    Ok(Some(v.to_string()))
+                }
+                fn visit_bool<E: serde::de::Error>(
+                    self,
+                    v: bool,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(Some(v.to_string()))
+                }
+            }
+            deserializer.deserialize_any(OptScalarVisitor)
+        }
+
         #[derive(serde::Deserialize)]
         struct ReleaseDbCredentials {
+            #[serde(default, deserialize_with = "de_opt_scalar_string")]
             v_user: Option<String>,
+            #[serde(default, deserialize_with = "de_opt_scalar_string")]
             v_password: Option<String>,
         }
 
@@ -312,13 +363,11 @@ fn configure_native_access_point() -> anyhow::Result<std::path::PathBuf> {
             .filter(|path| path.is_file())
             .unwrap_or_else(|| "DbOption.toml".into());
         let release_db = if release_db_path.is_file() {
+            let text = std::fs::read_to_string(&release_db_path)
+                .with_context(|| format!("读取 {} 失败", release_db_path.display()))?;
             Some(
-                config::Config::builder()
-                    .add_source(config::File::from(release_db_path))
-                    .build()
-                    .context("读取 DbOption.toml 失败")?
-                    .try_deserialize::<ReleaseDbCredentials>()
-                    .context("读取 DbOption.toml 数据库账号失败")?,
+                toml::from_str::<ReleaseDbCredentials>(&text)
+                    .with_context(|| format!("解析 {} 数据库账号失败", release_db_path.display()))?,
             )
         } else {
             None

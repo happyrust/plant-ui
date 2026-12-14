@@ -1,7 +1,7 @@
 use crate::pdms_types::PdmsNodeTrait;
 use crate::types::*;
 use bevy_ecs::prelude::{Component, Resource};
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 /// 元数据管理各个字段在excel中的第几列
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

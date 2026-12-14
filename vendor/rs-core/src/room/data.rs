@@ -1,7 +1,7 @@
 use crate::RefU64;
 use bevy_transform::prelude::Transform;
 use parry3d::bounding_volume::Aabb;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 ///Room元素
 #[derive(Default, Debug, Serialize, Deserialize)]

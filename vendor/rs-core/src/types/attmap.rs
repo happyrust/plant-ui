@@ -19,7 +19,7 @@ use crate::{BHashMap, RefI32Tuple, RefU64};
 use bevy_ecs::component::Component;
 use derive_more::{Deref, DerefMut};
 use glam::*;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Debug;

@@ -11,8 +11,9 @@ use crate::{
     RefU64, get_children_pes, get_pe, insert_into_table_with_chunks, query_filter_deep_children,
 };
 use crate::{RefnoEnum, init_test_surreal};
+#[cfg(feature = "excel")]
 use calamine::{RangeDeserializerBuilder, Reader, Xls, open_workbook};
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use surrealdb::Surreal;
@@ -111,6 +112,7 @@ const BRAN_DATA_FIELDS: [&'static str; 24] = [
 const DQ_TABLE_NAME: &'static str = "电气专业_托盘及接地";
 
 /// 电气专业 托盘及接地
+#[cfg(feature = "excel")]
 pub async fn save_dq_material(refno: RefU64) -> Vec<JoinHandle<()>> {
     let db = SUL_DB.clone();
     let mut handles = vec![];
@@ -192,6 +194,7 @@ pub async fn save_dq_material(refno: RefU64) -> Vec<JoinHandle<()>> {
 }
 
 /// 读取电气专业材料表
+#[cfg(feature = "excel")]
 fn read_dq_material_excel() -> anyhow::Result<HashMap<String, Vec<DqMaterial>>> {
     let mut map = HashMap::new();
     let mut workbook: Xls<_> = open_workbook("resource/电气专业大宗材料属性对应关系表.xls")?;
@@ -549,6 +552,7 @@ pub struct DqMaterial {
     pub level: Option<String>,
 }
 
+#[cfg(feature = "excel")]
 #[tokio::test]
 async fn test_save_dq_material() {
     init_test_surreal().await;

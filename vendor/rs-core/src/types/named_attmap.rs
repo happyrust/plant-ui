@@ -27,7 +27,7 @@ use indexmap::IndexMap;
 use sea_orm::{ConnectionTrait, DatabaseConnection};
 #[cfg(feature = "sea-orm")]
 use sea_query::{Alias, MysqlQueryBuilder};
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use surrealdb::sql::{Id, Thing};

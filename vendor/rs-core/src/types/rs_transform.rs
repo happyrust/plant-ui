@@ -2,7 +2,7 @@ use bevy_ecs::component::Component;
 use bevy_reflect::Reflect;
 use bevy_transform::components::Transform;
 use glam::{Mat3, Mat4, Quat, Vec3};
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 
 #[derive(

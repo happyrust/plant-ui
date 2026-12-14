@@ -2,7 +2,7 @@ use crate::pdms_types::RoomNodes;
 use crate::{RefU64, RefnoEnum, SUL_DB};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_with::DisplayFromStr;
 use serde_with::serde_as;
 use std::cmp::Ordering;

@@ -92,8 +92,8 @@ manifold-csg = { path = "../manifold-csg/crates/manifold-csg", default-features 
 js-sys = "0.3"
 web-sys = "0.3"
 wasm-bindgen-futures = "0.4"
-ron = "0.8.1"
-config = "0.14.1"
+ron = "0.12"
+toml = "1"
 url = "2"
 ureq = "3.3.0"
 # 双端 HTTP / WebSocket（决定 7）。原生后端就是上面这个 ureq 与下面那个 tungstenite，

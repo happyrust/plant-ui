@@ -5,7 +5,7 @@ use crate::tool::db_tool::db1_hash;
 use crate::{NamedAttrMap, NamedAttrValue, pdms_types};
 use dashmap::DashMap;
 use glam::i32;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 /// 显式属性的结构体
 #[derive(Debug, Clone, Serialize, Deserialize)]

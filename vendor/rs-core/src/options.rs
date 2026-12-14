@@ -1,8 +1,123 @@
 use std::path::{Path, PathBuf};
 
 use crate::{RefU64, RefnoEnum};
-use clap::Parser;
 use serde::{Deserialize, Serialize};
+
+fn de_string_or_scalar<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ScalarOrStringVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ScalarOrStringVisitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a string or scalar value")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+    }
+
+    deserializer.deserialize_any(ScalarOrStringVisitor)
+}
+
+fn de_u16_or_string<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct U16OrStringVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for U16OrStringVisitor {
+        type Value = u16;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a u16 integer or numeric string")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            u16::try_from(v).map_err(|_| E::custom(format!("u16 数值越界: {v}")))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            u16::try_from(v).map_err(|_| E::custom(format!("u16 数值越界: {v}")))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            v.trim()
+                .parse::<u16>()
+                .map_err(|e| E::custom(format!("无法将 '{v}' 解析为 u16: {e}")))
+        }
+    }
+
+    deserializer.deserialize_any(U16OrStringVisitor)
+}
+
+fn de_opt_string_or_vec<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptStringOrVecVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptStringOrVecVisitor {
+        type Value = Option<Vec<String>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional string or sequence of strings")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(vec![v.to_string()]))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(vec![v]))
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(item) = seq.next_element::<String>()? {
+                items.push(item);
+            }
+            Ok(Some(items))
+        }
+    }
+
+    deserializer.deserialize_any(OptStringOrVecVisitor)
+}
 
 fn version_db_conn_str(host: &str, port: u16) -> String {
     let host = host.trim_end_matches('/');
@@ -13,246 +128,176 @@ fn version_db_conn_str(host: &str, port: u16) -> String {
     }
 }
 
-#[derive(Debug, Default, Clone, Parser, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DbOption {
     /// 是否启用日志
-    #[clap(long, default_value = "false")]
     pub enable_log: bool,
     /// 是否全量同步
-    #[clap(long)]
     pub total_sync: bool,
     /// 是否启用索引
-    #[clap(long)]
     pub enable_index: Option<bool>,
     /// 是否同步图数据库
-    #[clap(long)]
     pub sync_graph_db: Option<bool>,
     /// 是否同步TiDB
-    #[clap(long)]
     pub sync_tidb: Option<bool>,
     /// 是否同步版本化数据,默认为true
-    #[clap(long, default_value = "true")]
     pub sync_versioned: Option<bool>,
     /// 是否同步实时数据
-    #[clap(long)]
     pub sync_live: Option<bool>,
     /// 是否同步历史数据
-    #[clap(long)]
     pub sync_history: Option<bool>,
     /// 是否增量同步
-    #[clap(long)]
     pub incr_sync: bool,
     /// 是否只同步系统数据
-    #[clap(long)]
     pub sync_only_sys: Option<bool>,
     // #[clap(long)]
     // pub replace_insert: Option<bool>,
     /// 同步的chunk size
-    #[clap(long, default_value = "10_0000")]
     pub sync_chunk_size: Option<u32>,
 
     /// 是否使用tidb
-    #[clap(long)]
     pub use_tidb: Option<bool>,
 
     /// 版本库的ip
-    #[clap(long)]
     pub v_ip: String,
     /// 版本库的用户
-    #[clap(long)]
     pub v_user: String,
     /// 版本库的密码
-    #[clap(long)]
     pub v_password: String,
     /// 版本库的端口
-    #[clap(long)]
+    #[serde(deserialize_with = "de_u16_or_string")]
     pub v_port: u16,
     // #[clap(long)]
     // pub kv_ip: String,
     // #[clap(long)]
     // pub kv_port: String,
     /// mqtt的host
-    #[clap(long)]
     pub mqtt_host: String,
     /// mqtt的端口
-    #[clap(long)]
+    #[serde(deserialize_with = "de_u16_or_string")]
     pub mqtt_port: u16,
     /// 需要同步的location
-    #[clap(long)]
     pub location: String,
     /// 需要同步的location的db
-    #[clap(long)]
     pub location_dbs: Option<Vec<u32>>,
 
-    #[clap(long)]
     pub remote_file_server_hosts: Vec<String>,
 
-    #[clap(long)]
     pub file_server_host: String,
 
-    #[clap(long)]
     pub replace_dbs: bool,
-    #[clap(skip)]
     pub replace_types: Option<Vec<String>>,
-    #[clap(long)]
     pub gen_model: bool,
     pub build_cate_relate: Option<bool>,
-    #[clap(long)]
     pub mesh_tol_ratio: Option<f32>,
-    #[clap(long)]
     pub apply_boolean_operation: bool,
-    #[clap(long)]
     pub save_model_mesh_to_graph_db: bool,
-    #[clap(long)]
     pub gen_spatial_tree: bool,
-    #[clap(long)]
     pub load_spatial_tree: bool,
-    #[clap(long, default_value = "12.1SP4Projects")]
     pub project_path: String,
     pub included_projects: Vec<String>,
     //覆盖project的目录名
     pub project_dirs: Option<Vec<String>>,
     /// 包含的数据库文件列表
-    #[clap(skip)]
     pub included_db_files: Option<Vec<String>>,
     /// MDB数据库名称
-    #[clap(long)]
     pub mdb_name: String,
     /// 模块名称
-    #[clap(long)]
     pub module: String,
     /// 项目名称
-    #[clap(long)]
     pub project_name: String,
     /// 项目代码
-    #[clap(long)]
+    #[serde(deserialize_with = "de_string_or_scalar")]
     pub project_code: String,
     /// SurrealDB命名空间
-    #[clap(skip)]
+    #[serde(deserialize_with = "de_string_or_scalar")]
     pub surreal_ns: String,
     /// 手动指定的数据库编号列表
-    #[clap(skip)]
     pub manual_db_nums: Option<Vec<u32>>,
     /// 需要排除的数据库编号列表
-    #[clap(skip)]
     pub exclude_db_nums: Option<Vec<u32>>,
     /// 是否重置MDB项目
-    #[clap(long)]
     pub reset_mdb_project: Option<bool>,
 
     /// 是否打印世界坐标系变换矩阵
-    #[clap(long)]
     pub debug_print_world_transform: bool,
     /// 调试用的根节点引用号列表
-    #[clap(skip)]
     pub debug_root_refnos: Option<Vec<String>>,
     /// 是否生成历史模型
-    #[clap(long)]
     pub gen_history_model: Option<bool>,
     /// 测试用的引用号
     pub test_refno: Option<String>,
     /// 使用特定引用号生成模型
     pub gen_using_spref_refnos: Option<Vec<String>>,
     /// 手动同步的引用号列表
-    #[clap(skip)]
     pub manual_sync_refnos: Option<Vec<String>>,
     /// 房间根节点引用号列表
-    #[clap(skip)]
     pub room_root_refnos: Option<Vec<String>>,
     /// 调试用的引用号类型列表
-    #[clap(skip)]
     pub debug_refno_types: Vec<String>,
     /// 是否替换网格
-    #[clap(long)]
     pub replace_mesh: Option<bool>,
     /// 是否生成网格
-    #[clap(long)]
     pub gen_mesh: bool,
     /// 是否生成材质
-    #[clap(skip)]
     pub gen_material: Option<bool>,
     /// 是否保存到数据库
-    #[clap(long)]
     pub save_db: Option<bool>,
     /// 是否需要同步基础引用号
-    #[clap(long)]
     pub need_sync_refno_basic: bool,
     /// 是否仅更新数据库信息
-    #[clap(long)]
     pub only_update_dbinfo: bool,
     /// 数据库IP地址
-    #[clap(long)]
     pub ip: String,
     /// 数据库用户名
-    #[clap(long)]
     pub user: String,
     /// 数据库密码
-    #[clap(long)]
     pub password: String,
     /// 数据库端口号
-    #[clap(long)]
+    #[serde(deserialize_with = "de_string_or_scalar")]
     pub port: String,
     /// SQL线程数量
-    #[clap(short)]
     pub sql_threads_number: u32,
     /// 是否重建SSC树
-    #[clap(short)]
     pub rebuild_ssc_tree: bool,
     /// 批量插入SQL语句的数量
-    #[clap(short)]
     pub batch_insert_sql_cnt: u32,
     /// PE块大小
-    #[clap(short)]
     pub pe_chunk: u32,
     /// 属性块大小
-    #[clap(short)]
     pub att_chunk: u32,
     /// 生成模型的批处理大小
-    #[clap(short)]
     pub gen_model_batch_size: usize,
     /// ArangoDB数据库URL地址
-    #[clap(long)]
     pub arangodb_url: String,
     /// 服务器发布IP地址
-    #[clap(long)]
     pub server_release_ip: String,
     /// ArangoDB数据库用户名
-    #[clap(long)]
     pub arangodb_user: String,
     /// ArangoDB数据库密码
-    #[clap(long)]
     pub arangodb_password: String,
     /// ArangoDB数据库名称
-    #[clap(long)]
     pub arangodb_database: String,
     /// 房间内的引用号列表
-    #[clap(skip)]
     pub withing_room_refnos: Option<String>,
     /// 建筑数据库编号列表
-    #[clap(skip)]
     pub arch_db_nums: Option<Vec<i32>>,
     /// 是否将空间树保存到数据库
-    #[clap(long)]
     pub save_spatial_tree_to_db: bool,
     /// 是否启用多线程
-    #[clap(long)]
     pub multi_threads: bool,
     /// 是否仅同步系统
-    #[clap(short)]
     pub only_sync_sys: bool,
     /// 平台URL地址
-    #[clap(long)]
     pub plat_url: String,
     /// 普华数据库IP地址
-    #[clap(long)]
     pub puhua_database_ip: String,
     /// 普华数据库用户名
-    #[clap(long)]
     pub puhua_database_user: String,
     /// 普华数据库密码
-    #[clap(long)]
     pub puhua_database_password: String,
 
+    #[serde(default, alias = "room_keyword", deserialize_with = "de_opt_string_or_vec")]
     pub room_key_word: Option<Vec<String>>,
 
     pub meshes_path: Option<String>,
@@ -429,28 +474,24 @@ impl DbOption {
     // }
 }
 
-#[derive(Debug, Default, Clone, Parser, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SecondUnitDbOption {
     // 项目名称
-    #[clap(long)]
     pub project_name: String,
     /// 项目代码
-    #[clap(long)]
+    #[serde(deserialize_with = "de_string_or_scalar")]
     pub project_code: String,
     /// SurrealDB命名空间
-    #[clap(skip)]
+    #[serde(deserialize_with = "de_string_or_scalar")]
     pub surreal_ns: String,
     /// 二号机组的ip
-    #[clap(long)]
     pub v_ip: String,
     /// 二号机组的用户
-    #[clap(long)]
     pub v_user: String,
     /// 二号机组的密码
-    #[clap(long)]
     pub v_password: String,
     /// 二号机组的端口
-    #[clap(long)]
+    #[serde(deserialize_with = "de_u16_or_string")]
     pub v_port: u16,
 }
 

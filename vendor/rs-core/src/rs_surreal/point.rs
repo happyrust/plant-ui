@@ -6,7 +6,7 @@ use bevy_transform::components::Transform;
 use dashmap::DashMap;
 use glam::Vec3;
 use parry3d::bounding_volume::Aabb;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
 #[serde_as]

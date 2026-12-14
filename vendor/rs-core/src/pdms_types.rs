@@ -926,7 +926,7 @@ impl AiosStr {
     }
 }
 
-impl Deref for AiosStr {
+impl std::ops::Deref for AiosStr {
     type Target = String;
 
     fn deref(&self) -> &Self::Target {

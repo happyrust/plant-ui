@@ -11,7 +11,6 @@ use crate::{
 };
 use async_trait::async_trait;
 use bevy_transform::components::Transform;
-use config::{Config, File};
 #[cfg(feature = "sql")]
 use sqlx::pool::PoolOptions;
 #[cfg(feature = "sql")]
@@ -47,11 +46,7 @@ pub struct AiosDBMgr {
 
 impl AiosDBMgr {
     pub async fn init_from_db_option() -> anyhow::Result<Self> {
-        let s = Config::builder()
-            .add_source(File::with_name("DbOption"))
-            .build()
-            .unwrap();
-        let db_option: DbOption = s.try_deserialize().unwrap();
+        let db_option: DbOption = crate::load_toml_option(&crate::get_config_file_name())?;
         println!("=== SurrealDB 连接信息 ===");
         println!("数据库地址: {}:{}", &db_option.v_ip, &db_option.v_port);
         println!("命名空间: {}", &db_option.surreal_ns);

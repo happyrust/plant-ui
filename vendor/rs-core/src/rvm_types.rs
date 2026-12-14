@@ -1,6 +1,6 @@
 use crate::geometry::PlantGeoData;
 use crate::types::*;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_with::DisplayFromStr;
 use serde_with::serde_as;
 

@@ -5,7 +5,7 @@ use crate::parsed_data::geo_params_data::CateGeoParam;
 use crate::types::*;
 use glam::{Vec2, Vec3};
 use parry2d::bounding_volume::Aabb;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 ///元件库的集合信息
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -147,7 +147,7 @@ pub mod geo_params_data {
     use anyhow::anyhow;
     #[cfg(feature = "occ")]
     use opencascade::primitives::*;
-    use serde_derive::{Deserialize, Serialize};
+    use serde::{Deserialize, Serialize};
 
     #[derive(Clone, Serialize, Deserialize, Debug, Default)]
     pub enum CateGeoParam {
