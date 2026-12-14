@@ -657,16 +657,19 @@ pub fn show(
                                     return;
                                 }
 
-                                for element in &state.request.elements {
-                                    let selected = state.selected_refno == Some(element.refno);
-                                    let response = ui.selectable_label(
-                                        selected,
-                                        format!("{}    {}", element.name, element.refno),
-                                    );
-                                    if response.clicked() {
-                                        state.selected_refno = Some(element.refno);
+                                // 外层 horizontal_top 的布局会传进 Frame 与 ScrollArea，不显式切成纵向时每行会横着排。
+                                ui.vertical(|ui| {
+                                    for element in &state.request.elements {
+                                        let selected = state.selected_refno == Some(element.refno);
+                                        let response = ui.selectable_label(
+                                            selected,
+                                            format!("{}    {}", element.name, element.refno),
+                                        );
+                                        if response.clicked() {
+                                            state.selected_refno = Some(element.refno);
+                                        }
                                     }
-                                }
+                                });
                             });
                     });
             });
