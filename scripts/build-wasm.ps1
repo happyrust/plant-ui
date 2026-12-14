@@ -26,12 +26,8 @@ if (-not $clang) {
   $env:AR_wasm32_unknown_unknown = Join-Path (Split-Path $clang) "llvm-ar.exe"
 }
 
-$forgeCmd = Get-Command forge -ErrorAction SilentlyContinue
-if ($forgeCmd) {
-  forge build -p rs-plant --bin rs-plant --target wasm32-unknown-unknown --profile wasm-release
-} else {
-  cargo build -p rs-plant --bin rs-plant --target wasm32-unknown-unknown --profile wasm-release
-}
+# wasm 固定用 cargo（配合上面选出的 LLVM clang / Zig），不走 forge
+cargo build -p rs-plant --bin rs-plant --target wasm32-unknown-unknown --profile wasm-release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $targetDir = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).target_directory
 $wasm = Join-Path $targetDir "wasm32-unknown-unknown/wasm-release/rs-plant.wasm"
