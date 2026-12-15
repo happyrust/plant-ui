@@ -103,7 +103,12 @@ impl RecordsTransport for HttpRecordsTransport {
     }
 
     fn health<'a>(&'a self) -> BoxFut<'a, anyhow::Result<Health>> {
-        Box::pin(super::service_health(&self.base))
+        Box::pin(async move {
+            Ok(Health {
+                capabilities: super::model_capabilities(&self.base),
+                ..Default::default()
+            })
+        })
     }
 }
 

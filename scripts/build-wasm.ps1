@@ -81,3 +81,11 @@ if ($imports.Count -gt 0) {
 if (Test-Path -LiteralPath $snippetDir) {
   Remove-Item -LiteralPath $snippetDir -Recurse -Force
 }
+
+$brotli = Get-Command brotli -ErrorAction SilentlyContinue
+if (-not $brotli) {
+  throw "预压缩 wasm 需要 brotli，PATH 中未找到 brotli"
+}
+$wasmOut = Join-Path $pkgDir "rs-plant_bg.wasm"
+& $brotli.Source -q 11 -w 24 -f -o "$wasmOut.br" $wasmOut
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

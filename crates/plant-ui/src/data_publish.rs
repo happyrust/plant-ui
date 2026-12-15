@@ -424,6 +424,8 @@ pub struct State {
     pub delete_confirmation_open: bool,
     pub deletion_candidates: Vec<DeletionCandidate>,
     pub pending_request: Option<PublishRequest>,
+    #[cfg(target_arch = "wasm32")]
+    pub pending_login_url: Option<String>,
     /// 从首次点击提交起，到宿主收到接口回执为止。
     pub submitting: bool,
     pub request: PublishRequest,
@@ -675,6 +677,7 @@ pub fn show(
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = space::S2;
                 let can_submit = !state.submitting
                     && !state.delete_confirmation_open
                     && !state.request.elements.is_empty();
@@ -696,6 +699,10 @@ pub fn show(
                         });
                 }
                 if submit.clicked() {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        state.pending_login_url = None;
+                    }
                     commands.push(state.start_lookup());
                 }
                 if ui.add(widgets::button(tokens, density, "预览")).clicked()
@@ -719,11 +726,23 @@ pub fn show(
                         MetadataDiagnoseLaunch::from_request(state.request.clone()),
                     ));
                 }
+                #[cfg(target_arch = "wasm32")]
+                if let Some(url) = &state.pending_login_url
+                    && ui
+                        .add(widgets::button(tokens, density, "打开登录页"))
+                        .clicked()
+                {
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
             });
         });
 
     state.open = window_open || (state.submitting && state.delete_confirmation_open);
     if !state.open {
+        #[cfg(target_arch = "wasm32")]
+        {
+            state.pending_login_url = None;
+        }
         state.preview_open = false;
         state.delete_confirmation_open = false;
         state.pending_request = None;
@@ -822,6 +841,7 @@ pub(crate) fn show_delete_confirmation(
             });
             ui.add_space((ui.available_height() - density.btn_h()).max(0.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = space::S2;
                 let confirm = ui.add_enabled(
                     !state.submitting,
                     widgets::button(tokens, density, "确认")
@@ -3201,6 +3221,67 @@ mod tests {
             c1 || c2 || c3,
             "clicking directly on truncated_cell text should trigger row click"
         );
+    }
+
+    #[test]
+    fn submitting_keeps_action_labels_and_spacing() {
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        state.open = true;
+        state.delete_confirmation_open = true;
+        state.submitting = true;
+        let tokens = Tokens::light();
+        let workbench = WorkbenchVm::default();
+        for time in [0.0, 1.0, std::f64::consts::PI] {
+            ctx.begin_pass(egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            });
+            let _ = show(&ctx, &tokens, Density::Standard, &workbench, &mut state);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            if time == 0.0 {
+                continue;
+            }
+            let button = |label: &str| {
+                let text = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("未绘制 {label}"));
+                out.shapes
+                    .iter()
+                    .rev()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Rect(r)
+                            if r.rect.contains(text.center())
+                                && r.rect.height() == Density::Standard.btn_h() =>
+                        {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("未找到 {label} 按钮"))
+            };
+            for (label, neighbor) in [("确认", "取消"), ("提交", "预览")] {
+                let rect = button(label);
+                assert!(rect.left() - button(neighbor).right() >= space::S2 - 0.5);
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Path(p) if rect.shrink(6.0).contains_rect(p.visual_bounding_rect())
+                        && p.visual_bounding_rect().width() > 6.0
+                        && p.visual_bounding_rect().height() > 6.0
+                )), "{label} 转圈过小或贴边");
+            }
+        }
     }
 
     #[test]

@@ -9,6 +9,8 @@ mod command;
 mod data;
 mod data_handover;
 mod data_publish_api;
+#[cfg(target_arch = "wasm32")]
+mod data_publish_web;
 mod dimension_layer;
 mod focus_bounds;
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,14 +21,17 @@ mod logs;
 mod mbd_api;
 mod model_update_api;
 mod model_update_ws;
+mod monitor_pref;
 mod nav_history;
 mod pbs_api;
 mod pbs_host;
+mod queue_schedule;
 mod read_face;
 mod search_index;
 mod settings_store;
 mod sim;
 mod source_versions;
+mod update_notice;
 mod spatial_api;
 mod startup;
 mod virtual_hole;
@@ -165,6 +170,7 @@ pub fn start(canvas: String, config_json: String) -> Result<(), wasm_bindgen::Js
     settings_store::set_browser_look(look);
     let assets_url = config.assets_url.unwrap_or_else(|| "assets".into());
     let _ = WEB_ASSETS_URL.set(assets_url.clone());
+    queue_schedule::listen();
     run(&canvas, assets_url);
     Ok(())
 }
@@ -1821,11 +1827,16 @@ struct App {
     queue: task_queue::Vm,
     /// 队列的明细长连接：订阅全部任务，逐条带 task_id 回来。
     queue_feed: Option<model_update_ws::Feed>,
-    last_queue_poll: Instant,
+    queue_schedule: queue_schedule::Schedule,
     queue_poll_pending: bool,
     queue_poll_base: Option<String>,
     pending_units_retired_base: Option<String>,
     source_versions: source_versions::SourceVersions,
+    /// 后台发现、尚未被手动取回工作覆盖的变化。
+    pending_updates: update_notice::PendingUpdates,
+    /// 本次手动取回开始时的待取回序号；三维装载成功才据此确认。
+    update_fetch_mark: Option<u64>,
+    fetch_epoch: update_notice::FetchEpoch,
     /// 已经见过终态的数据批次。轮询靠它认出「这一拍新跑完了哪几个」——
     /// 终态之后快照还会带着它们好几拍，每拍都刷一次就是反复拆装同一批几何。
     queue_finished: HashSet<String>,
@@ -1844,10 +1855,6 @@ struct App {
     /// 当前 / 下一次取回工作完成后，可在终态行确认“模型树已就地刷新”的任务。
     get_work_task_ids: HashSet<String>,
     get_work_again_task_ids: HashSet<String>,
-    /// 数据已经应用，但三维仍在等后台模型全部生成完。
-    model_reload_owed: bool,
-    /// 已经发出一次为清偿欠账的模型刷新；失败时必须把欠账恢复。
-    model_reload_in_flight: bool,
     /// 取回工作清场前的场景快照：模型集 + 方向，外加点过眼睛的范围目标。只记第一次——
     /// 清场之后场景一直是空的，重试轮次再拍只会拍到空白；重载成功落地才消费，
     /// 失败后的欠账补载仍按这份最初的快照重查、再回放。
@@ -2461,12 +2468,6 @@ fn command_reply_is_current(reply_epoch: u64, command_epoch: u64) -> bool {
     reply_epoch == command_epoch
 }
 
-/// 队列里有活在跑时的轮询节奏，与 ADR-0005 / 0007 给进度定的那一拍一致。
-const QUEUE_POLL_BUSY: Duration = Duration::from_secs(1);
-/// 队列全空时降到这一档。一份最多 200 条的任务表每秒拉一遍、只为看几行不会动的
-/// 历史，不值当；有活时 WS 的起讫信封还会把轮询提前叫醒。
-const QUEUE_POLL_IDLE: Duration = Duration::from_secs(5);
-
 fn begin_get_work(pending: bool, reload_models: bool, deferred: &mut Option<bool>) -> bool {
     if pending {
         *deferred = Some(deferred.unwrap_or(false) || reload_models);
@@ -2762,34 +2763,6 @@ fn settle_refresh_generation(pending: &mut bool, generation: &mut u64, mesh_ok: 
         *pending = false;
         false
     }
-}
-
-/// 一次队列轮询发现变化之后，界面该刷什么。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AutoRefresh {
-    /// 已加载范围重载：树与三维一起更新，也用于自动保存变化。
-    FullReload,
-    /// 整棵树重查，三维保持原样。
-    TreeOnly,
-    /// 按交付单元精确重查那几个分支，三维同样保持原样。
-    Units,
-}
-
-/// 有新保存、应用结果或已完成的交付单元时，调用方记入重载需求。
-/// 模型屏障就绪后复用已加载范围重载，保留相机和显示方向；未就绪时先刷新树，
-/// 需求留到后续轮询。读穿模式的保存没有队列任务，由 SourceVersions 检测。
-fn auto_refresh(owed: bool, models_settled: bool, data_applied: bool) -> AutoRefresh {
-    if owed && models_settled {
-        AutoRefresh::FullReload
-    } else if data_applied {
-        AutoRefresh::TreeOnly
-    } else {
-        AutoRefresh::Units
-    }
-}
-
-fn restore_model_reload(owed: &mut bool, failed_debt_reload: bool) {
-    *owed |= failed_debt_reload;
 }
 
 fn selection_after_removed_nodes(selection: &Selection, removed: &[RefU64]) -> Selection {
@@ -3227,6 +3200,7 @@ impl App {
             // 连接前不摆任何工程数据：项目 / 库标识等 Ready 事件带真实值。
             // 接入点是例外——它说的是「这次冲着谁去」，连不上时反而最该看得见。
             vm: WorkbenchVm {
+                background_monitoring: monitor_pref::load(),
                 user: initial_user_name,
                 user_profile: initial_user_profile,
                 access_point: access_point_vm(&model_api_url, &data_api_url, read_face),
@@ -3282,14 +3256,14 @@ impl App {
             // 队列面板按它决定库行「模型来源」画不画、轮询失败怎么说（计划 §5.5）。
             queue: task_queue::Vm::new(read_face),
             queue_feed: None,
-            // 开机就欠一拍：第一帧立刻去取第一份快照，别让面板空等一秒。
-            last_queue_poll: Instant::now()
-                .checked_sub(QUEUE_POLL_BUSY)
-                .unwrap_or_else(Instant::now),
+            queue_schedule: queue_schedule::Schedule::default(),
             queue_poll_pending: false,
             queue_poll_base: None,
             pending_units_retired_base: None,
             source_versions: source_versions::SourceVersions::default(),
+            pending_updates: update_notice::PendingUpdates::default(),
+            update_fetch_mark: None,
+            fetch_epoch: update_notice::FetchEpoch::default(),
             queue_finished: HashSet::new(),
             refresh_anchors: HashSet::new(),
             data_observed_at: None,
@@ -3298,8 +3272,6 @@ impl App {
             get_work_again: None,
             get_work_task_ids: HashSet::new(),
             get_work_again_task_ids: HashSet::new(),
-            model_reload_owed: false,
-            model_reload_in_flight: false,
             model_reload_restore: None,
             read_face_switch_restore: None,
             identity_mismatch_said: false,
@@ -3371,8 +3343,6 @@ impl App {
             sent_viewport_grid: None,
             sent_look: None,
         };
-        // 队列的明细通道进程一起来就开：队列是常驻视图，不像向导那样跟着某一次
-        // 运行开合。连不上不影响队列行本身——那些走轮询，断的只是逐单元明细。
         app.reopen_queue_feed(&ctx);
         for w in font_warnings {
             app.logs.warn(&mut app.vm.logs, w);
@@ -4076,13 +4046,9 @@ impl App {
                 // 归下一个 feature。这里不落任何状态，但字段要显式接住——回包带了
                 // refno 与结果，谁读都得先认下它们。
                 data::Evt::SpoolGeometry(_refno, _result) => {}
-                // 场景在点击取回工作那一刻已经清空，查回来的批次一律上屏：它比
-                // 空场景新，也比旧几何新。上屏时若又有新保存落库，后续自动刷新
-                // 照旧只换树并在日志里提示再点取回工作——不再整包丢弃结果，否则
-                // 空场景要一直挂到整条队列跑完（决定 4）。
                 data::Evt::Models(debt_reload, result) => {
-                    if debt_reload {
-                        self.model_reload_in_flight = false;
+                    if !self.fetch_epoch.received_models() {
+                        continue;
                     }
                     match result {
                         Ok(loaded) => {
@@ -4091,8 +4057,6 @@ impl App {
                             let memory_note = loaded.memory_note().unwrap_or_default();
                             let models = loaded.records;
                             let loaded_lines = loaded.lines;
-                            self.set_get_work_busy(false);
-                            self.run_deferred_get_work();
                             let mesh_count =
                                 models.iter().map(|model| model.insts.len()).sum::<usize>();
                             self.refresh_generation_pending |= debt_reload;
@@ -4163,9 +4127,14 @@ impl App {
                             }
                             // 还在房间视图里：隔离随整场重装冲掉了，房间体也可能刚重算过。
                             self.reapply_room_view_after_reload();
+                            if !debt_reload || mesh_count == 0 {
+                                self.refresh_generation_pending = false;
+                                self.finish_model_fetch(true);
+                            }
                             dirty = true;
                         }
                         Err(error) => {
+                            self.update_fetch_mark = None;
                             self.set_get_work_busy(false);
                             self.run_deferred_get_work();
                             self.logs.error(
@@ -4178,6 +4147,9 @@ impl App {
                     }
                 }
                 data::Evt::ReloadProgress { done, total } => {
+                    if !self.fetch_epoch.current_progress() {
+                        continue;
+                    }
                     self.vm.model_load = Some(if total == 0 {
                         ModelLoadVm::Resolving("正在重查模型…".into())
                     } else {
@@ -5005,8 +4977,14 @@ impl App {
                     self.settle_dbnum_model_cleaned(dbnum, result);
                 }
                 data::Evt::GetWork(result) => {
+                    if !self.fetch_epoch.received_tree() {
+                        continue;
+                    }
                     match result {
                         Ok(fresh) => {
+                            if !fresh.failed.is_empty() {
+                                self.update_fetch_mark = None;
+                            }
                             let refreshed = std::mem::take(&mut self.get_work_task_ids);
                             if fresh.failed.is_empty() {
                                 for task_id in refreshed {
@@ -5072,9 +5050,7 @@ impl App {
                                     // 清场前一个模型都没有：无可重查，忙碌态与在途
                                     // 标记就地收尾，别让人等一个不存在的回包。
                                     self.model_reload_restore = None;
-                                    self.model_reload_in_flight = false;
-                                    self.set_get_work_busy(false);
-                                    self.run_deferred_get_work();
+                                    self.finish_model_fetch(true);
                                 } else if self
                                     .bridge
                                     .req
@@ -5094,12 +5070,11 @@ impl App {
                                     })
                                     .is_err()
                                 {
-                                    restore_model_reload(
-                                        &mut self.model_reload_owed,
-                                        std::mem::take(&mut self.model_reload_in_flight),
-                                    );
+                                    self.update_fetch_mark = None;
                                     self.set_get_work_busy(false);
                                     self.run_deferred_get_work();
+                                } else {
+                                    self.fetch_epoch.sent_models();
                                 }
                             }
                             // 清扫可以把待滚动路径上的某一节摘掉（元素被删或挪了
@@ -5132,10 +5107,7 @@ impl App {
                         }
                         Err(error) => {
                             self.get_work_task_ids.clear();
-                            restore_model_reload(
-                                &mut self.model_reload_owed,
-                                std::mem::take(&mut self.model_reload_in_flight),
-                            );
+                            self.update_fetch_mark = None;
                             self.set_get_work_busy(false);
                             self.run_deferred_get_work();
                             self.logs
@@ -5146,21 +5118,28 @@ impl App {
                 data::Evt::QueuePoll(result) => {
                     self.queue_poll_pending = false;
                     let polled_base = self.queue_poll_base.take();
+                    if polled_base.as_deref() != Some(self.model_api_url.as_str()) {
+                        continue;
+                    }
                     match result {
-                        Ok(poll) => {
-                            if poll.pending_unsupported
-                                && polled_base.as_deref() == Some(self.model_api_url.as_str())
-                            {
+                        Ok(mut poll) => {
+                            if poll.pending_unsupported {
                                 self.pending_units_retired_base = Some(self.model_api_url.clone());
                             }
-                            let source_changed = self.source_versions.observe(&poll.dbnums);
-                            let (data_applied, mut fresh, task_ids) = self.newly_finished(&poll);
-                            fresh.extend(settled_pending_roots(
+                            let changed_dbnums = if self.queue_schedule.requested_status {
+                                self.source_versions.observe(&poll.dbnums)
+                            } else {
+                                poll.health = self.queue.health.take();
+                                poll.dbnums = std::mem::take(&mut self.queue.dbnums);
+                                Vec::new()
+                            };
+                            let (data_applied, fresh, task_ids) = self.newly_finished(&poll);
+                            let settled_roots = settled_pending_roots(
                                 self.queue.loaded,
                                 poll.pending_known,
                                 &self.queue.pending,
                                 &poll.pending,
-                            ));
+                            );
                             let models_settled = background_models_settled(
                                 poll.pending_known,
                                 poll.pending.is_empty(),
@@ -5168,16 +5147,18 @@ impl App {
                                 poll.tasks_error.is_none(),
                                 model_drains_idle(&poll.tasks, &self.vm.project),
                             );
-                            // Source saves in read-through mode have no task terminal event.
-                            // Remember reload demand until the model barrier settles; the
-                            // existing loaded-scope reload preserves visibility and camera.
-                            self.model_reload_owed |=
-                                source_changed || data_applied || !fresh.is_empty();
-                            let plan =
-                                auto_refresh(self.model_reload_owed, models_settled, data_applied);
-                            if !models_settled {
-                                fresh.clear();
+                            // 后台只登记待取回提示，不重查树或三维：树回包会卸载树中
+                            // 消失的模型并清房间视图，必须由用户点「取回工作」触发。
+                            self.pending_updates.note_sources(&changed_dbnums);
+                            for task_id in &task_ids {
+                                self.pending_updates.note_task(task_id, data_applied);
                             }
+                            if data_applied && task_ids.is_empty() {
+                                self.pending_updates.note_applied();
+                            }
+                            self.pending_updates.note_units(fresh.len() + settled_roots.len());
+                            self.pending_updates.set_processing(!models_settled);
+                            self.sync_update_notice();
                             self.queue.project = self.vm.project.clone();
                             self.queue.mdb = self.mdb.clone();
                             self.queue.namespace = self.namespace.clone();
@@ -5196,24 +5177,16 @@ impl App {
                             }
                             let pbs_health = self.queue.health.as_ref().and_then(|h| h.pbs.clone());
                             self.pbs_tree_observe_health(pbs_health.as_ref());
-                            // 取回工作旁那行提示从这份 `/dbnums` 算：队列轮询常驻
-                            // （忙 1 s / 闲 5 s），提示随每拍刷新，不再单独打一次水位表。
-                            self.vm.watermark_lag = Some(self.queue.watermark_lag());
+                            if self.queue_schedule.requested_status {
+                                self.vm.watermark_lag = Some(self.queue.watermark_lag());
+                            }
                             if let Some(health) = &self.queue.health {
                                 self.vm.versions.apply_health(health);
-                            }
-                            match plan {
-                                AutoRefresh::FullReload => {
-                                    self.get_work_with_models_for_tasks(true, task_ids)
-                                }
-                                AutoRefresh::TreeOnly => {
-                                    self.get_work_with_models_for_tasks(false, task_ids)
-                                }
-                                AutoRefresh::Units => self.refresh_for_units(fresh, task_ids),
                             }
                         }
                         // 上一份快照留在界面上，横幅把「这份是旧的」说出来。
                         Err(error) => {
+                            self.queue_schedule.failed();
                             self.queue.error = Some(logs::error_chain(&error));
                         }
                     }
@@ -5277,6 +5250,12 @@ impl App {
                     self.data_publish_state.delete_confirmation_open = false;
                     self.data_publish_state.pending_request = None;
                     self.data_publish_state.deletion_candidates.clear();
+                    #[cfg(target_arch = "wasm32")]
+                    let result = result.map(|mut response| {
+                        // 网页端只把未能自动打开的地址带回表单，不再异步弹窗。
+                        self.data_publish_state.pending_login_url = response.login_url.take();
+                        response
+                    });
                     self.handle_publish_result(
                         ctx,
                         request.category.label(),
@@ -5530,12 +5509,16 @@ impl App {
         self.latest_mesh_progress = (!progress.finished()).then(|| progress.clone());
         if progress.finished() {
             let before = self.vm.refresh_generation;
+            let completing_fetch = self.refresh_generation_pending;
             if settle_refresh_generation(
                 &mut self.refresh_generation_pending,
                 &mut self.vm.refresh_generation,
                 progress.errors.is_empty(),
             ) {
                 self.log_refresh_generation();
+            }
+            if completing_fetch {
+                self.finish_model_fetch(progress.errors.is_empty());
             }
             debug_assert!(self.vm.refresh_generation >= before);
         }
@@ -5717,6 +5700,21 @@ impl App {
                     self.logs.warn_of(&mut self.vm.logs, el, msg);
                 }
                 Cmd::GetWork => self.get_work(),
+                Cmd::SetBackgroundMonitoring(enabled) => {
+                    self.vm.background_monitoring = enabled;
+                    self.queue_poll_base = None;
+                    self.pending_updates.set_processing(false);
+                    self.sync_update_notice();
+                    self.reopen_queue_feed(ctx);
+                    if enabled {
+                        self.poll_queue_now();
+                    } else {
+                        self.vm.watermark_lag = None;
+                    }
+                    if let Err(error) = monitor_pref::save(enabled) {
+                        self.logs.warn(&mut self.vm.logs, format!("刷新模式仅本次生效：{error}"));
+                    }
+                }
                 // 面板错误态上的「重试」，与命令行那条走同一段处置逻辑。
                 Cmd::Reconnect => self.reconnect(),
                 Cmd::RetryProps(refno) if self.vm.selection.primary() == Some(refno) => {
@@ -5890,6 +5888,15 @@ impl App {
                 Cmd::OpenDataPublish => self.data_publish_state.open = true,
                 Cmd::OpenManualDataPublish => self.manual_data_publish_state.open = true,
                 Cmd::DataHandover(action) => self.apply_data_handover(action),
+                #[cfg(target_arch = "wasm32")]
+                Cmd::SubmitDataPublish(request) if !sim::enabled() => {
+                    data_publish_web::submit(
+                        ctx.clone(),
+                        self.bridge.evt_tx.clone(),
+                        self.data_api_url.clone(),
+                        request,
+                    );
+                }
                 Cmd::SubmitDataPublish(request) => {
                     if self
                         .bridge
@@ -8704,11 +8711,9 @@ impl App {
     /// 与 `reconnect` 的分别在这里：重连从空缓存重来，展开状态、选中、属性一起
     /// 清掉；取回工作要的恰恰是这些都留着，只换里面的内容。
     fn get_work(&mut self) {
-        self.get_work_with_models(true);
-    }
-
-    fn get_work_with_models(&mut self, reload_models: bool) {
-        self.get_work_with_models_for_tasks(reload_models, Vec::new());
+        if !self.get_work_pending {
+            self.get_work_with_models_for_tasks(true, self.pending_updates.task_ids());
+        }
     }
 
     fn get_work_with_models_for_tasks(&mut self, reload_models: bool, task_ids: Vec<String>) {
@@ -8766,12 +8771,16 @@ impl App {
                 reload_models,
             })
             .is_ok();
-        if !sent {
+        if sent {
+            self.fetch_epoch.sent_tree();
+        } else {
             self.get_work_task_ids.clear();
             self.set_get_work_busy(false);
-        } else if reload_models {
-            self.model_reload_owed = false;
-            self.model_reload_in_flight = true;
+            return;
+        }
+        if reload_models {
+            self.update_fetch_mark = (!self.pending_updates.processing())
+                .then(|| self.pending_updates.begin_fetch());
             self.clear_scene_for_reload();
         }
     }
@@ -8904,69 +8913,24 @@ impl App {
             if let Some(outcome) = task.result.as_ref() {
                 data_applied |= outcome.data_applied();
                 let refresh = outcome.refresh_units();
-                if !refresh.is_empty() {
+                if outcome.data_applied() || !refresh.is_empty() {
                     task_ids.push(task.task_id.clone());
                 }
                 units.extend(refresh);
             }
         }
-        self.queue_refresh_baselined = true;
+        if poll.tasks_error.is_none() {
+            self.queue_refresh_baselined = true;
+        }
         if terminal_batches {
             // 校验是单飞的：同一拍里几个批次一起到终态也只会跑一次。
             let _ = self.bridge.req.send(data::Req::CheckSearchIndex);
+            #[cfg(target_arch = "wasm32")]
+            if !self.queue_schedule.requested_status {
+                self.poll_queue_now();
+            }
         }
         (data_applied, units, task_ids)
-    }
-
-    /// 按一份确切的清单取回工作，人不用记得再去点一下菜单。
-    ///
-    /// 与菜单点进来的那次不同：这里手上有确切线索，所以只重查真正会变的
-    /// 分支——单元自己、它的原 OWNER、新 OWNER，外加树里记着的当前父节点
-    /// （元素被移走时后端的 `old_owner` 未必解得出来，本端的缓存却还留着移动前
-    /// 那一头）。没有模型重载需求的树补查路径仍保留三维（见 [`auto_refresh`]）。
-    fn refresh_for_units(&mut self, units: Vec<model_update::RefreshUnit>, task_ids: Vec<String>) {
-        if units.is_empty() {
-            return;
-        }
-        if !task_ids.is_empty() {
-            self.get_work_with_models_for_tasks(false, task_ids);
-            return;
-        }
-        let mut branches: HashSet<RefU64> = HashSet::new();
-        for unit in &units {
-            branches.extend(unit.old_owner);
-            branches.extend(unit.new_owner);
-            branches.extend(self.tree.parent.get(&unit.root).copied());
-            branches.insert(unit.root);
-        }
-        // 只留子层已经在手里的分支。没展开过的下次展开时本来就会现查，现在去拉
-        // 就是把一次精确刷新做成一次预取。
-        //
-        // 但**够不着的那些不能就这么丢掉**：整棵子树是新增的时候（粘贴 / 新建 /
-        // 导入），交付单元根与它的 OWNER 都是新元素、都不在缓存里，于是这一句会把
-        // 集合清空——而真正多了一个孩子的那一层比它们还高，客户端手上根本没有那条
-        // 链。gen-model issue #9 就是这个形状：数据全对，树上却不出现。
-        let unresolved: Vec<RefU64> = branches
-            .iter()
-            .copied()
-            .filter(|refno| !self.tree.children.contains_key(refno))
-            .collect();
-        branches.retain(|refno| self.tree.children.contains_key(refno));
-        for refno in unresolved {
-            self.resolve_refresh_anchor(refno);
-        }
-        self.start_get_work_for_tasks(branches.into_iter().collect(), false, task_ids);
-    }
-
-    /// 这个元素不在缓存里，现查一条祖先链，找出**第一个已经展开过的祖先**来刷新。
-    ///
-    /// 交付单元只走到「单元根 + 它的直接 OWNER」，新增子树的这两层都是新的；树形状
-    /// 变化发生在更高的那一层，只有链能说出它是谁。链回来之后落到
-    /// [`Self::refresh_from_chain`]。
-    fn resolve_refresh_anchor(&mut self, refno: RefU64) {
-        if self.refresh_anchors.insert(refno) {
-            let _ = self.bridge.req.send(data::Req::Ancestors(refno));
-        }
     }
 
     /// 祖先链回来了，找第一个已展开的祖先重查它的子层。
@@ -8990,6 +8954,17 @@ impl App {
     fn set_get_work_busy(&mut self, busy: bool) {
         self.get_work_pending = busy;
         self.vm.get_work_busy = busy;
+    }
+
+    fn finish_model_fetch(&mut self, success: bool) {
+        if let Some(mark) = self.update_fetch_mark.take() {
+            if success && !self.pending_updates.processing() {
+                self.pending_updates.confirm(mark);
+                self.sync_update_notice();
+            }
+        }
+        self.set_get_work_busy(false);
+        self.run_deferred_get_work();
     }
 
     fn run_deferred_get_work(&mut self) {
@@ -9082,10 +9057,23 @@ impl App {
         let _ = self.bridge.req.send(data::Req::SwitchReadFace(kind));
     }
 
-    /// 重连 / 换面前把上一段连接的一切归零。新连接必须从空缓存开始：否则失败时状态栏
-    /// 和属性仍在说旧模型已经就绪。
+    fn reset_fetch_state(&mut self) {
+        self.fetch_epoch.reset();
+        self.set_get_work_busy(false);
+        self.get_work_again = None;
+        self.get_work_task_ids.clear();
+        self.get_work_again_task_ids.clear();
+        self.model_reload_restore = None;
+        self.source_versions = source_versions::SourceVersions::default();
+        self.pending_updates.reset();
+        self.update_fetch_mark = None;
+        self.refresh_generation_pending = false;
+        self.sync_update_notice();
+    }
+
     fn reset_for_reconnect(&mut self) {
         self.clear_room_xray();
+        self.queue_schedule.refresh();
         self.pending_units_retired_base = None;
         self.queue_poll_base = None;
         self.room_detail_mirror_unavailable = false;
@@ -9132,14 +9120,8 @@ impl App {
         self.refresh_anchors.clear();
         self.data_observed_at = None;
         self.queue_refresh_baselined = false;
-        self.get_work_again = None;
-        self.get_work_task_ids.clear();
-        self.get_work_again_task_ids.clear();
-        self.model_reload_owed = false;
-        self.model_reload_in_flight = false;
-        self.model_reload_restore = None;
+        self.reset_fetch_state();
         self.scope_targets.clear();
-        self.refresh_generation_pending = false;
         self.vm.refresh_generation = 0;
         self.vm.project_code.clear();
         self.vm.element_count = 0;
@@ -9250,6 +9232,12 @@ impl App {
     /// 重开队列的明细通道。断线期间的事件不会补发，所以重连只让后续的行重新流进来，
     /// 已经缺掉的那些补不回，界面上「落后 N 条」照旧成立。
     fn reopen_queue_feed(&mut self, ctx: &egui::Context) {
+        self.queue.monitoring_off = !self.vm.background_monitoring;
+        if !self.vm.background_monitoring {
+            self.queue_feed = None;
+            self.queue.feed = ModelUpdateFeed::NotSubscribed("手动取回模式，不监控后台任务".into());
+            return;
+        }
         self.queue.feed = ModelUpdateFeed::Connecting;
         // sim 模式没有 WebSocket 可连：明细由引擎经同一条事件通道推送，
         // 通道状态直接置 Live，不去连一个不存在的服务再报断线。
@@ -9282,37 +9270,58 @@ impl App {
         }
     }
 
-    fn poll_queue_now(&mut self) {
-        let now = Instant::now();
-        self.last_queue_poll = now.checked_sub(QUEUE_POLL_IDLE).unwrap_or(now);
+    fn sync_update_notice(&mut self) {
+        self.vm.update_notice = self.pending_updates.notice();
+        self.vm.update_processing = self.pending_updates.processing();
     }
 
-    /// 队列轮询。队列是常驻视图，这一拍从进程起来一直打到关窗——状态栏那格计数
-    /// 就是靠它在面板折起时仍然叫得住人。
-    ///
-    /// 有活在跑时一秒一拍（行上的「已用 01:12」也要靠这一拍走字），全空时降到五秒。
+    fn poll_queue_now(&mut self) {
+        self.queue_schedule.refresh();
+    }
+
     fn poll_queue(&mut self, ctx: &egui::Context) {
-        let busy = !self.queue.queue.rows.is_empty();
-        let every = if busy {
-            QUEUE_POLL_BUSY
+        if !self.vm.background_monitoring {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if queue_schedule::hidden() {
+                return;
+            }
+            if queue_schedule::resumed() {
+                self.poll_queue_now();
+            }
+        }
+        if self.queue_poll_pending {
+            return;
+        }
+        let web = cfg!(target_arch = "wasm32");
+        let busy = if web {
+            !queue_settled_for_refresh(&self.queue.queue)
         } else {
-            QUEUE_POLL_IDLE
+            !self.queue.queue.rows.is_empty()
         };
-        ctx.request_repaint_after(every);
-        if self.queue_poll_pending || self.last_queue_poll.elapsed() < every {
+        let now = Instant::now();
+        let delay = self.queue_schedule.delay(now, busy, web);
+        if !delay.is_zero() {
+            ctx.request_repaint_after(delay);
             return;
         }
         let skip_pending = should_skip_pending_units(
             self.pending_units_retired_base.as_deref(),
             &self.model_api_url,
         );
-        self.last_queue_poll = Instant::now();
-        self.queue_poll_pending = true;
-        self.queue_poll_base = Some(self.model_api_url.clone());
-        let _ = self.bridge.req.send(data::Req::QueuePoll {
+        self.queue_schedule.sent(now, web);
+        let request = data::Req::QueuePoll {
             base: self.model_api_url.clone(),
             skip_pending,
-        });
+            include_status: self.queue_schedule.requested_status,
+        };
+        if self.bridge.req.send(request).is_ok() {
+            self.queue_poll_pending = true;
+            self.queue_poll_base = Some(self.model_api_url.clone());
+        }
+        ctx.request_repaint_after(self.queue_schedule.delay(now, busy, web));
     }
 
     fn rebuild_tree(&mut self) {
@@ -10385,9 +10394,9 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        AutoRefresh, CleanupOutcome, CleanupUnload, EMPTY_SCOPE_HINT, EleTreeNode, GenerateOutcome,
+        CleanupOutcome, CleanupUnload, EMPTY_SCOPE_HINT, EleTreeNode, GenerateOutcome,
         ModelVisibility, ModelVisibilityPlan, PanelRoomResolution, RefU64, ReloadSnapshot,
-        RowVisibility, TreeModel, TreeRowVm, Window, auto_refresh, background_models_settled,
+        RowVisibility, TreeModel, TreeRowVm, Window, background_models_settled,
         begin_get_work, cache_model_scope, claim_unloaded_model_refnos, cleanup_outcome,
         cleanup_unload_plan, command_reply_is_current, complete_refresh_generation,
         dbnum_unload_set, empty_props_verdict, expand_room_model_targets, finished_after,
@@ -10395,7 +10404,7 @@ mod tests {
         mark_model_scope_unavailable, model_drains_idle, model_progress_terminal,
         model_source_changed_line, model_visibility_plan, needs_children_query, panel_room_query,
         read_face_switch, refresh_anchor, regenerate_label, reload_snapshot,
-        resolve_panel_room_reply, restore_model_reload, scope_not_generated,
+        resolve_panel_room_reply, scope_not_generated,
         settle_pending_directions, settle_refresh_generation, settled_pending_roots,
         sync_ime_window, take_hidden_for_replay, task_matches_project, task_queue, tree_label,
         viewport_fits_window, without_group_targets,
@@ -13049,24 +13058,28 @@ mod tests {
     }
 
     #[test]
-    fn applied_data_refreshes_the_tree_and_leaves_the_scene_alone() {
-        // 数据应用只换树。回到旧写法（把它记进整场重载的欠账）这两条会红。
-        assert_eq!(auto_refresh(false, true, true), AutoRefresh::TreeOnly);
-        assert_eq!(auto_refresh(false, false, true), AutoRefresh::TreeOnly);
-        // 没有数据应用就只剩交付单元那条精确线索。
-        assert_eq!(auto_refresh(false, true, false), AutoRefresh::Units);
+    fn queue_poll_never_reloads_the_scene_in_the_background() {
+        let source = include_str!("main.rs");
+        let poll = source
+            .split("data::Evt::QueuePoll(result) => {")
+            .nth(1)
+            .unwrap()
+            .split("data::Evt::TaskChanges(")
+            .next()
+            .unwrap();
+        for forbidden in ["get_work_with_models", "refresh_for_units", "start_get_work", "model_reload_owed"] {
+            assert!(!poll.contains(forbidden), "后台轮询不得调用 {forbidden}");
+        }
+        assert!(poll.contains("self.pending_updates.note_sources("));
     }
 
     #[test]
-    fn an_owed_reload_waits_for_the_queue_to_drain() {
+    fn update_notice_tracks_background_processing() {
         assert!(!background_models_settled(false, true, true, true, true));
         assert!(!background_models_settled(true, true, false, true, true));
         assert!(!background_models_settled(true, true, true, false, true));
         assert!(!background_models_settled(true, true, true, true, false));
         assert!(background_models_settled(true, true, true, true, true));
-        // 欠着账但后台还没静下来：这一拍照旧只换树，不去抢那次冷查询。
-        assert_eq!(auto_refresh(true, false, true), AutoRefresh::TreeOnly);
-        assert_eq!(auto_refresh(true, true, false), AutoRefresh::FullReload);
     }
 
     #[test]
@@ -13180,13 +13193,6 @@ mod tests {
             !failure.contains("restore_model_reload"),
             "模型查询已经返回失败时只记录，不把同一笔欠账交给队列轮询自动重试"
         );
-    }
-
-    #[test]
-    fn failed_reload_before_model_result_restores_the_reload_debt() {
-        let mut owed = false;
-        restore_model_reload(&mut owed, true);
-        assert_eq!(auto_refresh(owed, true, false), AutoRefresh::FullReload);
     }
 
     #[test]
@@ -14535,6 +14541,9 @@ impl App {
             if moved {
                 self.pending_units_retired_base = None;
                 self.queue_poll_base = None;
+                self.reset_fetch_state();
+                self.queue_finished.clear();
+                self.queue_refresh_baselined = false;
                 self.room_detail_mirror_unavailable = false;
                 self.room_pane_focus_auto = false;
                 self.vm.versions.backend_version.clear();

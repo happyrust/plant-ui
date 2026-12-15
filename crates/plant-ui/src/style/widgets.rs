@@ -42,6 +42,7 @@ fn fill_rect(ui: &Ui, rect: Rect, r: u8, bg: Color32, stroke: Option<Color32>) {
 /// 按钮左右的内边距，图标到文字的空当（逻辑像素）。
 const BTN_PAD: f32 = 12.0;
 const BTN_GAP: f32 = 6.0;
+const BTN_SPINNER: f32 = 16.0;
 
 pub struct Btn<'a> {
     t: &'a Tokens,
@@ -49,7 +50,7 @@ pub struct Btn<'a> {
     label: &'a str,
     icon: Option<&'a str>,
     primary: bool,
-    loading: bool,
+    loading: Option<bool>,
     width: Option<f32>,
 }
 
@@ -64,9 +65,9 @@ impl<'a> Btn<'a> {
         self
     }
 
-    /// 保持按钮尺寸不变，并用旋转加载动画替换文字。
+    /// 保持按钮尺寸与文字不变，在文字前画旋转加载动画（占图标位）。
     pub fn loading(mut self, loading: bool) -> Self {
-        self.loading = loading;
+        self.loading = Some(loading);
         self
     }
 
@@ -82,8 +83,14 @@ impl<'a> Btn<'a> {
         }
         let d = self.d;
         let mut w = d.px(BTN_PAD) * 2.0 + lay(ui, self.label, Font::strong(d)).size().x;
-        if let Some(icon) = self.icon {
-            w += lay(ui, icon, icon_font(d)).size().x + d.px(BTN_GAP);
+        let icon_w = self.icon.map_or(0.0, |i| lay(ui, i, icon_font(d)).size().x);
+        let slot = if self.loading.is_some() {
+            icon_w.max(d.px(BTN_SPINNER))
+        } else {
+            icon_w
+        };
+        if slot > 0.0 {
+            w += slot + d.px(BTN_GAP);
         }
         w
     }
@@ -96,7 +103,7 @@ pub fn button<'a>(t: &'a Tokens, d: Density, label: &'a str) -> Btn<'a> {
         label,
         icon: None,
         primary: false,
-        loading: false,
+        loading: None,
         width: None,
     }
 }
@@ -133,21 +140,29 @@ impl Widget for Btn<'_> {
 
         fill_rect(ui, rect, radius::MD, bg, border);
 
-        if self.loading {
-            let spinner_size = d.px(16.0);
-            let spinner_rect =
-                Rect::from_center_size(rect.center(), vec2(spinner_size, spinner_size));
-            ui.put(
-                spinner_rect,
-                egui::Spinner::new().size(spinner_size).color(fg),
-            );
-            ui.ctx().request_repaint();
-            return resp;
-        }
-
-        let content_w = label.size().x + icon.as_ref().map_or(0.0, |g| g.size().x + gap);
+        let loading = self.loading == Some(true);
+        let spinner_size = d.px(BTN_SPINNER);
+        let lead_w = if loading {
+            spinner_size + gap
+        } else {
+            icon.as_ref().map_or(0.0, |g| g.size().x + gap)
+        };
+        let content_w = label.size().x + lead_w;
         let mut x = rect.center().x - content_w / 2.0;
-        if let Some(g) = icon {
+        if loading {
+            // egui 默认转圈的弧长会周期性归零，固定弧长避免小按钮里只剩一个点。
+            let center = pos2(x + spinner_size / 2.0, rect.center().y);
+            let start = ui.input(|i| i.time.fract() as f32) * std::f32::consts::TAU;
+            let points = (0..=18)
+                .map(|i| {
+                    let angle = start + i as f32 * std::f32::consts::TAU / 24.0;
+                    center + egui::Vec2::angled(angle) * (spinner_size * 0.4)
+                })
+                .collect();
+            ui.painter().add(egui::Shape::line(points, Stroke::new(d.px(2.0), fg)));
+            ui.ctx().request_repaint();
+            x += lead_w;
+        } else if let Some(g) = icon {
             let y = rect.center().y - g.size().y / 2.0;
             let size = g.size();
             draw_galley(ui, pos2(x, y), g, fg);

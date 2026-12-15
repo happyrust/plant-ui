@@ -1258,6 +1258,7 @@ pub struct UnitLine {
 
 #[derive(Debug, Clone, Default)]
 pub struct Vm {
+    pub monitoring_off: bool,
     /// 当前项目。快照里 `project` 与它不一致的条目直接不显示，**但过滤要出声**。
     pub project: String,
     /// 当前 MDB 名。空 = 还没连上数据源，取不到本期执行范围的口径。
@@ -2413,6 +2414,12 @@ pub fn show(
         ui.set_min_size(ui.available_size());
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
+        if vm.monitoring_off {
+            ui.centered_and_justified(|ui| {
+                ui.label("手动取回模式不监控任务。请在「项目」菜单中选择「后台监控」查看队列。");
+            });
+            return;
+        }
         if !vm.loaded {
             return not_connected(ui, t, d, vm);
         }

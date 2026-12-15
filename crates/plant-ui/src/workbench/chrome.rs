@@ -161,6 +161,28 @@ pub fn command_bar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: 
                         cmds.push(Cmd::GetWork);
                         ui.close();
                     }
+                    for (enabled, label, tip) in [
+                        (false, "手动取回", "不轮询后台。点击「取回工作」刷新树和已加载的模型。"),
+                        (true, "后台监控", "定期查看任务和库版本，有变化时提示，仍需手动取回。"),
+                    ] {
+                        if ui.radio(vm.background_monitoring == enabled, label)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            if vm.background_monitoring != enabled {
+                                cmds.push(Cmd::SetBackgroundMonitoring(enabled));
+                            }
+                            ui.close();
+                        }
+                    }
+                    if let Some(detail) = vm.update_notice.as_deref() {
+                        ui.label(
+                            RichText::new(update_notice_text(vm.update_processing, false))
+                                .font(Font::micro(d))
+                                .color(t.text_muted),
+                        )
+                        .on_hover_text(detail);
+                    }
                     // 取回工作只取界面。哪一枚水位落后于文件时，
                     // 这一行是唯一告诉人「该去的是另一个入口」的地方。
                     if let Some(lag) = vm.watermark_lag.filter(|l| !l.is_empty()) {
@@ -185,6 +207,7 @@ pub fn command_bar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: 
                         ui.close();
                     }
                 });
+                update_notice_chip(ui, t, d, vm);
 
                 let create = ui.add(command_menu_button(d, "创建", true));
                 let create_popup = egui::Popup::menu(&create);
@@ -522,7 +545,7 @@ fn access_point_row(ui: &mut Ui, t: &Tokens, d: Density, label: &str, value: &st
 /// 摆一个假的 0 会让人以为没活可干。
 fn queue_count(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
     let queue = vm.queue;
-    if !queue.known {
+    if !vm.background_monitoring || !queue.known {
         return;
     }
     divider(ui, t, d);
@@ -1145,6 +1168,31 @@ fn open_menu_marker(ui: &mut Ui, t: &Tokens, d: Density, response: &egui::Respon
         );
         ui.painter()
             .rect_filled(marker, CornerRadius::ZERO, t.accent);
+    }
+}
+
+/// 命令栏常驻的紧凑提示，悬停看详情。窄窗口只留短句，免得把后面的菜单挤出栏外。
+fn update_notice_chip(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
+    let Some(detail) = vm.update_notice.as_deref() else {
+        return;
+    };
+    let compact = ui.available_width() < d.px(480.0);
+    ui.add_space(space::S1);
+    ui.add(widgets::status_tag(
+        t,
+        d,
+        update_notice_text(vm.update_processing, compact),
+        Status::Info,
+    ))
+    .on_hover_text(detail);
+}
+
+fn update_notice_text(processing: bool, compact: bool) -> &'static str {
+    match (processing, compact) {
+        (true, true) => "有变化 · 处理中",
+        (false, true) => "有变化",
+        (true, false) => "项目数据有变化，后台处理中，当前三维未更新",
+        (false, false) => "项目数据有变化，当前三维未更新",
     }
 }
 

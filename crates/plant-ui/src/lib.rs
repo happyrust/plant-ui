@@ -718,6 +718,7 @@ pub enum Cmd {
     /// 不带 refno：变化明细本端拿不到（自动同步只广播摘要），所以刷新范围只能
     /// 是「当前看得见的那些」，由处置方按自己的展开状态与已加载集合算出来。
     GetWork,
+    SetBackgroundMonitoring(bool),
     /// 打开设置任务窗。
     OpenSettings,
     /// 打开帮助与快捷键指引窗口。

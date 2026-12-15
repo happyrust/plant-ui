@@ -8,10 +8,21 @@
       html, body, canvas { width: 100%; height: 100%; margin: 0; overflow: hidden; }
       body { background: #111827; }
       canvas { display: block; }
+      #rs-plant-loading { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+        background: #111827; color: #cbd5e1; font: 14px system-ui, "Microsoft YaHei", sans-serif; transition: opacity 300ms ease; }
+      #rs-plant-loading.done { opacity: 0; pointer-events: none; }
+      #rs-plant-loading .title { font-size: 20px; font-weight: 600; color: #e5e7eb; letter-spacing: .04em; }
+      #rs-plant-loading .bar { width: min(60vw, 360px); height: 6px; border-radius: 3px; background: #1f2937; overflow: hidden; }
+      #rs-plant-loading .bar > i { display: block; height: 100%; width: 0; background: #3b82f6; transition: width 120ms linear; }
+      #rs-plant-loading.indeterminate .bar > i { width: 30%; animation: rs-plant-slide 1.2s ease-in-out infinite; }
+      #rs-plant-loading.failed .bar > i { background: #ef4444; width: 100%; animation: none; }
+      #rs-plant-loading .label { font-variant-numeric: tabular-nums; }
+      @keyframes rs-plant-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
     </style>
   </head>
   <body>
     <canvas id="rs-plant"></canvas>
+    <div id="rs-plant-loading" role="status"><div class="title">rs-plant</div><div class="bar"><i></i></div><div class="label">&#x6B63;&#x5728;&#x52A0;&#x8F7D;&hellip;</div></div>
     <script type="module">
       import init, { preload_font, start } from "./pkg/rs-plant.js";
 
@@ -26,6 +37,52 @@
             event.preventDefault();
           }
         });
+      }
+
+      const loading = document.getElementById("rs-plant-loading");
+      const loadingBar = loading.querySelector(".bar > i");
+      const loadingLabel = loading.querySelector(".label");
+      const mb = (n) => (n / 1048576).toFixed(1) + " MB";
+      addEventListener("unhandledrejection", (event) => {
+        loading.classList.remove("indeterminate", "done");
+        loading.classList.add("failed");
+        loadingLabel.textContent = "加载失败：" + (event.reason?.message ?? event.reason);
+      });
+
+      // 边下载边统计字节数，再把同一条流包成 Response 交给 init，保留 instantiateStreaming 的流式编译。
+      async function loadWasm() {
+        const response = await fetch(new URL("./pkg/rs-plant_bg.wasm", import.meta.url));
+        if (!response.ok) throw new Error("rs-plant_bg.wasm: HTTP " + response.status);
+        // 带 Content-Encoding（如 .br 预压缩）时 Content-Length 是压缩后大小，而流读出的是解压后字节，无法算百分比。
+        const encoding = response.headers.get("content-encoding");
+        const total = encoding && encoding !== "identity" ? 0 : Number(response.headers.get("content-length")) || 0;
+        if (!total) loading.classList.add("indeterminate");
+        let loaded = 0;
+        const counted = response.body.pipeThrough(new TransformStream({
+          transform(chunk, controller) {
+            loaded += chunk.byteLength;
+            if (total) {
+              const ratio = Math.min(loaded / total, 1);
+              loadingBar.style.width = (ratio * 100).toFixed(1) + "%";
+              loadingLabel.textContent = "正在下载 " + Math.round(ratio * 100) + "%（" + mb(loaded) + " / " + mb(total) + "）";
+            } else {
+              loadingLabel.textContent = "正在下载 " + mb(loaded);
+            }
+            controller.enqueue(chunk);
+          },
+          flush() {
+            loading.classList.add("indeterminate");
+            loadingLabel.textContent = "正在初始化…";
+          },
+        }));
+        await init({ module_or_path: new Response(counted, { headers: { "content-type": "application/wasm" } }) });
+      }
+
+      function dismissLoading() {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          loading.classList.add("done");
+          setTimeout(() => loading.remove(), 300);
+        }));
       }
 
       async function loadConfig() {
@@ -105,7 +162,7 @@
       }
 
       const defaultFontPromise = loadFontFrom("./assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf");
-      const [config] = await Promise.all([loadConfig(), init()]);
+      const [config] = await Promise.all([loadConfig(), loadWasm()]);
       const customAssetsUrl = typeof config.assets_url === "string"
         ? config.assets_url.trim().replace(/\/+$/, "")
         : "";
@@ -124,7 +181,9 @@
       if (fontBytes) {
         preload_font(fontBytes);
       }
+      loadingLabel.textContent = "正在启动…";
       start("#rs-plant", JSON.stringify(config));
+      dismissLoading();
     </script>
   </body>
 </html>

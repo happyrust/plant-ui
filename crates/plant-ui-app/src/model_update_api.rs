@@ -936,7 +936,7 @@ fn execute_body(project: &str, mdb: &str, namespace: &str, dbnums: Option<&[u32]
 ///
 /// 分工是定死的——**排队与运行中的行以 `/queue` 为准**（那一份不封顶，287 行也全在），
 /// `/tasks` 只补计时、单元计数与终态历史，它服务端那边 `limit` 钳到 200。
-pub async fn poll_queue(base: &str, skip_pending: bool) -> anyhow::Result<Poll> {
+pub async fn poll_queue(base: &str, skip_pending: bool, include_status: bool) -> anyhow::Result<Poll> {
     let queue: QueueSnapshot = get(base, "/api/v1/queue").await?;
     // `/tasks` 之后的几份取不到都不该让整次轮询作废：队列行已经在手上了。
     // 任务表失败只退化计时与终态历史（沿用上一份快照，`Vm::adopt` 负责保留），
@@ -946,7 +946,11 @@ pub async fn poll_queue(base: &str, skip_pending: bool) -> anyhow::Result<Poll> 
         Ok(list) => (list.tasks, list.has_more, None),
         Err(error) => (Vec::new(), false, Some(crate::logs::error_chain(&error))),
     };
-    let health = get::<Health>(base, "/api/v1/health").await.ok();
+    let health = if include_status {
+        service_health(base).await.ok()
+    } else {
+        None
+    };
     // 欠账表有三种答案，不是两种。取到了是一种；**服务端没有这个端点**是另一种
     // ——那不是「暂时取不到」，是这一档在服务端已经不存在（gen-model 2026-09-08 起
     // 模型工作内联进 dbnum 任务，欠账表退役）。一旦探测到退役，后续对同一接入点的
@@ -962,10 +966,14 @@ pub async fn poll_queue(base: &str, skip_pending: bool) -> anyhow::Result<Poll> 
     };
     // `/dbnums` 要重扫项目目录，是这四个里最慢的一个；取不到就少画「本期不执行」
     // 那一格，不该拖垮整次轮询。
-    let dbnums = get::<DbnumReport>(base, "/api/v1/dbnums")
-        .await
-        .map(|r| r.dbnums)
-        .unwrap_or_default();
+    let dbnums = if include_status {
+        get::<DbnumReport>(base, "/api/v1/dbnums")
+            .await
+            .map(|r| r.dbnums)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Ok(Poll {
         queue,
         tasks,
@@ -1027,7 +1035,10 @@ pub async fn dbnum_report(base: &str) -> anyhow::Result<DbnumReport> {
 }
 
 pub async fn service_health(base: &str) -> anyhow::Result<Health> {
-    get(base, "/api/v1/health").await
+    let health: Health = get(base, "/api/v1/health").await?;
+    MODEL_CAPABILITIES.lock().unwrap_or_else(|e| e.into_inner())
+        .insert(base.to_owned(), health.capabilities.clone());
+    Ok(health)
 }
 
 /// `/health` 归一出的常驻房间参照模型状态——「重新生成模型」发出前的等待循环只认这三档。
@@ -1833,25 +1844,18 @@ pub fn decode_pml1_lines(bytes: &[u8]) -> anyhow::Result<Vec<plant_ui::ModelLine
     Ok(out)
 }
 
-static MODEL_LINES_CAPABILITY: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, bool>>,
-> = std::sync::OnceLock::new();
+// 只复用启动或监控时已取得的能力，不为手动取回再请求一次服务状态。
+static MODEL_CAPABILITIES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, plant_ui::task_queue::HealthCapabilities>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn model_capabilities(base: &str) -> plant_ui::task_queue::HealthCapabilities {
+    MODEL_CAPABILITIES.lock().unwrap_or_else(|e| e.into_inner())
+        .get(base).cloned().unwrap_or_default()
+}
 
 async fn backend_supports_model_lines(base: &str) -> bool {
-    let cache = MODEL_LINES_CAPABILITY.get_or_init(|| std::sync::Mutex::new(Default::default()));
-    if let Some(&supported) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(base) {
-        return supported;
-    }
-    let supported = service_health(base)
-        .await
-        .ok()
-        .and_then(|h| h.capabilities.model_lines)
-        .unwrap_or(false);
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(base.to_owned(), supported);
-    supported
+    model_capabilities(base).model_lines.unwrap_or(false)
 }
 
 /// 并行拉取一组范围根名下的独立 3D 线框（`POST /api/v1/model/lines` `PML1` 二进制流）。
@@ -3149,6 +3153,8 @@ mod tests {
         let addr = format!("http://{}", listener.local_addr().expect("local addr"));
         let pending_hits = Arc::new(AtomicUsize::new(0));
         let hits = Arc::clone(&pending_hits);
+        let status_hits = Arc::new(AtomicUsize::new(0));
+        let status_count = Arc::clone(&status_hits);
 
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
@@ -3160,6 +3166,9 @@ mod tests {
                     .next()
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("");
+                if matches!(path, "/api/v1/health" | "/api/v1/dbnums") {
+                    status_count.fetch_add(1, Ordering::SeqCst);
+                }
                 let (status, body) = if path.starts_with("/api/v1/update/pending-units") {
                     hits.fetch_add(1, Ordering::SeqCst);
                     ("404 Not Found", r#"{"error":"retired"}"#)
@@ -3185,15 +3194,20 @@ mod tests {
             .build()
             .expect("tokio rt");
         rt.block_on(async {
-            let first = poll_queue(&addr, false).await.expect("first poll");
+            let first = poll_queue(&addr, false, true).await.expect("first poll");
             assert!(first.pending_known);
             assert!(first.pending_unsupported);
             assert_eq!(pending_hits.load(Ordering::SeqCst), 1);
 
-            let second = poll_queue(&addr, true).await.expect("second poll");
+            let second = poll_queue(&addr, true, true).await.expect("second poll");
             assert!(second.pending_known);
             assert!(second.pending_unsupported);
             assert!(second.pending.is_empty());
+            assert_eq!(pending_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(status_hits.load(Ordering::SeqCst), 4);
+            let short = poll_queue(&addr, true, false).await.expect("queue only");
+            assert!(short.tasks_error.is_none());
+            assert_eq!(status_hits.load(Ordering::SeqCst), 4);
             assert_eq!(pending_hits.load(Ordering::SeqCst), 1);
         });
     }

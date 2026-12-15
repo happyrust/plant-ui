@@ -415,7 +415,11 @@ pub enum Req {
         reload_models: bool,
     },
     /// 队列面板的一次轮询（队列快照 + 任务表 + health + 持久欠账）。
-    QueuePoll { base: String, skip_pending: bool },
+    QueuePoll {
+        base: String,
+        skip_pending: bool,
+        include_status: bool,
+    },
     /// 增量记录页「加载更早」：`GET /tasks?before=<created_at>`，只要终态历史。
     OlderTasks { base: String, before: String },
     /// 增量记录页「变化清单」：`GET /tasks/{id}/changes`。
@@ -1586,8 +1590,12 @@ async fn handle_read(
                 result,
             });
         }
-        Req::QueuePoll { base, skip_pending } => {
-            let result = crate::model_update_api::poll_queue(&base, skip_pending).await;
+        Req::QueuePoll {
+            base,
+            skip_pending,
+            include_status,
+        } => {
+            let result = crate::model_update_api::poll_queue(&base, skip_pending, include_status).await;
             let _ = evt_tx.send(Evt::QueuePoll(result));
         }
         Req::OlderTasks { base, before } => {

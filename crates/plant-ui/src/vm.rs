@@ -136,6 +136,12 @@ pub struct WorkbenchVm {
     pub refresh_generation: u64,
     /// 有一次取回工作正在跑。菜单据此置灰，免得连点堆出几轮全量重载。
     pub get_work_busy: bool,
+    pub background_monitoring: bool,
+    /// 后台发现项目数据有变化、当前三维尚未取回时的详情（变化库号与原因）。`None` = 没有待取回的变化。
+    /// 后台只提示不清场，三维要等用户点「取回工作」才更新。
+    pub update_notice: Option<String>,
+    /// 后台仍有未完成的工作：提示标「处理中」，不承诺新几何已就绪。
+    pub update_processing: bool,
     /// 有一趟重新生成 / 清理模型正在跑（两件事共用这一位：都改模型库，服务端对重叠的根本来就
     /// 回 409）。它与取回工作互相置灰——两者都会大动三维，而重新生成 / 清理中途还会删库里的
     /// 产物，两条路交叉起来说不清谁踩了谁。eye 不受影响：显示 / 隐藏改的只是画面。
