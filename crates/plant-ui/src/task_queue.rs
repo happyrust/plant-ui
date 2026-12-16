@@ -1743,7 +1743,7 @@ pub enum Phase {
 }
 
 impl Phase {
-    fn tone(self, t: &Tokens) -> Color32 {
+    pub(crate) fn tone(self, t: &Tokens) -> Color32 {
         match self {
             Self::Queued => t.text_muted,
             Self::Applying | Self::Generating => t.accent,
@@ -1834,7 +1834,7 @@ impl RowVm {
         self.phase.active() || self.owed > 0 || self.phase == Phase::Failed
     }
 
-    fn state_text(&self, paused: bool) -> String {
+    pub(crate) fn state_text(&self, paused: bool) -> String {
         match self.phase {
             Phase::Queued => {
                 let head = if paused { "已暂停" } else { "排队中" };
@@ -2346,6 +2346,9 @@ pub fn active_tasks(vm: &Vm) -> HashMap<u32, ActiveTask> {
 pub struct State {
     pub filter: Filter,
     pub search: String,
+    reveal_task: Option<String>,
+    // None for stand-alone inspectors. The workbench supplies its current dock controls.
+    dock: Option<(bool, bool)>,
     /// 显式点过的展开箭头。默认展开与否按行的形态定，这里只记「与默认相反」的那些。
     toggled: std::collections::HashSet<String>,
     /// 已经按下重试、还没在快照里看到结果的单元（root_refno → 提交前 attempts）。
@@ -2359,6 +2362,16 @@ pub struct State {
 impl State {
     /// 指定筛选芯片的一副新状态。宿主的「按失败筛选」入口与渲染取证测试都用它——
     /// `toggled` / `in_flight` 是私有的，外部拼不出结构体字面量。
+    pub(crate) fn reveal(&mut self, task_id: String) {
+        self.filter = Filter::All;
+        self.search.clear();
+        self.toggled.insert(task_id.clone());
+        self.reveal_task = Some(task_id);
+    }
+    pub(crate) fn set_dock(&mut self, split: bool, expanded: bool) {
+        self.dock = Some((split, expanded));
+    }
+
     pub fn new(filter: Filter) -> Self {
         Self {
             filter,
@@ -2415,8 +2428,16 @@ pub fn show(
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
         if vm.monitoring_off {
-            ui.centered_and_justified(|ui| {
-                ui.label("手动取回模式不监控任务。请在「项目」菜单中选择「后台监控」查看队列。");
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.5 - d.px(32.0)).max(0.0));
+                ui.label("手动取回模式不监控任务。");
+                ui.add_space(d.px(6.0));
+                if ui
+                    .add(widgets::button(t, d, "开启后台监控").icon(ph::PLAY))
+                    .clicked()
+                {
+                    cmds.push(Cmd::SetBackgroundMonitoring(true));
+                }
             });
             return;
         }
@@ -2427,41 +2448,21 @@ pub fn show(
         // 成功会清零 attempts；活跃欠账与死信都靠下一份快照的这个变化收口。
         state.settle_retries(&vm.pending);
 
-        service_status_banners(ui, t, d, vm);
-        if vm.paused() {
-            paused_banner(ui, t, d, vm, cmds);
-        }
-        if rebuilt(vm) {
-            rebuilt_banner(ui, t, d, vm);
-        }
-        if let Some(error) = vm.error.as_deref() {
-            hint_banner(
-                ui,
-                t,
-                d,
-                Status::Warn,
-                ph::WARNING,
-                &format!("队列状态查询暂时失败：{error}。下面这份是上一次取到的快照。"),
-            );
-        }
-        if let Some(error) = vm.tasks_error.as_deref() {
-            hint_banner(
-                ui,
-                t,
-                d,
-                Status::Warn,
-                ph::WARNING,
-                &format!(
-                    "任务表暂时读不到：{error}。队列行是新的；计时、进度分母与终态历史沿用上一份快照。"
-                ),
-            );
-        }
-
         let all = rows(vm);
-        summary_bar(ui, t, d, vm, &all, cmds);
-        feed_banner(ui, t, d, vm, &all, cmds);
-        toolbar(ui, t, d, &all, state);
+        let compact = state.dock.is_some() && ui.available_height() < d.px(310.0);
+        if state.dock.is_some() {
+            dock_controls(ui, t, d, vm, &all, state, cmds);
+        }
+        if !compact {
+            queue_notices(ui, t, d, vm, cmds);
+            summary_bar(ui, t, d, vm, &all, cmds);
+            feed_banner(ui, t, d, vm, &all, cmds);
+            if state.dock.is_none() {
+                toolbar(ui, t, d, &all, state);
+            }
+        }
         let hits = visible(&all, state.filter, &state.search);
+        let reveal = state.reveal_task.take();
         // 队列里有行要看的时候，贴底那两格放不下就让地方，列表至少留得下表头和一行（GitHub #30）。
         // 没有行就不用让，那两格照原样。
         let list_min = if hits.is_empty() {
@@ -2471,7 +2472,11 @@ pub fn show(
         };
         // 泳道与「本期不执行」贴底：它们与 dbnum 列表平级，不该跟着列表一起滚走
         // ——一个库默默阻断好几周的时候，滚出视野就等于没说。
-        let footer_top = footer(ui, t, d, vm, list_min);
+        let footer_top = if compact {
+            None
+        } else {
+            footer(ui, t, d, vm, list_min)
+        };
         // 列表区到贴底那一格为止还剩多高，以那一格实际开始画的地方为准，不问 `available_height`：
         // 那一格放不下的时候，egui 按「底边不动」把它的矩形截短，而这条底边是内容溢出之后的底，
         // 截完顶沿就比它实际开始画的地方低，溢出多少、剩余高度就多报多少（GitHub #29）。
@@ -2509,7 +2514,11 @@ pub fn show(
             .show(ui, |ui| {
                 for i in hits {
                     let row = &all[i];
-                    let open = state.open(row);
+                    let open = if state.dock.is_some() {
+                        state.toggled.contains(&row.task_id)
+                    } else {
+                        state.open(row)
+                    };
                     let gate = dbs
                         .get(&row.dbnum)
                         .map(|db| early_run(db, active.get(&row.dbnum).copied()))
@@ -2543,15 +2552,50 @@ pub fn show(
                         vm,
                         cmds,
                     );
+                    if reveal.as_deref() == Some(row.task_id.as_str()) {
+                        resp.scroll_to_me(Some(Align::Min));
+                    }
+                    resp.context_menu(|ui| {
+                        if !row.task_id.is_empty() && ui.button("跟踪此任务").clicked() {
+                            cmds.push(Cmd::TrackTask {
+                                task_id: row.task_id.clone(),
+                                dbnum: row.dbnum,
+                            });
+                            ui.close();
+                        }
+                    });
                     if resp.clicked() {
                         state.toggle(&row.task_id);
                     }
-                    if !note_fits {
+                    if !note_fits && compact && !open {
+                        resp.on_hover_text(&row.note);
+                    } else if !note_fits {
                         sub_line(ui, t, d, &row.note, row.note_tone == Status::Error);
                     }
                     if open {
                         // 明细里的控件也按 task_id 定号，理由同 `row_id`：那枚「重试」
                         // 按错行不是显示问题，服务端会真的去重跑一遍生成。
+
+                        if state.dock.is_some() && !row.task_id.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(d.px(12.));
+                                if ui.button(format!("{}  跟踪此任务", ph::STACK)).clicked() {
+                                    cmds.push(Cmd::TrackTask {
+                                        task_id: row.task_id.clone(),
+                                        dbnum: row.dbnum,
+                                    });
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&row.task_id)
+                                            .font(Font::mono_micro(d))
+                                            .color(t.text_muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&row.task_id);
+                            });
+                        }
                         let in_flight = &mut state.in_flight;
                         ui.scope_builder(
                             egui::UiBuilder::new()
@@ -3018,6 +3062,283 @@ fn count_dot(ui: &mut Ui, t: &Tokens, d: Density, color: Color32, text: &str) ->
 }
 
 /// 工具行：搜索框 + 筛选芯片 + 右侧「显示 N / 共 M」。
+fn queue_notices(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, cmds: &mut Vec<Cmd>) {
+    service_status_banners(ui, t, d, vm);
+    if vm.paused() {
+        paused_banner(ui, t, d, vm, cmds);
+    }
+    if rebuilt(vm) {
+        rebuilt_banner(ui, t, d, vm);
+    }
+    if let Some(error) = vm.error.as_deref() {
+        hint_banner(
+            ui,
+            t,
+            d,
+            Status::Warn,
+            ph::WARNING,
+            &format!("队列状态查询暂时失败：{error}。下面这份是上一次取到的快照。"),
+        );
+    }
+    if let Some(error) = vm.tasks_error.as_deref() {
+        hint_banner(
+            ui,
+            t,
+            d,
+            Status::Warn,
+            ph::WARNING,
+            &format!(
+                "任务表暂时读不到：{error}。队列行是新的；计时、进度分母与终态历史沿用上一份快照。"
+            ),
+        );
+    }
+}
+
+// Keep all controls reachable without taking a row from the task list.
+fn compact_status(vm: &Vm) -> &'static str {
+    if vm.identity_status() == IdentityStatus::Mismatch {
+        return "范围不符";
+    }
+    if vm
+        .health
+        .as_ref()
+        .is_some_and(|h| h.worker_alive == Some(false))
+    {
+        return "服务离线";
+    }
+    if vm.execution_blocked_reason().is_some() {
+        return "只读预览";
+    }
+    if vm.error.is_some() || vm.tasks_error.is_some() {
+        return "快照过期";
+    }
+    if vm.paused() {
+        return "已暂停";
+    }
+    if matches!(vm.feed, Feed::Down(_)) {
+        return "明细断开";
+    }
+    if vm
+        .health
+        .as_ref()
+        .and_then(|h| h.catalogue_reconcile.as_ref())
+        .and_then(CatalogueReconcile::degraded_line)
+        .is_some()
+    {
+        return "目录异常";
+    }
+    if dead_letters(vm) > 0 {
+        return "有失败";
+    }
+    if rebuilt(vm) {
+        return "队列已重建";
+    }
+    if vm.identity_status() == IdentityStatus::Legacy {
+        return "兼容模式";
+    }
+    ""
+}
+
+fn dock_controls(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    vm: &Vm,
+    all: &[RowVm],
+    state: &mut State,
+    cmds: &mut Vec<Cmd>,
+) {
+    let (split, expanded) = state.dock.unwrap_or_default();
+    let strip = strip_rect(ui, t, d.px(34.), t.bg_panel);
+    let mut row = child(ui, strip.shrink2(vec2(d.px(8.), 0.)), Align::Center);
+    row.spacing_mut().item_spacing.x = d.px(5.);
+    let n = all.iter().filter(|r| r.phase.running()).count();
+    let pending = all.iter().filter(|r| r.phase == Phase::Queued).count();
+    let status = compact_status(vm);
+    let width = row.available_width() / d.scale();
+    if width > 420. {
+        row.add(
+            egui::TextEdit::singleline(&mut state.search)
+                .desired_width(d.px(if width < 740. { 100. } else { 145. }))
+                .font(Font::mono_meta(d))
+                .hint_text("搜索设计库号"),
+        );
+    }
+    if width > 695. {
+        for filter in Filter::ALL {
+            if row
+                .add(widgets::chip(
+                    t,
+                    d,
+                    filter.label(),
+                    state.filter == filter && state.search.trim().is_empty(),
+                ))
+                .clicked()
+            {
+                state.filter = filter;
+                state.search.clear();
+            }
+        }
+    } else if width > 420. {
+        row.menu_button(state.filter.label(), |ui| {
+            for filter in Filter::ALL {
+                if ui
+                    .selectable_label(filter == state.filter, filter.label())
+                    .clicked()
+                {
+                    state.filter = filter;
+                    state.search.clear();
+                    ui.close();
+                }
+            }
+        });
+    }
+    if width > 935. {
+        row.add_space(d.px(8.));
+        count_dot(&mut row, t, d, t.accent, &format!("运行 {n}"));
+        count_dot(&mut row, t, d, t.text_muted, &format!("排队 {pending}"));
+    }
+    row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if ui
+            .add(widgets::tool_btn(
+                t,
+                d,
+                if expanded {
+                    ph::ARROWS_IN_SIMPLE
+                } else {
+                    ph::ARROWS_OUT_SIMPLE
+                },
+                expanded,
+            ))
+            .on_hover_text(if expanded {
+                "还原队列"
+            } else {
+                "展开队列"
+            })
+            .clicked()
+        {
+            cmds.push(Cmd::ToggleQueueHeight);
+        }
+        let label = if status.is_empty() {
+            RichText::new(format!("更多  {}", ph::CARET_DOWN)).color(t.text_secondary)
+        } else {
+            RichText::new(format!("{status}  {}", ph::CARET_DOWN)).color(t.warn)
+        };
+        ui.menu_button(label, |ui| {
+            ui.set_min_width(d.px(218.));
+            ui.spacing_mut().item_spacing.y = d.px(3.);
+            if !status.is_empty() {
+                ui.set_max_width(d.px(335.));
+                service_status_banners(ui, t, d, vm);
+                if rebuilt(vm) {
+                    rebuilt_banner(ui, t, d, vm);
+                }
+            }
+            if ui
+                .button(if split {
+                    "合并命令行"
+                } else {
+                    "并排显示命令行"
+                })
+                .clicked()
+            {
+                cmds.push(Cmd::ToggleCommandSplit);
+                ui.close();
+            }
+            if ui.button("作业跟踪").clicked() {
+                cmds.push(Cmd::FocusPane(crate::workbench::Pane::Jobs));
+                ui.close();
+            }
+            if ui.button("查看日志").clicked() {
+                cmds.push(Cmd::FocusPane(crate::workbench::Pane::Logs));
+                ui.close();
+            }
+            if ui
+                .button("切换为手动取回")
+                .on_hover_text("关闭后台监控，仍可手动取回工作")
+                .clicked()
+            {
+                cmds.push(Cmd::SetBackgroundMonitoring(false));
+                ui.close();
+            }
+            ui.separator();
+            for b in bar_buttons(vm) {
+                let resp = ui
+                    .add_enabled(
+                        b.enabled,
+                        egui::Button::new(format!("{}  {}", b.icon, b.label)),
+                    )
+                    .on_hover_text(b.hint.unwrap_or(b.label))
+                    .on_disabled_hover_text(b.disabled_hint.unwrap_or("当前服务不可操作"));
+                if resp.clicked() {
+                    cmds.push(b.cmd);
+                    ui.close();
+                }
+            }
+            if let Feed::Down(reason) = &vm.feed
+                && ui.button("重连明细").on_hover_text(reason).clicked()
+            {
+                cmds.push(Cmd::ReconnectQueueFeed);
+                ui.close();
+            }
+            ui.separator();
+            for msg in [vm.error.as_deref(), vm.tasks_error.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                ui.add(egui::Label::new(RichText::new(msg).color(t.warn)).wrap());
+            }
+            let excluded = not_running(vm);
+            if !excluded.is_empty() {
+                ui.menu_button(format!("本期不执行 · {}", excluded.len()), |ui| {
+                    ui.label(not_running_tally(&excluded));
+                    ScrollArea::vertical()
+                        .max_height(d.px(250.))
+                        .show(ui, |ui| {
+                            ui.set_min_width(d.px(335.));
+                            for db in &excluded {
+                                excluded_row(ui, t, d, db);
+                            }
+                        });
+                });
+            }
+            if let Some(lane) = lane(vm) {
+                ui.menu_button("房间归属重算", |ui| {
+                    ui.set_min_width(d.px(345.));
+                    room_lane(ui, t, d, &lane, true);
+                });
+            }
+            if width <= 420. {
+                toolbar(ui, t, d, all, state);
+            }
+            ui.label(format!("运行 {n} · 排队 {pending} · 共 {} 条", all.len()));
+            if vm.pending_unsupported {
+                ui.label(
+                    RichText::new("当前服务不提供待更新单元明细")
+                        .font(Font::micro(d))
+                        .color(t.text_muted),
+                );
+            }
+        });
+        if ui.available_width() > d.px(40.)
+            && ui
+                .add(widgets::tool_btn(t, d, ph::SPLIT_VERTICAL, split))
+                .on_hover_text(if split {
+                    "合并命令行"
+                } else {
+                    "并排显示命令行"
+                })
+                .clicked()
+        {
+            cmds.push(Cmd::ToggleCommandSplit);
+        }
+        if ui.available_width() > d.px(175.) {
+            let buttons = bar_buttons(vm).into_iter().take(2).collect();
+            paint_bar_buttons(ui, t, d, buttons, ui.available_width() >= d.px(226.), cmds);
+        }
+    });
+}
+
 fn toolbar(ui: &mut Ui, t: &Tokens, d: Density, all: &[RowVm], state: &mut State) {
     let rect = strip_rect(ui, t, d.px(34.0), t.bg_panel);
     let mut ui = child(ui, rect.shrink2(vec2(d.px(14.0), 0.0)), Align::Center);
@@ -3074,7 +3395,7 @@ fn toolbar(ui: &mut Ui, t: &Tokens, d: Density, all: &[RowVm], state: &mut State
 
 /// 列表里表头与一行的高度（逻辑像素）。
 const HEADER_H: f32 = 26.0;
-const ROW_H: f32 = 34.0;
+const ROW_H: f32 = 30.0;
 /// 队列里有行时列表至少留这么高：表头加一行。
 const LIST_MIN: f32 = HEADER_H + ROW_H;
 /// 贴底那两格的尺寸：房间那一格的标题行与它下面的一格；「本期不执行」的标题行、一行、列表框。
@@ -3680,7 +4001,7 @@ fn queue_row(
     cmds: &mut Vec<Cmd>,
 ) -> (egui::Response, bool) {
     let c = cols(ui.available_rect_before_wrap(), d, actions);
-    let row_h = d.px(ROW_H);
+    let row_h = d.px(if c.compact { 38.0 } else { ROW_H });
     let height = if c.actions_below { 2.0 * row_h } else { row_h };
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
     let resp = ui.interact(rect, row_id(&row.task_id), Sense::click());
@@ -7278,6 +7599,41 @@ mod tests {
             },
         ];
         model
+    }
+
+    #[test]
+    fn compact_dock_shows_three_complete_rows_at_both_workstation_sizes() {
+        let mut model = vm(
+            (1..=4)
+                .map(|i| queued(&format!("job-{i}"), 7000 + i, 1, 2))
+                .collect(),
+            Vec::new(),
+        );
+        model.health = Some(Health {
+            room_incremental: true,
+            ..Default::default()
+        });
+        model.dbnums = (1..=4)
+            .map(|i| DbnumStatus {
+                dbnum: 7000 + i,
+                ..Default::default()
+            })
+            .collect();
+        for width in [1024., 1366.] {
+            let ctx = egui::Context::default();
+            let mut state = State::new(Filter::All);
+            state.set_dock(false, false);
+            let size = vec2(width, 155.);
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                texts = painted_frame(&ctx, &mut state, &model, size);
+            }
+            let visible = texts
+                .iter()
+                .filter(|(text, r)| text.starts_with("db700") && panel_rect(size).contains_rect(*r))
+                .count();
+            assert!(visible >= 3, "{width} {visible} {texts:?}");
+        }
     }
 
     #[test]

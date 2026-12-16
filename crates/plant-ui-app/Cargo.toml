@@ -90,5 +90,6 @@ web-sys = { workspace = true, features = [
     "Response",
     "TextMetrics",
     "Window",
+    "Storage",
     "console",
 ] }

@@ -54,6 +54,8 @@ const CONFIRM_WINDOW_ID: &str = "data-publish-delete-confirmation";
 pub enum Action {
     /// 菜单「创建 → 三维数据提资」。
     Open,
+    /// Ribbon entry. Unlike the legacy menu, this requires a positive check.
+    OpenChecked,
     /// 提资前检查：逐个元素问模型服务。只读，不排任何任务。`epoch` 原样带回，过期的回包丢弃。
     /// 元素多的时候宿主分批问，中途报进度（[`State::adopt_progress`]）；这扇窗不再等这一次了（[`State::checking`]），
     /// 宿主就不再往下问。
@@ -99,6 +101,7 @@ pub struct State {
     update_pending: bool,
     /// 队列轮询已经说得出这台模型服务判不了（读透形态）。这时点「提交」不必再问一次。
     no_ingest: bool,
+    require_check: bool,
     notice: Option<Notice>,
     /// 提资元素所在的库上一次的状态签名（队列里的活 + 库登记表上的两枚水位），以及它是对着第几份检查结果记的。
     signature: check::QueueSignature,
@@ -287,8 +290,21 @@ pub fn receipt_line(kind: &str, asked: &[u32], receipt: &Enqueued) -> String {
 impl State {
     /// 菜单点进来：打开并展开。
     pub fn request_open(&mut self) {
+        if !self.open {
+            self.require_check = false;
+        }
         self.open = true;
         self.collapsed = false;
+    }
+
+    /// Strict submissions must never inherit a pending legacy confirmation.
+    pub fn request_checked(&mut self) {
+        if !self.require_check && self.open {
+            // Cancel any pending legacy authorization. Already sent requests cannot be recalled.
+            self.close();
+        }
+        self.request_open();
+        self.require_check = true;
     }
 
     /// 表单可以带到新连接，检查结果和待发送的命令只对原连接有效。
@@ -313,7 +329,7 @@ impl State {
     /// 宿主在派发前认领。画完窗口后设置仍可能变更，新连接不能沿用原连接的放行。
     pub fn claim_action(&mut self, action: &Action) -> bool {
         match action {
-            Action::Open => true,
+            Action::Open | Action::OpenChecked => true,
             Action::Check { epoch, .. } => self.checking() == Some(*epoch),
             Action::Update { epoch, .. } => {
                 let Some(run) = self.run.as_mut() else {
@@ -677,6 +693,10 @@ impl State {
     }
 
     fn submit(&mut self, view: &View, cmds: &mut Vec<Cmd>) {
+        if self.require_check && (self.check.pending.is_some() || self.footer(view).submit.is_err())
+        {
+            return;
+        }
         if !matches!(self.submission, Submission::Idle)
             || matches!(view, View::Empty | View::Checking)
         {
@@ -764,7 +784,7 @@ impl State {
             return;
         }
         let released = match view {
-            View::Unsupported(_) => true,
+            View::Unsupported(_) => !self.require_check,
             View::Checked { report, .. } => report.allows_submit() && self.run.is_none(),
             View::Empty | View::Checking => false,
         };
@@ -985,6 +1005,15 @@ impl State {
                 ph::HOURGLASS,
                 "正在检查提资元素所在的库 · 只读，不排任何任务",
             ),
+            View::Unsupported(_) if self.require_check => Footer {
+                side: (!self.no_ingest).then_some(Side::Recheck),
+                ..plain(
+                    Err("当前服务无法检查，不能提交".to_owned()),
+                    Status::Warn,
+                    ph::WARNING,
+                    "尚未通过检查，不能提交",
+                )
+            },
             View::Unsupported(_) => plain(
                 Ok(()),
                 Status::Neutral,
@@ -1127,6 +1156,7 @@ impl State {
                 Some(progress) => format!("正在检查，{progress}"),
                 None => "正在检查".to_owned(),
             },
+            View::Unsupported(_) if self.require_check => "无法检查，提交已禁用".to_owned(),
             View::Unsupported(_) => "不检查，提资照旧".to_owned(),
             View::Checked { .. } if self.run.is_some() => "正在更新到最新".to_owned(),
             View::Checked { report, .. } => report.banner().1,
@@ -1797,6 +1827,15 @@ fn right_column(
                 None => "正在检查…".to_owned(),
             },
             "只查提资元素所在的库；检查只读，不排任何任务",
+        ),
+        View::Unsupported(reason) if state.require_check => note_card(
+            ui,
+            t,
+            d,
+            Status::Warn,
+            ph::PLUGS,
+            "当前服务无法完成提资前检查",
+            &format!("{reason}。请确认服务和项目配置，检查通过后才能提交。"),
         ),
         View::Unsupported(reason) => note_card(
             ui,
@@ -4467,6 +4506,50 @@ mod tests {
             panic!("{view:?}");
         };
         assert_eq!(rooms_note(&plain, report), None);
+    }
+
+    #[test]
+    fn checked_entry_requires_a_positive_result_even_if_the_route_is_missing() {
+        let q = queue();
+        let mut state = opened(&[1]);
+        state.request_checked();
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds), vec![(1, vec![refno(1)])]);
+        assert!(state.footer(&view).submit.is_err());
+        state.adopt_check(1, Outcome::Unsupported(check::UNSUPPORTED_NO_ROUTE.into()));
+        let (view, _) = tick(&mut state, &q);
+        assert!(state.footer(&view).submit.is_err());
+        let mut cmds = Vec::new();
+        state.submit(&view, &mut cmds);
+        assert!(cmds.is_empty());
+        state.request_open();
+        assert!(state.footer(&view).submit.is_err());
+        state.recheck(&mut cmds);
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (view, _) = tick(&mut state, &q);
+        assert!(state.footer(&view).submit.is_ok());
+        state.submit(&view, &mut cmds);
+        assert_eq!(lookups(&cmds), 0);
+        state.adopt_check(3, Outcome::Unsupported(check::UNSUPPORTED_NO_ROUTE.into()));
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(lookups(&cmds), 0);
+        assert!(state.footer(&view).submit.is_err());
+    }
+
+    #[test]
+    fn checked_entry_does_not_inherit_a_legacy_confirmation() {
+        let q = queue();
+        let mut state = confirming(&q);
+        state.request_checked();
+        assert!(press_confirm(&mut state).is_empty());
+        let mut other = q;
+        other.health = Some(task_queue::Health {
+            data_face: "read-through".into(),
+            ..Default::default()
+        });
+        let (view, cmds) = tick(&mut state, &other);
+        assert!(cmds.is_empty());
+        assert!(state.footer(&view).submit.is_err());
     }
 
     #[test]

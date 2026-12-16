@@ -232,6 +232,7 @@ impl Demo {
         }
         match action {
             Action::Open => self.state.request_open(),
+            Action::OpenChecked => self.state.request_checked(),
             Action::Check { epoch, refnos } => {
                 // 「分批检查中」停在问到一半：只报进度，不给结果。
                 if self.scene == Scene::Checking {

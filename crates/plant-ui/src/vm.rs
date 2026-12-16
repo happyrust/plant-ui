@@ -119,6 +119,22 @@ impl ServiceVersionsVm {
 /// 外壳原则：宁可少一格，也不摆一个永远是 0 的假数字。所以 gen-model 侧口径的
 /// 已应用 sesno / 文件 sesno / 待更新批次 / 待重试单元不进这里，等 M4-4 定下
 /// 两仓库的数据边界后再补。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickHit {
+    pub refno: RefU64,
+    pub point_mm: [f32; 3],
+    pub distance_mm: f32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectionSummary {
+    pub refno: RefU64,
+    pub name: String,
+    pub noun: String,
+    pub dbnum: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WorkbenchVm {
     /// 项目名（标题栏芯片 + 状态栏）。
@@ -167,6 +183,17 @@ pub struct WorkbenchVm {
     pub tree_reveal: Option<RefU64>,
     /// 模型树（M1-2）。
     pub tree: TreeVm,
+    /// Empty unless the user is filtering the already downloaded tree.
+    pub tree_filter: String,
+    pub tree_matches: Vec<RefU64>,
+    pub isolated: bool,
+    /// One frame of ordered, visible, distinct ray intersections. Some(empty)
+    /// is a genuine background click, distinct from not receiving a reply.
+    pub pick_result: Option<Vec<PickHit>>,
+    pub measuring: bool,
+    /// Column-major world-to-clip transform of the current 3D texture.
+    pub measurement_projection: Option<[[f32; 4]; 4]>,
+    pub selection_summary: Vec<SelectionSummary>,
     /// 属性视图（M1-3）。
     pub props: PropsVm,
     /// 选中元素的房间归属（右键「查看所属房间」子菜单与「房间」页签共用），
@@ -217,6 +244,7 @@ pub struct WorkbenchVm {
     pub search: SearchVm,
     /// 应用运行日志。
     pub logs: LogsVm,
+    pub jobs: crate::workbench::jobs::History,
     /// 三维视口的画面（M1-5 是占位纹理，M3 换成 Bevy 的渲染目标）。
     /// `None` = 还没有可画的东西。
     pub view3d: Option<View3dVm>,
@@ -378,6 +406,24 @@ pub struct Selection {
 }
 
 impl Selection {
+    pub fn from_ordered(refnos: &[RefU64]) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let items: Vec<_> = refnos.iter().copied().filter(|r| seen.insert(*r)).collect();
+        Self {
+            anchor: items.first().copied(),
+            cursor: items.last().copied(),
+            items,
+        }
+    }
+
+    pub fn append(&mut self, refno: RefU64) {
+        if !self.contains(refno) {
+            self.items.push(refno);
+        }
+        self.cursor = Some(refno);
+        self.anchor = Some(refno);
+    }
+
     pub fn single(refno: RefU64) -> Self {
         Self {
             items: vec![refno],

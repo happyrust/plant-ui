@@ -604,6 +604,7 @@ pub enum Cmd {
     LocateElement(aios_core::RefU64),
     /// 展开 / 折叠模型树节点；子层未加载时由 App 侧懒加载。
     ToggleExpand(aios_core::RefU64),
+    FilterTree(String),
     /// 属性面板提交了一次改值（回车或失焦）。`attr` 是真实属性名，
     /// `value` 是已按类型校验过的显示串。
     EditAttr {
@@ -721,6 +722,15 @@ pub enum Cmd {
     SetBackgroundMonitoring(bool),
     /// 打开设置任务窗。
     OpenSettings,
+    ToggleTheme,
+    SaveTools(Box<workbench::ribbon::Preferences>),
+    ToggleCommandSplit,
+    ToggleQueueHeight,
+    TrackTask {
+        task_id: String,
+        dbnum: u32,
+    },
+    RevealTask(String),
     /// 打开帮助与快捷键指引窗口。
     OpenHelp,
     /// 打开「关于 三维布置平台」窗口并刷新前后端版本信息。
@@ -803,6 +813,17 @@ pub enum Cmd {
     /// 点击三维视口；坐标是离屏渲染纹理的归一化 UV。
     /// 测量态下宿主把它当取点，否则当模型拾取——判断哪一种归宿主。
     PickViewport([f32; 2]),
+    /// A confirmed viewport choice. A preview never edits the selection.
+    ChooseViewport {
+        refno: RefU64,
+        append: bool,
+    },
+    PreviewViewport(Option<RefU64>),
+    /// Keep a selected world point under the pointer when the inspector opens.
+    AnchorViewport {
+        world_mm: [f32; 3],
+        shift: f32,
+    },
     /// 指针掠过三维视口；坐标同 [`Self::PickViewport`]。`None` = 指针离开视口或落在浮层上。
     ///
     /// 与 `PickViewport` 分开：悬停是连续动作（E3D 的 active 预选色），拾取是一次性语义动作。

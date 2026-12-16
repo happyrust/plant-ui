@@ -135,6 +135,11 @@ impl TreeSourceKind {
 #[serde(default)]
 pub struct Settings {
     pub theme: Theme,
+    /// Opt in to the legacy E3D grey background independently of the UI theme.
+    pub e3d_background: bool,
+    pub tools: crate::workbench::ribbon::Preferences,
+    /// Opt in only. Browsing an empty scope is read-only by default.
+    pub generate_on_display: bool,
     pub density: Density,
     pub model_api_url: String,
     pub data_api_url: String,
@@ -174,6 +179,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: Theme::Light,
+            e3d_background: false,
+            tools: Default::default(),
+            generate_on_display: false,
             density: Density::Standard,
             model_api_url: DEFAULT_MODEL_API_URL.to_owned(),
             data_api_url: DEFAULT_DATA_API_URL.to_owned(),
@@ -209,6 +217,16 @@ pub struct State {
 }
 
 impl State {
+    pub fn set_tools(&mut self, tools: crate::workbench::ribbon::Preferences) {
+        self.saved.tools = tools.clone();
+        self.draft.tools = tools;
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.saved.theme = theme;
+        self.draft.theme = theme;
+    }
+
     pub fn open(&mut self) {
         self.draft = self.saved.clone();
         self.open = true;
@@ -313,7 +331,14 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
                     setting_row(
                         ui,
                         t,
-                        "界面密度",
+                        "使用 E3D 灰色背景",
+                "默认视口背景跟随亮色或深色主题。勾选后使用渲染外观的灰色背景设置。",
+                |ui| { ui.checkbox(&mut state.draft.e3d_background, ""); },
+            );
+            setting_row(
+                ui,
+                t,
+                "界面密度",
                         "影响字号、行高和控件尺寸",
                         |ui| {
                             widgets::segmented(
@@ -338,6 +363,9 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
                             ui.checkbox(&mut state.draft.tree_full_names, "");
                         },
                     );
+                    setting_row(ui, t, "显示时自动补齐模型", "默认仅查询已有模型。启用后，显示空范围可能向服务端提交生成任务。", |ui| {
+                        ui.checkbox(&mut state.draft.generate_on_display, "");
+                    });
                     setting_row(
                         ui,
                         t,
@@ -611,7 +639,7 @@ fn look_rows(
         ui,
         t,
         "背景渐变",
-        "BackgroundGradient：背景色 grey 在上 → 端色白在下的纵向渐变；关掉是纯 grey",
+        "启用 E3D 灰色背景时生效。关闭渐变后使用纯灰色。",
         |ui| {
             ui.add_enabled(e3d, egui::Checkbox::new(&mut look.gradient, ""));
         },

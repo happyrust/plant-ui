@@ -14,7 +14,181 @@ use crate::style::widgets::{self, Eye, PaneNote, PaneState, RowIcon, RowTag, Tre
 use crate::vm::{DimensionsVm, RoomVm, RowVisibility, Selection, TreeRowVm, TreeVm, WorkbenchVm};
 use crate::{Cmd, ModelAction};
 
+/// Filter by occurrence, not by refno. Group references can appear under more
+/// than one parent. A reverse pass retains just the relevant ancestor paths.
+pub fn filtered_rows(
+    mut rows: Vec<TreeRowVm>,
+    query: &str,
+) -> (Vec<TreeRowVm>, Vec<aios_core::RefU64>) {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return (rows, Vec::new());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut matches = Vec::new();
+    let mut keep = vec![false; rows.len()];
+    let mut needed_parent = None;
+    for (i, row) in rows.iter_mut().enumerate().rev() {
+        let hit = row.name.to_lowercase().contains(&needle)
+            || row.full_name.to_lowercase().contains(&needle)
+            || row.noun.to_lowercase().contains(&needle)
+            || row.refno.to_string().contains(&needle)
+            || row.refno.to_e3d_id().contains(&needle);
+        let ancestor = needed_parent == Some(row.depth);
+        if hit || ancestor {
+            keep[i] = true;
+            row.expandable = ancestor.then_some(true);
+            needed_parent = row.depth.checked_sub(1);
+            if hit {
+                matches.push(row.refno);
+            }
+        }
+    }
+    matches.reverse();
+    matches.retain(|r| seen.insert(*r));
+    let mut keep = keep.into_iter();
+    rows.retain(|_| keep.next().unwrap_or(false));
+    (rows, matches)
+}
+
+#[derive(Default)]
+pub(super) struct Filter {
+    pub(super) open: bool,
+    focus: bool,
+    text: String,
+    undo: Option<Selection>,
+    isolated_by_filter: bool,
+}
+
+impl Filter {
+    pub(super) fn summon(&mut self) {
+        self.open = true;
+        self.focus = true;
+    }
+
+    fn bar(&mut self, ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+        let id = Id::unique("workbench-tree-filter");
+        let mut close = self.open
+            && !egui::Popup::is_any_open(ui.ctx())
+            && (!ui.ctx().text_edit_focused() || ui.memory(|m| m.has_focus(id)))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        egui::Frame::new()
+            .fill(t.bg_panel)
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = egui::vec2(d.px(4.), d.px(2.));
+                ui.horizontal(|ui| {
+                    if !self.open {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!(
+                                        "{}  筛选模型树",
+                                        ph::MAGNIFYING_GLASS
+                                    ))
+                                    .color(t.text_muted),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("筛选已加载的节点  Ctrl+F")
+                            .clicked()
+                        {
+                            self.summon();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new("Ctrl+F")
+                                    .font(Font::micro(d))
+                                    .color(t.text_muted),
+                            );
+                        });
+                    } else {
+                        if std::mem::take(&mut self.focus) {
+                            ui.memory_mut(|m| m.request_focus(id));
+                        }
+                        let input = ui.add(
+                            egui::TextEdit::singleline(&mut self.text)
+                                .id(id)
+                                .desired_width((ui.available_width() - d.px(36.)).max(24.))
+                                .hint_text("名称、类型或参考号"),
+                        );
+                        if input.changed() {
+                            cmds.push(Cmd::FilterTree(self.text.clone()));
+                        }
+                        close |= ui.button(ph::X).on_hover_text("退出筛选  Esc").clicked();
+                    }
+                });
+                if self.open && !self.text.trim().is_empty() {
+                    let ready = vm.tree_filter == self.text && !vm.tree_matches.is_empty();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} 项", vm.tree_matches.len()))
+                                .color(t.accent),
+                        );
+                        if ui.add_enabled(ready, egui::Button::new("全选")).clicked() {
+                            self.undo.get_or_insert_with(|| vm.selection.clone());
+                            cmds.push(Cmd::SetSelection(Selection::from_ordered(&vm.tree_matches)));
+                        }
+                        if ui
+                            .add_enabled(
+                                ready
+                                    && vm.view3d.as_ref().is_some_and(|v| v.live)
+                                    && (!vm.isolated || self.isolated_by_filter),
+                                egui::Button::new("隐藏其他"),
+                            )
+                            .on_disabled_hover_text("需启动三维视口并退出已有隔离")
+                            .clicked()
+                        {
+                            self.isolated_by_filter = true;
+                            cmds.push(Cmd::Model(ModelAction::Isolate {
+                                refnos: vm.tree_matches.clone(),
+                                matching: crate::IsolateMatching::RefnoOrOwner,
+                            }));
+                        }
+                        if ui
+                            .add_enabled(
+                                self.undo.is_some() || self.isolated_by_filter,
+                                egui::Button::new("撤销"),
+                            )
+                            .clicked()
+                        {
+                            if let Some(old) = self.undo.take() {
+                                cmds.push(Cmd::SetSelection(old));
+                            }
+                            if std::mem::take(&mut self.isolated_by_filter) && vm.isolated {
+                                cmds.push(Cmd::Model(ModelAction::ExitIsolate));
+                            }
+                        }
+                    });
+                }
+            });
+        if close {
+            ui.memory_mut(|m| m.surrender_focus(id));
+            *self = Self::default();
+            cmds.push(Cmd::FilterTree(String::new()));
+        }
+    }
+}
+
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    rows_ui(ui, t, d, vm, cmds);
+}
+
+pub(super) fn show_filtered(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    vm: &WorkbenchVm,
+    filter: &mut Filter,
+    cmds: &mut Vec<Cmd>,
+) {
+    ui.spacing_mut().item_spacing.y = 0.;
+    filter.bar(ui, t, d, vm, cmds);
+    rows_ui(ui, t, d, vm, cmds);
+}
+
+fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
     match &vm.tree {
         TreeVm::Loading => {
             note(ui, t, d, PaneState::Loading, ph::SPINNER, "正在连接数据源…");
@@ -33,7 +207,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                 d,
                 PaneState::Empty,
                 ph::TREE_STRUCTURE,
-                "当前库下没有 SITE",
+                if vm.tree_filter.trim().is_empty() {
+                    "当前库下没有 SITE"
+                } else {
+                    "已加载节点中没有匹配项，按 Ctrl+K 全局定位"
+                },
             );
         }
         TreeVm::Ready(rows) => {
@@ -170,11 +348,15 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                                 }
                             } else if out.response.double_clicked()
                                 && row.expandable.is_some()
+                                && vm.tree_filter.trim().is_empty()
                                 && !on_caret
                             {
                                 cmds.push(Cmd::ToggleExpand(row.refno));
                             } else if out.response.clicked() {
-                                if on_caret && !out.response.double_clicked() {
+                                if on_caret
+                                    && !out.response.double_clicked()
+                                    && vm.tree_filter.trim().is_empty()
+                                {
                                     cmds.push(Cmd::ToggleExpand(row.refno));
                                 } else if !out.response.double_clicked() {
                                     let mods = ui.input(|i| i.modifiers);
@@ -199,6 +381,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                                     t,
                                     d,
                                     row,
+                                    vm.tree_filter.trim().is_empty(),
                                     &vm.selection,
                                     &vm.rooms,
                                     &vm.room_refnos,
@@ -280,6 +463,7 @@ fn row_menu(
     t: &Tokens,
     d: Density,
     row: &TreeRowVm,
+    allow_expand: bool,
     selection: &Selection,
     rooms: &RoomVm,
     room_refnos: &std::collections::HashSet<aios_core::RefU64>,
@@ -296,7 +480,7 @@ fn row_menu(
     };
 
     let mut grouped = false;
-    if let Some(open) = row.expandable {
+    if allow_expand && let Some(open) = row.expandable {
         let (icon, label) = if open {
             (ph::CARET_DOWN, "折叠")
         } else {
@@ -1142,6 +1326,47 @@ mod tests {
 
     /// 分组成员既在主位置又在 GPSET 下：同一个 refno 两行，行 id 不能撞——撞了 egui 会把
     /// 两行的交互混成一个，右键菜单也跟着串。同一行在帧与帧之间的 id 则必须不变。
+    #[test]
+    fn filtering_reveals_only_matching_paths_without_mutating_collapse_or_selection() {
+        let row = |n: u64, depth: usize, name: &str| TreeRowVm {
+            refno: RefU64(n),
+            depth: depth as _,
+            name: name.to_owned(),
+            full_name: name.to_owned(),
+            noun: "EQUI".into(),
+            expandable: Some(false),
+            loading: false,
+            visibility: RowVisibility::Unloaded,
+            next_visible: true,
+            dimension_branch: None,
+            parent: None,
+            group: None,
+            unresolved: 0,
+            group_view_unsupported: false,
+        };
+        let rows = vec![
+            row(1, 0, "ROOT"),
+            row(2, 1, "A"),
+            row(3, 2, "PUMP"),
+            row(4, 1, "B"),
+            row(5, 2, "SPARE"),
+            row(6, 0, "GROUP"),
+            row(3, 1, "PUMP"),
+        ];
+        let (shown, matches) = super::filtered_rows(rows.clone(), " pump ");
+        assert_eq!(matches, vec![RefU64(3)]);
+        assert_eq!(
+            shown.iter().map(|r| r.refno.0).collect::<Vec<_>>(),
+            vec![1, 2, 3, 6, 3]
+        );
+        assert_eq!(shown[0].expandable, Some(true));
+        assert_eq!(shown[2].expandable, None);
+        assert!(super::filtered_rows(rows.clone(), "unknown").0.is_empty());
+        let restored = super::filtered_rows(rows, "  ").0;
+        assert_eq!(restored.len(), 7);
+        assert!(restored.iter().all(|r| r.expandable == Some(false)));
+    }
+
     #[test]
     fn a_member_listed_under_a_group_keeps_its_own_row_id() {
         let primary = TreeRowVm {

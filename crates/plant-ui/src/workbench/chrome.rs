@@ -61,6 +61,22 @@ pub fn title_bar(
                     if dock_toggle(ui, t, d, DockSide::Left, vis.left).clicked() {
                         cmds.push(Cmd::ToggleDock(DockSide::Left));
                     }
+                    if ui
+                        .add(widgets::tool_btn(
+                            t,
+                            d,
+                            if t.dark { ph::SUN } else { ph::MOON },
+                            false,
+                        ))
+                        .on_hover_text(if t.dark {
+                            "切换到亮色主题"
+                        } else {
+                            "切换到深色主题"
+                        })
+                        .clicked()
+                    {
+                        cmds.push(Cmd::ToggleTheme);
+                    }
                     notification_bell(ui, t, d);
                     divider(ui, t, d);
                     user_badge(ui, t, d, vm);
@@ -98,7 +114,14 @@ pub fn title_bar(
     hairline(ui, t);
 }
 
-pub fn command_bar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+pub(super) fn command_bar(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    vm: &WorkbenchVm,
+    ribbon: &mut super::ribbon::State,
+    cmds: &mut Vec<Cmd>,
+) {
     ui.spacing_mut().item_spacing.y = 0.0;
     egui::Frame::new()
         .fill(t.bg_panel)
@@ -106,246 +129,235 @@ pub fn command_bar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: 
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_height(d.command_bar_h());
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S1;
-
-                // 导航历史摆在最左（S1-D）：浏览器 / 资源管理器 / IDE 的箭头都在这儿，
-                // 而且与右边那组撤销 / 重做拉开——两组放一起最容易被当成同一回事。
-                nav_shortcuts(ui, &vm.nav, cmds);
-                nav_buttons(ui, t, d, &vm.nav, cmds);
-                ui.add_space(space::S2);
-                divider(ui, t, d);
-                ui.add_space(space::S2);
-
-                let project = ui.add(command_menu_button(d, "项目", true));
-                let project_popup = egui::Popup::menu(&project);
-                open_menu_marker(ui, t, d, &project, project_popup.is_open());
-                project_popup.show(|ui| {
-                    ui.set_min_width(d.px(236.0));
-                    if ui
-                        .add(command_menu_action(
-                            d,
-                            ph::FOLDER_OPEN,
-                            "打开项目…",
-                            "选择配置",
-                        ))
-                        .clicked()
-                    {
-                        cmds.push(Cmd::OpenProjectPicker);
-                        ui.close();
-                    }
-                    ui.separator();
-                    // 没连上库时取回工作无从谈起：没有树可重查，也没有
-                    // 模型可重载。禁用而不是隐藏——菜单项换位置比灰着更难找。
-                    //
-                    // 重新生成 / 清理跑着的时候也灰。那一趟正在逐个删掉（并重做）库里的产物，
-                    // 中间插一次清场重装，重装的是一份删了一半的模型。
-                    let busy = vm.get_work_busy;
-                    let regen = vm.regen_busy;
-                    let label = if busy {
-                        "正在取回工作…"
-                    } else {
-                        "取回工作"
-                    };
-                    let get_work = ui
-                        .add_enabled(
-                            vm.data_source_ok && !busy && !regen,
-                            command_menu_action(
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), d.px(30.)),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = space::S1;
+                    nav_shortcuts(ui, &vm.nav, cmds);
+                    nav_buttons(ui, t, d, &vm.nav, cmds);
+                    divider(ui, t, d);
+                    let project = ui.add(command_menu_button(d, "项目", true));
+                    let project_popup = egui::Popup::menu(&project);
+                    open_menu_marker(ui, t, d, &project, project_popup.is_open());
+                    project_popup.show(|ui| {
+                        ui.set_min_width(d.px(236.0));
+                        if ui
+                            .add(command_menu_action(
                                 d,
-                                ph::ARROW_CLOCKWISE,
-                                label,
-                                if busy || regen {
-                                    "请稍候"
-                                } else {
-                                    "GET WORK"
-                                },
-                            ),
-                        )
-                        .on_disabled_hover_text(if busy {
-                            "取回工作正在进行"
-                        } else if regen {
-                            "重新生成 / 清理模型正在进行"
-                        } else {
-                            "连接数据源后可用"
-                        });
-                    if get_work.clicked() {
-                        cmds.push(Cmd::GetWork);
-                        ui.close();
-                    }
-                    for (enabled, label, tip) in [
-                        (false, "手动取回", "不轮询后台。点击「取回工作」刷新树和已加载的模型。"),
-                        (true, "后台监控", "定期查看任务和库版本，有变化时提示，仍需手动取回。"),
-                    ] {
-                        if ui.radio(vm.background_monitoring == enabled, label)
-                            .on_hover_text(tip)
+                                ph::FOLDER_OPEN,
+                                "打开项目…",
+                                "选择配置",
+                            ))
                             .clicked()
                         {
-                            if vm.background_monitoring != enabled {
-                                cmds.push(Cmd::SetBackgroundMonitoring(enabled));
-                            }
+                            cmds.push(Cmd::OpenProjectPicker);
                             ui.close();
                         }
-                    }
-                    if let Some(detail) = vm.update_notice.as_deref() {
-                        ui.label(
-                            RichText::new(update_notice_text(vm.update_processing, false))
-                                .font(Font::micro(d))
-                                .color(t.text_muted),
-                        )
-                        .on_hover_text(detail);
-                    }
-                    // 取回工作只取界面。哪一枚水位落后于文件时，
-                    // 这一行是唯一告诉人「该去的是另一个入口」的地方。
-                    if let Some(lag) = vm.watermark_lag.filter(|l| !l.is_empty()) {
-                        ui.label(
-                            RichText::new(watermark_hint(lag))
-                                .font(Font::micro(d))
-                                .color(t.text_muted),
-                        );
-                    }
-                    ui.separator();
-                    // 虚拟孔洞预览（ADR-0031）：导入 AMS 提资表，布尔结果只改画面、
-                    // 不写回正式模型。与取回工作同理，连不上库时没得映射，灰掉。
-                    if ui
-                        .add_enabled(
-                            vm.data_source_ok,
-                            command_menu_action(d, ph::CIRCLE_DASHED, "导入虚拟孔洞…", "AMS 提资表"),
-                        )
-                        .on_disabled_hover_text("连接数据源后可用")
-                        .clicked()
-                    {
-                        cmds.push(Cmd::ImportVirtualHoles);
-                        ui.close();
-                    }
-                });
-                update_notice_chip(ui, t, d, vm);
+                        ui.separator();
+                        // 没连上库时取回工作无从谈起：没有树可重查，也没有
+                        // 模型可重载。禁用而不是隐藏——菜单项换位置比灰着更难找。
+                        //
+                        // 重新生成 / 清理跑着的时候也灰。那一趟正在逐个删掉（并重做）库里的产物，
+                        // 中间插一次清场重装，重装的是一份删了一半的模型。
+                        let busy = vm.get_work_busy;
+                        let regen = vm.regen_busy;
+                        let label = if busy {
+                            "正在取回工作…"
+                        } else {
+                            "取回工作"
+                        };
+                        let get_work = ui
+                            .add_enabled(
+                                vm.data_source_ok && !busy && !regen,
+                                command_menu_action(
+                                    d,
+                                    ph::ARROW_CLOCKWISE,
+                                    label,
+                                    if busy || regen {
+                                        "请稍候"
+                                    } else {
+                                        "GET WORK"
+                                    },
+                                ),
+                            )
+                            .on_disabled_hover_text(if busy {
+                                "取回工作正在进行"
+                            } else if regen {
+                                "重新生成 / 清理模型正在进行"
+                            } else {
+                                "连接数据源后可用"
+                            });
+                        if get_work.clicked() {
+                            cmds.push(Cmd::GetWork);
+                            ui.close();
+                        }
+                        for (enabled, label, tip) in [
+                            (
+                                false,
+                                "手动取回",
+                                "不轮询后台。点击「取回工作」刷新树和已加载的模型。",
+                            ),
+                            (
+                                true,
+                                "后台监控",
+                                "定期查看任务和库版本，有变化时提示，仍需手动取回。",
+                            ),
+                        ] {
+                            if ui
+                                .radio(vm.background_monitoring == enabled, label)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                if vm.background_monitoring != enabled {
+                                    cmds.push(Cmd::SetBackgroundMonitoring(enabled));
+                                }
+                                ui.close();
+                            }
+                        }
+                        if let Some(detail) = vm.update_notice.as_deref() {
+                            ui.label(
+                                RichText::new(update_notice_text(vm.update_processing, false))
+                                    .font(Font::micro(d))
+                                    .color(t.text_muted),
+                            )
+                            .on_hover_text(detail);
+                        }
+                        // 取回工作只取界面。哪一枚水位落后于文件时，
+                        // 这一行是唯一告诉人「该去的是另一个入口」的地方。
+                        if let Some(lag) = vm.watermark_lag.filter(|l| !l.is_empty()) {
+                            ui.label(
+                                RichText::new(watermark_hint(lag))
+                                    .font(Font::micro(d))
+                                    .color(t.text_muted),
+                            );
+                        }
+                        ui.separator();
+                        // 虚拟孔洞预览（ADR-0031）：导入 AMS 提资表，布尔结果只改画面、
+                        // 不写回正式模型。与取回工作同理，连不上库时没得映射，灰掉。
+                        if ui
+                            .add_enabled(
+                                vm.data_source_ok,
+                                command_menu_action(
+                                    d,
+                                    ph::CIRCLE_DASHED,
+                                    "导入虚拟孔洞…",
+                                    "AMS 提资表",
+                                ),
+                            )
+                            .on_disabled_hover_text("连接数据源后可用")
+                            .clicked()
+                        {
+                            cmds.push(Cmd::ImportVirtualHoles);
+                            ui.close();
+                        }
+                    });
+                    update_notice_chip(ui, t, d, vm);
 
-                let create = ui.add(command_menu_button(d, "创建", true));
-                let create_popup = egui::Popup::menu(&create);
-                open_menu_marker(ui, t, d, &create, create_popup.is_open());
-                create_popup.show(|ui| {
-                    ui.set_min_width(d.px(236.0));
-                    if ui
-                        .add(command_menu_action(
-                            d,
-                            ph::SHARE_NETWORK,
-                            "三维数据接口",
-                            "创建提资任务",
-                        ))
-                        .clicked()
-                    {
-                        cmds.push(Cmd::OpenDataPublish);
-                        ui.close();
-                    }
-                    // 新入口，与上面那一项并排：同一组提资接口，多一道提资前检查（数据不是最新就先更新，
-                    // 追平了才让提交）。旧的那一项原样保留。
-                    if ui
-                        .add(command_menu_action(
-                            d,
-                            ph::SHIELD_CHECK,
-                            "三维数据提资",
-                            "先检查再提资",
-                        ))
-                        .clicked()
-                    {
-                        cmds.push(Cmd::DataHandover(crate::data_handover::Action::Open));
-                        ui.close();
-                    }
-                    if ui
-                        .add(command_menu_action(
-                            d,
-                            ph::HAND_POINTING,
-                            "手动提资接口",
-                            "手动创建提资任务",
-                        ))
-                        .clicked()
-                    {
-                        cmds.push(Cmd::OpenManualDataPublish);
-                        ui.close();
-                    }
-                });
+                    let create = ui.add(command_menu_button(d, "创建", true));
+                    let create_popup = egui::Popup::menu(&create);
+                    open_menu_marker(ui, t, d, &create, create_popup.is_open());
+                    create_popup.show(|ui| {
+                        ui.set_min_width(d.px(236.0));
+                        if ui
+                            .add(command_menu_action(
+                                d,
+                                ph::SHARE_NETWORK,
+                                "三维数据接口",
+                                "创建提资任务",
+                            ))
+                            .clicked()
+                        {
+                            cmds.push(Cmd::OpenDataPublish);
+                            ui.close();
+                        }
+                        // 新入口，与上面那一项并排：同一组提资接口，多一道提资前检查（数据不是最新就先更新，
+                        // 追平了才让提交）。旧的那一项原样保留。
+                        if ui
+                            .add(command_menu_action(
+                                d,
+                                ph::SHIELD_CHECK,
+                                "三维数据提资",
+                                "先检查再提资",
+                            ))
+                            .clicked()
+                        {
+                            cmds.push(Cmd::DataHandover(crate::data_handover::Action::Open));
+                            ui.close();
+                        }
+                        if ui
+                            .add(command_menu_action(
+                                d,
+                                ph::HAND_POINTING,
+                                "手动提资接口",
+                                "手动创建提资任务",
+                            ))
+                            .clicked()
+                        {
+                            cmds.push(Cmd::OpenManualDataPublish);
+                            ui.close();
+                        }
+                    });
 
-                for (name, hint) in [
-                    ("元件库", "元件库尚未接入当前工作台"),
-                    ("插件", "插件管理尚未接入当前工作台"),
-                ] {
-                    ui.add_enabled(false, command_menu_button(d, name, false))
-                        .on_disabled_hover_text(hint);
-                }
-                if ui.add(command_menu_button(d, "设置", false)).clicked() {
-                    cmds.push(Cmd::OpenSettings);
-                }
-                let help = ui.add(command_menu_button(d, "帮助", true));
-                let help_popup = egui::Popup::menu(&help);
-                open_menu_marker(ui, t, d, &help, help_popup.is_open());
-                help_popup.show(|ui| {
-                    ui.set_min_width(d.px(236.0));
-                    if ui
-                        .add(command_menu_action(
-                            d,
-                            ph::QUESTION,
-                            "使用指引与快捷键",
-                            "操作与视图",
-                        ))
-                        .clicked()
-                    {
-                        cmds.push(Cmd::OpenHelp);
-                        ui.close();
+                    if ui.add(command_menu_button(d, "设置", false)).clicked() {
+                        cmds.push(Cmd::OpenSettings);
                     }
-                    if ui
-                        .add(command_menu_action(
-                            d,
-                            ph::TERMINAL_WINDOW,
-                            "命令行参考",
-                            "运行 help",
-                        ))
-                        .clicked()
-                    {
-                        cmds.push(Cmd::FocusPane(super::Pane::CommandLine));
-                        cmds.push(Cmd::SubmitCommand("help".to_owned()));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .add(command_menu_action(
-                            d,
-                            ph::INFO,
-                            crate::help::ABOUT_TITLE,
-                            crate::help::PRODUCT_VERSION,
-                        ))
-                        .clicked()
-                    {
-                        cmds.push(Cmd::OpenAbout);
-                        ui.close();
-                    }
-                });
+                    let help = ui.add(command_menu_button(d, "帮助", true));
+                    let help_popup = egui::Popup::menu(&help);
+                    open_menu_marker(ui, t, d, &help, help_popup.is_open());
+                    help_popup.show(|ui| {
+                        ui.set_min_width(d.px(236.0));
+                        if ui
+                            .add(command_menu_action(
+                                d,
+                                ph::QUESTION,
+                                "使用指引与快捷键",
+                                "操作与视图",
+                            ))
+                            .clicked()
+                        {
+                            cmds.push(Cmd::OpenHelp);
+                            ui.close();
+                        }
+                        if ui
+                            .add(command_menu_action(
+                                d,
+                                ph::TERMINAL_WINDOW,
+                                "命令行参考",
+                                "运行 help",
+                            ))
+                            .clicked()
+                        {
+                            cmds.push(Cmd::FocusPane(super::Pane::CommandLine));
+                            cmds.push(Cmd::SubmitCommand("help".to_owned()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add(command_menu_action(
+                                d,
+                                ph::INFO,
+                                crate::help::ABOUT_TITLE,
+                                crate::help::PRODUCT_VERSION,
+                            ))
+                            .clicked()
+                        {
+                            cmds.push(Cmd::OpenAbout);
+                            ui.close();
+                        }
+                    });
 
-                ui.add_space(space::S2);
-                divider(ui, t, d);
-                ui.add_space(space::S2);
-                for (icon, hint) in [
-                    (ph::ARROW_COUNTER_CLOCKWISE, "撤销"),
-                    (ph::ARROW_CLOCKWISE, "重做"),
-                    (ph::FLOPPY_DISK, "保存"),
-                ] {
-                    ui.add_enabled(false, widgets::tool_btn(t, d, icon, false))
-                        .on_disabled_hover_text(format!("{hint}功能尚未接入"));
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            vm.data_source_ok,
-                            widgets::button(t, d, "模型更新")
-                                .icon(ph::ARROWS_CLOCKWISE)
-                                .primary(),
-                        )
-                        .clicked()
-                    {
-                        cmds.push(Cmd::OpenModelUpdate);
-                    }
-                });
-            });
+                    divider(ui, t, d);
+                    ribbon.tabs(ui, t, d, cmds);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), d.px(35.)),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ribbon.tools(ui, t, d, vm, cmds);
+                },
+            );
         });
     hairline(ui, t);
 }
@@ -773,9 +785,7 @@ fn version_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &m
             Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
-        let text_galley = ui
-            .painter()
-            .layout_no_wrap(tag, Font::mono_micro(d), fg);
+        let text_galley = ui.painter().layout_no_wrap(tag, Font::mono_micro(d), fg);
         ui.painter()
             .galley(rect.center() - text_galley.size() * 0.5, text_galley, fg);
     }
@@ -786,7 +796,10 @@ fn version_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &m
 }
 
 fn version_badge_tooltip(vm: &WorkbenchVm) -> String {
-    let mut lines = vec![format!("前端 (plant-ui): {}", crate::help::app_version_tag())];
+    let mut lines = vec![format!(
+        "前端 (plant-ui): {}",
+        crate::help::app_version_tag()
+    )];
     if !vm.versions.backend_version.trim().is_empty() {
         lines.push(format!(
             "模型后端 (aios-database): {}",
@@ -895,7 +908,11 @@ fn user_detail_popup(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
     let display = profile.badge_label(&vm.user);
     let two_line_name = !chinese.is_empty() && !account.is_empty() && chinese != account;
     let card_w = d.px(236.0);
-    let header_h = if two_line_name { d.px(34.0) } else { d.px(28.0) };
+    let header_h = if two_line_name {
+        d.px(34.0)
+    } else {
+        d.px(28.0)
+    };
 
     ui.set_width(card_w);
     ui.set_max_width(card_w);
@@ -1045,7 +1062,11 @@ fn user_detail_row(
                 } else {
                     t.text_secondary
                 };
-                let font = if mono { Font::mono_micro(d) } else { Font::micro(d) };
+                let font = if mono {
+                    Font::mono_micro(d)
+                } else {
+                    Font::micro(d)
+                };
                 ui.label(RichText::new(text).font(font).color(color));
             });
         },
@@ -1375,14 +1396,20 @@ mod tests {
         assert_eq!(guest.avatar_initial("user"), "U");
         assert_eq!(guest.role_label(), "—");
 
-        assert_eq!(super::compact_auth_source("普华跳转 (/forward)"), "普华跳转");
+        assert_eq!(
+            super::compact_auth_source("普华跳转 (/forward)"),
+            "普华跳转"
+        );
         assert_eq!(
             super::compact_auth_source("未认证（匿名访问）"),
             "未认证（匿名访问）"
         );
         assert_eq!(super::compact_auth_source("  "), "未认证");
         assert_eq!(super::compact_major_and_role(&with_cn), "GY · 设计人员");
-        assert_eq!(super::compact_major_and_role(&account_only), "test · 普通用户");
+        assert_eq!(
+            super::compact_major_and_role(&account_only),
+            "test · 普通用户"
+        );
         assert_eq!(super::compact_major_and_role(&guest), "");
     }
 
@@ -1487,7 +1514,7 @@ mod tests {
         let rendered = crate::workbench::painted_text(|ui| {
             let mut cmds = Vec::new();
             super::title_bar(ui, &t, d, &vm, vis, &mut search, &mut cmds);
-            super::command_bar(ui, &t, d, &vm, &mut cmds);
+            super::command_bar(ui, &t, d, &vm, &mut Default::default(), &mut cmds);
         });
         assert!(rendered.contains("三维布置平台"), "{rendered}");
         assert!(rendered.contains("V1.0"), "{rendered}");

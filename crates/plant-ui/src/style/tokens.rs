@@ -200,7 +200,7 @@ impl Density {
         self.px(38.0)
     }
     pub fn command_bar_h(self) -> f32 {
-        self.px(40.0)
+        self.px(65.0)
     }
     pub fn status_bar_h(self) -> f32 {
         self.px(26.0)

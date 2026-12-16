@@ -145,6 +145,9 @@ pub fn search_box(
     }
     let summoned = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
 
+    if summoned {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
     let text_rect = frame_and_text_rect(ui, t, d, rect, focused, state.input.is_empty());
     let hint = if text_rect.width() >= d.px(104.0) {
         "搜索名称或参考号"
@@ -167,9 +170,6 @@ pub fn search_box(
             .text_color(t.text_primary)
             .hint_text(RichText::new(hint).color(t.text_muted)),
     );
-    if summoned {
-        response.request_focus();
-    }
     if response.changed() {
         state.cursor = 0;
     }

@@ -815,8 +815,11 @@ fn show_app(
             app.settings_state.saved.density,
         );
     }
-    if let Some(refno) = view3d.take_picked() {
-        app.handle_cmds(ctx, vec![Cmd::LocateElement(refno)]);
+    app.vm.pick_result = view3d.take_pick_hits();
+    if let Some(hits) = &mut app.vm.pick_result {
+        for hit in hits {
+            hit.name = app.tree.label(hit.refno);
+        }
     }
     // 装载计时（T0）：帧间隔在取网格进度之前量，落定那一帧也算进「期间」。
     app.tick_load_timing();
@@ -848,6 +851,14 @@ fn show_app(
             .to_owned()
     });
     // 导航历史抄的相机：这一帧的位姿，与下面 `camera_rot` 同拍。
+    app.vm.isolated = view3d.is_isolated();
+    app.vm.measurement_projection = app.vm.measuring.then(|| {
+        (view3d.clip_from_world
+            * bevy::prelude::Mat4::from_scale(bevy::prelude::Vec3::splat(
+                plant_ui_view3d::MODEL_SCALE,
+            )))
+        .to_cols_array_2d()
+    });
     app.camera_pose = Some(view3d.camera_pose);
     // 渲染统计量不量跟着设置里那一格走（HUD 上的「统计」拨的就是它）；值没变时视口那边什么都不做。
     view3d.set_stats_enabled(app.settings_state.saved.viewport_stats);
@@ -855,7 +866,7 @@ fn show_app(
         texture: view3d.texture,
         size: egui::vec2(view3d.size.x as f32, view3d.size.y as f32),
         live: true,
-        measurement_active: false,
+        measurement_active: app.vm.measuring,
         camera_rot: view3d.camera_rot,
         axis_labels: view3d.axis_labels,
         grid_cell_mm: view3d.grid_cell_mm,
@@ -876,7 +887,11 @@ fn show_app(
             })
             .collect(),
         // 视口底色跟着视口此刻生效的外观走（E3D 外观移植计划）：纹理空白处透明，底色由绘制层画。
-        background: look_background(view3d.look()),
+        background: if app.settings_state.saved.e3d_background {
+            look_background(view3d.look())
+        } else {
+            None
+        },
         line_layers: app.line_layers,
         // 渲染统计：关着时视口不量，这里是 `None`，绘制层就不画那块读数。
         stats: view3d.stats().cloned(),
@@ -891,6 +906,11 @@ fn show_app(
             app.ui(ui);
         });
     // 主选中一并下发：E3D 外观把它染 CE 黄，其余选中染 highlight 白。
+    let appearance = &app.settings_state.saved;
+    view3d.set_theme_background((!appearance.e3d_background).then(|| {
+        let palette = appearance.theme.tokens();
+        (palette.viewport_top, palette.viewport_bottom)
+    }));
     view3d.set_selection(app.vm.selection.to_vec(), app.vm.selection.primary());
     // 屏幕缩放一并下发：选中描边的宽度按逻辑点定，高分屏上要乘它。
     view3d.set_pixels_per_point(ctx.pixels_per_point());
@@ -928,6 +948,8 @@ fn show_app(
     for command in app.view3d_commands.drain(..) {
         match command {
             Cmd::PickViewport(uv) => view3d.pick(uv),
+            Cmd::PreviewViewport(target) => view3d.preview(target),
+            Cmd::AnchorViewport { world_mm, shift } => view3d.anchor_viewport(world_mm, shift),
             Cmd::HoverViewport(uv) => view3d.hover(uv),
             Cmd::Camera(gesture) => view3d.camera(gesture),
             Cmd::Model(action) => view3d.model(action),
@@ -1183,11 +1205,20 @@ impl TreeModel {
 
     /// 按展开状态 DFS 展平可见行。只在结构变化时调用，绘制层逐帧只读。
     fn flatten(&self, scopes: &HashMap<RefU64, Vec<RefU64>>) -> Vec<TreeRowVm> {
+        self.flatten_cached(scopes, false)
+    }
+
+    fn flatten_cached(
+        &self,
+        scopes: &HashMap<RefU64, Vec<RefU64>>,
+        include_collapsed: bool,
+    ) -> Vec<TreeRowVm> {
         /// `branch` 是走到这一层时头上最近的 BRAN（右键「查看尺寸标注」的靶子，计划 B2）：
         /// 顺着 DFS 往下带，比每行回头爬一遍父链便宜，也不用绘制层自己找父行。
         #[allow(clippy::too_many_arguments)]
         fn walk(
             model: &TreeModel,
+            include_collapsed: bool,
             scopes: &HashMap<RefU64, Vec<RefU64>>,
             parent: Option<RefU64>,
             nodes: &[EleTreeNode],
@@ -1232,12 +1263,13 @@ impl TreeModel {
                 });
                 // 分组让树不再是树：GPSET 的成员里可以有 GPWL / GPSET 自己。已在这条
                 // 路径上的节点再出现时只画这一行、不往下展，数据成环也转得出来。
-                if expandable == Some(true)
+                if (include_collapsed || expandable == Some(true))
                     && let Some(kids) = model.children.get(&refno)
                     && on_path.insert(refno)
                 {
                     walk(
                         model,
+                        include_collapsed,
                         scopes,
                         Some(refno),
                         kids,
@@ -1254,6 +1286,7 @@ impl TreeModel {
         let mut on_path = HashSet::new();
         walk(
             self,
+            include_collapsed,
             scopes,
             None,
             &self.roots,
@@ -1264,6 +1297,7 @@ impl TreeModel {
         );
         walk(
             self,
+            include_collapsed,
             scopes,
             None,
             &self.group_roots,
@@ -2775,6 +2809,8 @@ impl App {
         if startup.is_none() {
             // 宿主没交底（浏览器端）：服务地址仍旧由 `base_url()` 那条链解出来；三维外观由 `start()` 按站点
             // 默认 + 地址栏覆盖算好交底，没交就是出厂位。
+            #[cfg(target_arch = "wasm32")]
+            settings_store::restore_browser_preferences(&mut adopted);
             adopted.model_api_url = model_update_api::base_url();
             adopted.data_api_url = data_publish_api::base_url();
             if let Some(look) = settings_store::browser_look() {
@@ -2809,6 +2845,7 @@ impl App {
         settings_state.tree_source_lock =
             startup.and_then(|startup| startup.tree_source.lock_notice());
         let tree_full_names = adopted.tree_full_names;
+        let tools = adopted.tools.clone();
         settings_state.adopt(adopted);
         let initial_auth_user = data_publish_api::initial_user();
         let fallback_name = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
@@ -2837,7 +2874,7 @@ impl App {
                 },
                 ..Default::default()
             },
-            state: WorkbenchState::default(),
+            state: WorkbenchState::with_tools(tools),
             model_update: ModelUpdateVm::default(),
             model_update_state: ModelUpdateState::default(),
             rooms_overview: RoomBrowserVm::default(),
@@ -2990,6 +3027,12 @@ impl App {
                     );
                     self.logs.info(&mut self.vm.logs, msg);
                     self.vm.data_source_ok = true;
+                    if self.vm.project != info.project
+                        || self.mdb != info.mdb
+                        || self.namespace != info.ns
+                    {
+                        self.vm.jobs = Default::default();
+                    }
                     self.vm.project = info.project;
                     self.desi_dbs = info.db_nums;
                     self.vm.search.scope_dbs = self.desi_dbs.len();
@@ -4402,6 +4445,7 @@ impl App {
                             if let Some(preview) = wizard_preview.as_ref() {
                                 self.queue.remember_manual_preview(preview, &receipt);
                             }
+                            self.vm.jobs.enqueued("模型更新", &receipt);
                             self.logs.info(&mut self.vm.logs, receipt.summary());
                             for warning in &receipt.warnings {
                                 self.logs
@@ -4432,6 +4476,9 @@ impl App {
                 // 尽快出现；失败按 code 分型进日志（`not_found` = 这一档服务端没有这条路由，D9）。
                 data::Evt::ModelRebuild { dbnum, result } => match result {
                     Ok(receipt) => {
+                        self.vm
+                            .jobs
+                            .track("整库重算", receipt.dbnum, &receipt.task_id);
                         self.logs.info(&mut self.vm.logs, receipt.summary());
                         self.poll_queue_now();
                     }
@@ -4815,8 +4862,14 @@ impl App {
         endpoint: &str,
         result: anyhow::Result<data_publish_api::SubmitResult>,
     ) {
+        if result.is_err() {
+            self.vm
+                .jobs
+                .receipt(label, false, "服务未确认提交成功，详见日志");
+        }
         match result {
             Ok(response) => {
+                self.vm.jobs.receipt(label, true, &response.message);
                 let mut message = format!("{label} 已提交（{endpoint}）：{}", response.message);
                 if let Some(login_url) = response.login_url.filter(|url| !url.trim().is_empty()) {
                     message.push_str(&format!("；登录地址：{login_url}"));
@@ -5094,10 +5147,26 @@ impl App {
             match cmd {
                 Cmd::SelectElement(refno) => self.select(refno),
                 Cmd::SetSelection(selection) => self.set_selection(selection),
+                Cmd::ChooseViewport { refno, append } => {
+                    if append {
+                        let mut selection = self.vm.selection.clone();
+                        selection.append(refno);
+                        self.set_selection(selection);
+                        dirty |= matches!(self.reveal_tree(refno, false, false), Locate::Ready);
+                    } else {
+                        dirty |= matches!(self.locate(refno, false), Locate::Ready);
+                    }
+                }
                 // 日志行上点元素名过来的定位。祖先链要现查时这一帧还没什么可展平的，
                 // 但选中与属性已经换过去了，界面不会看着像没反应。
                 Cmd::LocateElement(refno) => {
                     dirty |= matches!(self.locate(refno, false), Locate::Ready);
+                }
+                Cmd::FilterTree(query) => {
+                    if self.vm.tree_filter != query {
+                        self.vm.tree_filter = query;
+                        dirty |= matches!(self.vm.tree, TreeVm::Ready(_));
+                    }
                 }
                 Cmd::ToggleExpand(refno) => {
                     if self.tree.expanded.remove(&refno) {
@@ -5297,6 +5366,29 @@ impl App {
                 Cmd::OpenProjectPicker => self.project_picker_state.open = true,
                 Cmd::LoadProject(_) => self.project_picker_state.open = false,
                 Cmd::OpenSettings => self.settings_state.open(),
+                Cmd::ToggleCommandSplit => self.state.toggle_command_split(),
+                Cmd::ToggleQueueHeight => self.state.toggle_queue_height(),
+                Cmd::TrackTask { task_id, dbnum } => {
+                    self.vm.jobs.track("设计库任务", dbnum, &task_id);
+                    self.state.focus(Pane::Jobs);
+                }
+                Cmd::RevealTask(id) => self.state.reveal_task(id),
+                Cmd::SaveTools(tools) => {
+                    self.settings_state.set_tools(*tools);
+                    let saved = self.settings_state.saved.clone();
+                    self.persist_settings(&saved);
+                }
+                Cmd::ToggleTheme => {
+                    let mut next = self.settings_state.saved.clone();
+                    next.theme = match next.theme {
+                        settings::Theme::Light => settings::Theme::Dark,
+                        settings::Theme::Dark => settings::Theme::Light,
+                    };
+                    theme_tokens::apply(ctx, &next.theme.tokens(), next.density);
+                    self.settings_state.set_theme(next.theme);
+                    self.persist_settings(&next);
+                    ctx.request_repaint();
+                }
                 Cmd::OpenHelp => self.help_state.open_help(),
                 Cmd::OpenAbout => {
                     self.help_state.open_about();
@@ -5660,6 +5752,9 @@ impl App {
                     }
                     dirty = true;
                 }
+                Cmd::Model(plant_ui::ModelAction::ToggleMeasure) => {
+                    self.vm.measuring = !self.vm.measuring;
+                }
                 Cmd::Model(action) => {
                     match action {
                         action @ (plant_ui::ModelAction::Focus(_)
@@ -5724,6 +5819,8 @@ impl App {
                 }
                 command @ (Cmd::PickViewport(_)
                 | Cmd::HoverViewport(_)
+                | Cmd::PreviewViewport(_)
+                | Cmd::AnchorViewport { .. }
                 | Cmd::Camera(_)
                 | Cmd::ResizeViewport(_)
                 | Cmd::SetViewportGrid(_)
@@ -6025,6 +6122,10 @@ impl App {
     /// 接着发。这时返回同样是空，调用方照旧把目标交给查询那一路——查空那一臂认得排着队的，
     /// 不标「未加载」。
     fn begin_auto_generate(&mut self, targets: Vec<RefU64>, reason: String) -> Vec<RefU64> {
+        // This gate covers empty records, a cached negative result and a late probe.
+        if !self.settings_state.saved.generate_on_display {
+            return Vec::new();
+        }
         let targets: Vec<RefU64> = targets
             .into_iter()
             .filter(|target| !self.auto_generate_attempted.contains(target))
@@ -6448,6 +6549,13 @@ impl App {
                 }
             }
         }
+        let background = outcomes
+            .iter()
+            .filter(|(_, r)| matches!(generate_outcome(r), GenerateOutcome::Background))
+            .count();
+        self.vm
+            .jobs
+            .generation(&run.label, display.len(), failures.len(), background);
         self.mutation = if failures.is_empty() {
             None
         } else {
@@ -6990,13 +7098,47 @@ impl App {
 
     /// 换一整个选择集。属性只跟主选中，主选中没变就不重新查——
     /// Ctrl 点掉一个非主选中的元素时选择集变了而主选中没变，那一下不该打库。
+    fn refresh_selection_summary(&mut self) {
+        self.vm.selection_summary = if self.vm.selection.len() > 1 {
+            // Index once for Ctrl+F → 全选 rather than walking the tree for each row.
+            let selected: HashSet<_> = self.vm.selection.iter().collect();
+            let mut nodes = HashMap::with_capacity(selected.len());
+            for node in self
+                .tree
+                .root_nodes()
+                .chain(self.tree.children.values().flatten())
+            {
+                let id = node.refno.refno();
+                if selected.contains(&id) {
+                    nodes.entry(id).or_insert(node);
+                }
+            }
+            self.vm
+                .selection
+                .iter()
+                .map(|refno| {
+                    let node = nodes.get(&refno);
+                    plant_ui::vm::SelectionSummary {
+                        refno,
+                        name: node.map_or_else(|| refno.to_string(), |n| n.name.clone()),
+                        noun: node.map(|n| n.noun.clone()).unwrap_or_default(),
+                        dbnum: self.tree.dbnum_of(refno),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // 视口右键菜单的尺寸标注靶子跟着主选中走（计划 B2）。
+    }
+
     fn set_selection(&mut self, selection: Selection) {
         if self.vm.selection == selection {
             return;
         }
         let before = self.vm.selection.primary();
         self.vm.selection = selection;
-        // 视口右键菜单的尺寸标注靶子跟着主选中走（计划 B2）。
+        self.refresh_selection_summary();
         self.sync_selection_branch();
         if before != self.vm.selection.primary() {
             self.clear_room_xray();
@@ -8080,10 +8222,17 @@ impl App {
         self.model_progress_until = None;
         self.pending_room_frame = None;
         self.vm.model_load = None;
+        self.vm.measuring = false;
+        self.vm.pick_result = None;
+        self.vm.selection_summary.clear();
+        self.state.end_tree_filter();
+        self.vm.tree_filter.clear();
+        self.vm.tree_matches.clear();
         self.tree = TreeModel::default();
         self.tube_visibility.clear();
         self.tube_pending.clear();
         self.vm.data_source_ok = false;
+        self.vm.jobs = Default::default();
         self.vm.project.clear();
         self.mdb.clear();
         self.namespace.clear();
@@ -8264,8 +8413,21 @@ impl App {
             &self.model_scopes,
             &self.tree.visibility,
         );
-        self.vm.tree = TreeVm::Ready(self.tree.flatten(&self.model_scopes));
+        self.vm.tree_matches.clear();
+        self.vm.tree = if self.vm.tree_filter.trim().is_empty() {
+            TreeVm::Ready(self.tree.flatten(&self.model_scopes))
+        } else {
+            let (rows, matches) = workbench::tree::filtered_rows(
+                self.tree.flatten_cached(&self.model_scopes, true),
+                &self.vm.tree_filter,
+            );
+            self.vm.tree_matches = matches;
+            TreeVm::Ready(rows)
+        };
         self.vm.element_count = self.tree.element_count();
+        if self.vm.selection.len() > 1 {
+            self.refresh_selection_summary();
+        }
         // 树变了，主选中头上的 BRAN 可能这才加载到（视口拾取 -> 定位 -> 祖先落地）。
         self.sync_selection_branch();
         // 同理，主选中那一行这才展开出来、认得出是 PANEL 的话，房间 X-Ray 补查一次。
@@ -9973,6 +10135,18 @@ mod tests {
     /// （需求口径）。钉住五处接线：显示方向才发探针与默认生成（隐藏只查不生）；库级
     /// 结论「没有模型」直接进生成不绕 records；查空先试生成、发不出去才收
     /// 「未加载」；每 refno 每会话只自动一发；自动趟尊重生成期间翻成隐藏的方向。
+    #[test]
+    fn display_is_read_only_until_automatic_generation_is_explicitly_enabled() {
+        assert!(!plant_ui::settings::Settings::default().generate_on_display);
+        let source = include_str!("main.rs");
+        let begin = source.split_once("fn begin_auto_generate(").unwrap().1;
+        let gate = begin
+            .find("if !self.settings_state.saved.generate_on_display")
+            .unwrap();
+        assert!(gate < begin.find("self.queue_auto_generate(").unwrap());
+        assert!(gate < begin.find("self.start_auto_generate(").unwrap());
+    }
+
     #[test]
     fn display_regenerates_when_dbnum_has_no_model() {
         let source = include_str!("main.rs");
@@ -12606,7 +12780,14 @@ impl App {
     fn refresh_mesh_dir_status(&mut self) {}
     fn browse_mesh_dir(&mut self) {}
     fn poll_mesh_dir_pick(&mut self, _ctx: &egui::Context) {}
-    fn persist_settings(&mut self, _saved: &settings::Settings) {}
+    fn persist_settings(&mut self, saved: &settings::Settings) {
+        if !settings_store::save_browser_preferences(saved) {
+            self.logs.warn(
+                &mut self.vm.logs,
+                "浏览器未允许保存偏好，本次设置仅在当前页面生效".to_owned(),
+            );
+        }
+    }
 }
 
 impl App {
@@ -12743,6 +12924,9 @@ impl App {
         }
         if let Some(saved) = saved {
             theme_tokens::apply(ui.ctx(), &saved.theme.tokens(), saved.density);
+            if !saved.generate_on_display && !self.auto_generate_queue.is_empty() {
+                self.discard_auto_generate_queue("已关闭显示时自动补齐模型");
+            }
             let moved = self.model_api_url != saved.model_api_url;
             let data_moved = self.data_api_url != saved.data_api_url;
             self.model_api_url = saved.model_api_url.clone();
@@ -12786,6 +12970,7 @@ impl App {
                 self.vm.versions.data_service_error = None;
             }
             if moved || data_moved {
+                self.vm.jobs = Default::default();
                 self.data_handover_state.endpoint_changed();
                 self.drop_stale_handover_check();
                 self.request_service_versions();

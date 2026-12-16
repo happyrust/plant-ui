@@ -5,10 +5,13 @@
 
 pub mod chrome;
 pub mod command_line;
+pub mod jobs;
 pub mod logs;
 pub mod panes;
 pub mod pbs_tree;
+mod picking;
 pub mod props;
+pub mod ribbon;
 pub mod room;
 pub mod room_tree;
 pub mod search;
@@ -41,7 +44,7 @@ impl Default for DockVisibility {
         Self {
             left: true,
             bottom: true,
-            right: true,
+            right: false,
         }
     }
 }
@@ -70,7 +73,7 @@ fn dock_side_of(pane: Pane) -> Option<DockSide> {
         Pane::ModelTree | Pane::RoomTree | Pane::PbsTree | Pane::Spooling => Some(DockSide::Left),
         // 虚拟孔洞与属性 / 房间同一格页签：都是「选中一条记录看详情」的右侧面板。
         Pane::Properties | Pane::Room | Pane::VirtualHoles => Some(DockSide::Right),
-        Pane::CommandLine | Pane::Logs | Pane::TaskQueue | Pane::IncrementRecords => {
+        Pane::CommandLine | Pane::Logs | Pane::TaskQueue | Pane::Jobs | Pane::IncrementRecords => {
             Some(DockSide::Bottom)
         }
         Pane::View3d => None,
@@ -144,88 +147,266 @@ pub(crate) fn jump_scroll_to(
 pub struct WorkbenchState {
     dock: DockState<Pane>,
     vis: DockVisibility,
+    auto_properties: bool,
+    last_selection: Option<aios_core::RefU64>,
+    split_command: bool,
+    expanded_queue: bool,
+    // Window size at the time of the last deliberate layout change.
+    dock_size: egui::Vec2,
     command: command_line::State,
     room_tree: room_tree::State,
     pbs_tree: pbs_tree::State,
     queue: crate::task_queue::State,
     records: crate::increment_records::State,
     search: search::State,
+    tree_filter: tree::Filter,
+    ribbon: ribbon::State,
 }
 
 impl Default for WorkbenchState {
     fn default() -> Self {
         let vis = DockVisibility::default();
         Self {
-            dock: build_dock(vis),
+            dock: build_dock(vis, false, false, egui::vec2(1366., 660.)),
+            auto_properties: false,
+            last_selection: None,
+            split_command: false,
+            expanded_queue: false,
+            dock_size: egui::Vec2::ZERO,
             vis,
             command: command_line::State::default(),
             room_tree: room_tree::State::default(),
             pbs_tree: pbs_tree::State::default(),
-            queue: crate::task_queue::State::default(),
+            queue: crate::task_queue::State::new(crate::task_queue::Filter::All),
             records: crate::increment_records::State::default(),
             search: search::State::default(),
+            tree_filter: tree::Filter::default(),
+            ribbon: Default::default(),
         }
     }
 }
 
-/// 按三侧可见性搭出 dock 布局。全可见时与设计稿一致：中央三维视图，左 19% 模型树，
-/// 右侧属性 / 房间，底部命令行 40% + 日志 / 任务队列 60%（画板 S12 的页签分组）。
-///
-/// 收起某侧就是跳过那一刀，其余各刀比例不变——**收 / 展一次会回到这套默认比例，
-/// 不保留用户手动拖过的分隔条**：egui_dock 0.20 没有「藏起整棵子树再原样放回」的
-/// 原语，硬存硬恢复比重建更容易在层级里出错，这里选了可预期的重建。
-fn build_dock(vis: DockVisibility) -> DockState<Pane> {
+/// Split below the entire workbench first. The queue keeps its width when the
+/// inspector appears and offers three 30-point rows at standard density.
+/// Tab strip + controls + column labels + three 30-point rows, including dividers.
+const TREE_WIDTH: f32 = 248.0;
+fn tree_fraction(width: f32) -> f32 {
+    (TREE_WIDTH / width.max(1.)).clamp(0.14, 0.34)
+}
+
+fn queue_fraction(height: f32, expanded: bool) -> f32 {
+    if expanded {
+        0.38
+    } else {
+        1.0 - (192.0 / height.max(1.0)).clamp(0.16, 0.48)
+    }
+}
+
+fn build_dock(
+    vis: DockVisibility,
+    split: bool,
+    expanded: bool,
+    size: egui::Vec2,
+) -> DockState<Pane> {
     let mut dock = DockState::new(vec![Pane::View3d]);
-    {
-        let surface = dock.main_surface_mut();
-        let mut center = NodeIndex::root();
-        if vis.left {
-            // 房间树跟在模型树后面同一组：都是「浏览库里有什么」的左侧导航，与 plant3d-web
-            // 把它做成模型树里的子页签是同一个位置感。Spooling 也归这一组——它同样在回答
-            // 「库里有哪几段管」，只是走另一条层级（不经过 SITE）。
-            let [c, _left] = surface.split_left(
-                center,
-                0.19,
-                vec![
-                    Pane::ModelTree,
-                    Pane::RoomTree,
-                    Pane::PbsTree,
-                    Pane::Spooling,
-                ],
-            );
-            center = c;
+    let surface = dock.main_surface_mut();
+    let mut center = NodeIndex::root();
+    if vis.bottom {
+        let mut tabs = vec![
+            Pane::TaskQueue,
+            Pane::Jobs,
+            Pane::Logs,
+            Pane::IncrementRecords,
+        ];
+        if !split {
+            tabs.push(Pane::CommandLine);
         }
-        if vis.right {
-            // 房间与属性同一格页签（S13-B 的右侧面板分组）；虚拟孔洞是同一类
-            // 「记录列表 + 详情」面板，并进这一格。
-            let [c, _right] = surface.split_right(
-                center,
-                0.76,
-                vec![Pane::Properties, Pane::Room, Pane::VirtualHoles],
-            );
-            center = c;
+        let fraction = queue_fraction(size.y, expanded);
+        let [top, bottom] = surface.split_below(center, fraction, tabs);
+        center = top;
+        if split {
+            surface.split_left(bottom, 0.34, vec![Pane::CommandLine]);
         }
-        if vis.bottom {
-            // 任务队列与日志同一排页签：两者都是「余光扫一眼」的监控面，而命令行要
-            // 和它们同时看得见，所以不并进同一格。
-            let [_center, bottom] = surface.split_below(center, 0.7, vec![Pane::CommandLine]);
-            let [_command, _logs] = surface.split_right(
-                bottom,
-                0.4,
-                vec![Pane::Logs, Pane::TaskQueue, Pane::IncrementRecords],
-            );
-        }
+    }
+    let mut width = size.x.max(1.);
+    if vis.left {
+        let fraction = tree_fraction(width);
+        center = surface.split_left(
+            center,
+            fraction,
+            vec![
+                Pane::ModelTree,
+                Pane::RoomTree,
+                Pane::PbsTree,
+                Pane::Spooling,
+            ],
+        )[0];
+        width *= 1.0 - fraction;
+    }
+    if vis.right {
+        surface.split_right(center, inspector_fraction(width), inspector_tabs());
     }
     dock
 }
 
+fn inspector_tabs() -> Vec<Pane> {
+    vec![Pane::Properties, Pane::Room, Pane::VirtualHoles]
+}
+
+fn inspector_fraction(width: f32) -> f32 {
+    1.0 - (286. / width.max(1.)).clamp(0.16, 0.40)
+}
+
 impl WorkbenchState {
+    pub fn with_tools(prefs: ribbon::Preferences) -> Self {
+        Self {
+            ribbon: ribbon::State::new(prefs),
+            ..Default::default()
+        }
+    }
+
+    /// Automatic selection changes must not reset a dragged separator, the
+    /// current browser tab, a detached pane or the command line split.
+    // 只调整仍处于默认位置的分隔条。独立窗口、拖过的分隔条和用户重排的页签保留原位。
+    fn resize_dock(&mut self, size: egui::Vec2) {
+        let previous = std::mem::replace(&mut self.dock_size, size);
+        if previous == egui::Vec2::ZERO {
+            self.rebuild();
+            return;
+        }
+        if (previous.y - size.y).abs() > 0.5
+            && self.vis.bottom
+            && let egui_dock::Node::Vertical(split) =
+                &mut self.dock.main_surface_mut()[NodeIndex::root()]
+            && (split.fraction - queue_fraction(previous.y, self.expanded_queue)).abs() < 0.003
+        {
+            split.fraction = queue_fraction(size.y, self.expanded_queue);
+        }
+        if (previous.x - size.x).abs() <= 0.5 {
+            return;
+        }
+        let (mut old_width, mut width) = (previous.x, size.x);
+        let top = if self.vis.bottom {
+            NodeIndex::root().left()
+        } else {
+            NodeIndex::root()
+        };
+        if self.vis.left {
+            if !matches!(self.dock.find_main_surface_tab(&Pane::ModelTree), Some((node, _)) if node == top.left())
+            {
+                return;
+            }
+            let egui_dock::Node::Horizontal(split) = &mut self.dock.main_surface_mut()[top] else {
+                return;
+            };
+            old_width *= 1. - split.fraction;
+            if (split.fraction - tree_fraction(previous.x)).abs() < 0.003 {
+                split.fraction = tree_fraction(size.x);
+            }
+            width *= 1. - split.fraction;
+        }
+        let center = if self.vis.left { top.right() } else { top };
+        if self.vis.right
+            && let Some((node, _)) = self.dock.find_main_surface_tab(&Pane::Properties)
+            && node == center.right()
+            && let egui_dock::Node::Horizontal(split) = &mut self.dock.main_surface_mut()[center]
+            && (split.fraction - inspector_fraction(old_width)).abs() < 0.003
+        {
+            split.fraction = inspector_fraction(width);
+        }
+    }
+
+    fn sync_properties(&mut self, primary: Option<aios_core::RefU64>) {
+        if self.last_selection == primary {
+            return;
+        }
+        self.last_selection = primary;
+        if primary.is_some() && !self.vis.right {
+            if let Some((node, _)) = self.dock.find_main_surface_tab(&Pane::View3d) {
+                let mut width = self.dock_size.x;
+                if let Some(parent) = node.parent()
+                    && let egui_dock::Node::Horizontal(split) = &self.dock.main_surface()[parent]
+                {
+                    width *= if node.is_left() {
+                        split.fraction
+                    } else {
+                        1. - split.fraction
+                    };
+                }
+                self.dock.main_surface_mut().split_right(
+                    node,
+                    inspector_fraction(width),
+                    inspector_tabs(),
+                );
+                self.vis.right = true;
+                self.auto_properties = true;
+            }
+        } else if primary.is_none() && self.auto_properties {
+            if self.is_pane_active(Pane::Properties) {
+                for pane in inspector_tabs() {
+                    if let Some(path) = self.dock.find_tab(&pane) {
+                        self.dock.remove_tab(path);
+                    }
+                }
+                self.vis.right = false;
+            }
+            self.auto_properties = false;
+        }
+    }
+
+    fn rebuild(&mut self) {
+        let active: Vec<_> = self
+            .dock
+            .iter_all_tabs()
+            .filter_map(|(_, pane)| self.is_pane_active(*pane).then_some(*pane))
+            .collect();
+        self.dock = build_dock(
+            self.vis,
+            self.split_command,
+            self.expanded_queue,
+            self.dock_size,
+        );
+        for pane in active {
+            if let Some(path) = self.dock.find_tab(&pane) {
+                let _ = self.dock.set_active_tab(path);
+            }
+        }
+    }
+
+    pub fn end_tree_filter(&mut self) {
+        self.tree_filter = tree::Filter::default();
+    }
+
+    pub fn reveal_task(&mut self, task_id: String) {
+        self.focus(Pane::TaskQueue);
+        self.queue.reveal(task_id);
+    }
+
+    pub fn toggle_command_split(&mut self) {
+        self.split_command = !self.split_command;
+        self.vis.bottom = true;
+        self.rebuild();
+        self.focus(Pane::TaskQueue);
+    }
+
+    pub fn toggle_queue_height(&mut self) {
+        self.expanded_queue = !self.expanded_queue;
+        if let egui_dock::Node::Vertical(split) =
+            &mut self.dock.main_surface_mut()[NodeIndex::root()]
+        {
+            split.fraction = queue_fraction(self.dock_size.y, self.expanded_queue);
+        }
+    }
+
     /// 把某个常驻视图切到前台。
     ///
     /// 「确认执行」按下之后要能自己跳到任务队列——按完一个不可撤销的按钮还得自己
     /// 去找页签，等于没说清进度在哪看（ADR-0011）。找不到那个视图就什么也不做：
     /// 用户可以把页签拖走，那是他的布局。
     pub fn focus(&mut self, pane: Pane) {
+        if dock_side_of(pane) == Some(DockSide::Right) {
+            self.auto_properties = false;
+        }
         // 目标所在的 dock 被收起时先展开它：否则「确认后跳到任务队列」这类跳转
         // 在收起态下会静默落空（find_tab 找不到那一页）。
         if let Some(side) = dock_side_of(pane) {
@@ -270,7 +451,10 @@ impl WorkbenchState {
             return;
         }
         self.vis.set(side, on);
-        self.dock = build_dock(self.vis);
+        if side == DockSide::Right {
+            self.auto_properties = false;
+        }
+        self.rebuild();
     }
 
     /// 复活死信的请求没发出去。成功那一半队列面板自己按快照收口，只有失败要宿主
@@ -291,6 +475,28 @@ pub fn show(
     state: &mut WorkbenchState,
 ) -> Vec<Cmd> {
     let mut cmds = Vec::new();
+    let area = ui.available_size()
+        - egui::vec2(
+            0.,
+            d.title_bar_h() + d.command_bar_h() + d.status_bar_h() + 3.,
+        );
+    state.resize_dock(area / d.scale());
+    state.sync_properties(vm.selection.primary());
+    state
+        .queue
+        .set_dock(state.split_command, state.expanded_queue);
+    state.ribbon.shortcuts(ui);
+    if !egui::Popup::is_any_open(ui.ctx())
+        && ui.memory(|m| m.top_modal_layer().is_none())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+    {
+        state.focus(Pane::ModelTree);
+        state.tree_filter.summon();
+    }
+    if state.tree_filter.open && !state.is_pane_active(Pane::ModelTree) {
+        state.end_tree_filter();
+        cmds.push(Cmd::FilterTree(String::new()));
+    }
     let vis = state.vis;
 
     // 外壳高度都 +1，给栏边的 1px hairline 留位。
@@ -305,7 +511,9 @@ pub fn show(
         .exact_size(d.command_bar_h() + 1.0)
         .frame(egui::Frame::NONE)
         .show_separator_line(false)
-        .show(ui, |ui| chrome::command_bar(ui, t, d, vm, &mut cmds));
+        .show(ui, |ui| {
+            chrome::command_bar(ui, t, d, vm, &mut state.ribbon, &mut cmds)
+        });
     egui::Panel::bottom("wb-status")
         .exact_size(d.status_bar_h() + 1.0)
         .frame(egui::Frame::NONE)
@@ -320,10 +528,11 @@ pub fn show(
                 vis: _,
                 command,
                 room_tree: room_tree_state,
+                tree_filter,
                 pbs_tree: pbs_tree_state,
                 queue: queue_state,
                 records: records_state,
-                search: _,
+                ..
             } = state;
             let mut viewer = panes::Viewer {
                 t,
@@ -332,6 +541,7 @@ pub fn show(
                 queue,
                 command,
                 room_tree: room_tree_state,
+                tree_filter,
                 pbs_tree: pbs_tree_state,
                 queue_state,
                 records_state,
@@ -345,6 +555,7 @@ pub fn show(
                 .show_inside(ui, &mut viewer);
         });
     // 房间树「加载模型」超过阈值的确认框是窗口级的：页签切走了它也得在，不能跟着面板画。
+    state.ribbon.palette(ui, t, d, vm, &mut cmds);
     room_tree::confirm_dialog(ui.ctx(), t, d, vm, &mut cmds);
     pbs_tree::confirm_dialog(ui.ctx(), t, d, vm, &mut cmds);
 
@@ -353,6 +564,36 @@ pub fn show(
 
 /// 无头渲染测试用：把 `draw` 真画几帧，按绘制顺序收出画了哪些字——行上标没标什么、顶上写没写提示，
 /// 只有画一遍才验得了。
+#[test]
+fn resizing_keeps_default_sidebars_readable_and_preserves_manual_splits() {
+    let mut state = WorkbenchState::default();
+    state.vis.right = true;
+    state.resize_dock(egui::vec2(1600., 700.));
+    state.resize_dock(egui::vec2(1366., 660.));
+    let top = NodeIndex::root().left();
+    let egui_dock::Node::Horizontal(tree) = &state.dock.main_surface()[top] else {
+        panic!()
+    };
+    assert!((1366. * tree.fraction - TREE_WIDTH).abs() < 0.1);
+    let egui_dock::Node::Horizontal(right) = &state.dock.main_surface()[top.right()] else {
+        panic!()
+    };
+    assert!(((1366. - TREE_WIDTH) * (1. - right.fraction) - 286.).abs() < 0.1);
+    for (node, fraction) in [(top, 0.25), (top.right(), 0.66)] {
+        let egui_dock::Node::Horizontal(split) = &mut state.dock.main_surface_mut()[node] else {
+            panic!()
+        };
+        split.fraction = fraction;
+    }
+    state.resize_dock(egui::vec2(1280., 570.));
+    for (node, fraction) in [(top, 0.25), (top.right(), 0.66)] {
+        let egui_dock::Node::Horizontal(split) = &state.dock.main_surface()[node] else {
+            panic!()
+        };
+        assert_eq!(split.fraction, fraction);
+    }
+}
+
 #[cfg(test)]
 fn painted_text(mut draw: impl FnMut(&mut egui::Ui)) -> String {
     fn collect(shape: &egui::Shape, out: &mut String) {
