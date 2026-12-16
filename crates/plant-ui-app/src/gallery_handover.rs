@@ -227,6 +227,9 @@ impl Demo {
         let Cmd::DataHandover(action) = cmd else {
             return;
         };
+        if !self.state.claim_action(&action) {
+            return;
+        }
         match action {
             Action::Open => self.state.request_open(),
             Action::Check { epoch, refnos } => {
@@ -240,6 +243,7 @@ impl Demo {
                 self.checks += 1;
             }
             Action::Update {
+                epoch,
                 lagging,
                 needs_init,
             } => {
@@ -256,14 +260,17 @@ impl Demo {
                         .collect(),
                     ..Default::default()
                 };
-                self.state.update_receipt(&receipt(&lagging));
-                self.state.update_receipt(&receipt(&needs_init));
-                self.state.update_queued();
+                self.state
+                    .adopt_update(epoch, [&receipt(&lagging), &receipt(&needs_init)], None);
                 self.stage = Stage::Running { frames: 0 };
                 self.install_queue();
             }
-            Action::Preview(_) => self.state.adopt_preview(Ok(PublishPreviewData::default())),
-            Action::LookupDeletions(_) => self.state.adopt_deletions(Ok(Vec::new())),
+            Action::Preview { epoch, .. } => self
+                .state
+                .adopt_preview(epoch, Ok(PublishPreviewData::default())),
+            Action::LookupDeletions { epoch, .. } => {
+                self.state.adopt_deletions(epoch, Ok(Vec::new()));
+            }
             Action::Publish(_) => self
                 .state
                 .adopt_published(Ok("画廊场景：已受理（未真正提交）".to_owned())),

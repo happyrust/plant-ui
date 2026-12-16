@@ -2028,7 +2028,11 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
         Req::PanelRoom(refno) => Evt::PanelRoom(refno, Ok(None)),
         Req::RoomPanels(refno) => Evt::RoomPanels(refno, Ok(Vec::new())),
         // 同理，任何房间在剧本里都查不到。
-        Req::RoomDetail(refno) => Evt::RoomDetail(refno, Ok(None)),
+        Req::RoomDetail { id, room } => Evt::RoomDetail {
+            id,
+            room,
+            result: Ok(None),
+        },
         // 剧本里没有房间，也就没有房间体。回空表：宿主据此说「不可用」，不装作截断过。
         Req::RoomVolume { epoch, room, .. } => Evt::RoomVolume {
             epoch,
@@ -2133,7 +2137,7 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             branches,
             reload_models,
         } => Evt::GetWork(Ok(engine.get_work(&branches, reload_models))),
-        Req::QueuePoll { .. } => Evt::QueuePoll(Ok(engine.poll())),
+        Req::QueuePoll { id, .. } => Evt::QueuePoll(id, Ok(engine.poll())),
         // 剧本没有历史可翻：空页、没有更早的。
         Req::OlderTasks { .. } => Evt::OlderTasks(Ok(plant_ui::task_queue::TaskList::default())),
         // 剧本没有元素级清单：空表。
@@ -2175,6 +2179,7 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
                     outcome: engine.publish_check(&refnos),
                 },
                 Ask::Update {
+                    epoch,
                     lagging,
                     needs_init,
                     ..
@@ -2183,14 +2188,16 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
                     let second =
                         (!needs_init.is_empty()).then(|| Ok(engine.execute(Some(&needs_init))));
                     Handover::Update {
+                        epoch,
                         lagging: first.map(|result| Box::new((lagging, result))),
                         needs_init: second.map(|result| Box::new((needs_init, result))),
                     }
                 }
-                Ask::Preview { .. } => {
-                    Handover::Preview(Ok(plant_ui::data_publish::PublishPreviewData::default()))
-                }
-                Ask::LookupDeletions { .. } => Handover::Deletions(Ok(Vec::new())),
+                Ask::Preview { epoch, .. } => Handover::Preview(
+                    epoch,
+                    Ok(plant_ui::data_publish::PublishPreviewData::default()),
+                ),
+                Ask::LookupDeletions { epoch, .. } => Handover::Deletions(epoch, Ok(Vec::new())),
                 Ask::Publish { request, .. } => Handover::Published(
                     request,
                     Ok(crate::data_publish_api::SubmitResult {

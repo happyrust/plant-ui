@@ -190,7 +190,10 @@ pub enum Req {
     /// X-Ray 专用轻量拓扑：一间房直属的全部 PANEL。
     RoomPanels(RefU64),
     /// 一间房的详情。`Cmd::FocusRoom` 的展开靠它拿全量成员集。
-    RoomDetail(RefU64),
+    RoomDetail {
+        id: u64,
+        room: RefU64,
+    },
     /// 房间视图的房间体（2026-09-29 直段截断计划 M1）：这间房在册面板的模型记录。
     ///
     /// 与眼睛同一条路：先 `ensure` 房间 FRMW，再经读面取实例，只留 `panels` 里那些面板的记录。
@@ -416,6 +419,7 @@ pub enum Req {
     },
     /// 队列面板的一次轮询（队列快照 + 任务表 + health + 持久欠账）。
     QueuePoll {
+        id: u64,
         base: String,
         skip_pending: bool,
         include_status: bool,
@@ -561,10 +565,11 @@ pub enum Evt {
     PanelRoom(RefU64, anyhow::Result<Option<RefU64>>),
     RoomPanels(RefU64, anyhow::Result<Vec<RefU64>>),
     /// 房间详情。`Ok(None)` = 这个 refno 在库里查不到（不是查询失败）。
-    RoomDetail(
-        RefU64,
-        anyhow::Result<Option<plant_ui_data::room::RoomDetail>>,
-    ),
+    RoomDetail {
+        id: u64,
+        room: RefU64,
+        result: anyhow::Result<Option<plant_ui_data::room::RoomDetail>>,
+    },
     /// 房间体的面板记录，只含在册面板。`Err` = 读面没走通；空表 = 在册面板都还没有模型。
     RoomVolume {
         epoch: u64,
@@ -703,7 +708,7 @@ pub enum Evt {
     /// 取回工作的整批结果。根层查不动就是整次失败——根层没了树无从谈起。
     GetWork(anyhow::Result<GetWork>),
     /// 队列面板的一次轮询结果。四份数据一起换代，不留自相矛盾的中间态。
-    QueuePoll(anyhow::Result<QueuePoll>),
+    QueuePoll(u64, anyhow::Result<QueuePoll>),
     /// 「加载更早」的一页终态任务（含 `has_more`）。
     OlderTasks(anyhow::Result<plant_ui::task_queue::TaskList>),
     /// 一条任务的元素级变化清单（带 task_id，失败也要知道是谁的）。
@@ -1237,14 +1242,18 @@ async fn handle_read(
             };
             let _ = evt_tx.send(Evt::RoomPanels(refno, r));
         }
-        Req::RoomDetail(refno) => {
+        Req::RoomDetail { id, room: refno } => {
             // 成员预览条数与「房间」页签的列表容量对齐；隔离 / 取景
             // 用的是 member_refnos 全量，不受这个数约束。
             let r = match require_mirror_feature("房间历史").await {
                 Ok(()) => plant_ui_data::room::room_detail(refno.into(), 8).await,
                 Err(error) => Err(error),
             };
-            let _ = evt_tx.send(Evt::RoomDetail(refno, r));
+            let _ = evt_tx.send(Evt::RoomDetail {
+                id,
+                room: refno,
+                result: r,
+            });
         }
         Req::RoomVolume {
             epoch,
@@ -1591,12 +1600,13 @@ async fn handle_read(
             });
         }
         Req::QueuePoll {
+            id,
             base,
             skip_pending,
             include_status,
         } => {
             let result = crate::model_update_api::poll_queue(&base, skip_pending, include_status).await;
-            let _ = evt_tx.send(Evt::QueuePoll(result));
+            let _ = evt_tx.send(Evt::QueuePoll(id, result));
         }
         Req::OlderTasks { base, before } => {
             let result = crate::model_update_api::tasks_before(&base, &before).await;

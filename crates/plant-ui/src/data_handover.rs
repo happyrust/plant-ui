@@ -1,6 +1,6 @@
 //! 「三维数据提资」任务窗（画板 S15 / S15-A / S15-B，形态见 S15-C）。
 //!
-//! 这是与旧入口「三维数据接口」（[`crate::data_publish`]）并排的**新入口**，旧窗一行不动。表单状态、
+//! 这是与旧入口「三维数据接口」（[`crate::data_publish`]）并排的新入口。表单状态、
 //! 预览子窗与确认删除子窗是从旧入口借来的（同一个 `data_publish::State`、同两段绘制）；本窗多出来的是
 //! 右栏的提资前检查、「更新到最新」与底部的硬拦——检查没放行，「提交」就一直灰着，不提供绕过
 //! （`docs/adr/0036`）。有检查在途时「提交」先灰着；「确认删除提资」开着的时候新的一次检查不再放行，这次提交
@@ -8,8 +8,7 @@
 //!
 //! 判据不在这里：一行是什么形态、整体是什么判决，都由 [`crate::data_publish_check`] 给。这里只管三件事：
 //! 什么时候去问（打开、提资元素增删、点「重新检查」、队列里这几个库的活变了、更新落定、点「更新到最新」、点「提交」），
-//! 一次「更新到最新」跑到哪了，以及把这些画出来。检查只读，不排任何任务；取回工作由宿主在任务落定时
-//! 照旧自动做，这里不另发。
+//! 一次「更新到最新」跑到哪了，以及把这些画出来。检查只读，不排任何任务。本窗不发起「取回工作」。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -64,12 +63,19 @@ pub enum Action {
     },
     /// 「更新到最新」：两份名单各发一次执行请求，落后的先发，回执到了再发需初始化的。
     Update {
+        epoch: u64,
         lagging: Vec<u32>,
         needs_init: Vec<u32>,
     },
     /// 下面三条与旧入口打的是同一组接口，回包落到本窗自己的状态上。
-    Preview(PublishRequest),
-    LookupDeletions(PublishRequest),
+    Preview {
+        epoch: u64,
+        request: PublishRequest,
+    },
+    LookupDeletions {
+        epoch: u64,
+        request: PublishRequest,
+    },
     Publish(PublishRequest),
 }
 
@@ -85,19 +91,38 @@ pub struct State {
     run: Option<Run>,
     /// 刚落定的那一次，留着说结果。
     last_run: Option<Run>,
-    /// 点了「提交」、提交前那次检查还在途。
-    submit_pending: bool,
+    submission: Submission,
+    lookup_epoch: u64,
+    preview_epoch: u64,
+    update_epoch: u64,
     /// 点了「更新到最新」、发执行请求之前那次检查还在途。
     update_pending: bool,
-    /// 「确认删除提资」上按了「确认」，可另一次检查还在途：这份提交先扣着，等那一次回来再定
-    /// （[`Self::resolve_confirm`]）。
-    held_publish: Option<PublishRequest>,
     /// 队列轮询已经说得出这台模型服务判不了（读透形态）。这时点「提交」不必再问一次。
     no_ingest: bool,
     notice: Option<Notice>,
     /// 提资元素所在的库上一次的状态签名（队列里的活 + 库登记表上的两枚水位），以及它是对着第几份检查结果记的。
     signature: check::QueueSignature,
     signature_of: u64,
+}
+
+/// 从点击提交到收到回执。只有 Sent 不能随内容变化或关窗撤回。
+#[derive(Debug, Default)]
+enum Submission {
+    #[default]
+    Idle,
+    Checking,
+    LookingUp,
+    Confirming,
+    Held(PublishRequest),
+    /// 已生成命令，宿主尚未派发。
+    Ready,
+    Sent,
+}
+
+impl Submission {
+    fn held(&self) -> bool {
+        matches!(self, Self::Held(_))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -125,12 +150,17 @@ struct Notice {
 }
 
 /// 一次「更新到最新」。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Run {
     libs: BTreeMap<u32, LibRun>,
-    /// 执行请求的回执还没到齐。
-    sending: bool,
-    queued_at: Option<Instant>,
+    phase: UpdatePhase,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UpdatePhase {
+    Ready,
+    Sending,
+    Queued(Instant),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -215,18 +245,6 @@ fn waiting_elements(report: &Report, refnos: &[RefU64]) -> Vec<RefU64> {
         .collect()
 }
 
-/// 表单、预览与确认删除是从旧入口借来的，它们发出的是旧入口的命令；换成本窗的，回包才落得回本窗。
-fn own(cmd: Cmd) -> Cmd {
-    match cmd {
-        Cmd::PreviewDataPublish(request) => Cmd::DataHandover(Action::Preview(request)),
-        Cmd::LookupDataPublishDeletions(request) => {
-            Cmd::DataHandover(Action::LookupDeletions(request))
-        }
-        Cmd::SubmitDataPublish(request) => Cmd::DataHandover(Action::Publish(request)),
-        other => other,
-    }
-}
-
 /// 一份执行回执写进日志的那一句。只说这次点名的库：全范围两三百个库，照通用回执那样把「未勾选跳过」
 /// 逐个列出来就是刷屏。`kind` 是「增量更新」或「首次导入」。
 pub fn receipt_line(kind: &str, asked: &[u32], receipt: &Enqueued) -> String {
@@ -271,6 +289,54 @@ impl State {
     pub fn request_open(&mut self) {
         self.open = true;
         self.collapsed = false;
+    }
+
+    /// 表单可以带到新连接，检查结果和待发送的命令只对原连接有效。
+    pub fn endpoint_changed(&mut self) {
+        let cancelled = !matches!(self.submission, Submission::Idle | Submission::Sent)
+            || self.update_pending
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| !matches!(run.phase, UpdatePhase::Queued(_)));
+        self.close();
+        self.last_run = None;
+        self.no_ingest = false;
+        if cancelled {
+            self.notice = Some(Notice {
+                tone: Status::Warn,
+                text: "连接已更改，请重新检查后再操作".to_owned(),
+            });
+        }
+    }
+
+    /// 宿主在派发前认领。画完窗口后设置仍可能变更，新连接不能沿用原连接的放行。
+    pub fn claim_action(&mut self, action: &Action) -> bool {
+        match action {
+            Action::Open => true,
+            Action::Check { epoch, .. } => self.checking() == Some(*epoch),
+            Action::Update { epoch, .. } => {
+                let Some(run) = self.run.as_mut() else {
+                    return false;
+                };
+                if *epoch != self.update_epoch || !matches!(run.phase, UpdatePhase::Ready) {
+                    return false;
+                }
+                run.phase = UpdatePhase::Sending;
+                true
+            }
+            Action::Preview { epoch, .. } => self.awaiting_preview(*epoch),
+            Action::LookupDeletions { epoch, .. } => {
+                *epoch == self.lookup_epoch && matches!(self.submission, Submission::LookingUp)
+            }
+            Action::Publish(_) => {
+                if !matches!(self.submission, Submission::Ready) || self.recall_changed_content() {
+                    return false;
+                }
+                self.set_submission(Submission::Sent);
+                true
+            }
+        }
     }
 
     /// 检查的回包。过期的（又发过一次、或窗已经关了）丢弃。
@@ -338,47 +404,68 @@ impl State {
         Some(format!("已查 {done} / {total}"))
     }
 
-    /// 一份执行回执：记下它点到了哪些库、各是哪条任务。
-    pub fn update_receipt(&mut self, receipt: &Enqueued) {
+    /// 同一次更新的两份回执一起落定。只排上第一份时仍跟踪已排上的库。
+    /// 返回 false 表示旧连接、已关闭的窗口或重复回执，宿主也无需写日志或刷新队列。
+    pub fn adopt_update<'a>(
+        &mut self,
+        epoch: u64,
+        receipts: impl IntoIterator<Item = &'a Enqueued>,
+        failure: Option<&str>,
+    ) -> bool {
         let Some(run) = self.run.as_mut() else {
-            return;
+            return false;
         };
-        for batch in receipt.enqueued.iter().chain(&receipt.merged) {
-            if let Some(lib) = run.libs.get_mut(&batch.dbnum) {
-                lib.named = true;
-                lib.task_id = Some(batch.task_id.clone());
+        if self.update_epoch != epoch || !matches!(run.phase, UpdatePhase::Sending) {
+            return false;
+        }
+        for receipt in receipts {
+            for batch in receipt.enqueued.iter().chain(&receipt.merged) {
+                if let Some(lib) = run.libs.get_mut(&batch.dbnum) {
+                    lib.named = true;
+                    lib.task_id = Some(batch.task_id.clone());
+                }
+            }
+            for dbnum in &receipt.already_covered {
+                if let Some(lib) = run.libs.get_mut(dbnum) {
+                    lib.named = true;
+                }
             }
         }
-        for dbnum in &receipt.already_covered {
-            if let Some(lib) = run.libs.get_mut(dbnum) {
-                lib.named = true;
-            }
-        }
-    }
-
-    /// 回执到齐：从此按队列里的活说话。回执没点到的库（已追平、被阻断）这次没有活，不等它。
-    pub fn update_queued(&mut self) {
-        let Some(run) = self.run.as_mut() else {
-            return;
-        };
-        run.sending = false;
-        run.queued_at = Some(Instant::now());
+        run.phase = UpdatePhase::Queued(Instant::now());
         for lib in run.libs.values_mut() {
             lib.done |= !lib.named;
         }
+        if let Some(reason) = failure {
+            self.notice = Some(Notice {
+                tone: Status::Error,
+                text: format!("更新没有全部提交成功：{reason}"),
+            });
+        }
+        true
     }
 
-    /// 执行请求没发成（或只发成了前一份）：已排上的照常跟，没排上的说出来。
-    pub fn update_failed(&mut self, reason: &str) {
-        self.update_queued();
-        self.notice = Some(Notice {
-            tone: Status::Error,
-            text: format!("更新没有全部提交成功：{reason}"),
-        });
+    /// 共用表单也能在预览子窗里重新提取。每次请求都单独编号。
+    fn own_preview(&mut self, cmd: Cmd) -> Cmd {
+        let Cmd::PreviewDataPublish(request) = cmd else {
+            return cmd;
+        };
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
+        Cmd::DataHandover(Action::Preview {
+            epoch: self.preview_epoch,
+            request,
+        })
     }
 
-    /// 预览的回包。
-    pub fn adopt_preview(&mut self, result: Result<PublishPreviewData, String>) {
+    fn awaiting_preview(&self, epoch: u64) -> bool {
+        self.preview_epoch == epoch
+            && self.form.preview_open
+            && matches!(self.form.preview_status, PreviewStatus::Loading)
+    }
+
+    pub fn adopt_preview(&mut self, epoch: u64, result: Result<PublishPreviewData, String>) {
+        if !self.awaiting_preview(epoch) {
+            return;
+        }
         match result {
             Ok(preview) => {
                 self.form.preview_layer = PreviewLayerChoice::Datacenter;
@@ -390,39 +477,40 @@ impl State {
         }
     }
 
-    /// 待删除提资的回包：查到了就开确认删除子窗。
-    pub fn adopt_deletions(&mut self, result: Result<Vec<DeletionCandidate>, String>) {
-        self.form.submitting = false;
-        // 待删除还在查的时候提资内容变了：查回来的是为点「提交」那一刻的那一份查的，子窗不弹，这次不交。
-        if self.content_changed() {
-            self.form.pending_request = None;
-            self.notice = Some(Notice {
-                tone: Status::Warn,
-                text: CONTENT_CHANGED.to_owned(),
-            });
-            return;
+    /// 只接收仍在等的那一次查询。关窗重开后，内容完全相同也可能是另一次提交。
+    pub fn adopt_deletions(
+        &mut self,
+        epoch: u64,
+        result: Result<Vec<DeletionCandidate>, String>,
+    ) -> bool {
+        if epoch != self.lookup_epoch || !matches!(self.submission, Submission::LookingUp) {
+            return false;
+        }
+        if self.recall_changed_content() {
+            return false;
         }
         match result {
             Ok(candidates) => {
                 self.form.deletion_candidates = candidates;
-                self.form.delete_confirmation_open = true;
+                self.set_submission(Submission::Confirming);
             }
             Err(reason) => {
-                self.form.pending_request = None;
+                self.set_submission(Submission::Idle);
                 self.notice = Some(Notice {
                     tone: Status::Error,
                     text: format!("获取待删除提资失败，这次没有提交：{reason}"),
                 });
             }
         }
+        true
     }
 
-    /// 提交的回包。`Ok` 里是接口回的那一句。
+    /// 提交的回包。只有发出去的那次等待回执。
     pub fn adopt_published(&mut self, result: Result<String, String>) {
-        self.form.submitting = false;
-        self.form.delete_confirmation_open = false;
-        self.form.pending_request = None;
-        self.form.deletion_candidates.clear();
+        if !matches!(self.submission, Submission::Sent) {
+            return;
+        }
+        self.set_submission(Submission::Idle);
         self.notice = Some(match result {
             Ok(message) => Notice {
                 tone: Status::Success,
@@ -491,49 +579,44 @@ impl State {
     /// 提资元素变了：上一句提示、等着的提交与等着的更新都不再作数。
     fn touched(&mut self) {
         self.notice = None;
-        self.submit_pending = false;
+        self.recall_changed_content();
         self.update_pending = false;
     }
 
-    /// 提资内容（标题、提资专业、提资元素）与点「提交」时记下的那一份不一样了。
-    ///
-    /// 「确认」交出去的是点「提交」那一刻的那一份（与旧入口同一个做法），而那之后表单与元素列表都还能动。
-    fn content_changed(&self) -> bool {
-        self.form.pending_request.as_ref().is_some_and(|sent| {
-            let now = &self.form.request;
-            sent.title != now.title
-                || sent.category != now.category
-                || sent.elements != now.elements
-        })
+    /// 共用表单只负责显示。按钮、子窗和快照随同一个提交阶段变化。
+    fn set_submission(&mut self, next: Submission) {
+        self.form.submitting = matches!(
+            next,
+            Submission::LookingUp | Submission::Held(_) | Submission::Ready | Submission::Sent
+        );
+        self.form.delete_confirmation_open = matches!(
+            next,
+            Submission::Confirming | Submission::Held(_) | Submission::Ready | Submission::Sent
+        );
+        if matches!(next, Submission::Idle) {
+            self.form.pending_request = None;
+            self.form.deletion_candidates.clear();
+        }
+        self.submission = next;
     }
 
-    /// 把还没发出去的这次提交收回来：关掉「确认删除提资」，底栏说一声。
     fn withdraw(&mut self, why: &str) {
-        self.form.delete_confirmation_open = false;
-        self.form.pending_request = None;
-        self.form.deletion_candidates.clear();
-        // 扣着没发的那一份不会有回包来把「提交中」放下，在这里放。
-        if self.held_publish.take().is_some() {
-            self.form.submitting = false;
-        }
+        self.set_submission(Submission::Idle);
         self.notice = Some(Notice {
             tone: Status::Warn,
             text: why.to_owned(),
         });
     }
 
-    /// 「确认删除提资」开着、提交请求还没发出去，提资内容却变了：把这次提交收回来。
-    ///
-    /// 不收回的话，移出的元素照样被交出去、新加的没有交；这扇窗此后也只检查列表里现有的元素，被移出的那个
-    /// 再有新保存就没人盯了。已经发出去的不追。
-    fn recall_changed_content(&mut self) {
-        if !self.form.delete_confirmation_open || !self.content_changed() {
-            return;
-        }
-        if self.form.submitting && self.held_publish.is_none() {
-            return;
+    /// 比对完整表单。删除勾选项只加入确认时的副本，不改变这里的原始快照。
+    fn recall_changed_content(&mut self) -> bool {
+        if matches!(self.submission, Submission::Idle | Submission::Sent)
+            || self.form.pending_request.as_ref() == Some(&self.form.request)
+        {
+            return false;
         }
         self.withdraw(CONTENT_CHANGED);
+        true
     }
 
     fn start_check(&mut self, refnos: Vec<RefU64>, cmds: &mut Vec<Cmd>) {
@@ -567,15 +650,7 @@ impl State {
     /// 发起一次「更新到最新」：记下这次更新，回给宿主要发的那条命令。按钮点下去走的就是它；组件画廊摆
     /// 「更新中」形态时也经它进来，所以是公开的。
     pub fn begin_update(&mut self, lagging: &[u32], needs_init: &[u32]) -> Cmd {
-        self.update_started(lagging, needs_init);
-        Cmd::DataHandover(Action::Update {
-            lagging: lagging.to_vec(),
-            needs_init: needs_init.to_vec(),
-        })
-    }
-
-    /// 「更新到最新」按下的那一刻：回执到齐之前按钮不许再亮。
-    fn update_started(&mut self, lagging: &[u32], needs_init: &[u32]) {
+        self.update_epoch = self.update_epoch.wrapping_add(1);
         let mut libs = BTreeMap::new();
         for (dbnums, first_import) in [(lagging, false), (needs_init, true)] {
             for dbnum in dbnums {
@@ -590,27 +665,41 @@ impl State {
         }
         self.run = Some(Run {
             libs,
-            sending: true,
-            queued_at: None,
+            phase: UpdatePhase::Ready,
         });
         self.last_run = None;
         self.notice = None;
+        Cmd::DataHandover(Action::Update {
+            epoch: self.update_epoch,
+            lagging: lagging.to_vec(),
+            needs_init: needs_init.to_vec(),
+        })
     }
 
-    /// 点「提交」：先重新检查一次，放行了才去查待删除（见 [`Self::resolve_submit`]）。
     fn submit(&mut self, view: &View, cmds: &mut Vec<Cmd>) {
-        self.notice = None;
-        match view {
-            // 队列轮询已经说得出判不了（读透形态）：再问也是同一句，直接走旧入口那条路。
-            View::Unsupported(_) if self.no_ingest => cmds.push(own(self.form.start_lookup())),
-            // 判不了的服务端也先问一次：上一次的「判不了」可能是服务正在重启或升级时得出的。
-            View::Unsupported(_) | View::Checked { .. } => {
-                self.submit_pending = true;
-                let refnos = self.refnos();
-                self.start_check(refnos, cmds);
-            }
-            View::Empty | View::Checking => {}
+        if !matches!(self.submission, Submission::Idle)
+            || matches!(view, View::Empty | View::Checking)
+        {
+            return;
         }
+        self.notice = None;
+        self.form.pending_request = Some(self.form.request.clone());
+        // 读透服务不做入库检查。其他服务即使上次判不了，也先重新问一次。
+        if matches!(view, View::Unsupported(_)) && self.no_ingest {
+            self.lookup_deletions(cmds);
+        } else {
+            self.set_submission(Submission::Checking);
+            self.start_check(self.refnos(), cmds);
+        }
+    }
+
+    fn lookup_deletions(&mut self, cmds: &mut Vec<Cmd>) {
+        self.lookup_epoch = self.lookup_epoch.wrapping_add(1);
+        self.set_submission(Submission::LookingUp);
+        cmds.push(Cmd::DataHandover(Action::LookupDeletions {
+            epoch: self.lookup_epoch,
+            request: self.form.request.clone(),
+        }));
     }
 
     /// 点「更新到最新」：先重新检查一次，执行名单按这一次的结果发（见 [`Self::resolve_update`]）。
@@ -669,88 +758,58 @@ impl State {
         }
     }
 
-    /// 提交前那次检查回来了：放行就接着查待删除，不放行就说一声、不提交。
-    fn resolve_submit(&mut self, view: &View, cmds: &mut Vec<Cmd>) {
-        if !self.submit_pending {
-            return;
-        }
-        let pass = match view {
-            // 提交前那一次还在问：上一次的「判不了」先不作数。
-            View::Unsupported(_) if self.check.pending.is_some() => return,
-            View::Unsupported(_) => true,
-            View::Checking
-            | View::Checked {
-                rechecking: true, ..
-            } => return,
-            View::Checked { report, .. } => report.allows_submit() && self.run.is_none(),
-            View::Empty => false,
-        };
-        self.submit_pending = false;
-        if pass {
-            cmds.push(own(self.form.start_lookup()));
-        } else {
-            self.notice = Some(Notice {
-                tone: Status::Warn,
-                text: "提交前重新检查：要提资的数据不是最新，这次没有提交".to_owned(),
-            });
-        }
-    }
-
-    /// 「确认删除提资」还开着、提交请求还没发出去，新的一次检查却不再放行：把这次提交收回来。
-    ///
-    /// 点「提交」时查过一次，可那扇子窗开多久由人定。这期间文件又存了盘，这扇窗自己已经知道了，就不该还
-    /// 按得下「确认」。在问、还没答的时候先等；提交请求已经发出去的不追——那一步收不回来。
-    fn recall_confirmation(&mut self, view: &View) {
-        if !self.form.delete_confirmation_open || self.form.submitting {
-            return;
-        }
-        let View::Checked {
-            report,
-            rechecking: false,
-            ..
-        } = view
-        else {
-            return;
-        };
-        if report.allows_submit() && self.run.is_none() {
-            return;
-        }
-        self.withdraw(NOT_RELEASED);
-    }
-
-    /// 「确认删除提资」上按了「确认」。另有一次检查在途时（文件又存了盘、这扇窗正在重新问）提交请求先不发：
-    /// 手上那份放行是上一次的。扣着等这一次回来，仍放行才发（[`Self::resolve_confirm`]）；没有检查在途就照旧立刻发。
-    fn confirmed(&mut self, cmd: Cmd, cmds: &mut Vec<Cmd>) {
-        match cmd {
-            Cmd::SubmitDataPublish(request) if self.check.pending.is_some() => {
-                self.held_publish = Some(request);
-            }
-            other => cmds.push(own(other)),
-        }
-    }
-
-    /// 扣着的那份提交等的检查回来了：仍放行就发出去，不放行就收回。判不了的服务端不拦，照发。
-    fn resolve_confirm(&mut self, view: &View, cmds: &mut Vec<Cmd>) {
-        if self.held_publish.is_none() || self.check.pending.is_some() {
+    /// 首次提交、子窗打开和确认后等待复查，共用同一份放行判定。
+    fn advance_submission(&mut self, view: &View, cmds: &mut Vec<Cmd>) {
+        if self.check.pending.is_some() || matches!(view, View::Checking) {
             return;
         }
         let released = match view {
             View::Unsupported(_) => true,
             View::Checked { report, .. } => report.allows_submit() && self.run.is_none(),
-            View::Checking | View::Empty => false,
+            View::Empty | View::Checking => false,
         };
-        if !released {
-            self.withdraw(NOT_RELEASED);
-        } else if let Some(request) = self.held_publish.take() {
-            cmds.push(Cmd::DataHandover(Action::Publish(request)));
+        match self.submission {
+            Submission::Checking if released => self.lookup_deletions(cmds),
+            Submission::Checking => {
+                self.withdraw("提交前重新检查：要提资的数据不是最新，这次没有提交");
+            }
+            Submission::LookingUp | Submission::Confirming | Submission::Held(_) if !released => {
+                self.withdraw(NOT_RELEASED);
+            }
+            Submission::Held(_) => {
+                if let Submission::Held(request) = std::mem::take(&mut self.submission) {
+                    self.queue_publish(request, cmds);
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// 点击时冻结勾选项。表单与子窗在同一帧内都可能收到输入。
+    fn confirm(&mut self, cmds: &mut Vec<Cmd>) {
+        if !matches!(self.submission, Submission::Confirming) || self.recall_changed_content() {
+            return;
+        }
+        let Some(request) = self.form.confirmed_request() else {
+            return;
+        };
+        if self.check.pending.is_some() {
+            self.set_submission(Submission::Held(request));
+        } else {
+            self.queue_publish(request, cmds);
+        }
+    }
+
+    fn queue_publish(&mut self, request: PublishRequest, cmds: &mut Vec<Cmd>) {
+        self.set_submission(Submission::Ready);
+        cmds.push(Cmd::DataHandover(Action::Publish(request)));
     }
 
     /// 本窗刚排上、还没落定的库。队列快照跟上之前，这些库按「已排上」说。
     fn claimed(&self) -> BTreeSet<u32> {
         self.run
             .iter()
-            .filter(|run| !run.sending)
+            .filter(|run| matches!(run.phase, UpdatePhase::Queued(_)))
             .flat_map(|run| run.libs.iter())
             .filter(|(_, lib)| lib.named && !lib.done)
             .map(|(dbnum, _)| *dbnum)
@@ -766,10 +825,10 @@ impl State {
         let Some(run) = self.run.as_mut() else {
             return false;
         };
-        if run.sending {
+        let UpdatePhase::Queued(at) = run.phase else {
             return false;
-        }
-        let overdue = run.queued_at.is_none_or(|at| at.elapsed() >= SETTLE_GRACE);
+        };
+        let overdue = at.elapsed() >= SETTLE_GRACE;
         for (dbnum, lib) in run.libs.iter_mut().filter(|(_, lib)| !lib.done) {
             match queue.queue.rows.iter().find(|row| row.dbnum == *dbnum) {
                 Some(row) => {
@@ -797,7 +856,7 @@ impl State {
         }
     }
 
-    /// 每帧一次：跟一下这次更新、决定要不要重新检查、把提交前那次检查接上。返回这一帧要画的东西。
+    /// 每帧跟踪更新并按需复查，等本帧编辑和关窗处理完再推进更新与提交。
     fn tick(&mut self, queue: &task_queue::Vm, cmds: &mut Vec<Cmd>) -> View {
         // 先看提资内容还是不是点「提交」时的那一份：清单清空了下面就提前返回，轮不到别处收回。
         self.recall_changed_content();
@@ -806,7 +865,6 @@ impl State {
             self.check.pending = None;
             self.check.outcome = None;
             self.check.checked.clear();
-            self.submit_pending = false;
             self.update_pending = false;
             self.run = None;
             self.last_run = None;
@@ -820,11 +878,7 @@ impl State {
             self.check.checked = refnos;
             self.check.outcome = Some(Outcome::Unsupported(reason.clone()));
             self.run = None;
-            let view = View::Unsupported(reason);
-            self.resolve_submit(&view, cmds);
-            self.resolve_update(&view, cmds);
-            self.resolve_confirm(&view, cmds);
-            return view;
+            return View::Unsupported(reason);
         }
 
         // 这次更新刚落定：手上的事实是更新之前的，照着画会退回「落后」、按钮又亮一下——整份丢掉重问。
@@ -884,7 +938,7 @@ impl State {
             self.start_refresh(waiting, cmds);
         }
 
-        let view = match (&self.check.outcome, report) {
+        match (&self.check.outcome, report) {
             (Some(Outcome::Unsupported(reason)), _) => View::Unsupported(reason.clone()),
             (Some(Outcome::Checked { at, .. }), Some(report)) => View::Checked {
                 report: Box::new(report),
@@ -892,12 +946,7 @@ impl State {
                 rechecking: self.check.pending.is_some(),
             },
             _ => View::Checking,
-        };
-        self.resolve_submit(&view, cmds);
-        self.resolve_update(&view, cmds);
-        self.resolve_confirm(&view, cmds);
-        self.recall_confirmation(&view);
-        view
+        }
     }
 
     /// 这一帧之后还有没有东西在变（在问、在更新、在追赶）。有就让界面每秒醒一次。
@@ -1030,22 +1079,18 @@ impl State {
             },
         };
         // 表单这一侧的事压在检查之上：一次提交在途时别的都先不让点。
-        let in_flight = if self.held_publish.is_some() {
-            Some("确认前正在重新检查")
-        } else if self.form.submitting {
-            Some("正在提交，请稍候")
-        } else if self.form.delete_confirmation_open {
-            Some("请先处理「确认删除提资」窗口")
-        } else if self.submit_pending {
-            Some("提交前正在重新检查")
-        } else if self.update_pending {
-            Some("更新前正在重新检查")
-        } else {
-            None
+        let in_flight = match self.submission {
+            Submission::Held(_) => Some("确认前正在重新检查"),
+            Submission::LookingUp => Some("正在获取待删除提资"),
+            Submission::Ready | Submission::Sent => Some("正在提交，请稍候"),
+            Submission::Confirming => Some("请先处理「确认删除提资」窗口"),
+            Submission::Checking => Some("提交前正在重新检查"),
+            Submission::Idle if self.update_pending => Some("更新前正在重新检查"),
+            Submission::Idle => None,
         };
         if let Some(reason) = in_flight {
             footer.submit = Err(reason.to_owned());
-            footer.busy = self.form.submitting || self.submit_pending;
+            footer.busy = self.form.submitting || matches!(self.submission, Submission::Checking);
             footer.locked = true;
         }
         if self.update_pending {
@@ -1053,7 +1098,7 @@ impl State {
             footer.icon = ph::HOURGLASS;
             footer.hint = "更新前正在重新检查 · 名单按这一次的结果发".to_owned();
         }
-        if self.held_publish.is_some() {
+        if self.submission.held() {
             footer.tone = Status::Info;
             footer.icon = ph::HOURGLASS;
             footer.hint = "确认前正在重新检查 · 这一次仍放行才提交".to_owned();
@@ -1089,19 +1134,32 @@ impl State {
         format!("{count} 个提资元素 · {state}")
     }
 
+    fn finish_frame(&mut self, keep_open: bool, view: &View, cmds: &mut Vec<Cmd>) {
+        self.open = keep_open || matches!(self.submission, Submission::Sent);
+        if !self.open {
+            self.close();
+            return;
+        }
+        // 本帧的编辑和关闭应先于检查结果触发的自动放行。
+        if self.check.pending.is_none() {
+            self.resolve_update(view, cmds);
+        }
+        if !self.recall_changed_content() {
+            self.advance_submission(view, cmds);
+        }
+    }
+
     fn close(&mut self) {
         self.form.preview_open = false;
-        self.form.delete_confirmation_open = false;
-        self.form.pending_request = None;
+        self.form.preview_status = PreviewStatus::Idle;
+        self.form.preview_request = None;
+        if !matches!(self.submission, Submission::Sent) {
+            self.set_submission(Submission::Idle);
+        }
         self.check.pending = None;
         self.check.outcome = None;
         self.check.checked.clear();
-        self.submit_pending = false;
         self.update_pending = false;
-        // 扣着没发的那份提交随窗一起作废；它不会有回包来把「提交中」放下。
-        if self.held_publish.take().is_some() {
-            self.form.submitting = false;
-        }
         self.run = None;
         self.notice = None;
     }
@@ -1145,24 +1203,26 @@ pub fn show(
         );
     }
 
-    // 与旧入口同一条规矩：确认删除那一步的提交在途时，窗不跟着关。扣着没发的那一份不算在途，关窗就作废。
-    state.open = keep_open
-        || (state.form.submitting
-            && state.form.delete_confirmation_open
-            && state.held_publish.is_none());
+    // 自动放行或撤回会改变刚画过的底栏，即使没发命令也要显示新结果。
+    let waiting = state.update_pending || !matches!(state.submission, Submission::Idle);
+    state.finish_frame(keep_open, &view, &mut cmds);
     if !state.open {
-        state.close();
         return cmds;
+    }
+    if waiting && !state.update_pending && matches!(state.submission, Submission::Idle) {
+        ctx.request_repaint();
     }
     if state.form.preview_open
         && let Some(cmd) = data_publish::show_preview(ctx, t, d, &mut state.form)
     {
-        cmds.push(own(cmd));
+        cmds.push(state.own_preview(cmd));
     }
-    if state.form.delete_confirmation_open
-        && let Some(cmd) = data_publish::show_delete_confirmation(ctx, t, d, &mut state.form)
-    {
-        state.confirmed(cmd, &mut cmds);
+    if state.form.delete_confirmation_open {
+        if data_publish::show_delete_confirmation(ctx, t, d, &mut state.form) {
+            state.confirm(&mut cmds);
+        } else if !state.form.delete_confirmation_open {
+            state.set_submission(Submission::Idle);
+        }
     }
     // 子窗一直压在最上面。这扇窗比它大得多，点一下这扇窗（去改左栏、拖窗口头）它就整个被盖到后面去，
     // 而底栏还写着「请先处理「确认删除提资」窗口」。
@@ -2597,7 +2657,7 @@ fn footer_actions(
         .clicked()
         && let Some(cmd) = state.form.start_preview()
     {
-        cmds.push(own(cmd));
+        cmds.push(state.own_preview(cmd));
     }
 
     let diag_avail = data_publish::diagnose_availability(&state.form.request);
@@ -3019,6 +3079,7 @@ mod tests {
                 Cmd::DataHandover(Action::Update {
                     lagging,
                     needs_init,
+                    ..
                 }) => Some((lagging.clone(), needs_init.clone())),
                 _ => None,
             })
@@ -3040,6 +3101,12 @@ mod tests {
     fn tick(state: &mut State, queue: &task_queue::Vm) -> (View, Vec<Cmd>) {
         let mut cmds = Vec::new();
         let view = state.tick(queue, &mut cmds);
+        state.finish_frame(true, &view, &mut cmds);
+        for cmd in &cmds {
+            if let Cmd::DataHandover(action) = cmd {
+                assert!(state.claim_action(action), "{action:?}");
+            }
+        }
         (view, cmds)
     }
 
@@ -3214,15 +3281,16 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [Cmd::DataHandover(Action::LookupDeletions(request))] if request.elements.len() == 1
+                [Cmd::DataHandover(Action::LookupDeletions { request, .. })] if request.elements.len() == 1
             ),
             "{cmds:?}"
         );
         assert!(state.form.submitting);
 
         // 查到待删除 → 确认删除子窗；提交回来 → 收尾并说结果。
-        state.adopt_deletions(Ok(Vec::new()));
+        state.adopt_deletions(1, Ok(Vec::new()));
         assert!(state.form.delete_confirmation_open && !state.form.submitting);
+        assert_eq!(published(&press_confirm(&mut state)), 1);
         state.adopt_published(Ok("已受理".into()));
         assert!(!state.form.delete_confirmation_open && state.form.pending_request.is_none());
         let (view, _) = tick(&mut state, &q);
@@ -3267,11 +3335,11 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [Cmd::DataHandover(Action::LookupDeletions(_))]
+                [Cmd::DataHandover(Action::LookupDeletions { .. })]
             ),
             "{cmds:?}"
         );
-        state.adopt_deletions(Ok(Vec::new()));
+        state.adopt_deletions(1, Ok(Vec::new()));
         state
     }
 
@@ -3312,7 +3380,7 @@ mod tests {
     fn a_publish_already_sent_is_not_recalled() {
         let mut q = caught_up_8000();
         let mut state = confirming(&q);
-        state.form.submitting = true;
+        assert_eq!(published(&press_confirm(&mut state)), 1);
 
         q.dbnums[0].file_latest_sesno = 93;
         tick(&mut state, &q);
@@ -3337,7 +3405,7 @@ mod tests {
     /// 这一帧发出的待删除查询数。
     fn lookups(cmds: &[Cmd]) -> usize {
         cmds.iter()
-            .filter(|cmd| matches!(cmd, Cmd::DataHandover(Action::LookupDeletions(_))))
+            .filter(|cmd| matches!(cmd, Cmd::DataHandover(Action::LookupDeletions { .. })))
             .count()
     }
 
@@ -3348,7 +3416,7 @@ mod tests {
         /// 对提资内容的一种改法。
         type Edit = fn(&mut State);
         let q = caught_up_8000();
-        let edits: [(&str, Edit); 5] = [
+        let edits: [(&str, Edit); 6] = [
             ("移出一个元素", |state: &mut State| {
                 state.remove(&[refno(2)])
             }),
@@ -3364,6 +3432,9 @@ mod tests {
             }),
             ("改提资专业", |state: &mut State| {
                 state.form.request.category = PublishCategory::Electrical;
+            }),
+            ("改设计阶段", |state: &mut State| {
+                state.form.request.design_phase = data_publish::DesignPhase::Preliminary;
             }),
         ];
         for (what, edit) in edits {
@@ -3408,7 +3479,7 @@ mod tests {
         // 查的时候移出了一个元素。
         state.remove(&[refno(2)]);
         tick(&mut state, &q);
-        state.adopt_deletions(Ok(Vec::new()));
+        state.adopt_deletions(1, Ok(Vec::new()));
         assert!(!state.form.delete_confirmation_open && !state.form.submitting);
         assert!(state.form.pending_request.is_none());
         let (view, cmds) = tick(&mut state, &q);
@@ -3422,7 +3493,7 @@ mod tests {
     fn a_publish_already_sent_is_not_recalled_by_a_content_change() {
         let q = caught_up_8000();
         let mut state = confirming_with(&q, &[1, 2]);
-        state.form.submitting = true;
+        assert_eq!(published(&press_confirm(&mut state)), 1);
 
         state.remove(&[refno(2)]);
         tick(&mut state, &q);
@@ -3434,16 +3505,14 @@ mod tests {
         assert!(footer.hint.contains("已受理"), "{}", footer.hint);
     }
 
-    /// 「确认」按下去：旧入口那段绘制把「提交中」立起来，交回一条提交命令；这里照样送进 [`State::confirmed`]。
     fn press_confirm(state: &mut State) -> Vec<Cmd> {
-        let request = state
-            .form
-            .pending_request
-            .clone()
-            .expect("子窗开着就有记下的那一份");
-        state.form.submitting = true;
         let mut cmds = Vec::new();
-        state.confirmed(Cmd::SubmitDataPublish(request), &mut cmds);
+        state.confirm(&mut cmds);
+        for cmd in &cmds {
+            if let Cmd::DataHandover(action) = cmd {
+                assert!(state.claim_action(action));
+            }
+        }
         cmds
     }
 
@@ -3456,7 +3525,7 @@ mod tests {
         let mut state = confirming(&q);
         let cmds = press_confirm(&mut state);
         assert_eq!(published(&cmds), 1, "{cmds:?}");
-        assert!(state.held_publish.is_none());
+        assert!(!state.submission.held());
 
         // 文件又存了一次，这扇窗正在重新问：这时按「确认」，一条提交也不发。
         let mut state = confirming(&q);
@@ -3480,7 +3549,7 @@ mod tests {
         let (view, cmds) = tick(&mut state, &q);
         assert_eq!(published(&cmds), 0, "{cmds:?}");
         assert!(!state.form.delete_confirmation_open && !state.form.submitting);
-        assert!(state.form.pending_request.is_none() && state.held_publish.is_none());
+        assert!(state.form.pending_request.is_none() && !state.submission.held());
         let footer = state.footer(&view);
         assert!(footer.hint.contains("没有放行"), "{}", footer.hint);
 
@@ -3496,9 +3565,116 @@ mod tests {
         let (_, cmds) = tick(&mut state, &q);
         assert_eq!(published(&cmds), 1, "{cmds:?}");
         assert!(
-            state.held_publish.is_none() && state.form.submitting,
+            !state.submission.held() && state.form.submitting,
             "真发出去了，等回包"
         );
+    }
+
+    #[test]
+    fn recheck_sends_only_the_confirmed_deletions_once() {
+        let mut q = caught_up_8000();
+        let mut state = confirming(&q);
+        state.form.deletion_candidates = vec![
+            DeletionCandidate {
+                id: "A".into(),
+                name: "/A".into(),
+                selected: true,
+            },
+            DeletionCandidate {
+                id: "B".into(),
+                name: "/B".into(),
+                selected: false,
+            },
+        ];
+        q.dbnums[0].file_latest_sesno = 93;
+        tick(&mut state, &q);
+        assert!(press_confirm(&mut state).is_empty());
+        assert!(press_confirm(&mut state).is_empty());
+        state.form.deletion_candidates[1].selected = true;
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        assert_eq!(published(&tick(&mut state, &q).1), 0);
+        q.dbnums[0].applied_sesno = 93;
+        state.adopt_check(3, checked(vec![fact(1, 8000, "latest", 93, 93)]));
+        let (_, cmds) = tick(&mut state, &q);
+        let [Cmd::DataHandover(Action::Publish(request))] = cmds.as_slice() else {
+            panic!("放行后只提交一次：{cmds:?}");
+        };
+        assert_eq!(request.delete_refnos, ["A"]);
+        assert_eq!(published(&tick(&mut state, &q).1), 0);
+        assert!(press_confirm(&mut state).is_empty());
+    }
+
+    #[test]
+    fn edits_in_the_confirmation_frame_prevent_publication() {
+        let q = caught_up_8000();
+        let mut state = confirming(&q);
+        state.form.request.title.push('改');
+        assert!(press_confirm(&mut state).is_empty());
+        assert!(!state.form.delete_confirmation_open && !state.form.submitting);
+    }
+
+    #[test]
+    fn a_closed_lookup_cannot_reopen_the_confirmation() {
+        let q = caught_up_8000();
+        let mut state = opened(&[1]);
+        tick(&mut state, &q);
+        state.adopt_check(1, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (view, _) = tick(&mut state, &q);
+        state.submit(&view, &mut Vec::new());
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        assert_eq!(lookups(&tick(&mut state, &q).1), 1);
+        state.close();
+        state.request_open();
+        state.adopt_deletions(1, Ok(Vec::new()));
+        assert!(!state.form.delete_confirmation_open && !state.form.submitting);
+        assert!(state.form.pending_request.is_none());
+    }
+
+    #[test]
+    fn lookup_replies_belong_to_one_submission_even_after_reopening() {
+        let mut q = queue();
+        q.health = Some(task_queue::Health {
+            data_face: "read-through".into(),
+            ..Default::default()
+        });
+        let mut state = opened(&[1]);
+        for epoch in 1..=2 {
+            let (view, _) = tick(&mut state, &q);
+            let mut cmds = Vec::new();
+            state.submit(&view, &mut cmds);
+            state.submit(&view, &mut cmds);
+            assert!(matches!(cmds.as_slice(),
+                [Cmd::DataHandover(Action::LookupDeletions { epoch: id, .. })] if *id == epoch
+            ));
+            if epoch == 1 {
+                state.close();
+                state.request_open();
+            }
+        }
+        assert!(!state.adopt_deletions(1, Err("旧查询失败".into())));
+        assert!(state.notice.is_none());
+        assert!(state.form.submitting && !state.form.delete_confirmation_open);
+        assert!(state.adopt_deletions(2, Err("无法获取".into())));
+        assert!(!state.form.submitting && state.form.pending_request.is_none());
+        state.adopt_deletions(2, Ok(Vec::new()));
+        assert!(!state.form.delete_confirmation_open);
+        let (view, _) = tick(&mut state, &q);
+        assert!(state.footer(&view).hint.contains("无法获取"));
+    }
+
+    #[test]
+    fn changing_the_request_during_the_first_recheck_cancels_the_lookup() {
+        let q = caught_up_8000();
+        let mut state = opened(&[1]);
+        tick(&mut state, &q);
+        state.adopt_check(1, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (view, _) = tick(&mut state, &q);
+        state.submit(&view, &mut Vec::new());
+        state.form.request.title.push('改');
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(lookups(&cmds), 0);
+        assert!(!state.footer(&view).locked && state.form.pending_request.is_none());
     }
 
     /// 扣着没发的那份提交，关窗就作废：「提交中」要放下，不然再打开时底栏一直锁着。
@@ -3509,11 +3685,164 @@ mod tests {
         q.dbnums[0].file_latest_sesno = 93;
         tick(&mut state, &q);
         press_confirm(&mut state);
-        assert!(state.held_publish.is_some() && state.form.submitting);
+        assert!(state.submission.held() && state.form.submitting);
 
         state.close();
-        assert!(state.held_publish.is_none() && !state.form.submitting);
+        assert!(!state.submission.held() && !state.form.submitting);
         assert!(!state.form.delete_confirmation_open && state.form.pending_request.is_none());
+    }
+
+    #[test]
+    fn editing_or_closing_in_the_frame_that_releases_a_held_request_wins() {
+        for close in [false, true] {
+            let mut q = caught_up_8000();
+            let mut state = confirming(&q);
+            q.dbnums[0].file_latest_sesno = 93;
+            tick(&mut state, &q);
+            assert!(press_confirm(&mut state).is_empty());
+            q.dbnums[0].applied_sesno = 93;
+            state.adopt_check(3, checked(vec![fact(1, 8000, "latest", 93, 93)]));
+            let mut cmds = Vec::new();
+            let view = state.tick(&q, &mut cmds);
+            if !close {
+                state.form.request.title.push('改');
+            }
+            state.finish_frame(!close, &view, &mut cmds);
+            assert_eq!(published(&cmds), 0, "关窗={close}");
+            assert_eq!(state.open, !close);
+            assert!(state.form.pending_request.is_none() && !state.form.submitting);
+            assert!(matches!(state.submission, Submission::Idle));
+        }
+    }
+
+    #[test]
+    fn switching_service_in_the_confirmation_frame_keeps_the_draft_but_blocks_dispatch() {
+        let q = caught_up_8000();
+        let mut state = confirming(&q);
+        let draft = state.form.request.clone();
+        let mut cmds = Vec::new();
+        state.confirm(&mut cmds);
+        let [Cmd::DataHandover(action)] = cmds.as_slice() else {
+            panic!("确认后应有一个待派发的请求");
+        };
+        state.endpoint_changed();
+        assert!(!state.claim_action(action));
+        assert_eq!(state.form.request, draft);
+        assert!(state.open && !state.form.submitting && !state.form.delete_confirmation_open);
+        assert!(state.form.pending_request.is_none());
+        let (view, checks) = tick(&mut state, &q);
+        assert!(matches!(view, View::Checking));
+        assert_eq!(asked(&checks), vec![(3, vec![refno(1)])]);
+        assert!(state.footer(&view).hint.contains("连接已更改"));
+    }
+
+    #[test]
+    fn switching_service_drops_old_checks_and_updates_but_keeps_a_dispatched_publish() {
+        let q = caught_up_8000();
+        let mut state = confirming(&q);
+        let mut cmds = Vec::new();
+        state.recheck(&mut cmds);
+        let [Cmd::DataHandover(check)] = cmds.as_slice() else {
+            panic!("应发起一次复查");
+        };
+        assert!(press_confirm(&mut state).is_empty());
+        state.endpoint_changed();
+        assert!(!state.claim_action(check));
+        state.adopt_check(3, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        assert!(!state.form.submitting && state.checking().is_none());
+        let (_, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds), vec![(4, vec![refno(1)])]);
+        assert_eq!(published(&cmds), 0);
+
+        let Cmd::DataHandover(update) = state.begin_update(&[8000], &[]) else {
+            panic!("应生成一次更新");
+        };
+        state.endpoint_changed();
+        assert!(!state.claim_action(&update));
+
+        let mut sent = confirming(&q);
+        let mut cmds = Vec::new();
+        sent.confirm(&mut cmds);
+        let [Cmd::DataHandover(publish)] = cmds.as_slice() else {
+            panic!("确认后应可发送");
+        };
+        assert!(sent.claim_action(publish));
+        assert!(!sent.claim_action(publish));
+        sent.endpoint_changed();
+        assert!(sent.form.submitting);
+        sent.adopt_published(Ok("原服务已受理".into()));
+        let (view, _) = tick(&mut sent, &q);
+        assert!(!sent.form.submitting);
+        assert!(sent.footer(&view).hint.contains("原服务已受理"));
+    }
+
+    fn send_update(state: &mut State, lagging: &[u32], needs_init: &[u32]) -> u64 {
+        let Cmd::DataHandover(action @ Action::Update { epoch, .. }) =
+            state.begin_update(lagging, needs_init)
+        else {
+            panic!("应生成更新请求");
+        };
+        assert!(state.claim_action(&action));
+        assert!(!state.claim_action(&action), "同一条更新不能派发两次");
+        epoch
+    }
+
+    #[test]
+    fn stale_update_cannot_complete_a_new_run_for_the_same_library() {
+        for reset in [State::endpoint_changed, State::close] {
+            let mut state = opened(&[1]);
+            let first = send_update(&mut state, &[8000], &[]);
+            reset(&mut state);
+            state.request_open();
+            let next = send_update(&mut state, &[8000], &[]);
+            let receipt = Enqueued {
+                already_covered: vec![8000],
+                ..Default::default()
+            };
+            assert!(!state.adopt_update(first, [&receipt], Some("旧更新失败")));
+            assert!(state.notice.is_none() && state.claimed().is_empty());
+            assert!(state.adopt_update(next, [&receipt], None));
+            assert_eq!(state.claimed(), BTreeSet::from([8000]));
+            assert!(!state.adopt_update(next, [], Some("重复回执")));
+            assert!(state.notice.is_none());
+        }
+    }
+
+    #[test]
+    fn stale_preview_cannot_overwrite_a_new_request() {
+        fn preview(state: &mut State) -> Action {
+            let cmd = state.form.start_preview().expect("可预览");
+            let Cmd::DataHandover(action) = state.own_preview(cmd) else {
+                panic!("预览应由提资窗口接收");
+            };
+            assert!(state.claim_action(&action));
+            action
+        }
+        let mut state = opened(&[1]);
+        let first = preview(&mut state);
+        state.endpoint_changed();
+        let second = preview(&mut state);
+        assert!(!state.claim_action(&first));
+        let Action::Preview { epoch: old, .. } = first else {
+            unreachable!()
+        };
+        let Action::Preview { epoch: current, .. } = second else {
+            unreachable!()
+        };
+        state.adopt_preview(old, Err("旧连接".into()));
+        assert!(matches!(state.form.preview_status, PreviewStatus::Loading));
+        state.adopt_preview(current, Ok(PublishPreviewData::default()));
+        state.adopt_preview(current, Err("重复回执".into()));
+        assert!(matches!(state.form.preview_status, PreviewStatus::Ready(_)));
+        let Action::Preview { epoch, .. } = preview(&mut state) else {
+            unreachable!()
+        };
+        state.form.preview_open = false;
+        state.adopt_preview(epoch, Err("已关闭".into()));
+        assert!(!matches!(
+            state.form.preview_status,
+            PreviewStatus::Failed(_)
+        ));
     }
 
     #[test]
@@ -3538,7 +3867,7 @@ mod tests {
         );
 
         // 按下：回执到齐之前按钮不再亮。
-        state.update_started(&[8000], &[8021]);
+        let epoch = send_update(&mut state, &[8000], &[8021]);
         let (view, _) = tick(&mut state, &q);
         assert_eq!(state.footer(&view).side, Some(Side::Updating));
 
@@ -3551,9 +3880,11 @@ mod tests {
             }],
             ..Default::default()
         };
-        state.update_receipt(&receipt("t-inc", 8000));
-        state.update_receipt(&receipt("t-init", 8021));
-        state.update_queued();
+        assert!(state.adopt_update(
+            epoch,
+            [&receipt("t-inc", 8000), &receipt("t-init", 8021)],
+            None,
+        ));
 
         // 队列快照还没跟上：两个库按「已排上」说，不退回「落后」。
         let (view, _) = tick(&mut state, &q);
@@ -3611,6 +3942,59 @@ mod tests {
         assert!(asked(&cmds).is_empty());
         let footer = state.footer(&view);
         assert_eq!((footer.submit, footer.side), (Ok(()), None));
+    }
+
+    #[test]
+    fn editing_or_closing_in_the_update_release_frame_cancels_execution() {
+        let q = queue();
+        for close in [false, true] {
+            let mut state = opened(&[1]);
+            tick(&mut state, &q);
+            let lagging = || checked(vec![fact(1, 8000, "latest", 89, 92)]);
+            state.adopt_check(1, lagging());
+            let (view, _) = tick(&mut state, &q);
+            let mut cmds = Vec::new();
+            state.request_update(&mut cmds);
+            state.finish_frame(true, &view, &mut cmds);
+            assert!(updates(&cmds).is_empty(), "点击当帧必须等新的检查");
+
+            state.adopt_check(2, lagging());
+            let mut cmds = Vec::new();
+            let view = state.tick(&q, &mut cmds);
+            if !close {
+                state.remove(&[refno(1)]);
+            }
+            state.finish_frame(!close, &view, &mut cmds);
+            assert!(updates(&cmds).is_empty(), "关窗={close}");
+            assert!(!state.update_pending && state.run.is_none());
+        }
+    }
+
+    #[test]
+    fn partial_update_tracks_only_the_accepted_library_and_keeps_the_error() {
+        let mut q = queue();
+        let mut state = opened(&[1, 2]);
+        let epoch = send_update(&mut state, &[8000], &[8021]);
+        let receipt = Enqueued {
+            enqueued: vec![EnqueuedBatch {
+                task_id: "inc".into(),
+                dbnum: 8000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(state.adopt_update(epoch, [&receipt], Some("首次导入没有排上")));
+        assert_eq!(state.claimed(), BTreeSet::from([8000]));
+        q.queue.rows = vec![queue_row("inc", 8000, "running")];
+        let (view, _) = tick(&mut state, &q);
+        assert!(state.run.is_some());
+        assert!(state.footer(&view).hint.contains("首次导入没有排上"));
+
+        q.queue.rows.clear();
+        let (view, cmds) = tick(&mut state, &q);
+        assert!(state.run.is_none());
+        assert_eq!(asked(&cmds).len(), 1);
+        assert_eq!(state.footer(&view).tone, Status::Error);
     }
 
     /// 点「更新到最新」先重新检查一次，执行名单按这一次的结果发：这期间已经追平的库不再发。
@@ -3734,9 +4118,8 @@ mod tests {
         tick(&mut state, &q);
         state.adopt_check(1, checked(vec![fact(1, 8000, "latest", 89, 92)]));
         tick(&mut state, &q);
-        state.update_started(&[8000], &[]);
-        state.update_receipt(&Enqueued::default());
-        state.update_queued();
+        let epoch = send_update(&mut state, &[8000], &[]);
+        assert!(state.adopt_update(epoch, [&Enqueued::default()], None));
         let (view, cmds) = tick(&mut state, &q);
         assert_eq!(view, View::Checking);
         assert_eq!(asked(&cmds).len(), 1);
@@ -3745,8 +4128,8 @@ mod tests {
         // 请求没发成也一样收尾，并把原因说出来。
         state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 89, 92)]));
         tick(&mut state, &q);
-        state.update_started(&[8000], &[]);
-        state.update_failed("模型服务连不上");
+        let epoch = send_update(&mut state, &[8000], &[]);
+        assert!(state.adopt_update(epoch, [], Some("模型服务连不上")));
         let (_, cmds) = tick(&mut state, &q);
         assert_eq!(asked(&cmds).len(), 1);
         state.adopt_check(3, checked(vec![fact(1, 8000, "latest", 89, 92)]));
@@ -4103,7 +4486,7 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [Cmd::DataHandover(Action::LookupDeletions(_))]
+                [Cmd::DataHandover(Action::LookupDeletions { .. })]
             ),
             "{cmds:?}"
         );
@@ -4317,26 +4700,14 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_publish_commands_are_rerouted_to_this_window() {
-        let request = PublishRequest::default();
+    fn preview_routing_leaves_other_commands_alone() {
+        let mut state = State::default();
+        let launch = data_publish::MetadataDiagnoseLaunch::from_request(PublishRequest::default());
         assert_eq!(
-            own(Cmd::PreviewDataPublish(request.clone())),
-            Cmd::DataHandover(Action::Preview(request.clone()))
-        );
-        assert_eq!(
-            own(Cmd::LookupDataPublishDeletions(request.clone())),
-            Cmd::DataHandover(Action::LookupDeletions(request.clone()))
-        );
-        assert_eq!(
-            own(Cmd::SubmitDataPublish(request.clone())),
-            Cmd::DataHandover(Action::Publish(request.clone()))
-        );
-        let launch = data_publish::MetadataDiagnoseLaunch::from_request(request);
-        assert_eq!(
-            own(Cmd::OpenMetadataDiagnose(launch.clone())),
+            state.own_preview(Cmd::OpenMetadataDiagnose(launch.clone())),
             Cmd::OpenMetadataDiagnose(launch)
         );
-        assert_eq!(own(Cmd::GetWork), Cmd::GetWork);
+        assert_eq!(state.own_preview(Cmd::GetWork), Cmd::GetWork);
     }
 
     #[test]

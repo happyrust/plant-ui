@@ -465,8 +465,7 @@ impl State {
         Some(Cmd::PreviewDataPublish(request))
     }
 
-    /// 新入口「三维数据提资」（`data_handover`）也走这一步，所以对 crate 内可见。
-    pub(crate) fn start_lookup(&mut self) -> Cmd {
+    fn start_lookup(&mut self) -> Cmd {
         let request = self.request.clone();
         self.pending_request = Some(request.clone());
         self.submitting = true;
@@ -475,10 +474,8 @@ impl State {
         Cmd::LookupDataPublishDeletions(request)
     }
 
-    fn confirm_publish(&mut self) -> Option<Cmd> {
-        if self.submitting {
-            return None;
-        }
+    /// 两个入口共用同一份勾选快照，是否等待复查由各自入口决定。
+    pub(crate) fn confirmed_request(&self) -> Option<PublishRequest> {
         let mut request = self.pending_request.clone()?;
         request.delete_refnos = self
             .deletion_candidates
@@ -486,6 +483,14 @@ impl State {
             .filter(|candidate| candidate.selected)
             .map(|candidate| candidate.id.clone())
             .collect();
+        Some(request)
+    }
+
+    fn confirm_publish(&mut self) -> Option<Cmd> {
+        if self.submitting {
+            return None;
+        }
+        let request = self.confirmed_request()?;
         self.submitting = true;
         Some(Cmd::SubmitDataPublish(request))
     }
@@ -752,10 +757,12 @@ pub fn show(
         }
     }
 
-    if state.open && state.delete_confirmation_open {
-        if let Some(command) = show_delete_confirmation(ctx, tokens, density, state) {
-            commands.push(command);
-        }
+    if state.open
+        && state.delete_confirmation_open
+        && show_delete_confirmation(ctx, tokens, density, state)
+        && let Some(command) = state.confirm_publish()
+    {
+        commands.push(command);
     }
 
     commands
@@ -767,7 +774,7 @@ pub(crate) fn show_delete_confirmation(
     tokens: &Tokens,
     density: Density,
     state: &mut State,
-) -> Option<Cmd> {
+) -> bool {
     let mut open = state.delete_confirmation_open;
     let mut close_requested = false;
     let mut confirmed = false;
@@ -860,13 +867,11 @@ pub(crate) fn show_delete_confirmation(
             });
         });
     state.delete_confirmation_open = state.submitting || (open && !close_requested);
-    if confirmed {
-        return state.confirm_publish();
-    }
     if !state.delete_confirmation_open {
         state.pending_request = None;
+        state.deletion_candidates.clear();
     }
-    None
+    confirmed && state.delete_confirmation_open
 }
 
 fn form_label(ui: &mut egui::Ui, tokens: &Tokens, density: Density, width: f32, text: &str) {

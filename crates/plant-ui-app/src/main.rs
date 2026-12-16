@@ -25,8 +25,11 @@ mod monitor_pref;
 mod nav_history;
 mod pbs_api;
 mod pbs_host;
+mod queue_poll;
 mod queue_schedule;
 mod read_face;
+mod room_tree_actions;
+mod room_view;
 mod search_index;
 mod settings_store;
 mod sim;
@@ -56,7 +59,6 @@ use bevy_egui::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use bevy_egui::{EguiFullOutput, EguiOutput, EguiPostUpdateSet};
-use chrono::{DateTime, Utc};
 use command::ParsedCommand;
 use egui;
 use logs::Retry;
@@ -70,8 +72,8 @@ use plant_ui::model_update::{
 use plant_ui::project_picker::{self, State as ProjectPickerState};
 use plant_ui::room_browser::{self, State as RoomBrowserState, Vm as RoomBrowserVm};
 use plant_ui::room_tree::{
-    ExpandNeed, EyeSource, EyeState, LARGE_LOAD_CONFIRM_THRESHOLD, LeafSelector, RoomNodeId,
-    RoomTreeAction, RoomTreeModel, RootsStatus, rooms_status_fallback,
+    ExpandNeed, EyeSource, EyeState, LARGE_LOAD_CONFIRM_THRESHOLD, RoomNodeId, RoomTreeAction,
+    RoomTreeModel, RootsStatus, rooms_status_fallback,
 };
 use plant_ui::settings::{self, State as SettingsState};
 use plant_ui::spooling::{self as spooling_ui, SpoolingAction};
@@ -82,15 +84,17 @@ use plant_ui::virtual_hole::{VirtualHoleOp, VirtualHoleReceipt, VirtualHoleStatu
 use plant_ui::vm::{
     AccessPointVm, CommandLineKind, CommandLineVm, DimensionLabelVm, DimensionsDataVm,
     DimensionsVm, LogElement, ModelLoadVm, NavEntryVm, NavHistoryVm, PropKind, PropRowVm,
-    PropsDataVm, PropsVm, RoomDetailDataVm, RoomDetailVm, RoomMemberVm, RoomRelationVm,
-    RoomTreeConfirmVm, RoomTreeDataVm, RoomTreeVm, RoomViewVm, RoomVm, RoomsDataVm, RowVisibility,
-    SearchHitVm, SearchRunVm, SearchVm, Selection, SpoolingDataVm, SpoolingGroupVm,
-    SpoolingMemberVm, SpoolingMembersVm, SpoolingRowVm, SpoolingVm, SubIndexVm, TreeGroupLink,
-    TreeRowVm, TreeVm, TruncationVm, UserProfileVm, View3dVm, WorkbenchVm,
+    PropsDataVm, PropsVm, RoomDetailDataVm, RoomMemberVm, RoomRelationVm, RoomTreeConfirmVm,
+    RoomTreeDataVm, RoomTreeVm, RoomVm, RoomsDataVm, RowVisibility, SearchHitVm, SearchRunVm,
+    SearchVm, Selection, SpoolingDataVm, SpoolingGroupVm, SpoolingMemberVm, SpoolingMembersVm,
+    SpoolingRowVm, SpoolingVm, SubIndexVm, TreeGroupLink, TreeRowVm, TreeVm, UserProfileVm,
+    View3dVm, WorkbenchVm,
 };
 use plant_ui::workbench::{self, Pane, WorkbenchState};
 use plant_ui::{CameraPose, Cmd, IsolateMatching, NavStep};
 use plant_ui_data::{EleTreeNode, RefU64};
+use room_tree_actions::Action as RoomTreeDeferred;
+use room_view::{RoomVolumeUpdate, Target as RoomTarget};
 use virtual_hole_pick::{HoleFilePick, HolePickPoll, PickedHoleFile};
 use virtual_hole_session::{ReceiptEffect, VirtualHoleSession};
 
@@ -883,7 +887,7 @@ fn show_app(
         app.sync_tube_render_states(tube_states);
     }
     // 房间视图的截断回执（直段截断计划 M4）：视口上一拍的进度抄给 HUD。
-    app.sync_room_clip(view3d.room_clip_status());
+    app.room_scene().sync_room_clip(view3d.room_clip_status());
     // 虚拟孔洞（ADR-0031 阶段四）：视口上一拍的布尔回执取回，落进会话。
     for receipt in view3d.take_virtual_hole_receipts() {
         app.apply_hole_receipt(receipt);
@@ -955,7 +959,7 @@ fn show_app(
         None => {}
     }
     // 房间体图层按序交：换房间是「先撤旧的、再挂新的」两条，顺序不能乱。
-    for update in app.pending_room_volume.drain(..) {
+    for update in app.room_view.drain() {
         match update {
             RoomVolumeUpdate::Set(batch) => view3d.set_room_volume(batch),
             RoomVolumeUpdate::Truncate(on) => view3d.set_room_truncation(on),
@@ -1003,98 +1007,6 @@ fn show_app(
 enum DimensionLayerUpdate {
     Set(plant_ui_view3d::DimensionBatch),
     Clear,
-}
-
-/// 交给视口的房间体图层指令（2026-09-29 直段截断计划 M4）：挂上一间房、拨开关、撤掉。
-enum RoomVolumeUpdate {
-    Set(plant_ui_view3d::RoomVolumeBatch),
-    Truncate(bool),
-    Clear,
-}
-
-/// 一次房间视图的编排账（直段截断计划 §4.4）。
-struct RoomViewCtx {
-    room: RefU64,
-    /// 进房间视图时的详情：拨开关、重装之后重新隔离都照它来。
-    detail: plant_ui_data::room::RoomDetail,
-    /// 这一次房间体请求的帧号（发出时 `room_view_epoch` 的值）。
-    epoch: u64,
-    /// 房间体没取到：面板照旧进隔离，取景退回面板与成员的并集，不截断。
-    volume_failed: bool,
-    /// 截断结果那一句日志已经为哪个开关值说过了。拨一下开关就再说一次。
-    announced: Option<bool>,
-}
-
-/// 房间体回包是不是这一次房间视图要的：帧号与房间都得对上，连点两间房只认最后一间。
-fn room_volume_is_current(ctx: &RoomViewCtx, epoch: u64, room: RefU64) -> bool {
-    ctx.epoch == epoch && ctx.room == room
-}
-
-/// 视口的截断回执 → HUD 芯片那一格。
-fn truncation_vm(status: &plant_ui_view3d::RoomClipStatus) -> TruncationVm {
-    use plant_ui_view3d::RoomClipPhase;
-    match &status.phase {
-        RoomClipPhase::Loading { done, total } => TruncationVm::Loading {
-            done: *done,
-            total: *total,
-        },
-        RoomClipPhase::Computing { done, total } => TruncationVm::Computing {
-            done: *done,
-            total: *total,
-        },
-        RoomClipPhase::Ready => TruncationVm::Ready {
-            cut: status.cut,
-            hidden: status.hidden,
-            whole: status.whole,
-            skipped: status.skipped,
-            carriers: status.carriers,
-            components: status.components,
-            found: status.found,
-            parts_hidden: status.parts_hidden,
-        },
-        RoomClipPhase::Unavailable(reason) => TruncationVm::Unavailable(reason.clone()),
-    }
-}
-
-/// 截断做完那一句日志的正文。一段都没找到时不报一串零，说候选几根、为什么没截到。
-fn truncation_summary(status: &plant_ui_view3d::RoomClipStatus) -> String {
-    if status.carriers == 0
-        && status.components == 0
-        && status.found == 0
-        && status.parts_hidden == 0
-    {
-        return "没有可截的直段：这间房的成员里既没有挂直段的分支，也没有直管件".to_owned();
-    }
-    let candidates = format!(
-        "候选分支 {} 根、直管件 {} 件",
-        status.carriers, status.components
-    );
-    if status.found == 0 {
-        if status.parts_hidden > 0 {
-            return format!(
-                "没有截到直段 · 房间外管件 {} 件不画（{candidates}）",
-                status.parts_hidden
-            );
-        }
-        return format!(
-            "没有截到直段：{candidates}，场景里一段都没找到\
-             （所在的 SITE / ZONE 没打开，或者这些分支没有直段）"
-        );
-    }
-    let skipped = if status.skipped > 0 {
-        format!(" · 未能截断 {} 段", status.skipped)
-    } else {
-        String::new()
-    };
-    let parts = if status.parts_hidden > 0 {
-        format!(" · 房间外管件 {} 件不画", status.parts_hidden)
-    } else {
-        String::new()
-    };
-    format!(
-        "截断 {} 段 · 房间外 {} 段不画 · 整段在内 {} 段{skipped}{parts}（{candidates}）",
-        status.cut, status.hidden, status.whole
-    )
 }
 
 /// 一次还没落地的树定位（ADR-0014）。
@@ -1735,10 +1647,7 @@ struct App {
     /// 失败、树内选中。不做 IO：取数走 `data::Req::Spatial*`，回包喂进来；行的 eye 读模型树那份
     /// 实际可见性账（`tree.visibility` / `model_scopes`），不另记勾选表（计划 D4）。
     room_tree: RoomTreeModel,
-    /// 房间树取数的帧号：刷新 / 重连进一帧，晚到的旧回包丢。
-    room_tree_epoch: u64,
-    /// 等树 / 等叶子补齐再执行的房间树动作（显隐 / 聚焦 / 隔离 / 加载；计划 D7）。
-    room_tree_deferred: Vec<DeferredRoomTreeAction>,
+    room_tree_actions: room_tree_actions::Actions,
     /// 「加载模型」超过阈值时开着的确认框。
     room_tree_confirm: Option<RoomTreeConfirmVm>,
     /// 待滚动的房间树行（外部选中联动 / 「在房间树查看」），行画出来了就收掉（同 `tree_reveal`）。
@@ -1827,26 +1736,11 @@ struct App {
     queue: task_queue::Vm,
     /// 队列的明细长连接：订阅全部任务，逐条带 task_id 回来。
     queue_feed: Option<model_update_ws::Feed>,
-    queue_schedule: queue_schedule::Schedule,
-    queue_poll_pending: bool,
-    queue_poll_base: Option<String>,
-    pending_units_retired_base: Option<String>,
-    source_versions: source_versions::SourceVersions,
-    /// 后台发现、尚未被手动取回工作覆盖的变化。
-    pending_updates: update_notice::PendingUpdates,
-    /// 本次手动取回开始时的待取回序号；三维装载成功才据此确认。
-    update_fetch_mark: Option<u64>,
+    queue_poll: queue_poll::QueuePoll,
     fetch_epoch: update_notice::FetchEpoch,
-    /// 已经见过终态的数据批次。轮询靠它认出「这一拍新跑完了哪几个」——
-    /// 终态之后快照还会带着它们好几拍，每拍都刷一次就是反复拆装同一批几何。
-    queue_finished: HashSet<String>,
     /// 正在现查祖先链、好找出「该刷新哪一层」的那些元素（新增子树的单元根 / OWNER）。
     /// 记着是为了不重复发同一条查询，也为了把回来的链与定位那条路分开。
     refresh_anchors: HashSet<RefU64>,
-    /// 根层快照开始读取的时刻。首次队列快照只补这之后完成的批次。
-    data_observed_at: Option<DateTime<Utc>>,
-    /// 首份可与根层快照比较的队列快照是否已经登记。
-    queue_refresh_baselined: bool,
     /// 已经发出去还没回来的那次取回工作。菜单点快了不该排成一串重查。
     get_work_pending: bool,
     /// 忙时又来的刷新只合并成下一次；`true` 表示至少有一次模型已生成完成，
@@ -1864,26 +1758,12 @@ struct App {
     /// 之后这份才移过去、按取回工作那条路重装。只记第一次——换面失败再换回来时场景
     /// 已经空了，再拍只会拍到空白。
     read_face_switch_restore: Option<ReloadSnapshot>,
-    /// 库供数下「库与模型服务不是同一套身份」那句话已经说过了（计划 D12 后半）。
-    /// 队列轮询忙时 1 秒一拍，不记着就是每拍刷一行；身份对上了、或者重连 / 换面把
-    /// 身份清空了就复位，下次再撞上还得说。
-    identity_mismatch_said: bool,
     /// 清场前点过眼睛、且范围回包非空的树目标——取回工作重装时服务供数以它们为祖先重查
     /// records 的范围（ADR-0030 D3；一个 ZONE 一次往返，不必逐叶子问）。只查不生。
     /// `model_scopes` 混着每个模型的自映射条目，不拿它当名单。
     scope_targets: HashSet<RefU64>,
     /// 增量整场查询已经完成，正等 View3d 报 mesh/AABB 全部落地。
     refresh_generation_pending: bool,
-    /// 还没回包的那一次房间视图请求（`Cmd::FocusRoom` -> `Req::RoomDetail`）。
-    /// 同时只留一个：连点两间房只聚焦最后一间，晚到的旧详情靠它认出来丢掉。
-    focus_room_pending: Option<RefU64>,
-    /// 房间视图的取景账：这一次进视图，房间体落地时要不要把相机对准它。
-    ///
-    /// 与 `focus_room_pending` 分开：那一格管「进不进视图」（详情回包靠它认领，页签与历史
-    /// 都已经切过去了），这一格只管取景。拆开之后，`focus_room` 之后用户又按了 F 或点了
-    /// 别处的定位，`supersede_camera_intents` 撤掉这一格，晚到的房间体照旧进视图、照旧
-    /// 隔离截断挂 HUD，只是不再把相机从用户最新那一下上拽走。
-    focus_room_frame: Option<RefU64>,
     /// 选中 PANEL 后等待房间详情的 X-Ray 请求：(发起时的 PANEL, 房间)。
     /// 选中一换立即清空；晚到的详情只有同时匹配这两个值才可改材质。
     xray_room_pending: Option<(RefU64, RefU64)>,
@@ -1910,13 +1790,6 @@ struct App {
     /// 范围查询还没回来时它手上没有这间房的任何包围盒，`FocusGroup` 会判成
     /// 「一个都没加载」而不动相机。同时只留一个，连点两间房只取景最后一间。
     pending_room_frame: Option<RefU64>,
-    /// 「房间」页签当前聚焦的房间。与上面那个分开：视口那半回包即清（一次性
-    /// 动作），页签这半要一直立着——切换选中或重连才归零。
-    room_pane_focus: Option<RefU64>,
-    /// 本次聚焦的房间详情是否来自「选中房间 FRMW 时的自动预取」：镜像不可用时静默撤销，不把正常浏览刷成红错。
-    room_pane_focus_auto: bool,
-    /// 当前数据源无直连镜像能力，后续被动选中房间 FRMW 不再发必败的 `Req::RoomDetail`。
-    room_detail_mirror_unavailable: bool,
     /// 导航历史栈（S1-D）：一条 = 选择集 + 相机位姿 + 激活页签（+ 房间聚焦）。
     /// 记录点只有两处——`set_selection` 换了主选中、`focus_room` 聚焦了一间房。
     nav: nav_history::NavHistory,
@@ -1930,15 +1803,7 @@ struct App {
     /// `plant_ui::Cmd`，而这份线段批次是视口自己的类型，绘制层 crate 不该认识它。同一帧
     /// 只留最后一条——换目标 / 清层都是整层替换，前一条还没交出去就已经作废。
     pending_dimensions: Option<DimensionLayerUpdate>,
-    /// 正在进行的房间视图的编排账（2026-09-29 直段截断计划 M4）：详情、房间体的帧号与来龙去脉。
-    /// `vm.room_view` 是它画给 HUD 的那一面，两者同生同灭。
-    room_view: Option<RoomViewCtx>,
-    /// 房间体请求的帧号。每进一次房间视图、每退一次、每次重装后重取都进一帧：晚到的房间体与
-    /// 视口回执都拿它认，连点两间房只认最后一间。
-    room_view_epoch: u64,
-    /// 等着交给视口的房间体图层指令。与 `pending_dimensions` 同理：批次是视口自己的类型；
-    /// 按序排着交（先撤旧的再挂新的），不是只留最后一条。
-    pending_room_volume: Vec<RoomVolumeUpdate>,
+    room_view: room_view::RoomView,
     /// 虚拟孔洞会话（ADR-0031）：孔洞列表、映射与布尔状态的编排账。内存-only，
     /// 布尔结果只换三维画面，不写回正式模型。
     hole_session: VirtualHoleSession,
@@ -2035,73 +1900,6 @@ const COMMAND_CAP: usize = 2000;
 
 /// 库供数下房间树面板的注释（计划 D2；ADR-0026：库供数缺的格要标出来，不许安静空着）。
 const ROOM_TREE_STORE_NOTE: &str = "房间树只在服务供数下有：它由 gen-model 服务端聚合，库供数没有这一棵。设置 → 供数模式 切回「服务供数」即可";
-
-/// 房间树一次动作前最多补几组未内联的叶子（照 plant3d-web `collectRefnos` 的 `maxGroups`）。
-const ROOM_TREE_LEAF_GROUP_CAP: usize = 64;
-
-/// 房间树上等数据到齐再做的动作（计划 D7：房间根没取过树先取；叶子未内联的组先补）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RoomTreeDeferred {
-    SetVisible(bool),
-    Focus,
-    Isolate,
-    /// 「加载模型」；`confirmed` = 已过确认框（或不超阈值、不需要）。
-    ///
-    /// `frame` = 落地后要不要取景。挂起期间用户又发起了别的取景意图，这条就成了旧账：
-    /// 显隐照做，相机不该再被它拽走（`supersede_camera_intents` 会把它置 false）。
-    LoadModels {
-        confirmed: bool,
-        frame: bool,
-    },
-}
-
-/// 一条挂着的房间树动作。`leaves_requested` = 这条动作有没有替自己补过一轮叶子（最多 64 组）：树还没取时挂起的动作
-/// 没补过，树到了得先补再做——否则 `leaves_inline = false` 的大房间只会按已内联的那一小部分做（隔离会把房间自己的大半
-/// 构件藏掉）；补过一轮之后还没补到的组就按已知的做（来源同）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DeferredRoomTreeAction {
-    id: RoomNodeId,
-    action: RoomTreeDeferred,
-    leaves_requested: bool,
-}
-
-/// 回包落地后一条挂着的房间树动作的去向（`settle_room_tree_deferred` 的裁决，不碰 IO）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeferredStep {
-    /// 树或叶子还在途：继续挂。
-    Wait,
-    /// 等的那一条没取回来：作废（原因由调用方取）。
-    Abort,
-    /// 树刚到、这条动作还没替自己补过叶子：先补一轮，补完再做。
-    RequestLeaves,
-    /// 到齐了（或补过一轮了）：做。
-    Execute,
-}
-
-fn deferred_step(
-    leaves_requested: bool,
-    tree_loading: bool,
-    tree_ready: bool,
-    leaves_loading: bool,
-    leaves_failed: bool,
-) -> DeferredStep {
-    if tree_loading {
-        return DeferredStep::Wait;
-    }
-    if !tree_ready {
-        return DeferredStep::Abort;
-    }
-    if !leaves_requested {
-        return DeferredStep::RequestLeaves;
-    }
-    if leaves_loading {
-        return DeferredStep::Wait;
-    }
-    if leaves_failed {
-        return DeferredStep::Abort;
-    }
-    DeferredStep::Execute
-}
 
 /// 虚拟孔洞在等的目标此刻的去向（`settle_hole_waits` 的裁决，不碰 IO）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2657,16 +2455,6 @@ fn model_source_changed_line(
     }
 }
 
-fn task_matches_project(task_project: &str, project: &str) -> bool {
-    task_project.is_empty() || project.is_empty() || task_project == project
-}
-
-fn finished_after(finished_at: Option<&str>, observed_at: DateTime<Utc>) -> bool {
-    finished_at
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map_or(true, |finished| finished.with_timezone(&Utc) >= observed_at)
-}
-
 /// 祖先链里属于当前 MDB 模型树的那一段，由近到远，**不含目标本人**。
 ///
 /// `chain` 是查询侧给的「自己 -> 上级 -> …」序（`fn::ancestor`，第 0 项是目标）。
@@ -2702,22 +2490,6 @@ fn in_mdb_path(chain: &[RefU64], is_root: impl Fn(RefU64) -> bool) -> Option<Vec
     Some(chain[1..=anchor].to_vec())
 }
 
-fn background_models_settled(
-    pending_known: bool,
-    pending_empty: bool,
-    queue_empty: bool,
-    model_drains_known: bool,
-    model_drains_idle: bool,
-) -> bool {
-    pending_known && pending_empty && queue_empty && model_drains_known && model_drains_idle
-}
-
-/// 队列对模型重载屏障是否已静默（#18）：空队列自然静默；若队列已被人工暂停且没有任何正在运行的
-/// 批次（仅剩不会出队的 `queued` 行），后台不会再有新的数据批次落库，不应永久卡死已完成批次的模型重载。
-fn queue_settled_for_refresh(queue: &task_queue::QueueSnapshot) -> bool {
-    queue.rows.is_empty() || (queue.paused && !queue.rows.iter().any(|row| row.state == "running"))
-}
-
 /// 重新生成后的范围回包里需要从场景卸载的旧模型集合（#17）：
 /// - 新回包里的同名构件（要被新几何替换）；
 /// - 旧范围快照里曾存在、但新回包里已消失或整批查空的子构件（避免残留幽灵几何）。
@@ -2738,14 +2510,6 @@ fn collect_regenerated_stale_models(
         }
     }
     stale
-}
-
-fn model_drains_idle(tasks: &[task_queue::TaskEntry], project: &str) -> bool {
-    tasks.iter().all(|task| {
-        task.kind != task_queue::KIND_MODEL_DRAIN
-            || !task_matches_project(&task.project, project)
-            || task.terminal()
-    })
 }
 
 fn complete_refresh_generation(pending: &mut bool, generation: &mut u64) -> bool {
@@ -2822,69 +2586,6 @@ fn expand_room_model_targets(
         }
     }
     expanded
-}
-
-/// 房间视图的隔离指令（直段截断计划 §4.4；2026-12-08 起由「只显示本房间」定，不再跟着截断开关走）。
-///
-/// - 只显示本房间：只认 refno。成员与截断候选（路由容器）进来，不按 owner 展开，也不并已加载范围。
-/// - 关着（出厂）：成员经已加载范围展开，refno 或 owner 命中都留，同一装载范围里不属于这间房的
-///   模型照常显示。这间房的分支出了房间之后的那一截由视口按位置藏（直段截断、管件整件在外的不画）。
-///
-/// 面板默认不进来：房间体图层已经把墙画成半透明，场景里的实体面板再亮，就是米色墙叠着蓝色墙。
-/// 房间体取不到时（`with_panels`）面板照旧进来，至少看得见墙。
-fn room_view_isolate(
-    detail: &plant_ui_data::room::RoomDetail,
-    only_room: bool,
-    scopes: &HashMap<RefU64, Vec<RefU64>>,
-    with_panels: bool,
-) -> plant_ui::ModelAction {
-    let panels: HashSet<RefU64> = detail.panels.iter().copied().collect();
-    let wanted = |refno: &RefU64| with_panels || !panels.contains(refno);
-    let mut seen = HashSet::new();
-    let panel_seed = detail.panels.iter().filter(|_| with_panels);
-    if only_room {
-        let refnos = panel_seed
-            .chain(&detail.member_refnos)
-            .chain(&detail.tube_carriers)
-            .copied()
-            .filter(|refno| wanted(refno) && seen.insert(*refno))
-            .collect();
-        plant_ui::ModelAction::Isolate {
-            refnos,
-            matching: IsolateMatching::Exact,
-        }
-    } else {
-        let seed: Vec<RefU64> = panel_seed
-            .chain(&detail.member_refnos)
-            .chain(&detail.tube_carriers)
-            .copied()
-            .filter(|refno| seen.insert(*refno))
-            .collect();
-        let refnos = expand_room_model_targets(seed, scopes)
-            .into_iter()
-            .filter(|refno| wanted(refno))
-            .collect();
-        plant_ui::ModelAction::Isolate {
-            refnos,
-            matching: IsolateMatching::RefnoOrOwner,
-        }
-    }
-}
-
-/// 房间体取不到时的兜底取景目标：原来的口径，面板在前、成员在后，经已加载范围展开。
-fn room_view_fallback_focus(
-    detail: &plant_ui_data::room::RoomDetail,
-    scopes: &HashMap<RefU64, Vec<RefU64>>,
-) -> Vec<RefU64> {
-    let mut seen = HashSet::new();
-    let targets = detail
-        .panels
-        .iter()
-        .chain(&detail.member_refnos)
-        .copied()
-        .filter(|refno| seen.insert(*refno))
-        .collect();
-    expand_room_model_targets(targets, scopes)
 }
 
 fn cache_model_scope(scopes: &mut HashMap<RefU64, Vec<RefU64>>, target: RefU64, model: RefU64) {
@@ -3058,30 +2759,6 @@ fn model_progress_terminal(pending_meshes: usize, failures: usize) -> Option<boo
     (pending_meshes == 0).then_some(failures == 0)
 }
 
-fn settled_pending_roots(
-    loaded: bool,
-    current_known: bool,
-    previous: &[model_update::PendingModelUnit],
-    current: &[model_update::PendingModelUnit],
-) -> Vec<model_update::RefreshUnit> {
-    // ponytail: whole-scene refresh waits for zero debt; use per-root scene patches
-    // if one permanently bad root blocking other visual updates becomes unacceptable.
-    if !loaded || !current_known || !current.is_empty() {
-        return Vec::new();
-    }
-    previous
-        .iter()
-        .filter_map(|unit| {
-            let root = unit.root_refno.parse::<RefU64>().ok()?;
-            root.is_valid().then_some(model_update::RefreshUnit {
-                root,
-                old_owner: None,
-                new_owner: None,
-            })
-        })
-        .collect()
-}
-
 fn format_logged_in_user_log(user: &startup::AuthUser) -> String {
     let display = user.display_name();
     let major = user.user_major.trim();
@@ -3217,8 +2894,7 @@ impl App {
             rooms_overview: RoomBrowserVm::default(),
             room_browser_state: RoomBrowserState::default(),
             room_tree: RoomTreeModel::default(),
-            room_tree_epoch: 0,
-            room_tree_deferred: Vec::new(),
+            room_tree_actions: room_tree_actions::Actions::default(),
             room_tree_confirm: None,
             room_tree_reveal: None,
             room_tree_reveal_room: None,
@@ -3256,29 +2932,17 @@ impl App {
             // 队列面板按它决定库行「模型来源」画不画、轮询失败怎么说（计划 §5.5）。
             queue: task_queue::Vm::new(read_face),
             queue_feed: None,
-            queue_schedule: queue_schedule::Schedule::default(),
-            queue_poll_pending: false,
-            queue_poll_base: None,
-            pending_units_retired_base: None,
-            source_versions: source_versions::SourceVersions::default(),
-            pending_updates: update_notice::PendingUpdates::default(),
-            update_fetch_mark: None,
+            queue_poll: queue_poll::QueuePoll::default(),
             fetch_epoch: update_notice::FetchEpoch::default(),
-            queue_finished: HashSet::new(),
             refresh_anchors: HashSet::new(),
-            data_observed_at: None,
-            queue_refresh_baselined: false,
             get_work_pending: false,
             get_work_again: None,
             get_work_task_ids: HashSet::new(),
             get_work_again_task_ids: HashSet::new(),
             model_reload_restore: None,
             read_face_switch_restore: None,
-            identity_mismatch_said: false,
             scope_targets: HashSet::new(),
             refresh_generation_pending: false,
-            focus_room_pending: None,
-            focus_room_frame: None,
             xray_room_pending: None,
             mirror_error_said: None,
             rooms_seq: 0,
@@ -3287,16 +2951,11 @@ impl App {
             panel_rooms: HashMap::new(),
             panel_room_asked: None,
             pending_room_frame: None,
-            room_pane_focus: None,
-            room_pane_focus_auto: false,
-            room_detail_mirror_unavailable: false,
             nav: nav_history::NavHistory::default(),
             camera_pose: None,
             dimensions_epoch: 0,
             pending_dimensions: None,
-            room_view: None,
-            room_view_epoch: 0,
-            pending_room_volume: Vec::new(),
+            room_view: room_view::RoomView::default(),
             hole_session: VirtualHoleSession::new(),
             pending_hole_ops: Vec::new(),
             line_layers: plant_ui::LineLayerVisibility::default(),
@@ -3397,9 +3056,7 @@ impl App {
                     );
                     self.mdb = info.mdb;
                     self.namespace = info.ns.clone();
-                    self.data_observed_at = Some(info.observed_at);
-                    self.queue_refresh_baselined = false;
-                    self.queue_finished.clear();
+                    self.queue_poll.observe_tree(Some(info.observed_at));
                     self.refresh_anchors.clear();
                     self.queue.project = self.vm.project.clone();
                     self.queue.mdb = self.mdb.clone();
@@ -3683,124 +3340,18 @@ impl App {
                     }
                 }
                 data::Evt::RoomPanels(..) => {}
-                // 房间详情回来了，两个消费者各取所需：视口那半（隔离 + 取景，
-                // 一次点击的下半程）与「房间」页签那半（详情数据）。谁都不认的
-                // 是晚到的旧结果，直接丢。
-                data::Evt::RoomDetail(room, result)
-                    if self.focus_room_pending == Some(room)
-                        || self.room_pane_focus == Some(room)
-                        || self
-                            .xray_room_pending
-                            .is_some_and(|(_, pending_room)| pending_room == room) =>
-                {
-                    let for_viewport = self.focus_room_pending == Some(room);
-                    let for_pane = self.room_pane_focus == Some(room);
-                    let for_xray = self
-                        .xray_room_pending
-                        .filter(|(_, pending_room)| *pending_room == room);
-                    if for_viewport {
-                        self.focus_room_pending = None;
-                    }
-                    // 取景账只在真进了视图时才由房间体落地来销；下面四种没进成的情况
-                    // （查不到 / 查询失败 / 没有实时渲染器 / 空房壳）留着它就是个死账，
-                    // 下次房间体落地会莫名其妙动相机。帧号是「进视图」的唯一凭据：
-                    // 空房壳在 `enter_room_view` 里提前返回，帧号根本没推进。
-                    let epoch_before = self.room_view_epoch;
-                    match result {
-                        Ok(Some(detail)) => {
-                            self.room_detail_mirror_unavailable = false;
-                            self.room_panel_cache.insert(room, detail.panels.clone());
-                            if for_pane {
-                                self.room_pane_focus_auto = false;
-                                self.vm.room_detail =
-                                    RoomDetailVm::Ready(build_room_detail(&detail));
-                            }
-                            if let Some((panel, _)) = for_xray {
-                                self.finish_room_xray(panel, room, detail.panels.clone());
-                            }
-                            // 独立壳（无实时渲染器）里不排视口动作：那支队列没有
-                            // 消费者，塞进去只会越攒越多；数据那半已经交给页签。
-                            let live = self.vm.view3d.as_ref().is_some_and(|v| v.live);
-                            if for_viewport && live {
-                                // 隔离、取房间体、挂 HUD（直段截断计划 §4.1）。取景等房间体回来再做。
-                                self.enter_room_view(room, detail);
-                            }
-                        }
-                        Ok(None) => {
-                            if for_xray.is_some() {
-                                self.xray_room_pending = None;
-                            }
-                            if for_pane {
-                                self.room_pane_focus_auto = false;
-                                self.vm.room_detail = RoomDetailVm::Failed(format!(
-                                    "房间 {room} 在库里查不到，可能已被删除"
-                                ));
-                            }
-                            self.logs.warn(
-                                &mut self.vm.logs,
-                                format!("房间 {room} 在库里查不到，可能已被删除"),
-                            );
-                        }
-                        Err(e) => {
-                            if for_xray.is_some() {
-                                self.xray_room_pending = None;
-                            }
-                            let mirror_unavail =
-                                e.downcast_ref::<data::MirrorFeatureUnavailable>().is_some();
-                            if mirror_unavail {
-                                self.room_detail_mirror_unavailable = true;
-                            }
-                            let text = logs::error_chain(&e);
-                            if mirror_unavail
-                                && !for_viewport
-                                && for_pane
-                                && self.room_pane_focus_auto
-                            {
-                                self.room_pane_focus = None;
-                                self.room_pane_focus_auto = false;
-                                self.vm.room_detail = RoomDetailVm::Uninit;
-                                let key = format!("房间详情镜像不可用|{text}");
-                                if self.mirror_error_said.as_deref() != Some(key.as_str()) {
-                                    self.logs.warn(
-                                        &mut self.vm.logs,
-                                        format!("当前接入点未开通直连镜像，房间详情暂不可自动展示：{text}"),
-                                    );
-                                    self.mirror_error_said = Some(key);
-                                }
-                            } else {
-                                if for_pane {
-                                    self.room_pane_focus_auto = false;
-                                    self.vm.room_detail = RoomDetailVm::Failed(format!(
-                                        "房间详情查询失败：{text}"
-                                    ));
-                                }
-                                let key = format!("房间详情查询失败|{text}");
-                                if !mirror_unavail
-                                    || self.mirror_error_said.as_deref() != Some(key.as_str())
-                                {
-                                    self.logs
-                                        .error(&mut self.vm.logs, "房间详情查询失败", &e, None);
-                                    if mirror_unavail {
-                                        self.mirror_error_said = Some(key);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // 帧号没变 = 这一趟没进成视图（含空房壳、没有实时渲染器）：
-                    // 取景账销掉，免得挂到下一次房间体落地上去。
-                    if for_viewport && self.room_view_epoch == epoch_before {
-                        self.focus_room_frame.take_if(|pending| *pending == room);
-                    }
+                data::Evt::RoomDetail { id, room, result } => {
+                    self.receive_room_detail(id, room, result);
                 }
-                data::Evt::RoomDetail(..) => {}
                 data::Evt::RoomVolume {
                     epoch,
                     room,
                     result,
-                } => self.settle_room_volume(epoch, room, result),
-                // 房间树（plant3d-web「房间」页签移植）：根清单回包。帧号对不上 = 刷新 / 重连之后的旧回包，丢。
-                data::Evt::SpatialRooms { epoch, result } if epoch == self.room_tree_epoch => {
+                } => self.room_scene().settle(epoch, room, result),
+                // 根清单只认领仍在等待的那次查询。
+                data::Evt::SpatialRooms { epoch, result }
+                    if self.room_tree_actions.accept_roots(epoch) =>
+                {
                     match result {
                         Ok(response) => {
                             if matches!(
@@ -3843,45 +3394,12 @@ impl App {
                     self.rebuild_room_tree();
                 }
                 data::Evt::SpatialRooms { .. } => {}
-                // 一间房的树 / 一组叶子回包。哪个节点在等由 `room` / `only` 找回来；失败挂在那个节点上
-                // 列在树上方，等着它的动作随即结算（到齐了就执行，没到齐就作废）。
                 data::Evt::SpatialRoomTree {
                     epoch,
                     room,
                     only,
                     result,
-                } if epoch == self.room_tree_epoch => {
-                    // 同一个 noun 在两个专业的「其他构件」下都未内联时，一条 `other_noun=` 回包对应两个节点
-                    //（合并时两组都填），在途集里有几个就收几个；没人在等的是过期回包，丢。
-                    let ids = self.room_tree.loading_nodes_for(room, only.as_ref());
-                    if !ids.is_empty() {
-                        for id in &ids {
-                            self.room_tree.loading.remove(id);
-                        }
-                        let outcome = match result {
-                            Ok(tree) if only.is_none() => self.room_tree.set_tree(room, tree),
-                            Ok(tree) => self.room_tree.merge_leaves(room, tree),
-                            Err(error) => Err(error.to_string()),
-                        };
-                        if let Err(message) = outcome {
-                            for id in ids {
-                                let label = self
-                                    .room_tree
-                                    .node(&id)
-                                    .map(|node| node.label.clone())
-                                    .unwrap_or_else(|| room.to_slash_string());
-                                self.logs.warn(
-                                    &mut self.vm.logs,
-                                    format!("房间树：{label} 取数失败——{message}"),
-                                );
-                                self.room_tree.set_error(id, message.clone());
-                            }
-                        }
-                    }
-                    self.settle_room_tree_deferred();
-                    self.rebuild_room_tree();
-                }
-                data::Evt::SpatialRoomTree { .. } => {}
+                } => self.receive_room_tree(epoch, room, only, result),
                 // PBS 树（ADR-0037）：回包一律交给 `pbs_host`，帧号对不上的旧回包在那边丢。
                 data::Evt::PbsRoots { epoch, result } => self.pbs_tree_on_roots(epoch, result),
                 data::Evt::PbsChildren {
@@ -4126,7 +3644,7 @@ impl App {
                                 self.set_model_visible(replay_hidden, false);
                             }
                             // 还在房间视图里：隔离随整场重装冲掉了，房间体也可能刚重算过。
-                            self.reapply_room_view_after_reload();
+                            self.room_scene().reload();
                             if !debt_reload || mesh_count == 0 {
                                 self.refresh_generation_pending = false;
                                 self.finish_model_fetch(true);
@@ -4134,7 +3652,7 @@ impl App {
                             dirty = true;
                         }
                         Err(error) => {
-                            self.update_fetch_mark = None;
+                            self.queue_poll.finish_fetch(false);
                             self.set_get_work_busy(false);
                             self.run_deferred_get_work();
                             self.logs.error(
@@ -4983,7 +4501,7 @@ impl App {
                     match result {
                         Ok(fresh) => {
                             if !fresh.failed.is_empty() {
-                                self.update_fetch_mark = None;
+                                self.queue_poll.finish_fetch(false);
                             }
                             let refreshed = std::mem::take(&mut self.get_work_task_ids);
                             if fresh.failed.is_empty() {
@@ -5070,7 +4588,7 @@ impl App {
                                     })
                                     .is_err()
                                 {
-                                    self.update_fetch_mark = None;
+                                    self.queue_poll.finish_fetch(false);
                                     self.set_get_work_busy(false);
                                     self.run_deferred_get_work();
                                 } else {
@@ -5107,7 +4625,7 @@ impl App {
                         }
                         Err(error) => {
                             self.get_work_task_ids.clear();
-                            self.update_fetch_mark = None;
+                            self.queue_poll.finish_fetch(false);
                             self.set_get_work_busy(false);
                             self.run_deferred_get_work();
                             self.logs
@@ -5115,79 +4633,26 @@ impl App {
                         }
                     }
                 }
-                data::Evt::QueuePoll(result) => {
-                    self.queue_poll_pending = false;
-                    let polled_base = self.queue_poll_base.take();
-                    if polled_base.as_deref() != Some(self.model_api_url.as_str()) {
-                        continue;
-                    }
-                    match result {
-                        Ok(mut poll) => {
-                            if poll.pending_unsupported {
-                                self.pending_units_retired_base = Some(self.model_api_url.clone());
-                            }
-                            let changed_dbnums = if self.queue_schedule.requested_status {
-                                self.source_versions.observe(&poll.dbnums)
-                            } else {
-                                poll.health = self.queue.health.take();
-                                poll.dbnums = std::mem::take(&mut self.queue.dbnums);
-                                Vec::new()
-                            };
-                            let (data_applied, fresh, task_ids) = self.newly_finished(&poll);
-                            let settled_roots = settled_pending_roots(
-                                self.queue.loaded,
-                                poll.pending_known,
-                                &self.queue.pending,
-                                &poll.pending,
-                            );
-                            let models_settled = background_models_settled(
-                                poll.pending_known,
-                                poll.pending.is_empty(),
-                                queue_settled_for_refresh(&poll.queue),
-                                poll.tasks_error.is_none(),
-                                model_drains_idle(&poll.tasks, &self.vm.project),
-                            );
-                            // 后台只登记待取回提示，不重查树或三维：树回包会卸载树中
-                            // 消失的模型并清房间视图，必须由用户点「取回工作」触发。
-                            self.pending_updates.note_sources(&changed_dbnums);
-                            for task_id in &task_ids {
-                                self.pending_updates.note_task(task_id, data_applied);
-                            }
-                            if data_applied && task_ids.is_empty() {
-                                self.pending_updates.note_applied();
-                            }
-                            self.pending_updates.note_units(fresh.len() + settled_roots.len());
-                            self.pending_updates.set_processing(!models_settled);
-                            self.sync_update_notice();
-                            self.queue.project = self.vm.project.clone();
-                            self.queue.mdb = self.mdb.clone();
-                            self.queue.namespace = self.namespace.clone();
-                            self.queue.adopt(poll);
-                            // 库供数下两边接的不是同一个项目要说出来（计划 D12 后半）：
-                            // 队列面板那条横幅只在队列页看得见，撞上的人多半正对着树。
-                            // 一次撞上说一次——轮询忙时 1 秒一拍，每拍都说就是刷屏。
-                            match self.queue.identity_mismatch_line() {
-                                Some(line) if !self.identity_mismatch_said => {
-                                    self.identity_mismatch_said = true;
-                                    self.command_error(line.clone());
-                                    self.logs.warn(&mut self.vm.logs, line);
-                                }
-                                Some(_) => {}
-                                None => self.identity_mismatch_said = false,
-                            }
+                data::Evt::QueuePoll(id, result) => {
+                    if let Some(effect) =
+                        self.queue_poll
+                            .accept(id, &self.model_api_url, result, &mut self.queue)
+                    {
+                        if effect.check_index {
+                            let _ = self.bridge.req.send(data::Req::CheckSearchIndex);
+                        }
+                        if let Some(line) = effect.mismatch {
+                            self.command_error(line.clone());
+                            self.logs.warn(&mut self.vm.logs, line);
+                        }
+                        self.sync_update_notice();
+                        if effect.status_updated {
                             let pbs_health = self.queue.health.as_ref().and_then(|h| h.pbs.clone());
                             self.pbs_tree_observe_health(pbs_health.as_ref());
-                            if self.queue_schedule.requested_status {
-                                self.vm.watermark_lag = Some(self.queue.watermark_lag());
-                            }
+                            self.vm.watermark_lag = Some(self.queue.watermark_lag());
                             if let Some(health) = &self.queue.health {
                                 self.vm.versions.apply_health(health);
                             }
-                        }
-                        // 上一份快照留在界面上，横幅把「这份是旧的」说出来。
-                        Err(error) => {
-                            self.queue_schedule.failed();
-                            self.queue.error = Some(logs::error_chain(&error));
                         }
                     }
                     self.vm.queue = task_queue::status(&self.queue);
@@ -5702,13 +5167,10 @@ impl App {
                 Cmd::GetWork => self.get_work(),
                 Cmd::SetBackgroundMonitoring(enabled) => {
                     self.vm.background_monitoring = enabled;
-                    self.queue_poll_base = None;
-                    self.pending_updates.set_processing(false);
+                    self.queue_poll.monitoring_changed();
                     self.sync_update_notice();
                     self.reopen_queue_feed(ctx);
-                    if enabled {
-                        self.poll_queue_now();
-                    } else {
+                    if !enabled {
                         self.vm.watermark_lag = None;
                     }
                     if let Err(error) = monitor_pref::save(enabled) {
@@ -7321,7 +6783,7 @@ impl App {
     ///
     /// 房间视图（`focus_room`）要的就是它：那里要的是相机与「房间」页签的详情，
     /// 选中该留在用户原来看的构件上。走 `locate` 会 `select(room)`，把属性面板
-    /// 换成房间 FRMW、清掉 `room_pane_focus`、再多记一条导航历史——三件事都是
+    /// 换成房间 FRMW、清掉 房间页签焦点、再多记一条导航历史——三件事都是
     /// 用户没要的。
     ///
     /// 其余行为与 [`Self::locate`] 完全一致（ADR-0014）：祖先链在缓存里这一帧就
@@ -7585,23 +7047,20 @@ impl App {
         }
         match self.vm.selection.primary() {
             Some(refno) if before != Some(refno) => {
-                let auto_room = should_auto_fetch_room_detail(
-                    self.vm.room_refnos.contains(&refno),
-                    self.room_detail_mirror_unavailable,
-                );
+                let auto_room = self
+                    .room_view
+                    .can_prefetch(self.vm.room_refnos.contains(&refno));
                 if auto_room {
                     self.vm.rooms = RoomVm::Uninit;
                 }
                 self.refetch_props(refno);
                 self.refetch_rooms(refno);
                 if auto_room {
-                    self.auto_select_room_detail(refno);
+                    self.request_room(refno, RoomTarget::Prefetch);
                 } else {
                     // 换了元素，上一个元素聚焦的房间不再作数——详情回到「还没点
                     // 过房间」，页签只画新元素的归属列表。
-                    self.room_pane_focus = None;
-                    self.room_pane_focus_auto = false;
-                    self.vm.room_detail = RoomDetailVm::Uninit;
+                    self.room_view.clear_pane(&mut self.vm.room_detail);
                 }
                 // 主选中换了 = 到了一个新地方，导航历史记一条。所有入口
                 // （树 / 视口拾取 / 搜索 / 日志 / 房间成员 / 命令行）都汇到这里。
@@ -7611,9 +7070,7 @@ impl App {
             None => {
                 self.vm.props = PropsVm::Uninit;
                 self.vm.rooms = RoomVm::Uninit;
-                self.room_pane_focus = None;
-                self.room_pane_focus_auto = false;
-                self.vm.room_detail = RoomDetailVm::Uninit;
+                self.room_view.clear_pane(&mut self.vm.room_detail);
             }
             _ => {}
         }
@@ -7930,17 +7387,16 @@ impl App {
         }
         self.panel_rooms = panels.into_iter().collect();
         self.ask_panel_room();
-        if self.room_pane_focus.is_none()
+        if self.room_view.pane().is_none()
             && let Some(primary) = self.vm.selection.primary()
-            && should_auto_fetch_room_detail(
-                self.vm.room_refnos.contains(&primary),
-                self.room_detail_mirror_unavailable,
-            )
+            && self
+                .room_view
+                .can_prefetch(self.vm.room_refnos.contains(&primary))
         {
             if matches!(self.vm.rooms, RoomVm::Loading(Some(_))) {
                 self.vm.rooms = RoomVm::Loading(None);
             }
-            self.auto_select_room_detail(primary);
+            self.request_room(primary, RoomTarget::Prefetch);
         }
     }
 
@@ -8021,365 +7477,18 @@ impl App {
         // 「房间」页签的详情仍由下面这几行管。树里没有这间房（树外元素）时只记一条告警，
         // 取景与详情照旧。
         let located = matches!(self.reveal_tree(room, false, false), Locate::Ready);
-        self.focus_room_pending = Some(room);
-        self.focus_room_frame = Some(room);
-        self.room_pane_focus = Some(room);
-        self.room_pane_focus_auto = false;
-        self.vm.room_detail.begin_query();
-        let _ = self.bridge.req.send(data::Req::RoomDetail(room));
+        self.request_room(room, RoomTarget::Focus);
         // 聚焦一间房也是「到了一个地方」：同一个选中换了房间算另一条历史。
         self.record_nav();
         located
     }
 
-    // ------------------------------------------------ 房间视图 · 房间体与直段截断（2026-09-29 计划 M4）
-
-    /// 「截断直段」开关此刻的值（设置里那一格）。
-    fn truncate_tubes(&self) -> bool {
-        self.settings_state.saved.room_view_truncate_tubes
-    }
-    /// 「只显示本房间」开关此刻的值（设置里那一格）。
-    fn only_room(&self) -> bool {
-        self.settings_state.saved.room_view_only_room
-    }
-
-    /// 房间视图的下半程（详情回来之后）：按开关隔离、去取房间体、挂 HUD。
-    ///
-    /// 取景不在这里做：对准的是房间体，而它要等在册面板的模型记录回来（`Evt::RoomVolume`）。
-    fn enter_room_view(&mut self, room: RefU64, detail: plant_ui_data::room::RoomDetail) {
-        if detail.panels.is_empty() && detail.member_refnos.is_empty() {
-            // 空房壳是正常现象：房间参照模型里有这间房，但它没有面板，也就取不到
-            // 房间体与成员。按信息说一句就走，不升级成警告。
-            self.logs.info(
-                &mut self.vm.logs,
-                format!(
-                    "房间 {} 是空房壳（没有面板也没有成员），无处取景",
-                    detail.room_num
-                ),
-            );
-            return;
-        }
-        let truncate = self.truncate_tubes();
-        let only_room = self.only_room();
-        // 换一间房：上一间的房间体整层撤掉，直段先复原，再按这一间截。
-        self.pending_room_volume.push(RoomVolumeUpdate::Clear);
-        self.room_view_epoch = self.room_view_epoch.wrapping_add(1);
-        let epoch = self.room_view_epoch;
-        self.view3d_commands.push(Cmd::Model(room_view_isolate(
-            &detail,
-            only_room,
-            &self.model_scopes,
-            false,
-        )));
-        self.logs.info(
-            &mut self.vm.logs,
-            format!(
-                "房间视图：{} · 面板 {} · 成员 {} · 截断直段 {} · 只显示本房间 {}",
-                detail.room_num,
-                detail.panels.len(),
-                detail.member_count,
-                if truncate { "开" } else { "关" },
-                if only_room { "开" } else { "关" },
-            ),
-        );
-        if let Some(error) = &detail.route_members_error {
-            self.logs.warn(
-                &mut self.vm.logs,
-                format!(
-                    "房间 {} 的分支成员没取到：{error}；分支出了房间之后的管件这次藏不掉",
-                    detail.room_num
-                ),
-            );
-        }
-        self.vm.room_view = Some(RoomViewVm {
-            room,
-            room_num: detail.room_num.clone(),
-            member_count: detail.member_count,
-            truncate,
-            only_room,
-            truncation: TruncationVm::Loading { done: 0, total: 0 },
-        });
-        let unsent = if detail.panels.is_empty() {
-            Some("房间没有在册面板".to_owned())
-        } else if self
-            .bridge
-            .req
-            .send(data::Req::RoomVolume {
-                epoch,
-                room,
-                panels: detail.panels.clone(),
-            })
-            .is_err()
-        {
-            Some("数据线程已断开，取不到房间体".to_owned())
-        } else {
-            None
-        };
-        self.room_view = Some(RoomViewCtx {
-            room,
-            detail,
-            epoch,
-            volume_failed: false,
-            announced: None,
-        });
-        if let Some(reason) = unsent {
-            self.room_volume_fallback(reason);
-        }
-    }
-
-    /// 房间体回来了：交给视口画成半透明并截断直段；取景账还立着才对准它。取不到就走兜底。
-    fn settle_room_volume(
-        &mut self,
-        epoch: u64,
-        room: RefU64,
-        result: anyhow::Result<Vec<aios_core::GeomInstQuery>>,
-    ) {
-        if !self
-            .room_view
-            .as_ref()
-            .is_some_and(|ctx| room_volume_is_current(ctx, epoch, room))
-        {
-            return;
-        }
-        let records = match result {
-            Ok(records) if !records.is_empty() => records,
-            Ok(_) => return self.room_volume_fallback("在册面板都还没有模型".to_owned()),
-            Err(error) => {
-                return self
-                    .room_volume_fallback(format!("房间体取不到：{}", logs::error_chain(&error)));
-            }
-        };
-        let truncate = self.truncate_tubes();
-        let only_room = self.only_room();
-        // 这一次的房间体要不要动相机：只有进视图那一下登记过账才算。这一句在帧号早退与兜底
-        // 分流之后，过期回包走不到这里，账不会被吃掉。
-        let frame = self
-            .focus_room_frame
-            .take_if(|pending| *pending == room)
-            .is_some();
-        let Some(ctx) = self.room_view.as_mut() else {
-            return;
-        };
-        let found: HashSet<RefU64> = records.iter().map(|record| record.refno.refno()).collect();
-        let missing = ctx
-            .detail
-            .panels
-            .iter()
-            .filter(|panel| !found.contains(panel))
-            .count();
-        // 缺面板就不截：宁可不截，也不按半个房间截。半透明照样画，看得见缺在哪。
-        let unavailable =
-            (missing > 0).then(|| format!("{missing} 块在册面板没有模型，房间体不全"));
-        // 上一次房间体没取到、兜底把面板放进了隔离：这次取到了，按正常口径重新隔离。
-        if std::mem::take(&mut ctx.volume_failed) {
-            self.view3d_commands.push(Cmd::Model(room_view_isolate(
-                &ctx.detail,
-                only_room,
-                &self.model_scopes,
-                false,
-            )));
-        }
-        if frame && let Some((min_mm, max_mm)) = plant_ui_view3d::panel_bounds_mm(&records) {
-            self.view3d_commands
-                .push(Cmd::Model(plant_ui::ModelAction::FocusBounds {
-                    min_mm,
-                    max_mm,
-                }));
-        }
-        self.pending_room_volume
-            .push(RoomVolumeUpdate::Set(plant_ui_view3d::RoomVolumeBatch {
-                generation: epoch,
-                panels: records,
-                carriers: ctx.detail.tube_carriers.clone(),
-                components: ctx.detail.straight_components.clone(),
-                members: ctx.detail.member_refnos.clone(),
-                route_members: ctx.detail.route_members.clone(),
-                truncate,
-                unavailable,
-            }));
-    }
-
-    /// 房间体取不到时的兜底：面板照旧进隔离，HUD 与日志说「不可用」，不装作截断过。
-    /// 取景账还立着才退回面板与成员的并集。
-    fn room_volume_fallback(&mut self, reason: String) {
-        let truncate = self.truncate_tubes();
-        let only_room = self.only_room();
-        let Some(room) = self.room_view.as_ref().map(|ctx| ctx.room) else {
-            return;
-        };
-        // 取景账与 `settle_room_volume` 同一条口径：只有进视图那一下登记过才算。
-        let frame = self
-            .focus_room_frame
-            .take_if(|pending| *pending == room)
-            .is_some();
-        let Some(ctx) = self.room_view.as_mut() else {
-            return;
-        };
-        ctx.volume_failed = true;
-        // 下面这句告警就是这一次的交代，视口那边不会再有回执。
-        ctx.announced = Some(truncate);
-        self.view3d_commands.push(Cmd::Model(room_view_isolate(
-            &ctx.detail,
-            only_room,
-            &self.model_scopes,
-            true,
-        )));
-        let focus = room_view_fallback_focus(&ctx.detail, &self.model_scopes);
-        let room_num = ctx.detail.room_num.clone();
-        if frame && !focus.is_empty() {
-            self.view3d_commands
-                .push(Cmd::Model(plant_ui::ModelAction::FocusGroup {
-                    refnos: focus,
-                }));
-        }
-        // 半截的旧房间体（重装后重取失败的那种）不能留着冒充这一次的。
-        self.pending_room_volume.push(RoomVolumeUpdate::Clear);
-        if let Some(view) = self.vm.room_view.as_mut() {
-            view.truncation = TruncationVm::Unavailable(reason.clone());
-        }
-        self.logs.warn(
-            &mut self.vm.logs,
-            format!("房间 {room_num} 的房间体不可用：{reason}；这次不截断直段"),
-        );
-    }
-
-    /// HUD 上拨了「截断直段」：记进设置（桌面端落盘），视口复原或截断。只改直段与路由成员，
-    /// 不重发隔离。
-    fn set_tube_truncation(&mut self, on: bool) {
-        self.settings_state.set_room_view_truncate_tubes(on);
-        let saved = self.settings_state.saved.clone();
-        self.persist_settings(&saved);
-        let Some(ctx) = self.room_view.as_mut() else {
-            return;
-        };
-        ctx.announced = None;
-        if !ctx.volume_failed {
-            self.pending_room_volume
-                .push(RoomVolumeUpdate::Truncate(on));
-        }
-        if let Some(view) = self.vm.room_view.as_mut() {
-            view.truncate = on;
-        }
-        self.logs.info(
-            &mut self.vm.logs,
-            if on {
-                "直段截断已开：直段只画房间体内的那一截，房间外的管件不显示"
-            } else {
-                "直段截断已关：整根分支显示"
-            },
-        );
-    }
-
-    /// HUD 上拨了「只显示本房间」：记进设置（桌面端落盘），正在进行的房间视图按新口径重新隔离。
-    /// 截断不受影响：这间房的分支照旧在墙上截断。
-    fn set_room_view_only_room(&mut self, on: bool) {
-        self.settings_state.set_room_view_only_room(on);
-        let saved = self.settings_state.saved.clone();
-        self.persist_settings(&saved);
-        let Some(ctx) = self.room_view.as_ref() else {
-            return;
-        };
-        self.view3d_commands.push(Cmd::Model(room_view_isolate(
-            &ctx.detail,
-            on,
-            &self.model_scopes,
-            ctx.volume_failed,
-        )));
-        if let Some(view) = self.vm.room_view.as_mut() {
-            view.only_room = on;
-        }
-        self.logs.info(
-            &mut self.vm.logs,
-            if on {
-                "只显示本房间已开：场景里只留这间房的成员与它们所在的分支"
-            } else {
-                "只显示本房间已关：同一装载范围里的其它模型照常显示"
-            },
-        );
-    }
     /// 视口 HUD 上拨了「统计」：记进设置（桌面端落盘）。视口量不量由 `show_app` 每帧照这一格报
     /// （`View3d::set_stats_enabled`），这里不另发命令；展开与收起也不写日志——面板自己看得见。
     fn set_viewport_stats(&mut self, on: bool) {
         self.settings_state.set_viewport_stats(on);
         let saved = self.settings_state.saved.clone();
         self.persist_settings(&saved);
-    }
-
-    /// 视口上一拍的截断回执抄进 HUD；做完（或不可用）那一刻说一句日志。
-    fn sync_room_clip(&mut self, status: Option<plant_ui_view3d::RoomClipStatus>) {
-        let (Some(ctx), Some(status)) = (self.room_view.as_mut(), status) else {
-            return;
-        };
-        // 兜底之后的「不可用」是宿主定的；帧号不对的是上一间房（或重装前）的回执。
-        if ctx.volume_failed || status.generation != ctx.epoch {
-            return;
-        }
-        let settled = matches!(
-            status.phase,
-            plant_ui_view3d::RoomClipPhase::Ready | plant_ui_view3d::RoomClipPhase::Unavailable(_)
-        );
-        let announce = settled && ctx.announced != Some(status.truncate);
-        if announce {
-            ctx.announced = Some(status.truncate);
-        }
-        let room_num = ctx.detail.room_num.clone();
-        if let Some(view) = self.vm.room_view.as_mut() {
-            view.truncation = truncation_vm(&status);
-        }
-        if !announce {
-            return;
-        }
-        match &status.phase {
-            plant_ui_view3d::RoomClipPhase::Unavailable(reason) => self.logs.warn(
-                &mut self.vm.logs,
-                format!("房间 {room_num} 的房间体不可用：{reason}；这次不截断直段"),
-            ),
-            _ if status.truncate => self.logs.info(
-                &mut self.vm.logs,
-                format!("直段截断：{room_num} · {}", truncation_summary(&status)),
-            ),
-            _ => {}
-        }
-    }
-
-    /// 退出房间视图：摘徽章、撤房间体（直段整批复原）。可见性由随后的 `ExitIsolate` 按快照恢复。
-    fn leave_room_view(&mut self) {
-        self.vm.room_view = None;
-        self.focus_room_pending = None;
-        self.focus_room_frame = None;
-        if self.room_view.take().is_some() {
-            self.pending_room_volume.push(RoomVolumeUpdate::Clear);
-        }
-        self.room_view_epoch = self.room_view_epoch.wrapping_add(1);
-    }
-
-    /// 整场重装之后还在房间视图里：隔离被冲掉了，按同一口径再隔离一次（快照只记第一次，退出照旧
-    /// 回到进房间之前）；房间体也重取一次。新装进来的直段在新房间体到之前，照旧按旧的那层截。
-    fn reapply_room_view_after_reload(&mut self) {
-        let only_room = self.only_room();
-        let Some(ctx) = self.room_view.as_mut() else {
-            return;
-        };
-        self.view3d_commands.push(Cmd::Model(room_view_isolate(
-            &ctx.detail,
-            only_room,
-            &self.model_scopes,
-            ctx.volume_failed,
-        )));
-        if ctx.detail.panels.is_empty() {
-            return;
-        }
-        self.room_view_epoch = self.room_view_epoch.wrapping_add(1);
-        ctx.epoch = self.room_view_epoch;
-        ctx.announced = None;
-        let request = data::Req::RoomVolume {
-            epoch: ctx.epoch,
-            room: ctx.room,
-            panels: ctx.detail.panels.clone(),
-        };
-        if self.bridge.req.send(request).is_err() {
-            self.room_volume_fallback("数据线程已断开，取不到房间体".to_owned());
-        }
     }
 
     // ---------------------------------------------------------------- 导航历史（S1-D）
@@ -8390,7 +7499,7 @@ impl App {
         let entry = nav_history::NavEntry {
             selection: self.vm.selection.clone(),
             pane: self.state.active_pane(),
-            room: recorded_nav_room(self.room_pane_focus, self.room_pane_focus_auto),
+            room: self.room_view.nav_room(),
             camera: self.camera_pose,
         };
         self.nav.record(entry, self.camera_pose);
@@ -8418,9 +7527,9 @@ impl App {
             self.state.focus(pane);
         }
         if let Some(room) = entry.room
-            && self.room_pane_focus != Some(room)
+            && self.room_view.pane() != Some(room)
         {
-            self.restore_room_detail(room);
+            self.request_room(room, RoomTarget::Pane);
         }
         if let Some(camera) = entry.camera {
             // 回到历史位置也是一次取景意图：更早挂着的账（范围查询、孔洞、房间取景）都作废，
@@ -8430,27 +7539,6 @@ impl App {
         }
         self.nav.navigating = false;
         self.sync_nav_vm();
-    }
-
-    /// 只把「房间」页签的详情还回去，不动视口。与 [`Self::focus_room`] 的分别就是
-    /// 不置 `focus_room_pending`——回包到了只喂页签那一半。
-    fn restore_room_detail(&mut self, room: RefU64) {
-        self.room_pane_focus_auto = false;
-        self.restore_room_detail_inner(room);
-    }
-
-    fn auto_select_room_detail(&mut self, room: RefU64) {
-        if self.room_detail_mirror_unavailable {
-            return;
-        }
-        self.room_pane_focus_auto = true;
-        self.restore_room_detail_inner(room);
-    }
-
-    fn restore_room_detail_inner(&mut self, room: RefU64) {
-        self.room_pane_focus = Some(room);
-        self.vm.room_detail.begin_query();
-        let _ = self.bridge.req.send(data::Req::RoomDetail(room));
     }
 
     /// 历史栈变了就把只读投影同步给绘制层：按钮启用态、hover 文案、右键列表都读它。
@@ -8516,8 +7604,7 @@ impl App {
     /// 没什么可藏，`set_model_visible` 自会把未知目标跳过（它的 `plan.query` 只在
     /// 「显示」方向才排队取数，隐藏方向的查询照旧只查不生）。
     fn hide_room_model(&mut self, room: RefU64) {
-        // 藏起来之后原来挂着的取景账就指向看不见的东西了，一并撤掉——`supersede_camera_intents`
-        // 自己会清 `pending_room_frame` 与 `focus_room_frame`，这里不再单写一遍。
+        // 隐藏模型也撤销尚未落地的取景。
         self.supersede_camera_intents();
         self.set_model_visible(vec![room], false);
     }
@@ -8712,7 +7799,7 @@ impl App {
     /// 清掉；取回工作要的恰恰是这些都留着，只换里面的内容。
     fn get_work(&mut self) {
         if !self.get_work_pending {
-            self.get_work_with_models_for_tasks(true, self.pending_updates.task_ids());
+            self.get_work_with_models_for_tasks(true, self.queue_poll.updates().task_ids());
         }
     }
 
@@ -8779,8 +7866,7 @@ impl App {
             return;
         }
         if reload_models {
-            self.update_fetch_mark = (!self.pending_updates.processing())
-                .then(|| self.pending_updates.begin_fetch());
+            self.queue_poll.begin_fetch();
             self.clear_scene_for_reload();
         }
     }
@@ -8875,64 +7961,6 @@ impl App {
         }
     }
 
-    /// 这一份快照里**刚刚跨进终态**的那些数据批次带来的刷新线索。
-    ///
-    /// 合流之前这件事挂在向导那次运行的终态上；现在向导不跟运行了，只能由队列
-    /// 轮询来发现跃迁——**不发现就等于批次跑完了、树和三维还停在旧模型上**，
-    /// 而人只会以为更新没生效。
-    ///
-    /// 第一份可比较快照里，根层开始读取前结束的是历史，只登记；之后结束的批次
-    /// 必须刷新，否则它可能刚好落在根层读取与首次队列轮询之间而永久漏掉。
-    fn newly_finished(
-        &mut self,
-        poll: &plant_ui::task_queue::Poll,
-    ) -> (bool, Vec<model_update::RefreshUnit>, Vec<String>) {
-        let Some(observed_at) = self.data_observed_at else {
-            return (false, Vec::new(), Vec::new());
-        };
-        let first = !self.queue_refresh_baselined;
-        let mut data_applied = false;
-        let mut terminal_batches = false;
-        let mut units = Vec::new();
-        let mut task_ids = Vec::new();
-        for task in &poll.tasks {
-            if task.kind != plant_ui::task_queue::KIND_DATA_BATCH
-                || !task.terminal()
-                || !task_matches_project(&task.project, &self.vm.project)
-            {
-                continue;
-            }
-            if !self.queue_finished.insert(task.task_id.clone())
-                || (first && !finished_after(task.finished_at.as_deref(), observed_at))
-            {
-                continue;
-            }
-            // 一个数据批次走到终态（成功 / 部分 / 失败都算），就意味着库里可能
-            // 多了、少了或改了名字——子串索引该去对一次戳了。
-            terminal_batches = true;
-            if let Some(outcome) = task.result.as_ref() {
-                data_applied |= outcome.data_applied();
-                let refresh = outcome.refresh_units();
-                if outcome.data_applied() || !refresh.is_empty() {
-                    task_ids.push(task.task_id.clone());
-                }
-                units.extend(refresh);
-            }
-        }
-        if poll.tasks_error.is_none() {
-            self.queue_refresh_baselined = true;
-        }
-        if terminal_batches {
-            // 校验是单飞的：同一拍里几个批次一起到终态也只会跑一次。
-            let _ = self.bridge.req.send(data::Req::CheckSearchIndex);
-            #[cfg(target_arch = "wasm32")]
-            if !self.queue_schedule.requested_status {
-                self.poll_queue_now();
-            }
-        }
-        (data_applied, units, task_ids)
-    }
-
     /// 祖先链回来了，找第一个已展开的祖先重查它的子层。
     ///
     /// 一个都找不到就什么也不做：那条分支从没展开过，下次展开时本来就会现查，
@@ -8957,12 +7985,8 @@ impl App {
     }
 
     fn finish_model_fetch(&mut self, success: bool) {
-        if let Some(mark) = self.update_fetch_mark.take() {
-            if success && !self.pending_updates.processing() {
-                self.pending_updates.confirm(mark);
-                self.sync_update_notice();
-            }
-        }
+        self.queue_poll.finish_fetch(success);
+        self.sync_update_notice();
         self.set_get_work_busy(false);
         self.run_deferred_get_work();
     }
@@ -9064,20 +8088,17 @@ impl App {
         self.get_work_task_ids.clear();
         self.get_work_again_task_ids.clear();
         self.model_reload_restore = None;
-        self.source_versions = source_versions::SourceVersions::default();
-        self.pending_updates.reset();
-        self.update_fetch_mark = None;
+        self.queue_poll.reset_endpoint(&mut self.queue);
+        self.vm.queue = task_queue::status(&self.queue);
+        self.vm.watermark_lag = None;
         self.refresh_generation_pending = false;
         self.sync_update_notice();
     }
 
     fn reset_for_reconnect(&mut self) {
+        self.data_handover_state.endpoint_changed();
+        self.drop_stale_handover_check();
         self.clear_room_xray();
-        self.queue_schedule.refresh();
-        self.pending_units_retired_base = None;
-        self.queue_poll_base = None;
-        self.room_detail_mirror_unavailable = false;
-        self.room_pane_focus_auto = false;
         self.room_panel_cache.clear();
         self.focus_bounds_request.cancel();
         self.model_scope_epoch = self.model_scope_epoch.wrapping_add(1);
@@ -9110,16 +8131,8 @@ impl App {
         self.vm.project.clear();
         self.mdb.clear();
         self.namespace.clear();
-        // 队列面板那份跟着一起清。它平时随轮询回填，而轮询可能几秒才来一拍——
-        // 那几秒里「立刻扫一遍」还亮着，按下去带的是上一次连接的 MDB。
-        self.queue.mdb.clear();
-        self.queue.namespace.clear();
-        // 那行「数据水位落后 N 次保存」说的是旧接入点，下一拍轮询会按新的重算。
-        self.vm.watermark_lag = None;
-        self.queue_finished.clear();
         self.refresh_anchors.clear();
-        self.data_observed_at = None;
-        self.queue_refresh_baselined = false;
+        self.queue_poll.observe_tree(None);
         self.reset_fetch_state();
         self.scope_targets.clear();
         self.vm.refresh_generation = 0;
@@ -9132,17 +8145,7 @@ impl App {
         self.vm.tree = TreeVm::Loading;
         self.vm.props = PropsVm::Uninit;
         self.vm.rooms = RoomVm::Uninit;
-        self.vm.room_detail = RoomDetailVm::Uninit;
-        self.vm.room_view = None;
-        self.focus_room_pending = None;
-        self.focus_room_frame = None;
-        // 房间体属于旧连接：撤层，在途的房间体回包凭帧号作废。
-        if self.room_view.take().is_some() {
-            self.pending_room_volume.push(RoomVolumeUpdate::Clear);
-        }
-        self.room_view_epoch = self.room_view_epoch.wrapping_add(1);
-        self.pending_room_frame = None;
-        self.room_pane_focus = None;
+        self.room_view.reset(&mut self.vm);
         // 历史栈上的 refno 属于旧接入点：同一个号未必还是同一个元素，整栈作废。
         self.nav.clear();
         self.sync_nav_vm();
@@ -9164,15 +8167,7 @@ impl App {
         self.vm.room_refnos.clear();
         self.panel_rooms.clear();
         self.panel_room_asked = None;
-        // 房间树是旧接入点的：整份丢掉，面板回到 Idle，下次画出来再拉；在途的回包凭帧号作废。
-        self.room_tree.clear();
-        self.room_tree_epoch = self.room_tree_epoch.wrapping_add(1);
-        self.room_tree_deferred.clear();
-        self.room_tree_confirm = None;
-        self.room_tree_reveal = None;
-        self.room_tree_reveal_room = None;
-        self.room_tree_frame = None;
-        self.vm.room_tree = RoomTreeVm::Idle;
+        self.reset_room_tree();
         // PBS 树同理：旧接入点的整份丢掉。
         self.pbs_tree_reset();
         // 换库了，旧库的房间总览不作数。窗口开着就顺手重拉，关着就等下次打开。
@@ -9271,12 +8266,13 @@ impl App {
     }
 
     fn sync_update_notice(&mut self) {
-        self.vm.update_notice = self.pending_updates.notice();
-        self.vm.update_processing = self.pending_updates.processing();
+        let updates = self.queue_poll.updates();
+        self.vm.update_notice = updates.notice();
+        self.vm.update_processing = updates.processing();
     }
 
     fn poll_queue_now(&mut self) {
-        self.queue_schedule.refresh();
+        self.queue_poll.refresh();
     }
 
     fn poll_queue(&mut self, ctx: &egui::Context) {
@@ -9292,36 +8288,15 @@ impl App {
                 self.poll_queue_now();
             }
         }
-        if self.queue_poll_pending {
-            return;
-        }
-        let web = cfg!(target_arch = "wasm32");
-        let busy = if web {
-            !queue_settled_for_refresh(&self.queue.queue)
-        } else {
-            !self.queue.queue.rows.is_empty()
-        };
-        let now = Instant::now();
-        let delay = self.queue_schedule.delay(now, busy, web);
-        if !delay.is_zero() {
-            ctx.request_repaint_after(delay);
-            return;
-        }
-        let skip_pending = should_skip_pending_units(
-            self.pending_units_retired_base.as_deref(),
+        if let Some(delay) = self.queue_poll.poll(
+            Instant::now(),
+            cfg!(target_arch = "wasm32"),
             &self.model_api_url,
-        );
-        self.queue_schedule.sent(now, web);
-        let request = data::Req::QueuePoll {
-            base: self.model_api_url.clone(),
-            skip_pending,
-            include_status: self.queue_schedule.requested_status,
-        };
-        if self.bridge.req.send(request).is_ok() {
-            self.queue_poll_pending = true;
-            self.queue_poll_base = Some(self.model_api_url.clone());
+            &self.queue,
+            &self.bridge.req,
+        ) {
+            ctx.request_repaint_after(delay);
         }
-        ctx.request_repaint_after(self.queue_schedule.delay(now, busy, web));
     }
 
     fn rebuild_tree(&mut self) {
@@ -9538,19 +8513,13 @@ impl App {
     /// 库供数下不发请求，整面板一句注释（计划 D2：树是服务端聚合的，库供数没有第二条路）。
     fn room_tree_load(&mut self, force: bool) {
         if force {
-            self.room_tree.clear();
-            self.room_tree_deferred.clear();
-            self.room_tree_confirm = None;
-            self.room_tree_reveal = None;
-            self.room_tree_reveal_room = None;
-            self.room_tree_frame = None;
+            self.reset_room_tree();
         } else if matches!(
             self.room_tree.status,
             RootsStatus::Loading | RootsStatus::Ready { .. }
         ) {
             return;
         }
-        self.room_tree_epoch = self.room_tree_epoch.wrapping_add(1);
         if self.read_face == settings::ReadFaceKind::Store {
             self.room_tree
                 .set_unavailable(ROOM_TREE_STORE_NOTE.to_owned());
@@ -9566,17 +8535,8 @@ impl App {
             }
             return;
         }
-        self.room_tree.begin_roots();
-        if self
-            .bridge
-            .req
-            .send(data::Req::SpatialRooms {
-                epoch: self.room_tree_epoch,
-            })
-            .is_err()
-        {
-            self.room_tree.fail_roots("数据查询线程已停止".to_owned());
-        }
+        self.room_tree_actions
+            .begin_roots(&mut self.room_tree, &self.bridge.req);
     }
 
     fn room_tree_action(&mut self, action: RoomTreeAction) {
@@ -9590,11 +8550,11 @@ impl App {
             }
             RoomTreeAction::SetFloorFilter(floor) => self.room_tree.set_floor_filter(floor),
             RoomTreeAction::ClearFilters => self.room_tree.clear_filters(),
-            RoomTreeAction::ToggleExpand(id) => match self.room_tree.toggle_expand(&id) {
-                Some(ExpandNeed::Tree(room)) => self.ensure_room_tree(room),
-                Some(ExpandNeed::Leaves(node, selector)) => self.ensure_room_leaves(node, selector),
-                None => {}
-            },
+            RoomTreeAction::ToggleExpand(id) => {
+                if let Some(need) = self.room_tree.toggle_expand(&id) {
+                    self.expand_room_tree(need);
+                }
+            }
             RoomTreeAction::Select { id, modifiers } => {
                 // Shift 区间按此刻的可见行序算，那个序就是上一帧画出去的 rows。
                 let order: Vec<RoomNodeId> = match &self.vm.room_tree {
@@ -9647,157 +8607,7 @@ impl App {
             }
             RoomTreeAction::CancelLoadModels => self.room_tree_confirm = None,
         }
-        // 刚挂起的动作若它等的请求根本没发出去（数据线程已停），这一拍就作废并说一声，别一直挂着。
-        self.settle_room_tree_deferred();
         self.rebuild_room_tree();
-    }
-
-    /// 取一间房的整树（取过 / 在途 / 空房都不再发）。
-    fn ensure_room_tree(&mut self, room: RefU64) {
-        if !self.room_tree.needs_tree(room) {
-            return;
-        }
-        let id = RoomNodeId::Room(room);
-        self.room_tree.loading.insert(id.clone());
-        self.room_tree.clear_error(&id);
-        if self
-            .bridge
-            .req
-            .send(data::Req::SpatialRoomTree {
-                epoch: self.room_tree_epoch,
-                room,
-                only: None,
-            })
-            .is_err()
-        {
-            self.room_tree.loading.remove(&id);
-            self.room_tree
-                .set_error(id, "数据查询线程已停止".to_owned());
-        }
-    }
-
-    /// 按 `unit=` / `other_noun=` 补一组未内联的叶子。同（房间、选择器）已有一条在途（同名 noun 在另一个专业的
-    ///「其他构件」下）时只把这个节点挂进在途集一起等，不再发第二条 HTTP——回包落地时 `loading_nodes_for` 把两个都找回来。
-    fn ensure_room_leaves(&mut self, id: RoomNodeId, selector: LeafSelector) {
-        let Some(room) = id.room() else {
-            return;
-        };
-        if self.room_tree.loading.contains(&id) || !self.room_tree.is_fetched(room) {
-            return;
-        }
-        let in_flight = self.room_tree.leaves_in_flight(room, &selector);
-        self.room_tree.loading.insert(id.clone());
-        self.room_tree.clear_error(&id);
-        if in_flight {
-            return;
-        }
-        if self
-            .bridge
-            .req
-            .send(data::Req::SpatialRoomTree {
-                epoch: self.room_tree_epoch,
-                room,
-                only: Some(selector),
-            })
-            .is_err()
-        {
-            self.room_tree.loading.remove(&id);
-            self.room_tree
-                .set_error(id, "数据查询线程已停止".to_owned());
-        }
-    }
-
-    /// 房间树上的动作要等数据到齐（计划 D7）：房间根没取过树先取；叶子未内联的组先补（最多 64 组，
-    /// 照来源 `collectRefnos`）；到齐了再执行，没到齐先挂着，回包落地时由 `settle_room_tree_deferred` 结算。
-    fn run_room_tree_action(&mut self, id: RoomNodeId, action: RoomTreeDeferred) {
-        let Some(room) = id.room() else {
-            return;
-        };
-        if self.room_tree.needs_tree(room)
-            || self.room_tree.loading.contains(&RoomNodeId::Room(room))
-        {
-            self.ensure_room_tree(room);
-            self.room_tree_deferred.push(DeferredRoomTreeAction {
-                id,
-                action,
-                leaves_requested: false,
-            });
-            return;
-        }
-        self.run_room_tree_action_on_fetched_tree(id, action);
-    }
-
-    /// 树已在手的那一半：叶子未内联的组先补一轮（最多 64 组）再挂起等回包；没有要补的就直接做。
-    /// 树刚到时 `settle_room_tree_deferred` 也走这里，所以在收起的房间根上发起的动作同样会先补叶子。
-    fn run_room_tree_action_on_fetched_tree(&mut self, id: RoomNodeId, action: RoomTreeDeferred) {
-        let pending = self.room_tree.pending_leaf_nodes_under(&id);
-        if pending.is_empty() {
-            self.execute_room_tree_action(id, action);
-            return;
-        }
-        for (node, selector) in pending.into_iter().take(ROOM_TREE_LEAF_GROUP_CAP) {
-            self.ensure_room_leaves(node, selector);
-        }
-        self.room_tree_deferred.push(DeferredRoomTreeAction {
-            id,
-            action,
-            leaves_requested: true,
-        });
-    }
-
-    /// 回包落地后过一遍挂着的动作（裁决见 [`deferred_step`]）：还在等的继续挂；等的那一条失败了就作废并说一声；
-    /// 树刚到、还没替自己补过叶子的先补一轮；到齐了就做。超过 64 组的尾巴不再补（来源同）：那时候按已知的构件做。
-    fn settle_room_tree_deferred(&mut self) {
-        let deferred = std::mem::take(&mut self.room_tree_deferred);
-        for entry in deferred {
-            let Some(room) = entry.id.room() else {
-                continue;
-            };
-            let root = RoomNodeId::Room(room);
-            let pending = self.room_tree.pending_leaf_nodes_under(&entry.id);
-            let step = deferred_step(
-                entry.leaves_requested,
-                self.room_tree.loading.contains(&root),
-                self.room_tree.is_fetched(room) || self.room_tree.is_empty_room(room),
-                pending
-                    .iter()
-                    .any(|(node, _)| self.room_tree.loading.contains(node)),
-                pending
-                    .iter()
-                    .any(|(node, _)| self.room_tree.error_of(node).is_some()),
-            );
-            match step {
-                DeferredStep::Wait => self.room_tree_deferred.push(entry),
-                DeferredStep::RequestLeaves => {
-                    self.run_room_tree_action_on_fetched_tree(entry.id, entry.action)
-                }
-                DeferredStep::Execute => self.execute_room_tree_action(entry.id, entry.action),
-                DeferredStep::Abort => {
-                    let message = if !self.room_tree.is_fetched(room)
-                        && !self.room_tree.is_empty_room(room)
-                    {
-                        format!(
-                            "房间树：{} 上的动作作废——{}",
-                            room.to_slash_string(),
-                            self.room_tree.error_of(&root).unwrap_or("树没取回来")
-                        )
-                    } else {
-                        let failed = pending
-                            .iter()
-                            .find(|(node, _)| self.room_tree.error_of(node).is_some());
-                        let label = failed
-                            .and_then(|(node, _)| self.room_tree.node(node))
-                            .map(|node| node.label.clone())
-                            .unwrap_or_default();
-                        let reason = failed
-                            .and_then(|(node, _)| self.room_tree.error_of(node))
-                            .unwrap_or_default();
-                        format!("房间树：{label} 的叶子没补回来，这一支上的动作作废——{reason}")
-                    };
-                    self.logs.warn(&mut self.vm.logs, message);
-                }
-            }
-        }
     }
 
     /// 数据到齐之后真正执行：全部落到既有的 `ModelAction` / `set_model_visible` 上，没有第二套显隐路径。
@@ -9988,7 +8798,7 @@ impl App {
         match self.room_tree.reveal_room(room) {
             Some(id) => {
                 self.room_tree_reveal = Some(id);
-                self.ensure_room_tree(room);
+                self.expand_room_tree(ExpandNeed::Tree(room));
             }
             None => self.logs.warn(
                 &mut self.vm.logs,
@@ -10074,24 +8884,10 @@ impl App {
         data
     }
 
-    /// 视图适应（FitAll / Home 键 / 视方块的 Home）算一次取景意图，但**房间取景账要留住**。
-    ///
-    /// 房间视图里 Home 对准的框就是房间体（`room_clip.rs` 的 `panel_bounds_mm`，与房间体落地
-    /// 取景同源），所以它不跟房间取景抢相机，反而是替用户把那次没落地的取景提前兑现。撤掉
-    /// 房间账就等于「进了房间却永远不取景」。房间体还在途时先框隔离后的并集，账留着，落地时
-    /// 再纠正到房间体——终态一致，只是相机动两次。
-    ///
-    /// 补 `focus_room_pending` 是兜住「frame 已经没了、进视图那半还在途」的两种来法：
-    /// (i) 进 R 之后别的意图跑了普通 helper（它清 frame、不碰 pending）；
-    /// (ii) 同一间房连点两次，旧帧号的房间体先把新点击登记的账吃掉。
-    /// 两种情况下补回 pending 都让「进 R → 定位 → Home」等同于「进 R → Home」；不补的话，
-    /// Home 在隔离前框全场景，隔离后房间很小，也没人再取景。
-    ///
-    /// 视方块点面（`SnapView { fit: false }`）只改朝向，不动焦点与距离，不算取景意图。
+    /// Home 也会取景，房间体仍在途时，等它落地再对准房间。
     fn supersede_camera_intents_for_fit(&mut self) {
-        let room_frame = self.focus_room_frame.take().or(self.focus_room_pending);
         self.supersede_camera_intents();
-        self.focus_room_frame = room_frame;
+        self.room_view.fit();
     }
 
     /// 相机意图只认最新一次：用户又发起了一次取景，把更早的账全撤掉。
@@ -10103,24 +8899,14 @@ impl App {
     /// 所以：每个**意图点**（用户刚点下去那一处）先调这个，再登记自己的取景。**执行点 / 落地点**
     /// 不调——那时手上这笔才是最新意图，反过来作废别人就变成吞掉用户操作了。
     ///
-    /// 不碰 `focus_room_pending`（进不进视图由详情回包自己认领，页签与历史已经切过去了，
-    /// 在这里清掉会让状态劈叉）与 `focus_scope_pending`（它到期时会自己问 `accepts_bounds`，
-    /// 被作废即静默丢弃）。房间视图的**取景**账 `focus_room_frame` 归这里撤：晚到的房间体
-    /// 照旧隔离截断挂 HUD，只是不再动相机。
+    /// 进入房间、加载模型和挂接图层仍然继续，只取消取景。
     fn supersede_camera_intents(&mut self) {
         self.focus_bounds_request.cancel();
         self.hole_focus_pending = None;
         self.pending_room_frame = None;
         self.room_tree_frame = None;
-        self.focus_room_frame = None;
-        // 挂着的房间树取景：整条丢掉（它只为取景而挂）；挂着的「加载模型」只留显示，不再取景。
-        self.room_tree_deferred
-            .retain(|deferred| deferred.action != RoomTreeDeferred::Focus);
-        for deferred in &mut self.room_tree_deferred {
-            if let RoomTreeDeferred::LoadModels { frame, .. } = &mut deferred.action {
-                *frame = false;
-            }
-        }
+        self.room_view.cancel_frame();
+        self.room_tree_actions.cancel_frame();
         // PBS 树挂着的取景同理（ADR-0037）。
         self.pbs_tree_supersede_camera();
     }
@@ -10396,23 +9182,16 @@ mod tests {
     use super::{
         CleanupOutcome, CleanupUnload, EMPTY_SCOPE_HINT, EleTreeNode, GenerateOutcome,
         ModelVisibility, ModelVisibilityPlan, PanelRoomResolution, RefU64, ReloadSnapshot,
-        RowVisibility, TreeModel, TreeRowVm, Window, background_models_settled,
-        begin_get_work, cache_model_scope, claim_unloaded_model_refnos, cleanup_outcome,
-        cleanup_unload_plan, command_reply_is_current, complete_refresh_generation,
-        dbnum_unload_set, empty_props_verdict, expand_room_model_targets, finished_after,
-        generate_outcome, generate_summary, group_skip_note, in_mdb_path, is_panel_noun,
-        mark_model_scope_unavailable, model_drains_idle, model_progress_terminal,
-        model_source_changed_line, model_visibility_plan, needs_children_query, panel_room_query,
-        read_face_switch, refresh_anchor, regenerate_label, reload_snapshot,
-        resolve_panel_room_reply, scope_not_generated,
-        settle_pending_directions, settle_refresh_generation, settled_pending_roots,
-        sync_ime_window, take_hidden_for_replay, task_matches_project, task_queue, tree_label,
+        RowVisibility, TreeModel, TreeRowVm, Window, begin_get_work, cache_model_scope,
+        claim_unloaded_model_refnos, cleanup_outcome, cleanup_unload_plan,
+        command_reply_is_current, complete_refresh_generation, dbnum_unload_set,
+        empty_props_verdict, expand_room_model_targets, generate_outcome, generate_summary,
+        group_skip_note, in_mdb_path, is_panel_noun, mark_model_scope_unavailable,
+        model_progress_terminal, model_source_changed_line, model_visibility_plan,
+        needs_children_query, panel_room_query, read_face_switch, refresh_anchor, regenerate_label,
+        reload_snapshot, resolve_panel_room_reply, scope_not_generated, settle_pending_directions,
+        settle_refresh_generation, sync_ime_window, take_hidden_for_replay, task_queue, tree_label,
         viewport_fits_window, without_group_targets,
-    };
-    // 房间视图 · 直段截断（2026-09-29 计划 M4）的纯函数与编排账。
-    use super::{
-        IsolateMatching, RoomViewCtx, TruncationVm, room_view_fallback_focus, room_view_isolate,
-        room_volume_is_current, truncation_summary, truncation_vm,
     };
     // 「默认重新生成」的排队（2026-11-16：连续点多个没有模型的目标，后来的不丢）的纯函数。
     use super::{
@@ -10422,9 +9201,7 @@ mod tests {
     // 构件房间归属（spec 045 FR-106）：回包只采纳仍是主选中、且是最后一次问的那一份。
     use super::accept_rooms_reply;
     use crate::model_update_api;
-    use chrono::{TimeZone, Utc};
     use plant_ui::model_mutation;
-    use plant_ui::model_update::PendingModelUnit;
     use std::collections::{HashMap, HashSet};
 
     /// 浏览器里 egui 头几帧按缺省的 10000×10000 布局，绘制层会要一张比窗口还大的渲染目标；这种请求不交给视口，
@@ -10551,48 +9328,6 @@ mod tests {
         assert!(
             progress < events && frame.contains("app.sync_mesh_retry(event);"),
             "回执排在进度之后写日志：「再点一次显示会重取」要跟在「加载失败」下面：{frame}"
-        );
-    }
-
-    /// 房间树挂着的动作在回包落地后的去向：树还在途 → 等；树没回来 → 作废；树刚到而这条动作还没替自己补过叶子 →
-    /// 先补一轮（在收起的房间根上发起的动作就是这种，不补就只按已内联的那一小部分做）；补过一轮后叶子在途 → 等、
-    /// 有失败 → 作废、都到齐 → 做。
-    #[test]
-    fn a_deferred_room_tree_action_requests_leaves_before_it_runs() {
-        use super::{DeferredStep, deferred_step};
-        assert_eq!(
-            deferred_step(false, true, false, false, false),
-            DeferredStep::Wait
-        );
-        assert_eq!(
-            deferred_step(true, true, true, false, false),
-            DeferredStep::Wait
-        );
-        assert_eq!(
-            deferred_step(false, false, false, false, false),
-            DeferredStep::Abort
-        );
-        assert_eq!(
-            deferred_step(false, false, true, false, false),
-            DeferredStep::RequestLeaves,
-            "树到了但没补过叶子：先补一轮，不能直接做"
-        );
-        assert_eq!(
-            deferred_step(false, false, true, true, true),
-            DeferredStep::RequestLeaves,
-            "没补过叶子时在途 / 失败都由补那一轮去处理（失败的组会重发）"
-        );
-        assert_eq!(
-            deferred_step(true, false, true, true, false),
-            DeferredStep::Wait
-        );
-        assert_eq!(
-            deferred_step(true, false, true, false, true),
-            DeferredStep::Abort
-        );
-        assert_eq!(
-            deferred_step(true, false, true, false, false),
-            DeferredStep::Execute
         );
     }
 
@@ -10873,183 +9608,17 @@ mod tests {
         );
     }
 
-    fn room_detail(
-        panels: &[u64],
-        members: &[u64],
-        carriers: &[u64],
-    ) -> plant_ui_data::room::RoomDetail {
-        let refnos = |ids: &[u64]| ids.iter().map(|id| RefU64(*id)).collect::<Vec<_>>();
-        plant_ui_data::room::RoomDetail {
-            room: RefU64(1),
-            name: "/1RX-RM03-R301".into(),
-            room_num: "R301".into(),
-            room_code: None,
-            panels: refnos(panels),
-            member_count: members.len(),
-            member_refnos: refnos(members),
-            members: Vec::new(),
-            pending_recalc: false,
-            tube_carriers: refnos(carriers),
-            straight_components: Vec::new(),
-            route_members: Vec::new(),
-            route_members_error: None,
-        }
-    }
-
-    /// 截断开：只认 refno，成员 + 截断候选；同一根分支上墙外的阀门不跟进来，面板也不进
-    /// （房间体图层画墙）。截断关：原来的口径，经已加载范围展开、owner 命中也算。
-    /// 房间体取不到时面板照旧进来。
     #[test]
-    fn a_truncating_room_view_isolates_exactly_its_members_and_carriers() {
-        let (panel, elbo, bran, valve) = (RefU64(20), RefU64(10), RefU64(11), RefU64(12));
-        let detail = room_detail(&[20], &[10], &[11]);
-        let scopes = HashMap::from([(bran, vec![elbo, bran, valve])]);
-
-        assert_eq!(
-            room_view_isolate(&detail, true, &scopes, false),
-            plant_ui::ModelAction::Isolate {
-                refnos: vec![elbo, bran],
-                matching: IsolateMatching::Exact,
-            }
-        );
-        assert_eq!(
-            room_view_isolate(&detail, false, &scopes, false),
-            plant_ui::ModelAction::Isolate {
-                refnos: vec![elbo, bran, valve],
-                matching: IsolateMatching::RefnoOrOwner,
-            }
-        );
-        let plant_ui::ModelAction::Isolate { refnos, .. } =
-            room_view_isolate(&detail, true, &scopes, true)
-        else {
-            panic!("房间视图发的是隔离");
-        };
-        assert_eq!(refnos, vec![panel, elbo, bran]);
-        // 兜底取景：面板在前、成员在后，经已加载范围展开。
-        assert_eq!(
-            room_view_fallback_focus(&detail, &scopes),
-            vec![panel, elbo, bran, valve]
-        );
-    }
-
-    /// 房间体回包帧号与房间都对上才认：连点两间房只认最后一间，重装后重取的旧回包也丢。
-    #[test]
-    fn room_volume_replies_must_match_epoch_and_room() {
-        let ctx = RoomViewCtx {
-            room: RefU64(1),
-            detail: room_detail(&[20], &[10], &[]),
-            epoch: 5,
-            volume_failed: false,
-            announced: None,
-        };
-        assert!(room_volume_is_current(&ctx, 5, RefU64(1)));
-        assert!(!room_volume_is_current(&ctx, 4, RefU64(1)));
-        assert!(!room_volume_is_current(&ctx, 5, RefU64(2)));
-    }
-
-    /// 视口回执照原样进 HUD；做完那一句日志说清各几段与候选几根，「未能截断」只在有的时候说。
-    /// 一段都没找到时不报一串零，说为什么没截到。
-    #[test]
-    fn truncation_receipts_map_onto_the_hud_and_the_log() {
-        use plant_ui_view3d::{RoomClipPhase, RoomClipStatus};
-        let status = |phase, skipped| RoomClipStatus {
-            generation: 1,
-            truncate: true,
-            phase,
-            cut: 3,
-            hidden: 5,
-            whole: 7,
-            skipped,
-            carriers: 4,
-            components: 2,
-            found: 15 + skipped,
-            parts_hidden: 0,
-        };
-        assert_eq!(
-            truncation_vm(&status(RoomClipPhase::Ready, 0)),
-            TruncationVm::Ready {
-                cut: 3,
-                hidden: 5,
-                whole: 7,
-                skipped: 0,
-                carriers: 4,
-                components: 2,
-                found: 15,
-                parts_hidden: 0,
-            }
-        );
-        assert_eq!(
-            truncation_vm(&status(RoomClipPhase::Computing { done: 2, total: 9 }, 0)),
-            TruncationVm::Computing { done: 2, total: 9 }
-        );
-        assert_eq!(
-            truncation_vm(&status(RoomClipPhase::Unavailable("缺网格".into()), 0)),
-            TruncationVm::Unavailable("缺网格".into())
-        );
-        assert_eq!(
-            truncation_summary(&status(RoomClipPhase::Ready, 0)),
-            "截断 3 段 · 房间外 5 段不画 · 整段在内 7 段（候选分支 4 根、直管件 2 件）"
-        );
-        assert!(
-            truncation_summary(&status(RoomClipPhase::Ready, 2))
-                .contains("整段在内 7 段 · 未能截断 2 段（")
-        );
-
-        let nothing_found = RoomClipStatus {
-            cut: 0,
-            hidden: 0,
-            whole: 0,
-            found: 0,
-            ..status(RoomClipPhase::Ready, 0)
-        };
-        let summary = truncation_summary(&nothing_found);
-        assert!(
-            summary.starts_with("没有截到直段：候选分支 4 根、直管件 2 件，场景里一段都没找到"),
-            "{summary}"
-        );
-        assert!(summary.contains("SITE / ZONE"), "{summary}");
-        let parts_only = RoomClipStatus {
-            parts_hidden: 3,
-            ..nothing_found.clone()
-        };
-        assert_eq!(
-            truncation_summary(&parts_only),
-            "没有截到直段 · 房间外管件 3 件不画（候选分支 4 根、直管件 2 件）"
-        );
-        let no_candidates = RoomClipStatus {
-            carriers: 0,
-            components: 0,
-            ..nothing_found
-        };
-        assert!(truncation_summary(&no_candidates).starts_with("没有可截的直段"));
-    }
-
-    /// 房间体图层有三处必须撤（计划 M4 验收）：退出房间视图、重连 / 换面的复位、房间体兜底
-    /// （重装后重取失败时，半截的旧房间体不能冒充这一次的）。漏一处，直段就停在截断的样子，
-    /// 半透明房间体也留在画面上。宿主只经 `pending_room_volume` 交给视口，桥上 `Clear` 对到
-    /// `clear_room_volume`。
-    #[test]
-    fn leaving_reconnecting_and_falling_back_all_clear_the_room_volume() {
+    fn exit_isolate_and_reconnect_clear_the_room_layer_through_the_viewport_bridge() {
         let source = include_str!("main.rs");
-        let body_of = |head: &str| {
-            source
-                .split(head)
-                .nth(1)
-                .unwrap_or_else(|| panic!("找不到 {head}"))
+        let reset = source.split_once("fn reset_for_reconnect(").unwrap().1;
+        assert!(
+            reset
                 .split("\n    fn ")
                 .next()
                 .unwrap()
-        };
-        for head in [
-            "fn leave_room_view(",
-            "fn reset_for_reconnect(",
-            "fn room_volume_fallback(",
-        ] {
-            assert!(
-                body_of(head).contains("self.pending_room_volume.push(RoomVolumeUpdate::Clear)"),
-                "{head} 没有撤房间体"
-            );
-        }
+                .contains("self.room_view.reset(&mut self.vm)")
+        );
         let exit = source
             .split("plant_ui::ModelAction::ExitIsolate => {")
             .nth(1)
@@ -13016,98 +11585,6 @@ mod tests {
     }
 
     #[test]
-    fn initial_queue_snapshot_only_refreshes_current_project_work_after_the_data_snapshot() {
-        let observed = Utc.with_ymd_and_hms(2026, 7, 29, 3, 0, 0).unwrap();
-        assert!(!finished_after(Some("2026-07-29T02:59:59Z"), observed));
-        assert!(finished_after(Some("2026-07-29T03:00:01Z"), observed));
-        // 缺时间戳时宁可多刷一次，也不能静默漏掉已经完成的数据批次。
-        assert!(finished_after(None, observed));
-
-        assert!(task_matches_project(
-            "AvevaMarineSample",
-            "AvevaMarineSample"
-        ));
-        assert!(!task_matches_project("OtherProject", "AvevaMarineSample"));
-        // 老服务没带项目字段时保留兼容口径：未知不等于别的项目。
-        assert!(task_matches_project("", "AvevaMarineSample"));
-    }
-
-    #[test]
-    fn only_a_settled_pending_root_requests_a_model_reload() {
-        let pending = PendingModelUnit {
-            dbnum: 7997,
-            root_refno: "24381/100677".into(),
-            ..Default::default()
-        };
-
-        assert!(settled_pending_roots(false, true, &[pending.clone()], &[]).is_empty());
-        assert!(
-            settled_pending_roots(true, true, &[pending.clone()], &[pending.clone()]).is_empty()
-        );
-        assert!(settled_pending_roots(true, false, &[pending.clone()], &[]).is_empty());
-        let other = PendingModelUnit {
-            dbnum: 7997,
-            root_refno: "24381/100817".into(),
-            ..Default::default()
-        };
-        assert!(settled_pending_roots(true, true, &[pending.clone()], &[other]).is_empty());
-        assert_eq!(
-            settled_pending_roots(true, true, &[pending], &[])[0].root,
-            "24381/100677".parse::<RefU64>().unwrap()
-        );
-    }
-
-    #[test]
-    fn queue_poll_never_reloads_the_scene_in_the_background() {
-        let source = include_str!("main.rs");
-        let poll = source
-            .split("data::Evt::QueuePoll(result) => {")
-            .nth(1)
-            .unwrap()
-            .split("data::Evt::TaskChanges(")
-            .next()
-            .unwrap();
-        for forbidden in ["get_work_with_models", "refresh_for_units", "start_get_work", "model_reload_owed"] {
-            assert!(!poll.contains(forbidden), "后台轮询不得调用 {forbidden}");
-        }
-        assert!(poll.contains("self.pending_updates.note_sources("));
-    }
-
-    #[test]
-    fn update_notice_tracks_background_processing() {
-        assert!(!background_models_settled(false, true, true, true, true));
-        assert!(!background_models_settled(true, true, false, true, true));
-        assert!(!background_models_settled(true, true, true, false, true));
-        assert!(!background_models_settled(true, true, true, true, false));
-        assert!(background_models_settled(true, true, true, true, true));
-    }
-
-    #[test]
-    fn paused_queue_with_only_queued_rows_does_not_block_refresh_barrier() {
-        let mut snap = plant_ui::task_queue::QueueSnapshot {
-            paused: false,
-            rows: vec![plant_ui::task_queue::QueueRow {
-                task_id: "q-1".into(),
-                dbnum: 7999,
-                state: "queued".into(),
-                ..Default::default()
-            }],
-        };
-        assert!(!super::queue_settled_for_refresh(&snap));
-
-        snap.paused = true;
-        assert!(super::queue_settled_for_refresh(&snap));
-
-        snap.rows.push(plant_ui::task_queue::QueueRow {
-            task_id: "r-1".into(),
-            dbnum: 7999,
-            state: "running".into(),
-            ..Default::default()
-        });
-        assert!(!super::queue_settled_for_refresh(&snap));
-    }
-
-    #[test]
     fn collect_regenerated_stale_models_unloads_both_empty_and_deleted_children() {
         let a = RefU64(101);
         let b = RefU64(102);
@@ -13126,21 +11603,6 @@ mod tests {
             super::collect_regenerated_stale_models(&mut loaded, Some(vec![a, b]), &[a, c]);
         assert_eq!(stale_partial, vec![a, b]);
         assert!(loaded.is_empty());
-    }
-
-    #[test]
-    fn a_running_model_drain_holds_the_ui_refresh_barrier_but_yielded_is_terminal() {
-        let mut drain = plant_ui::task_queue::TaskEntry {
-            task_id: "model-1".into(),
-            kind: plant_ui::task_queue::KIND_MODEL_DRAIN.into(),
-            state: "running".into(),
-            project: "P".into(),
-            ..Default::default()
-        };
-        assert!(!model_drains_idle(std::slice::from_ref(&drain), "P"));
-        assert!(model_drains_idle(std::slice::from_ref(&drain), "OTHER"));
-        drain.state = "yielded".into();
-        assert!(model_drains_idle(&[drain], "P"));
     }
 
     #[test]
@@ -13300,37 +11762,6 @@ mod tests {
             .expect("移进取回工作那一格");
         let get_work = ready.find("self.get_work()").expect("按取回工作那条路重装");
         assert!(restore < hand_over && hand_over < get_work);
-    }
-
-    /// 库供数下两边身份对不上，命令行与日志各说一句（计划 D12 后半）。说不说由
-    /// `task_queue::Vm::identity_mismatch_line` 判（三个前提的全档在那儿钉着），这里钉
-    /// 说话的时机：按这一拍换代之后的身份算、一次撞上只说一次、不再对不上就复位。
-    #[test]
-    fn a_mismatched_identity_in_store_mode_is_said_once_per_encounter() {
-        let source = include_str!("main.rs");
-        let poll = source
-            .split("data::Evt::QueuePoll(result) => {")
-            .nth(1)
-            .unwrap()
-            .split("data::Evt::QueueSetPaused(")
-            .next()
-            .unwrap();
-        let adopt = poll
-            .find("self.queue.adopt(poll)")
-            .expect("先把这一拍的快照换代");
-        let say = poll
-            .find("self.queue.identity_mismatch_line()")
-            .expect("再看两边身份");
-        assert!(adopt < say, "对不上与否按这一拍的 /health 算，不是上一拍的");
-        assert!(
-            poll.contains("self.command_error(line.clone())")
-                && poll.contains("self.logs.warn(&mut self.vm.logs, line)"),
-            "命令行与日志各说一句"
-        );
-        assert!(
-            poll.contains("None => self.identity_mismatch_said = false"),
-            "不再对不上就复位，重连或换了接入点再撞上还得说"
-        );
     }
 
     /// 库供数下一张空属性表要说清由来（计划 §5.5 T2）。三档：元件库元素给定论、
@@ -13604,18 +12035,11 @@ mod tests {
             "self.hole_focus_pending = None",
             "self.pending_room_frame = None",
             "self.room_tree_frame = None",
-            "self.focus_room_frame = None",
-            "RoomTreeDeferred::Focus",
-            "*frame = false",
+            "self.room_view.cancel_frame()",
+            "self.room_tree_actions.cancel_frame()",
         ] {
             assert!(helper.contains(required), "收口要管 {required}：{helper}");
         }
-        // 房间视图的**进视图**门控不归这里管：详情回包靠它认领，页签与历史已经切过去了，
-        // 在这里清掉会让状态劈叉。取景账（`focus_room_frame`）已经拆出来归这里撤。
-        assert!(
-            !helper.contains("focus_room_pending") && !helper.contains("room_view"),
-            "进视图门控与房间视图上下文不归这里管：{helper}"
-        );
         // `focus_scope_pending` 归 `tick_focus_scope` 自己判（到期时问 `accepts_bounds`），
         // 收口不必碰它——碰了就得在这里同步维护它的到期时刻。
         assert!(
@@ -13676,10 +12100,8 @@ mod tests {
             (
                 "进房间视图",
                 "fn focus_room(&mut self, room: RefU64) -> bool {",
-                "// ------------------------------------------------ 房间视图 · 房间体与直段截断",
-                // 登记针取取景账那一行，不取进视图门控：门控不归 helper 管，
-                // 拿它当针会在「helper 挪到门控之后」时照样绿。
-                "self.focus_room_frame = Some(room)",
+                "fn set_viewport_stats(",
+                "self.request_room(room, RoomTarget::Focus)",
             ),
             (
                 "孔洞切削体定位",
@@ -13776,7 +12198,7 @@ mod tests {
         );
         for forbidden in [
             "pending_room_frame = Some",
-            "focus_room_frame = Some",
+            "RoomTarget::Focus",
             "FocusGroup",
             "FocusBounds",
         ] {
@@ -13790,7 +12212,7 @@ mod tests {
     /// 房间浏览器的「聚焦」只取景，从来不动模型树——相机飞过去了，左边那棵树还停在原处，
     /// 用户得自己一层层展开去找。修法是让 `focus_room` 也把树带过去，但**不能**直接走
     /// `locate`：那条路会 `select(room)`，把属性面板换成房间 FRMW、清掉刚设的
-    /// `room_pane_focus`、再多记一条导航历史——三件都不是用户要的。
+    /// 页签焦点、再多记一条导航历史——三件都不是用户要的。
     ///
     /// 所以钉两件事：① `focus_room` 走 `reveal_tree`（只展开 + 滚动），不走 `locate`；
     /// ② `reveal_tree` 自己不许碰选中，`locate` 才是「选中 + 带树过去」的那一层。
@@ -13814,7 +12236,7 @@ mod tests {
         );
         assert!(
             !focus.contains("self.locate(") && !focus.contains("self.select("),
-            "房间视图不许换全局选中（会把属性面板换成房间、清掉 room_pane_focus）：{focus}"
+            "房间视图不许换全局选中（会把属性面板换成房间、清掉 页签焦点）：{focus}"
         );
         let close = focus
             .find("self.supersede_camera_intents()")
@@ -13857,148 +12279,6 @@ mod tests {
         );
     }
 
-    /// 房间视图的取景账拆出来之后（`focus_room_frame`），四处必须同一条口径：意图点登记、
-    /// 收口撤、落地只认账、没进成视图要销。任何一处写反了，症状都是「按了别处的定位，
-    /// 相机还是被晚到的房间体拽回房间」——或者反过来，「点了房间却不取景」。
-    #[test]
-    fn room_view_framing_waits_for_its_own_ledger() {
-        let source = include_str!("main.rs");
-        let body_of = |head: &str| {
-            source
-                .split(head)
-                .nth(1)
-                .unwrap_or_else(|| panic!("找不到 {head}"))
-                .split("\n    fn ")
-                .next()
-                .unwrap()
-        };
-
-        // a. 房间体落地：先过早退与兜底分流，再取账，再决定取不取景。
-        // 取账若挪到 `room_volume_is_current` 早退或分流之前，过期回包 / 兜底分支会先把账
-        // 吃掉：同一间房重进、或整场重装之后，新帧号的回包就再也不取景了。
-        let settle = body_of("fn settle_room_volume(");
-        let current = settle
-            .find("room_volume_is_current")
-            .expect("房间体落地要认帧号与房间");
-        let routed = settle
-            .rfind("self.room_volume_fallback(")
-            .expect("房间体取不到要走兜底");
-        let take = settle
-            .find("take_if(|pending| *pending == room)")
-            .expect("房间体落地要认取景账");
-        let gate = settle.find("if frame &&").expect("取景要受账门控");
-        let focus = settle
-            .find("plant_ui::ModelAction::FocusBounds")
-            .expect("房间体落地要取景");
-        assert!(current < routed, "帧号早退要在兜底分流之前：{settle}");
-        assert!(routed < take, "取账要在帧号早退与兜底分流之后：{settle}");
-        assert!(take < gate, "先取账、再门控：{settle}");
-        assert!(gate < focus, "先门控、再取景：{settle}");
-        assert!(
-            !settle.contains("supersede_camera_intents"),
-            "落地点不许反过来作废别人：{settle}"
-        );
-
-        // b. 兜底同理，对准的是面板与成员的并集。
-        let fallback = body_of("fn room_volume_fallback(");
-        let take = fallback
-            .find("take_if(|pending| *pending == room)")
-            .expect("兜底要认取景账");
-        let focus = fallback
-            .find("plant_ui::ModelAction::FocusGroup")
-            .expect("兜底要取景");
-        let gate = fallback.find("if frame &&").expect("兜底取景要受账门控");
-        assert!(take < gate, "先取账、再门控：{fallback}");
-        assert!(gate < focus, "先门控、再取景：{fallback}");
-        assert!(
-            !fallback.contains("supersede_camera_intents"),
-            "兜底是落地点，不许反过来作废别人：{fallback}"
-        );
-
-        // 取账必须认房间号：裸 `take()` 会让 A 的房间体吃掉 B 的账——A 的在途回包把相机
-        // 拽回 A，B 的范围到齐后反而不取景。
-        for (name, body) in [("房间体落地", &settle), ("兜底", &fallback)] {
-            assert!(
-                !body.contains("focus_room_frame.take()"),
-                "{name} 取账要认房间号，不许裸 take：{body}"
-            );
-            assert!(
-                !body.contains("focus_room_frame = None"),
-                "{name} 是落地点，只许取、不许清：{body}"
-            );
-        }
-
-        // c. 整场重装不重登记：重装保留相机（`should_frame_batch` 只在空场景取景），
-        // 所以重装后只重新隔离、重取房间体，不再拽相机。
-        assert!(
-            !body_of("fn reapply_room_view_after_reload(").contains("focus_room_frame"),
-            "整场重装不碰取景账（重装保留相机）"
-        );
-        // 写点白名单：生产代码里只有「登记这一次的房间」「清空」和「视图适应后放回」三种写法，
-        // 各在明处。换 `.replace` / `.insert` / `get_or_insert`，或者跑到重装臂里另写一处登记，
-        // 都要变红。
-        let (production, _) = source.split_once("\nmod tests {").expect("测试模块分界");
-        let mut registered = 0;
-        let mut restored = 0;
-        for line in production.lines() {
-            let Some((_, value)) = line.split_once("self.focus_room_frame = ") else {
-                continue;
-            };
-            let value = value.trim();
-            if value == "Some(room);" {
-                registered += 1;
-            } else if value == "room_frame;" {
-                restored += 1;
-            } else if value != "None;" {
-                panic!("取景账只许登记 / 清空 / 视图适应后放回，不许别的写法：{line}");
-            }
-        }
-        assert_eq!(registered, 1, "登记取景账只有进房间视图那一处");
-        assert_eq!(restored, 1, "视图适应后放回只有 wrapper 那一处");
-        for forbidden in [
-            "focus_room_frame.replace(",
-            "focus_room_frame.insert(",
-            "focus_room_frame.get_or_insert",
-        ] {
-            assert!(
-                !production.contains(forbidden),
-                "取景账只走赋值，不许 {forbidden}"
-            );
-        }
-
-        // d. 退出房间视图与重连复位都要销账。
-        for head in ["fn leave_room_view(", "fn reset_for_reconnect("] {
-            assert!(
-                body_of(head).contains("self.focus_room_frame = None"),
-                "{head} 没有销掉房间取景账"
-            );
-        }
-
-        // e. 详情回包没进成视图（查不到 / 失败 / 没有实时渲染器 / 空房壳）也要销账：
-        // 帧号是「进视图」的唯一凭据，帧号没变就说明这一趟没进。门控也要钉住——
-        // 无条件销账会让每一次正常进视图都立刻丢账，房间视图基本都不取景了。
-        let detail = source
-            .split_once("data::Evt::RoomDetail(room, result)")
-            .expect("房间详情守卫臂")
-            .1
-            .split_once("data::Evt::RoomDetail(..) => {}")
-            .expect("房间详情兜底臂")
-            .0;
-        let epoch = detail
-            .find("let epoch_before = self.room_view_epoch;")
-            .expect("要先记下进视图之前的帧号");
-        let matched = detail.find("match result {").expect("详情分派");
-        let guard = detail
-            .find("for_viewport && self.room_view_epoch == epoch_before")
-            .expect("销账要认「没进成视图」这一条");
-        let take = detail
-            .find("take_if(|pending| *pending == room)")
-            .expect("没进成视图要销账，且要认房间号");
-        assert!(epoch < matched, "帧号要在分派之前记：{detail}");
-        assert!(matched < guard, "门控要在分派之后：{detail}");
-        assert!(guard < take, "销账要在门控之内：{detail}");
-    }
-
     /// 「视图适应」与视方块的 Home（`SnapView { fit: true }`）也算取景意图，但房间取景账要留住：
     /// 房间视图里 Home 对准的就是房间体，撤掉它等于「进了房间却永远不取景」。
     /// 点面（`fit: false`）只改朝向，不许撤账。
@@ -14006,7 +12286,6 @@ mod tests {
     fn fitting_the_view_supersedes_other_intents_but_keeps_the_room() {
         let source = include_str!("main.rs");
 
-        // a. wrapper 的三步顺序：先留住房间账，再撤别人，最后放回。
         let wrapper = source
             .split_once("fn supersede_camera_intents_for_fit(&mut self) {")
             .expect("视图适应的收口")
@@ -14014,21 +12293,12 @@ mod tests {
             .split_once("\n    fn ")
             .expect("下一个方法")
             .0;
-        let keep = wrapper
-            .find("self.focus_room_frame.take()")
-            .expect("要先取走房间取景账");
-        let restore = wrapper
-            .find(".or(self.focus_room_pending)")
-            .expect("视图正在进时也要留住");
-        let close = wrapper
-            .find("self.supersede_camera_intents()")
-            .expect("再撤掉更早的账");
-        let put_back = wrapper
-            .find("self.focus_room_frame = room_frame")
-            .expect("最后放回房间账");
-        assert!(keep < restore, "先取房间账、再兜底问进视图门控：{wrapper}");
-        assert!(restore < close, "撤账要在留住房间账之后：{wrapper}");
-        assert!(close < put_back, "放回要在撤账之后：{wrapper}");
+        let cancel = wrapper.find("self.supersede_camera_intents()").unwrap();
+        let fit = wrapper.find("self.room_view.fit()").unwrap();
+        assert!(
+            cancel < fit,
+            "先撤销旧取景，再保留在途房间的取景：{wrapper}"
+        );
 
         // b. FitAll 臂：先收口、再下发。切片只在生产段里找，尾锚用真正的下一臂 HideAll——
         // 拿 SetVisible 当尾锚会跨到测试模块里的字面量，切片长到几千行，位置断言就失去意义。
@@ -14539,13 +12809,8 @@ impl App {
             // 换了服务地址，那条长连接还挂在旧地址上——不重开的话队列明细会一直
             // 指着一台没人管的服务。
             if moved {
-                self.pending_units_retired_base = None;
-                self.queue_poll_base = None;
                 self.reset_fetch_state();
-                self.queue_finished.clear();
-                self.queue_refresh_baselined = false;
-                self.room_detail_mirror_unavailable = false;
-                self.room_pane_focus_auto = false;
+                self.room_view.endpoint_changed();
                 self.vm.versions.backend_version.clear();
                 self.vm.versions.backend_build_id.clear();
                 self.vm.versions.backend_e3d_model_build_id.clear();
@@ -14558,20 +12823,15 @@ impl App {
                 self.reopen_queue_feed(ui.ctx());
                 self.poll_queue_now();
                 self.pbs_tree_reset();
-                self.room_tree.clear();
-                self.room_tree_epoch = self.room_tree_epoch.wrapping_add(1);
-                self.room_tree_deferred.clear();
-                self.room_tree_confirm = None;
-                self.room_tree_reveal = None;
-                self.room_tree_reveal_room = None;
-                self.room_tree_frame = None;
-                self.vm.room_tree = RoomTreeVm::Idle;
+                self.reset_room_tree();
             }
             if data_moved {
                 self.vm.versions.data_service_version.clear();
                 self.vm.versions.data_service_error = None;
             }
             if moved || data_moved {
+                self.data_handover_state.endpoint_changed();
+                self.drop_stale_handover_check();
                 self.request_service_versions();
             }
             self.persist_settings(&saved);
@@ -14634,48 +12894,9 @@ impl App {
     }
 }
 
-fn should_skip_pending_units(retired_base: Option<&str>, current_base: &str) -> bool {
-    retired_base == Some(current_base)
-}
-
-fn should_auto_fetch_room_detail(in_registry: bool, mirror_unavailable: bool) -> bool {
-    in_registry && !mirror_unavailable
-}
-
-fn recorded_nav_room(focus: Option<RefU64>, auto: bool) -> Option<RefU64> {
-    (!auto).then_some(focus).flatten()
-}
-
 #[cfg(test)]
 mod deleted_selection_tests {
     use super::*;
-    #[test]
-    fn auto_fetch_room_detail_respects_registry_and_mirror_capability() {
-        assert!(should_auto_fetch_room_detail(true, false));
-        assert!(!should_auto_fetch_room_detail(false, false));
-        assert!(!should_auto_fetch_room_detail(true, true));
-    }
-    #[test]
-    fn recorded_nav_room_excludes_auto_prefetch_so_back_navigation_never_forces_red_error() {
-        let room = RefU64(5012);
-        assert_eq!(recorded_nav_room(Some(room), true), None);
-        assert_eq!(recorded_nav_room(Some(room), false), Some(room));
-        assert_eq!(recorded_nav_room(None, false), None);
-        // 无直连镜像时，经 set_selection 回退到房间节点仍保持关闭，不再重发必败请求。
-        assert!(!should_auto_fetch_room_detail(true, true));
-    }
-    #[test]
-    fn skipping_pending_units_matches_only_the_retired_base() {
-        assert!(!should_skip_pending_units(None, "http://127.0.0.1:53373"));
-        assert!(should_skip_pending_units(
-            Some("http://127.0.0.1:53373"),
-            "http://127.0.0.1:53373"
-        ));
-        assert!(!should_skip_pending_units(
-            Some("http://127.0.0.1:53373"),
-            "http://127.0.0.1:53374"
-        ));
-    }
     #[test]
     fn deleting_primary_clears_selection_before_property_reload() {
         let selected = Selection::single(RefU64(26291));

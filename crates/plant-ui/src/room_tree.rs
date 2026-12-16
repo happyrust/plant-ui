@@ -743,8 +743,7 @@ pub fn flatten_room_tree(
     let entry = tree
         .rooms
         .iter()
-        .find(|entry| parse_refno(&entry.refno) == Some(room))
-        .or_else(|| tree.rooms.first())?;
+        .find(|entry| parse_refno(&entry.refno) == Some(room))?;
     let refno_str = room.to_string();
     let room_num = resolved_room_num(
         &entry.room_num,
@@ -1338,8 +1337,18 @@ impl RoomTreeModel {
     /// （回包里两组都内联了，[`merge_tree_leaves`] 也都填），所以一起回，别让另一个永远停在「加载中」。没人在等回空。
     pub fn loading_nodes_for(&self, room: RefU64, only: Option<&LeafSelector>) -> Vec<RoomNodeId> {
         match only {
-            None => vec![RoomNodeId::Room(room)],
-            Some(LeafSelector::Unit(unit)) => vec![RoomNodeId::Unit { room, unit: *unit }],
+            None => self
+                .loading
+                .get(&RoomNodeId::Room(room))
+                .cloned()
+                .into_iter()
+                .collect(),
+            Some(LeafSelector::Unit(unit)) => self
+                .loading
+                .get(&RoomNodeId::Unit { room, unit: *unit })
+                .cloned()
+                .into_iter()
+                .collect(),
             Some(LeafSelector::OtherNoun(noun)) => {
                 let mut ids: Vec<RoomNodeId> = self
                     .loading
@@ -2060,6 +2069,13 @@ mod tests {
             unit: r(9001, 1010),
         };
         let pane = LeafSelector::OtherNoun("PANE".into());
+        assert!(model.loading_nodes_for(room, None).is_empty());
+        assert!(
+            model
+                .loading_nodes_for(room, Some(&LeafSelector::Unit(r(9001, 1010))))
+                .is_empty()
+        );
+        model.loading.insert(RoomNodeId::Room(room));
         assert!(!model.leaves_in_flight(room, &pane));
         model.loading.insert(pane_in_spec_6.clone());
         assert!(model.leaves_in_flight(room, &pane));

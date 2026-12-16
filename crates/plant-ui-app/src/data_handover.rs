@@ -42,6 +42,7 @@ pub enum Req {
         refnos: Vec<RefU64>,
     },
     Update {
+        epoch: u64,
         base: String,
         project: String,
         mdb: String,
@@ -50,10 +51,12 @@ pub enum Req {
         needs_init: Vec<u32>,
     },
     Preview {
+        epoch: u64,
         base: String,
         request: PublishRequest,
     },
     LookupDeletions {
+        epoch: u64,
         base: String,
         request: PublishRequest,
     },
@@ -79,11 +82,12 @@ pub enum Evt {
     },
     /// 「更新到最新」的两份回执。`None` = 那一份没有发（名单是空的，或前一份没发成）。
     Update {
+        epoch: u64,
         lagging: Option<Executed>,
         needs_init: Option<Executed>,
     },
-    Preview(anyhow::Result<PublishPreviewData>),
-    Deletions(anyhow::Result<Vec<DeletionCandidate>>),
+    Preview(u64, anyhow::Result<PublishPreviewData>),
+    Deletions(u64, anyhow::Result<Vec<DeletionCandidate>>),
     Published(PublishRequest, anyhow::Result<SubmitResult>),
 }
 
@@ -112,6 +116,7 @@ pub async fn handle(req: Req, report: impl Fn(Evt)) -> Option<Evt> {
             }
         }
         Req::Update {
+            epoch,
             base,
             project,
             mdb,
@@ -137,16 +142,24 @@ pub async fn handle(req: Req, report: impl Fn(Evt)) -> Option<Evt> {
                 )
             };
             Evt::Update {
+                epoch,
                 lagging: first.map(|result| Box::new((lagging, result))),
                 needs_init: second.map(|result| Box::new((needs_init, result))),
             }
         }
-        Req::Preview { base, request } => {
-            Evt::Preview(data_publish_api::preview(&base, &request).await)
-        }
-        Req::LookupDeletions { base, request } => {
-            Evt::Deletions(data_publish_api::lookup_deletions(&base, &request).await)
-        }
+        Req::Preview {
+            epoch,
+            base,
+            request,
+        } => Evt::Preview(epoch, data_publish_api::preview(&base, &request).await),
+        Req::LookupDeletions {
+            epoch,
+            base,
+            request,
+        } => Evt::Deletions(
+            epoch,
+            data_publish_api::lookup_deletions(&base, &request).await,
+        ),
         Req::Publish { base, request } => {
             let result = data_publish_api::submit(&base, &request).await;
             Evt::Published(request, result)
@@ -401,6 +414,9 @@ const WORKER_DOWN: &str = "数据请求线程不可用";
 impl App {
     /// `Cmd::DataHandover` 的处置。
     pub(crate) fn apply_data_handover(&mut self, action: Action) {
+        if !self.data_handover_state.claim_action(&action) {
+            return;
+        }
         match action {
             Action::Open => {
                 // 两扇窗共用预览与确认删除两扇子窗，同时开着会抢同一个子窗：后开的顶掉先开的。
@@ -442,13 +458,17 @@ impl App {
                 }
             }
             Action::Update {
+                epoch,
                 lagging,
                 needs_init,
             } => {
                 // 按钮灰不灰由检查结果定；这里是最后一道（身份没对上、服务不消化执行请求），理由已进日志。
                 if !self.model_service_executable() {
-                    self.data_handover_state
-                        .update_failed("模型服务此刻不接受执行请求，原因见日志");
+                    self.data_handover_state.adopt_update(
+                        epoch,
+                        [],
+                        Some("模型服务此刻不接受执行请求，原因见日志"),
+                    );
                     return;
                 }
                 self.logs.info(
@@ -463,6 +483,7 @@ impl App {
                     .bridge
                     .req
                     .send(data::Req::DataHandover(Req::Update {
+                        epoch,
                         base: self.model_api_url.clone(),
                         project: self.vm.project.clone(),
                         mdb: self.mdb.clone(),
@@ -472,35 +493,38 @@ impl App {
                     }))
                     .is_ok();
                 if !sent {
-                    self.data_handover_state.update_failed(WORKER_DOWN);
+                    self.data_handover_state
+                        .adopt_update(epoch, [], Some(WORKER_DOWN));
                 }
             }
-            Action::Preview(request) => {
+            Action::Preview { epoch, request } => {
                 let sent = self
                     .bridge
                     .req
                     .send(data::Req::DataHandover(Req::Preview {
+                        epoch,
                         base: self.data_api_url.clone(),
                         request,
                     }))
                     .is_ok();
                 if !sent {
                     self.data_handover_state
-                        .adopt_preview(Err(WORKER_DOWN.to_owned()));
+                        .adopt_preview(epoch, Err(WORKER_DOWN.to_owned()));
                 }
             }
-            Action::LookupDeletions(request) => {
+            Action::LookupDeletions { epoch, request } => {
                 let sent = self
                     .bridge
                     .req
                     .send(data::Req::DataHandover(Req::LookupDeletions {
+                        epoch,
                         base: self.data_api_url.clone(),
                         request,
                     }))
                     .is_ok();
                 if !sent {
                     self.data_handover_state
-                        .adopt_deletions(Err(WORKER_DOWN.to_owned()));
+                        .adopt_deletions(epoch, Err(WORKER_DOWN.to_owned()));
                 }
             }
             Action::Publish(request) => {
@@ -539,11 +563,25 @@ impl App {
                 self.data_handover_state.adopt_progress(epoch, done, total)
             }
             Evt::Update {
+                epoch,
                 lagging,
                 needs_init,
             } => {
-                let mut failed = None;
-                for (kind, executed) in [("增量更新", lagging), ("首次导入", needs_init)] {
+                let replies = [("增量更新", lagging), ("首次导入", needs_init)];
+                let failure = replies.iter().find_map(|(kind, executed)| {
+                    let error = executed.as_ref()?.1.as_ref().err()?;
+                    Some(format!("{kind}没有排上（{}）", logs::error_chain(error)))
+                });
+                let receipts = replies
+                    .iter()
+                    .filter_map(|(_, executed)| executed.as_ref()?.1.as_ref().ok());
+                if !self
+                    .data_handover_state
+                    .adopt_update(epoch, receipts, failure.as_deref())
+                {
+                    return;
+                }
+                for (kind, executed) in replies {
                     let Some(executed) = executed else {
                         continue;
                     };
@@ -558,11 +596,8 @@ impl App {
                                 self.logs
                                     .warn(&mut self.vm.logs, format!("入队告警：{warning}"));
                             }
-                            self.data_handover_state.update_receipt(&receipt);
                         }
                         Err(error) => {
-                            failed =
-                                Some(format!("{kind}没有排上（{}）", logs::error_chain(&error)));
                             self.logs.error(
                                 &mut self.vm.logs,
                                 format!("提资前更新（{kind}）没有排上"),
@@ -572,25 +607,29 @@ impl App {
                         }
                     }
                 }
-                match failed {
-                    Some(reason) => self.data_handover_state.update_failed(&reason),
-                    None => self.data_handover_state.update_queued(),
-                }
                 // 别等满一拍：刚排上的行尽快出现在队列快照里。
                 self.poll_queue_now();
             }
-            Evt::Preview(result) => self
+            Evt::Preview(epoch, result) => self
                 .data_handover_state
-                .adopt_preview(result.map_err(|error| logs::error_chain(&error))),
-            Evt::Deletions(result) => {
-                if let Err(error) = &result {
-                    let message = format!("获取待删除提资失败：{}", logs::error_chain(error));
-                    eprintln!("[data_handover_delete_lookup] {message}");
-                    self.logs.error(&mut self.vm.logs, message, error, None);
+                .adopt_preview(epoch, result.map_err(|error| logs::error_chain(&error))),
+            Evt::Deletions(epoch, result) => match result {
+                Ok(candidates) => {
+                    self.data_handover_state
+                        .adopt_deletions(epoch, Ok(candidates));
                 }
-                self.data_handover_state
-                    .adopt_deletions(result.map_err(|error| logs::error_chain(&error)));
-            }
+                Err(error) => {
+                    let reason = logs::error_chain(&error);
+                    if self
+                        .data_handover_state
+                        .adopt_deletions(epoch, Err(reason.clone()))
+                    {
+                        let message = format!("获取待删除提资失败：{reason}");
+                        eprintln!("[data_handover_delete_lookup] {message}");
+                        self.logs.error(&mut self.vm.logs, message, &error, None);
+                    }
+                }
+            },
             Evt::Published(request, result) => {
                 self.data_handover_state.adopt_published(match &result {
                     Ok(response) => Ok(response.message.clone()),

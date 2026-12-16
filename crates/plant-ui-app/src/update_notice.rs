@@ -1,5 +1,5 @@
 //! 后台发现的变化只汇成一条待取回提示，由手动「取回工作」确认。
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 /// 根层和模型各有一个串行通道。重连不能取消已发请求，旧回包仍按各自的顺序到达。
 #[derive(Default)]
@@ -33,8 +33,7 @@ impl FetchEpoch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Change {
     Source(u32),
-    Task { id: String, applied: bool },
-    Applied,
+    Task(String),
     Units(usize),
 }
 
@@ -42,7 +41,6 @@ enum Change {
 pub(crate) struct PendingUpdates {
     next_seq: u64,
     entries: Vec<(u64, Change)>,
-    seen_tasks: HashSet<String>,
     processing: bool,
 }
 
@@ -59,18 +57,9 @@ impl PendingUpdates {
         }
     }
 
-    /// 同一任务 ID 只记一次，确认之后回包再带回来也不再提示。
-    pub(crate) fn note_task(&mut self, task_id: &str, applied: bool) {
-        if self.seen_tasks.insert(task_id.to_owned()) {
-            self.push(Change::Task {
-                id: task_id.to_owned(),
-                applied,
-            });
-        }
-    }
-
-    pub(crate) fn note_applied(&mut self) {
-        self.push(Change::Applied);
+    /// QueuePoll 已在识别终态时按任务号去重，提示只保留尚未取回的部分。
+    pub(crate) fn note_task(&mut self, task_id: &str) {
+        self.push(Change::Task(task_id.to_owned()));
     }
 
     pub(crate) fn note_units(&mut self, count: usize) {
@@ -97,7 +86,7 @@ impl PendingUpdates {
         self.entries
             .iter()
             .filter_map(|(_, change)| match change {
-                Change::Task { id, .. } => Some(id.clone()),
+                Change::Task(id) => Some(id.clone()),
                 _ => None,
             })
             .collect()
@@ -107,28 +96,19 @@ impl PendingUpdates {
         self.entries.retain(|(seq, _)| *seq > mark);
     }
 
-    pub(crate) fn reset(&mut self) {
-        *self = Self::default();
-    }
-
     pub(crate) fn notice(&self) -> Option<String> {
         if self.entries.is_empty() {
             return None;
         }
         let mut dbnums = BTreeSet::new();
         let mut tasks = Vec::new();
-        let mut applied = false;
         let mut units = 0usize;
         for (_, change) in &self.entries {
             match change {
                 Change::Source(dbnum) => {
                     dbnums.insert(*dbnum);
                 }
-                Change::Task { id, applied: a } => {
-                    tasks.push(id.as_str());
-                    applied |= *a;
-                }
-                Change::Applied => applied = true,
+                Change::Task(id) => tasks.push(id.as_str()),
                 Change::Units(n) => units += n,
             }
         }
@@ -143,8 +123,6 @@ impl PendingUpdates {
                 tasks.len(),
                 tasks.join("、")
             ));
-        } else if applied {
-            reasons.push("数据批次已应用".to_owned());
         }
         if units > 0 {
             reasons.push(format!("{units} 个交付单元完成"));
@@ -185,21 +163,6 @@ mod tests {
     }
 
     #[test]
-    fn same_task_repeated_is_recorded_once() {
-        let mut updates = PendingUpdates::default();
-        for _ in 0..11 {
-            updates.note_task("t-1", true);
-        }
-        assert_eq!(updates.entries.len(), 1);
-        assert_eq!(updates.task_ids(), ["t-1"]);
-        let mark = updates.begin_fetch();
-        updates.confirm(mark);
-        assert!(updates.task_ids().is_empty());
-        updates.note_task("t-1", true);
-        assert_eq!(updates.notice(), None);
-    }
-
-    #[test]
     fn confirm_keeps_changes_noted_during_the_fetch() {
         let mut updates = PendingUpdates::default();
         updates.note_sources(&[8000]);
@@ -226,7 +189,7 @@ mod tests {
         let mut updates = PendingUpdates::default();
         updates.note_sources(&[8000, 7997]);
         updates.note_sources(&[8000]);
-        updates.note_task("t-9", true);
+        updates.note_task("t-9");
         updates.note_units(2);
         let notice = updates.notice().unwrap();
         assert!(notice.starts_with("项目数据有变化，当前三维未更新"));
@@ -238,16 +201,13 @@ mod tests {
     }
 
     #[test]
-    fn processing_needs_pending_changes_and_reset_clears_all() {
+    fn processing_needs_pending_changes() {
         let mut updates = PendingUpdates::default();
         updates.set_processing(true);
         assert!(!updates.processing());
-        updates.note_applied();
+        updates.note_task("t-1");
         assert!(updates.processing());
-        updates.note_task("t-1", false);
-        updates.reset();
-        assert_eq!(updates.notice(), None);
-        updates.note_task("t-1", false);
-        assert!(updates.notice().is_some());
+        updates.confirm(updates.begin_fetch());
+        assert!(!updates.processing());
     }
 }
