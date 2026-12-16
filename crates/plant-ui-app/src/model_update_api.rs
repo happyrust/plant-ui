@@ -1939,8 +1939,16 @@ pub(crate) fn urlencode(value: &str) -> String {
 
 /// 无 body 的 GET。`spatial_api` 的两条房间树路由也走它（同一台服务、同一套超时与错误包封）。
 pub(crate) async fn get<T: DeserializeOwned>(base: &str, path: &str) -> anyhow::Result<T> {
+    get_with_timeout(base, path, Duration::from_secs(15)).await
+}
+
+pub(crate) async fn get_with_timeout<T: DeserializeOwned>(
+    base: &str,
+    path: &str,
+    timeout: Duration,
+) -> anyhow::Result<T> {
     let mut req = ehttp::Request::get(format!("{base}{path}"));
-    req.timeout = Some(Duration::from_secs(15));
+    req.timeout = Some(timeout);
     let response = crate::http::fetch(req)
         .await
         .map_err(transport)

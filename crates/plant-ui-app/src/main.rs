@@ -3343,6 +3343,13 @@ impl App {
                     self.rebuild_room_tree();
                 }
                 data::Evt::SpatialRooms { .. } => {}
+                data::Evt::SpatialRoomCounts { epoch, response } => {
+                    if self.room_tree_actions.accept_counts(epoch)
+                        && self.room_tree.apply_member_counts(response)
+                    {
+                        self.rebuild_room_tree();
+                    }
+                }
                 data::Evt::SpatialRoomTree {
                     epoch,
                     room,

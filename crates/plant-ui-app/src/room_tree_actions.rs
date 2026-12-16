@@ -32,6 +32,7 @@ enum Effect {
 pub(super) struct Actions {
     serial: u64,
     roots: Option<u64>,
+    counts: Option<u64>,
     requests: HashMap<u64, (RefU64, Option<LeafSelector>)>,
     pending: Vec<Pending>,
 }
@@ -45,6 +46,7 @@ impl Actions {
     pub fn reset(&mut self, tree: &mut RoomTreeModel) {
         tree.clear();
         self.roots = None;
+        self.counts = None;
         self.requests.clear();
         self.pending.clear();
     }
@@ -52,6 +54,7 @@ impl Actions {
     pub fn begin_roots(&mut self, tree: &mut RoomTreeModel, tx: &Sender<data::Req>) {
         let epoch = self.next();
         self.roots = Some(epoch);
+        self.counts = None;
         tree.begin_roots();
         if tx.send(data::Req::SpatialRooms { epoch }).is_err() {
             self.roots = None;
@@ -60,7 +63,15 @@ impl Actions {
     }
 
     pub fn accept_roots(&mut self, epoch: u64) -> bool {
-        self.roots.take_if(|pending| *pending == epoch).is_some()
+        if self.roots.take_if(|pending| *pending == epoch).is_none() {
+            return false;
+        }
+        self.counts = Some(epoch);
+        true
+    }
+
+    pub fn accept_counts(&mut self, epoch: u64) -> bool {
+        self.counts.take_if(|pending| *pending == epoch).is_some()
     }
 
     pub fn cancel_frame(&mut self) {
@@ -515,6 +526,34 @@ mod tests {
             actions.receive(&mut tree, &tx, new, room(), None, Ok(panes(&[5, 6]))),
             [Effect::Execute(root(), Action::Focus)]
         );
+    }
+
+    #[test]
+    fn counts_only_follow_the_current_list_once_and_expire_on_refresh() {
+        let (tx, rx) = mpsc::channel();
+        let mut tree = model();
+        let mut actions = Actions::default();
+        let requested = || match rx.try_recv().unwrap() {
+            data::Req::SpatialRooms { epoch } => epoch,
+            _ => panic!("应先取在册房间清单"),
+        };
+        actions.begin_roots(&mut tree, &tx);
+        let old = requested();
+        assert!(!actions.accept_counts(old));
+        assert!(actions.accept_roots(old));
+        actions.begin_roots(&mut tree, &tx);
+        let new = requested();
+        assert!(!actions.accept_counts(old));
+        assert!(actions.accept_roots(new));
+        assert!(!actions.accept_counts(old));
+        assert!(actions.accept_counts(new));
+        assert!(!actions.accept_counts(new));
+
+        actions.begin_roots(&mut tree, &tx);
+        let last = requested();
+        assert!(actions.accept_roots(last));
+        actions.reset(&mut tree);
+        assert!(!actions.accept_counts(last));
     }
 
     #[test]

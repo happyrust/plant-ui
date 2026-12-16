@@ -75,8 +75,12 @@ fn query_string(pairs: &[(&str, String)]) -> String {
     }
 }
 
-/// `GET /api/v1/spatial/rooms?member_counts=1` 的路径。
-pub fn rooms_path(identity: &Identity) -> String {
+/// 面板登记和首次展开只要清单，不能让可选的归属统计卡住整棵树。
+fn rooms_path(identity: &Identity) -> String {
+    format!("/api/v1/spatial/rooms{}", query_string(&identity.query()))
+}
+
+fn counts_path(identity: &Identity) -> String {
     let mut pairs = identity.query();
     pairs.push(("member_counts", "1".to_owned()));
     format!("/api/v1/spatial/rooms{}", query_string(&pairs))
@@ -106,6 +110,35 @@ pub async fn rooms(base: &str, identity: &Identity) -> Result<RoomsResponse, Spa
     model_update_api::get::<RoomsResponse>(base, &rooms_path(identity))
         .await
         .map_err(|error| classify(&error, true))
+}
+
+/// 先交付在册清单。计数是同一项目、同一版房间定义的可选补充，失败不撤回清单。
+pub async fn list_then_count(
+    base: &str,
+    identity: &Identity,
+    publish: impl FnOnce(Result<RoomsResponse, SpatialError>) -> bool,
+) -> Option<RoomsResponse> {
+    let list = rooms(base, identity).await;
+    let wants_counts = list.as_ref().is_ok_and(|response| {
+        matches!(
+            response.status.as_str(),
+            plant_ui::room_tree::STATUS_READY | plant_ui::room_tree::STATUS_DEGRADED
+        ) && response
+            .rooms
+            .iter()
+            .any(|room| room.panel_count > 0 && room.member_count.is_none())
+    });
+    if !publish(list) || !wants_counts {
+        return None;
+    }
+    // 服务端最多统计 15 秒。为传输和序列化留余量，常规查询的超时不变。
+    model_update_api::get_with_timeout(
+        base,
+        &counts_path(identity),
+        std::time::Duration::from_secs(20),
+    )
+    .await
+    .ok()
 }
 
 /// 一间房的层级树；`only` 给了就是补一组叶子（响应同形，`inlined` 说是哪组）。
@@ -158,9 +191,18 @@ mod tests {
     }
 
     #[test]
-    fn the_paths_carry_identity_and_always_ask_for_tubes() {
+    fn the_registry_and_first_room_list_do_not_wait_for_member_counts() {
+        assert_eq!(rooms_path(&Identity::default()), "/api/v1/spatial/rooms");
         assert_eq!(
             rooms_path(&identity()),
+            "/api/v1/spatial/rooms?project=AMS&mdb=%2FALL&namespace=ams"
+        );
+    }
+
+    #[test]
+    fn the_paths_carry_identity_and_always_ask_for_tubes() {
+        assert_eq!(
+            counts_path(&identity()),
             "/api/v1/spatial/rooms?project=AMS&mdb=%2FALL&namespace=ams&member_counts=1"
         );
         let room = RefU64::from_two_nums(24384, 12);
@@ -184,6 +226,64 @@ mod tests {
             ),
             "/api/v1/spatial/rooms/24384_12/tree?tubes=1&other_noun=PANE"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn list_is_published_before_the_optional_count_request_can_fail() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (sent, published) = mpsc::channel();
+        let (observed, requests) = mpsc::channel();
+        std::thread::spawn(move || {
+            for counts in [false, true] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut lines = BufReader::new(&socket).lines();
+                let path = lines.next().unwrap().unwrap();
+                assert_eq!(path.contains("member_counts=1"), counts);
+                assert!(path.contains("project=AMS&mdb=%2FALL&namespace=ams"));
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let (status, body) = if counts {
+                    assert_eq!(published.try_recv().unwrap(), 1);
+                    ("504 Gateway Timeout", "{}")
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"status":"ready","rooms":[{"refno":"1_1","room_num":"R1","panel_count":1}]}"#,
+                    )
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                observed.send(counts).unwrap();
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let counts = rt.block_on(list_then_count(&base, &identity(), |reply| {
+            sent.send(reply.unwrap().rooms.len()).unwrap();
+            true
+        }));
+        assert!(counts.is_none());
+        assert!(!requests.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert!(requests.recv_timeout(Duration::from_secs(3)).unwrap());
     }
 
     #[test]

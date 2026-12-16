@@ -748,6 +748,11 @@ pub enum Evt {
         epoch: u64,
         result: Result<plant_ui::room_tree::RoomsResponse, crate::spatial_api::SpatialError>,
     },
+    /// 可选的在册构件数。只补计数，不能覆盖已经展开的树。
+    SpatialRoomCounts {
+        epoch: u64,
+        response: plant_ui::room_tree::RoomsResponse,
+    },
     /// 一间房的树 / 一组叶子回包。`room` / `only` 原样带回：宿主按它们找到是哪个节点在等。
     SpatialRoomTree {
         epoch: u64,
@@ -1718,9 +1723,13 @@ async fn handle_read(
                 mdb: scope.mdb.clone(),
                 namespace: scope.ns.clone(),
             };
-            let result =
-                crate::spatial_api::rooms(&crate::model_update_api::base_url(), &identity).await;
-            let _ = evt_tx.send(Evt::SpatialRooms { epoch, result });
+            let base = crate::model_update_api::base_url();
+            let publish = |result| evt_tx.send(Evt::SpatialRooms { epoch, result }).is_ok();
+            if let Some(response) =
+                crate::spatial_api::list_then_count(&base, &identity, publish).await
+            {
+                let _ = evt_tx.send(Evt::SpatialRoomCounts { epoch, response });
+            }
         }
         Req::SpatialRoomTree { epoch, room, only } => {
             let identity = crate::spatial_api::Identity {
