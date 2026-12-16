@@ -911,6 +911,7 @@ fn show_app(
         let palette = appearance.theme.tokens();
         (palette.viewport_top, palette.viewport_bottom)
     }));
+    view3d.set_selection_appearance(appearance.selection_appearance);
     view3d.set_selection(app.vm.selection.to_vec(), app.vm.selection.primary());
     // 屏幕缩放一并下发：选中描边的宽度按逻辑点定，高分屏上要乘它。
     view3d.set_pixels_per_point(ctx.pixels_per_point());

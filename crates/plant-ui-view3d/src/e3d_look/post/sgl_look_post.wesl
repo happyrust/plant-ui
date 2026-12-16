@@ -57,13 +57,13 @@ fn shadow_participant(n: vec3<f32>) -> bool {
     return effect_code(n) >= 2;
 }
 
-// 与 ../sgl_look.wesl 的 encode_linear_depth 是一对：法线纹理 RGB 的 3 × 10 bit 定点 → 线性眼空间深度（世界单位）。
+// 与 ../sgl_look.wesl 的 encode_linear_depth 是一对：法线纹理 RGB 的 29 bit 定点（忽略选中位） → 线性眼空间深度（世界单位）。
 // 清零的纹理（没画过的像素）解出 0 = 背景。
 const ND_DEPTH_RANGE: f32 = 65504.0;
 
 fn decode_linear_depth(rgb: vec3<f32>) -> f32 {
     let q = round(rgb * 1023.0);
-    return (q.x / 1024.0 + q.y / 1048576.0 + q.z / 1073741824.0) * ND_DEPTH_RANGE;
+    return (q.x / 1024.0 + q.y / 1048576.0 + floor(q.z * 0.5) / 536870912.0) * ND_DEPTH_RANGE;
 }
 
 // ---------------------------------------------------------------------------
@@ -439,7 +439,7 @@ fn debug_colour(mode: u32, px: vec2<i32>, block: vec2<i32>) -> vec3<f32> {
         case 1u: {
             return vec3(fract(depth / 10.0));
         }
-        // 2 depth_error：ND 纹理存回的深度相对 prepass 30 bit 深度的误差，按边线深度阈值归一（绿 0 → 红 ≥ 1 个阈值）
+        // 2 depth_error：ND 纹理存回的深度相对 prepass 29 bit 深度的误差，按边线深度阈值归一（绿 0 → 红 ≥ 1 个阈值）
         case 2u: {
             let e = clamp(abs(nd.a - depth) / settings.hlr.x, 0.0, 1.0);
             return vec3(e, 1.0 - e, 0.0);

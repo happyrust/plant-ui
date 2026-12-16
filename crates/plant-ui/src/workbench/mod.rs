@@ -478,7 +478,7 @@ pub fn show(
     let area = ui.available_size()
         - egui::vec2(
             0.,
-            d.title_bar_h() + d.command_bar_h() + d.status_bar_h() + 3.,
+            d.title_bar_h() + state.ribbon.height(d) + d.status_bar_h() + 3.,
         );
     state.resize_dock(area / d.scale());
     state.sync_properties(vm.selection.primary());
@@ -508,7 +508,7 @@ pub fn show(
             chrome::title_bar(ui, t, d, vm, vis, &mut state.search, &mut cmds)
         });
     egui::Panel::top("wb-command")
-        .exact_size(d.command_bar_h() + 1.0)
+        .exact_size(state.ribbon.height(d) + 1.0)
         .frame(egui::Frame::NONE)
         .show_separator_line(false)
         .show(ui, |ui| {

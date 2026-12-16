@@ -63,7 +63,7 @@ pub struct SglLookParams {
     /// 头灯在眼空间的方向（xyz）。
     pub lamp_dir_eye: Vec4,
     /// x = 参与标记 0..3；y = 1 用环境贴图（0 用天地兜底）；z = 着色方式（[`SHADING_LIT`] /
-    /// [`SHADING_FLAT`] / [`SHADING_TINT`]）；w 补齐。
+    /// [`SHADING_FLAT`] / [`SHADING_TINT`]）；w = 不透明选中件标记，供描边判断遮挡。
     pub flags: UVec4,
 }
 
@@ -279,7 +279,8 @@ mod tests {
             "@if(NORMAL_PREPASS)",
             "const ND_DEPTH_RANGE: f32 = 65504.0;",
             "let eye = view.view_from_world * in.world_position;",
-            "out.normal = vec4(encode_linear_depth(-eye.z), f32(material.flags.x) / 3.0);",
+            "out.normal = vec4(encode_linear_depth(-eye.z, material.flags.w), f32(material.flags.x) / 3.0);",
+            "floor((s1 - mid) * 512.0) * 2.0 + f32(selected)",
         ] {
             assert!(source.contains(required), "着色器缺了：{required}");
         }

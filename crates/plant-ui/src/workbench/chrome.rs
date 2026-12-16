@@ -128,7 +128,8 @@ pub(super) fn command_bar(
         .inner_margin(Margin::symmetric(space::S2 as i8, 0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_height(d.command_bar_h());
+            let bar_height = ribbon.height(d);
+            ui.set_height(bar_height);
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), d.px(30.)),
                 Layout::left_to_right(Align::Center),
@@ -351,13 +352,17 @@ pub(super) fn command_bar(
                     ribbon.tabs(ui, t, d, cmds);
                 },
             );
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), d.px(35.)),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ribbon.tools(ui, t, d, vm, cmds);
-                },
-            );
+            let tools_h = bar_height - d.px(30.);
+            if tools_h > 0. && ribbon.height(d) == bar_height {
+                let top = ui.cursor().top();
+                ui.painter()
+                    .hline(ui.max_rect().x_range(), top, Stroke::new(1., t.border));
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), tools_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| ribbon.tools(ui, t, d, vm, cmds),
+                );
+            }
         });
     hairline(ui, t);
 }

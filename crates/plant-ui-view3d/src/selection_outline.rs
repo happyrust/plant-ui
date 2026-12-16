@@ -1,7 +1,5 @@
-//! 选中描边：绕着选中件的轮廓画一圈线，被别的构件挡住的那一段也画——plant3d-web `OutlinePass` 的口径
-//! （ADR-0032 修订 2026-11-18）。两种外观都有；「选了谁」由它交代，填色只管换颜色。
-//!
-//! 一台遮罩相机加一个全屏节点，不动模型的材质与管线：
+//! 选中描边：遮罩相机提供完整剪影，E3D 主相机的 prepass 提供可见面。
+//! 选项控制被遮挡的部分。PBR、线框、半透明件等缺少可见面信息时保留完整剪影。
 //!
 //! - `apply_materials` 给选中件（主选中、其它选中、X-Ray 叠选中）在缺省的 0 层之外多挂一层 [`MASK_LAYER`]，
 //!   取消选中摘掉；悬停不描。
@@ -10,7 +8,7 @@
 //!   [`MASK_SUPERSAMPLE`] 倍画，不开多重采样（缘由见 [`spawn_selection_mask`]）。
 //! - 主相机的 `Core3d` 调度里、E3D 后处理之后加一个全屏系统，分两段：先把遮罩平均成一张屏幕分辨率的覆盖率图
 //!   （`selection_mask_resolve.wesl`，抗锯齿出在这一步），再给离剪影不到 [`SelectionOutline::width_px`]
-//!   像素、自己又不在剪影里的像素叠上描边色（`selection_outline.wesl`）。
+//!   像素的外侧叠主线，蓝色方案再向外加一圈浅色边。
 //!
 //! 没有选中件时遮罩相机关着、描边不提取，不花一点帧时间；遮罩相机还跟着空闲停画的闸门（`render_gate`）一起停。
 //! 遮罩用选中件自己的材质画，半透明的选中件在遮罩里也是半透明的，着色器按邻域里的最大 alpha 归一后再判内外。
@@ -18,6 +16,7 @@
 use bevy::asset::{embedded_asset, load_embedded_asset};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, RenderTarget};
+use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::core_pipeline::schedule::Core3d;
 use bevy::core_pipeline::tonemapping::{Tonemapping, tonemapping};
 use bevy::core_pipeline::{Core3dSystems, FullscreenShader};
@@ -32,9 +31,10 @@ use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_
 use bevy::render::render_resource::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::sync_component::SyncComponent;
-use bevy::render::texture::GpuImage;
+use bevy::render::texture::{FallbackImage, GpuImage};
 use bevy::render::view::{NoIndirectDrawing, ViewTarget};
 use bevy::render::{GpuResourceAppExt, RenderApp};
+use plant_ui::settings::HiddenEdges;
 
 use crate::e3d_look::post::SglLookLabel;
 use crate::look_materials::LookMaterials;
@@ -48,13 +48,13 @@ const MASK_SUPERSAMPLE: u32 = 2;
 /// 遮罩图的像素数上限。遮罩相机开着时显存里有 4 张这么大的纹理（输出图、两张主纹理、深度，各 4 字节一像素），
 /// 1600 万像素是 256 MB。视口大到 2 倍放不下时两个方向等比例缩，最少缩回屏幕分辨率。
 const MASK_MAX_PIXELS: f64 = 16.0e6;
-/// 覆盖率图的格式：单通道就够。它不是相机的输出（节点自己画），没有 [`mask_image`] 那层 sRGB 限制。
-const COVERAGE_FORMAT: TextureFormat = TextureFormat::R8Unorm;
+/// R 是可见覆盖率，G 是完整覆盖率。它不是相机的输出（节点自己画），没有 [`mask_image`] 那层 sRGB 限制。
+const COVERAGE_FORMAT: TextureFormat = TextureFormat::Rg8Unorm;
 
-/// 描边宽度，逻辑点（egui 的 point）。乘上屏幕缩放才是像素：150% 缩放的屏上是 3 像素。
-const OUTLINE_WIDTH_POINTS: f32 = 2.0;
+/// 标准主线 2 pt，外沿在每侧再扩 1.5 pt。
+const RIM_RATIO: f32 = 0.75;
 /// 宽度（屏幕像素）的下限：缩放不到 100% 时也留一条看得清的线。
-const OUTLINE_WIDTH_MIN_PX: f32 = 1.5;
+const OUTLINE_WIDTH_MIN_PX: f32 = 1.0;
 /// 宽度的上限：着色器三圈采样还接得住细线的范围，再宽细管子的描边会断成节。
 const OUTLINE_WIDTH_MAX_PX: f32 = 6.0;
 
@@ -63,9 +63,9 @@ pub(crate) fn selected_layers() -> RenderLayers {
     RenderLayers::from_layers(&[0, MASK_LAYER])
 }
 
-/// 描边宽度（屏幕像素）：[`OUTLINE_WIDTH_POINTS`] 个逻辑点按屏幕缩放换算，夹在上下限之内。
-pub(crate) fn outline_width_px(pixels_per_point: f32) -> f32 {
-    (OUTLINE_WIDTH_POINTS * pixels_per_point).clamp(OUTLINE_WIDTH_MIN_PX, OUTLINE_WIDTH_MAX_PX)
+/// 描边宽度（屏幕像素）：用户所选的逻辑点数按屏幕缩放换算，夹在上下限之内。
+fn outline_width_px(pixels_per_point: f32, weight: plant_ui::settings::OutlineWeight) -> f32 {
+    (weight.points() * pixels_per_point).clamp(OUTLINE_WIDTH_MIN_PX, OUTLINE_WIDTH_MAX_PX)
 }
 
 /// 挂在主相机上的描边设置。总在相机上，没有选中件（[`Self::active`] 为 false）时 [`ExtractComponent`]
@@ -75,22 +75,39 @@ pub(crate) struct SelectionOutline {
     /// 遮罩图：选中件的剪影（只用 alpha），遮罩相机的输出。尺寸见 [`mask_size`]，由 [`sync_selection_mask`]
     /// 跟着视口改。
     pub(crate) mask: Handle<Image>,
-    /// 覆盖率图：遮罩平均到屏幕分辨率的结果（单通道），描边着色器读的是它。尺寸同样跟着视口改。
+    /// 覆盖率图：遮罩平均到屏幕分辨率的结果（可见、完整），描边着色器读的是它。尺寸同样跟着视口改。
     pub(crate) coverage: Handle<Image>,
     /// 描边色（[`crate::look_materials::SelectionPalette::outline`]）。
     pub(crate) colour: Color,
+    pub(crate) rim: Color,
     /// 描边宽度，屏幕像素。
     pub(crate) width_px: f32,
+    pub(crate) hidden_edges: HiddenEdges,
     /// 场景里此刻有没有选中件。
     pub(crate) active: bool,
 }
 
 impl SelectionOutline {
+    pub(crate) fn needs_prepass(&self) -> bool {
+        self.active && self.hidden_edges != HiddenEdges::Full
+    }
+
     fn uniform(&self) -> SelectionOutlineUniform {
         let srgb = self.colour.to_srgba();
+        let rim = self.rim.to_srgba();
         SelectionOutlineUniform {
             colour: Vec4::new(srgb.red, srgb.green, srgb.blue, srgb.alpha),
-            params: Vec4::new(self.width_px, 0.0, 0.0, 0.0),
+            rim: Vec4::new(rim.red, rim.green, rim.blue, rim.alpha),
+            params: Vec4::new(
+                self.width_px,
+                self.width_px * RIM_RATIO * rim.alpha,
+                match self.hidden_edges {
+                    HiddenEdges::Hidden => 0.,
+                    HiddenEdges::Faded => 0.45,
+                    HiddenEdges::Full => 1.,
+                },
+                0.0,
+            ),
         }
     }
 }
@@ -104,7 +121,8 @@ pub(crate) struct SelectionMaskCamera;
 pub(crate) struct SelectionOutlineUniform {
     /// rgb = 描边色（sRGB 字节 / 255，着色器在字节域里叠），a = 强度。
     colour: Vec4,
-    /// x = 宽度（覆盖率图的像素 = 屏幕像素），其余留空。
+    rim: Vec4,
+    /// x/y 为主线和外沿的物理像素宽度，z 为遮挡段强度。
     params: Vec4,
 }
 
@@ -257,7 +275,9 @@ pub(crate) fn spawn_selection_mask(
             mask,
             coverage,
             colour: Color::NONE,
-            width_px: outline_width_px(1.0),
+            rim: Color::NONE,
+            width_px: outline_width_px(1.0, Default::default()),
+            hidden_edges: HiddenEdges::Full,
             active: false,
         })
         .add_child(mask_camera);
@@ -300,23 +320,46 @@ pub(crate) fn sync_selection_mask(
     }
 }
 
+/// 线框和 Blend 材质不写主相机 prepass。只在选中状态变化时维护，避免逐帧遍历模型。
+#[derive(Component)]
+pub(crate) struct ThroughOutline;
+
 /// 每帧把「有没有选中件、描边色、宽度」写到主相机上。排在空闲停画的闸门之前：变了要醒来画一帧。
 /// 有没有选中件看的是场景里的实体（挂着遮罩层的模型网格），不看选择集——选了还没装进场景的不算。
 pub(crate) fn update_selection_outline(
     view: Res<View3d>,
     look_materials: Res<LookMaterials>,
     selected: Query<(), (With<ModelMesh>, With<RenderLayers>)>,
+    through: Query<(), (With<ThroughOutline>, With<RenderLayers>)>,
     mut cameras: Query<&mut SelectionOutline, With<ViewCamera>>,
 ) {
     let active = !selected.is_empty();
+    // 多选共用一张剪影，混有未写入深度的对象时整体回退，避免丢失任何选中轮廓。
+    let hidden_edges = if view.look.mode == plant_ui::LookMode::E3d
+        && view.post_effects_supported
+        && look_materials.palette() != crate::SelectionPalette::Web
+        && through.is_empty()
+    {
+        view.selection_appearance.hidden_edges
+    } else {
+        HiddenEdges::Full
+    };
     let colour = look_materials.palette().outline();
-    let width_px = outline_width_px(view.pixels_per_point);
+    let rim = look_materials.palette().rim();
+    let width_px = outline_width_px(view.pixels_per_point, view.selection_appearance.weight);
     for mut outline in &mut cameras {
         // 只在真变了的时候写：写了就是 `Changed<SelectionOutline>`，闸门会被唤醒。
-        if outline.active != active || outline.colour != colour || outline.width_px != width_px {
+        if outline.active != active
+            || outline.colour != colour
+            || outline.rim != rim
+            || outline.width_px != width_px
+            || outline.hidden_edges != hidden_edges
+        {
             outline.active = active;
             outline.colour = colour;
+            outline.rim = rim;
             outline.width_px = width_px;
+            outline.hidden_edges = hidden_edges;
         }
     }
 }
@@ -388,6 +431,8 @@ impl FromWorld for SelectionOutlinePipeline {
                 (
                     texture_2d(TextureSampleType::Float { filterable: true }),
                     sampler(SamplerBindingType::Filtering),
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                    uniform_buffer::<SelectionOutlineUniform>(true),
                 ),
             ),
         );
@@ -474,14 +519,16 @@ fn selection_outline(
         &ViewTarget,
         &DynamicUniformIndex<SelectionOutlineUniform>,
         &SelectionOutlineMask,
+        Option<&ViewPrepassTextures>,
     )>,
+    fallback: Res<FallbackImage>,
     pipeline: Res<SelectionOutlinePipeline>,
     pipeline_cache: Res<PipelineCache>,
     outline_uniforms: Res<ComponentUniforms<SelectionOutlineUniform>>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     mut render_context: RenderContext,
 ) {
-    let (target, uniform_index, images) = view.into_inner();
+    let (target, uniform_index, images, prepass) = view.into_inner();
     // 两条管线、uniform、两张图的 GPU 纹理都齐了才翻主纹理：`post_process_write` 一调就换了源与目标，
     // 之后不写满目标就会露出上一帧的内容。
     let (Some(resolve_pipeline), Some(outline_pipeline)) = (
@@ -500,10 +547,19 @@ fn selection_outline(
     };
     let post = target.post_process_write();
     let device = render_context.render_device();
+    // 相机切换首帧可能还没有 prepass，1×1 占位纹理让解析阶段沿用完整剪影。
+    let normal = prepass
+        .and_then(ViewPrepassTextures::normal_view)
+        .unwrap_or(&fallback.d2.texture_view);
     let resolve_bind_group = device.create_bind_group(
         "selection mask resolve bind group",
         &pipeline_cache.get_bind_group_layout(&pipeline.resolve_layout),
-        &BindGroupEntries::sequential((&mask.texture_view, &pipeline.sampler)),
+        &BindGroupEntries::sequential((
+            &mask.texture_view,
+            &pipeline.sampler,
+            normal,
+            uniforms.clone(),
+        )),
     );
     let outline_bind_group = device.create_bind_group(
         "selection outline bind group",
@@ -531,7 +587,7 @@ fn selection_outline(
             multiview_mask: None,
         });
         pass.set_render_pipeline(resolve_pipeline);
-        pass.set_bind_group(0, &resolve_bind_group, &[]);
+        pass.set_bind_group(0, &resolve_bind_group, &[uniform_index.index()]);
         pass.draw(0..3, 0..1);
     }
     // 第二段：描边叠到主纹理上。
@@ -795,7 +851,7 @@ mod tests {
         let outline = outline_of(&app, main);
         assert!(outline.active);
         assert_eq!(outline.colour, SelectionPalette::Native.outline());
-        assert_eq!(outline.width_px, outline_width_px(1.0));
+        assert_eq!(outline.width_px, outline_width_px(1.0, Default::default()));
         assert!(SelectionOutline::extract_component(outline).is_some());
 
         settle(&mut app);
@@ -845,22 +901,90 @@ mod tests {
     /// 宽度按逻辑点定、随屏幕缩放换算成像素，两头有界。
     #[test]
     fn the_outline_width_follows_the_screen_scale() {
-        assert_eq!(outline_width_px(1.0), 2.0);
-        assert_eq!(outline_width_px(1.5), 3.0);
-        assert_eq!(outline_width_px(0.5), 1.5, "再细就看不清了");
-        assert_eq!(outline_width_px(4.0), 6.0, "再宽细管子的描边会断成节");
+        assert_eq!(outline_width_px(1.0, Default::default()), 2.0);
+        assert_eq!(outline_width_px(1.5, Default::default()), 3.0);
+        assert_eq!(
+            outline_width_px(0.5, Default::default()),
+            1.0,
+            "再细就看不清了"
+        );
+        assert_eq!(
+            outline_width_px(4.0, Default::default()),
+            6.0,
+            "再宽细管子的描边会断成节"
+        );
     }
 
     /// uniform 里颜色是 sRGB 字节 / 255（着色器在字节域里叠）、宽度在 params.x；着色器按同一个布局读。
     /// 两段着色器对得上：第一段把遮罩的 alpha 写进单通道的覆盖率图，第二段读它的 r。
     /// 第二段进出都是预乘色（离屏图里是预乘色，egui 也按预乘色铺）：先除回直通色再叠，alpha 不满时乘回去。
     #[test]
+    fn blue_selection_tracks_weight_and_updates_without_moving_the_camera() {
+        use plant_ui::settings::{OutlineWeight, SelectionStyle};
+        let (mut app, main, _) = outline_app();
+        app.world_mut()
+            .resource_mut::<LookMaterials>()
+            .set_selection_style(SelectionStyle::Blue);
+        app.world_mut().spawn((model_mesh(), selected_layers()));
+        app.update();
+        let initial = outline_of(&app, main).uniform();
+        assert_eq!((initial.params.x, initial.params.y), (2.0, 1.5));
+        assert!(initial.rim.x > initial.colour.x && initial.rim.y > initial.colour.y);
+        settle(&mut app);
+        let mut view = app.world_mut().resource_mut::<View3d>();
+        let mut prefs = view.selection_appearance;
+        prefs.weight = OutlineWeight::Bold;
+        view.set_selection_appearance(prefs);
+        app.update();
+        assert!(is_active(&app, main));
+        assert_eq!(outline_of(&app, main).width_px, 2.75);
+        assert_eq!(outline_width_px(2., OutlineWeight::Fine), 2.5);
+        assert_eq!(outline_width_px(4., OutlineWeight::Bold), 6.);
+    }
+
+    #[test]
+    fn hidden_edges_wake_the_camera_and_fall_back_for_untracked_materials() {
+        let (mut app, main, _) = outline_app();
+        let part = app
+            .world_mut()
+            .spawn((model_mesh(), selected_layers()))
+            .id();
+        settle(&mut app);
+        assert!(outline_of(&app, main).needs_prepass());
+        assert_eq!(outline_of(&app, main).uniform().params.z, 0.);
+        assert!(!is_active(&app, main));
+        let mut view = app.world_mut().resource_mut::<View3d>();
+        let mut prefs = view.selection_appearance;
+        prefs.hidden_edges = HiddenEdges::Faded;
+        view.set_selection_appearance(prefs);
+        app.update();
+        assert!(is_active(&app, main));
+        assert_eq!(outline_of(&app, main).uniform().params.z, 0.45);
+        app.world_mut().entity_mut(part).insert(ThroughOutline);
+        app.update();
+        assert!(!outline_of(&app, main).needs_prepass());
+        assert_eq!(outline_of(&app, main).uniform().params.z, 1.);
+        app.world_mut().entity_mut(part).remove::<ThroughOutline>();
+        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::Pbr;
+        app.update();
+        assert_eq!(outline_of(&app, main).uniform().params.z, 1.);
+        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::E3d;
+        app.update();
+        assert_eq!(outline_of(&app, main).uniform().params.z, 0.45);
+        app.insert_resource(LookMaterials::with_palette(SelectionPalette::Web));
+        app.update();
+        assert_eq!(outline_of(&app, main).uniform().params.z, 1.);
+    }
+
+    #[test]
     fn the_uniform_matches_the_shader_layout() {
         let outline = SelectionOutline {
             mask: Handle::default(),
             coverage: Handle::default(),
             colour: Color::srgb_u8(0xff, 0x9a, 0xe8),
+            rim: Color::NONE,
             width_px: 3.0,
+            hidden_edges: HiddenEdges::Hidden,
             active: true,
         };
         let uniform = outline.uniform();
@@ -872,14 +996,20 @@ mod tests {
             "colour: vec4<f32>,",
             "params: vec4<f32>,",
             "let width = outline.params.x;",
-            "textureSampleLevel(coverage_tex, coverage_sampler, uv, 0.0).r",
-            "outline.colour.rgb * k",
+            "textureSampleLevel(coverage_tex, coverage_sampler, uv, 0.0).rg",
+            "let centre = coverage_at(in.uv).g;",
+            "max(hidden - outer, 0.0)",
+            "rim: vec4<f32>,",
+            "let rim_width = outline.params.y;",
+            "outline.colour.rgb * core_alpha",
             "src.rgb / max(src.a, 1.0e-5)",
             "select(out_a, 1.0, out_a > 0.99999)",
             "srgb_to_linear(bytes) * scale",
         ] {
             assert!(SHADER.contains(pin), "着色器里找不到：{pin}");
         }
+        assert!(RESOLVE_SHADER.contains("u32(round(b * 1023.0)) & 1u"));
+        assert!(RESOLVE_SHADER.contains("outline.params.z >= 1.0 || size.x <= 1"));
         assert!(
             RESOLVE_SHADER.contains("textureSampleLevel(mask_tex, mask_sampler, in.uv, 0.0).a"),
             "第一段该读遮罩的 alpha"

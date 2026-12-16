@@ -257,7 +257,9 @@ impl Plugin for View3dPlugin {
                     // 发布的是本帧真正用于渲染的姿态，所以要等传播完。
                     publish_camera.after(TransformSystems::Propagate),
                     // 后处理的深度范围同理用本帧的相机位姿。
-                    sync_camera_look.after(TransformSystems::Propagate),
+                    sync_camera_look
+                        .after(TransformSystems::Propagate)
+                        .after(selection_outline::update_selection_outline),
                     // 空闲停画：相机姿态、显隐与外观件都定了之后才判；相机被唤醒的这一帧要赶上可见性检查。
                     render_gate::gate_viewport_render
                         .after(TransformSystems::Propagate)
@@ -476,6 +478,7 @@ pub struct View3d {
     /// 屏幕缩放（egui 的 `pixels_per_point`），宿主每帧经 [`Self::set_pixels_per_point`] 报。选中描边的宽度
     /// 按逻辑点定，乘它才是屏幕像素。
     pixels_per_point: f32,
+    selection_appearance: plant_ui::settings::SelectionAppearance,
     /// 渲染统计量不量（设置里那一格，宿主每帧经 [`Self::set_stats_enabled`] 报）。关着时
     /// `stats::collect_view_stats` 进门就走，下面那份读数也是空的。
     stats_enabled: bool,
@@ -626,6 +629,17 @@ impl View3d {
             self.primary = primary;
             self.selection_dirty = true;
         }
+    }
+
+    /// 只在样式变化时刷新材质。粗细是屏幕空间参数，只需唤醒描边通道。
+    pub fn set_selection_appearance(
+        &mut self,
+        appearance: plant_ui::settings::SelectionAppearance,
+    ) {
+        if self.selection_appearance.style != appearance.style {
+            self.material_dirty = true;
+        }
+        self.selection_appearance = appearance;
     }
 
     /// 宿主每帧报一次屏幕缩放（egui 的 `pixels_per_point`）：选中描边的宽度按逻辑点定，高分屏上乘它
@@ -1522,6 +1536,10 @@ fn setup(
         look,
         theme_background: None,
         pixels_per_point: 1.0,
+        selection_appearance: plant_ui::settings::SelectionAppearance {
+            style: plant_ui::settings::SelectionStyle::Classic,
+            ..default()
+        },
         stats_enabled: false,
         stats: Default::default(),
         gpu: adapter
@@ -1824,10 +1842,8 @@ fn publish_camera(
     }
 }
 
-/// NDC → 渲染纹理上的归一化 UV（左上原点）；在相机身后或裁剪范围外回 None。
-/// 相机上的 E3D 外观件（阶段二）：E3D 外观且边线 / 伪阴影至少开一样时挂 `NormalPrepass`（线性深度与参与标记都在
-/// 法线纹理里，不要 `DepthPrepass` 那份深度拷贝；两样都关时没人读它，不挂——整库场景那一遍 prepass 就省下来，
-/// 合成的背景与超采样平均不依赖它）、`Msaa::Off`（prepass 纹理在 WebGL2 上读不了多重采样，两端统一），
+/// E3D 边线、伪阴影或选中遮挡判断需要法线纹理时挂 NormalPrepass。
+/// 线性深度与选中标记共用它，无需额外的深度拷贝。WebGL2 不支持读多重采样纹理，E3D 两端均关闭 MSAA。
 /// 并按设置与本帧场景深度范围填 `SglLookPost`（宿主插的 [`SglLookDebugView`] 也在这里带进去）；PBR 外观摘掉 prepass、
 /// MSAA 回 4×、后处理关（不提取，节点不跑）。跑在变换传播之后，深度范围用的是本帧真正渲染的相机位姿。
 fn sync_camera_look(
@@ -1843,6 +1859,7 @@ fn sync_camera_look(
             &mut SglLookPost,
             Has<NormalPrepass>,
             Has<Fxaa>,
+            Option<&selection_outline::SelectionOutline>,
         ),
         With<ViewCamera>,
     >,
@@ -1851,8 +1868,6 @@ fn sync_camera_look(
     // 边线 / 伪阴影这条链只在 E3D 外观且设备有半浮点颜色附件时才挂；不支持的设备上 E3D 外观 = 材质 + 背景，
     // prepass / 后处理 / 超采样都不起，MSAA 照旧。
     let e3d = look.mode == LookMode::E3d && view.post_effects_supported;
-    // prepass 只在有人读它时挂：两样效果都关（sglDx11 的 legacy 口径）时 ND / HBAO / HLR 一段都不跑，法线纹理没人读。
-    let prepass = e3d && !look.effects_off();
     // FXAA 是 E3D 3.1 新增的可选后处理，与超采样互斥；PBR 外观维持今天的 MSAA 4×，不挂它。
     let fxaa = e3d && look.aa == AntiAlias::Fxaa;
     // 合成按相机此刻真正画着的那张图的倍数做块平均，不按目标值：切倍数那一两帧两者不等。
@@ -1863,7 +1878,12 @@ fn sync_camera_look(
     } else {
         view.scene_aabb
     };
-    for (entity, transform, projection, mut msaa, mut post, has_prepass, has_fxaa) in &mut cameras {
+    for (entity, transform, projection, mut msaa, mut post, has_prepass, has_fxaa, outline) in
+        &mut cameras
+    {
+        let prepass = e3d
+            && (!look.effects_off()
+                || outline.is_some_and(selection_outline::SelectionOutline::needs_prepass));
         if prepass != has_prepass {
             if prepass {
                 commands.entity(entity).insert(NormalPrepass);
@@ -1970,6 +1990,7 @@ fn scene_depth_range(
     eye_depth_range(min, max, &camera.to_matrix().inverse(), near)
 }
 
+/// NDC → 渲染纹理上的归一化 UV（左上原点）；在相机身后或裁剪范围外回 None。
 fn ndc_to_texture_uv(ndc: Vec3) -> Option<[f32; 2]> {
     (ndc.z > 0.0 && ndc.z < 1.0).then(|| [ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5])
 }
@@ -3136,10 +3157,14 @@ fn apply_materials(
         Option<&mut MeshMaterial3d<StandardMaterial>>,
         Option<&mut MeshMaterial3d<SglLookMaterial>>,
         Has<RenderLayers>,
+        Has<selection_outline::ThroughOutline>,
     )>,
 ) {
     // 全场刷的条件：选择集 / 外观脏了，或有新网格要补材质。悬停只脏时不走全场。
     let full = view.selection_dirty || view.material_dirty || !born.is_empty();
+    if full {
+        look_materials.set_selection_style(view.selection_appearance.style);
+    }
     if !full && !view.hover_dirty {
         return;
     }
@@ -3163,7 +3188,7 @@ fn apply_materials(
         env: env.0.clone(),
         xray: xray.0.clone(),
     };
-    for (entity, mesh, pbr, sgl_material, masked) in &mut meshes {
+    for (entity, mesh, pbr, sgl_material, masked, through) in &mut meshes {
         if !full
             && !hover_targets
                 .iter()
@@ -3184,6 +3209,22 @@ fn apply_materials(
             .attach(entity, pbr, sgl_material, &mut commands);
         // 选中描边：选中件多挂一层给遮罩相机看，不再选中就摘掉。只在要变时动，免得白触发变更检测。
         let outlined = state.outlined();
+        let needs_through = outlined
+            && (mesh.line
+                || mesh.room_shell
+                || mesh.colour[3] != 255
+                || state == MaterialState::XraySelected);
+        if needs_through != through {
+            if needs_through {
+                commands
+                    .entity(entity)
+                    .insert(selection_outline::ThroughOutline);
+            } else {
+                commands
+                    .entity(entity)
+                    .remove::<selection_outline::ThroughOutline>();
+            }
+        }
         if outlined != masked {
             if outlined {
                 commands
@@ -3501,6 +3542,10 @@ pub(crate) fn blank_view() -> View3d {
         look: ViewportLook::default(),
         theme_background: None,
         pixels_per_point: 1.0,
+        selection_appearance: plant_ui::settings::SelectionAppearance {
+            style: plant_ui::settings::SelectionStyle::Classic,
+            ..default()
+        },
         stats_enabled: false,
         stats: Default::default(),
         gpu: None,
@@ -4057,7 +4102,7 @@ mod tests {
         );
     }
 
-    /// prepass 只在 E3D 外观且边线 / 伪阴影至少开一样时挂：两样都关（legacy）没人读法线纹理，不挂，合成照跑；
+    /// 没有选中件时，只在 E3D 外观且边线 / 伪阴影至少开一样时挂 prepass。两样都关时合成照跑。
     /// PBR 摘掉、MSAA 回 4×、后处理不提取。合成的超采样倍数跟相机此刻正画的图（`rendering_scale`），不跟目标值。
     #[test]
     fn the_prepass_follows_the_effect_toggles_and_the_post_follows_the_rendering_scale() {
@@ -4159,6 +4204,41 @@ mod tests {
             .id();
         app.update();
         (app, camera)
+    }
+
+    #[test]
+    fn selected_opaque_meshes_can_request_visibility_without_edges_or_ao() {
+        use plant_ui::settings::HiddenEdges;
+        use selection_outline::SelectionOutline;
+
+        let (mut app, camera) = interaction_app(ViewportLook {
+            hlr: false,
+            ao: false,
+            ..default()
+        });
+        assert!(!app.world().entity(camera).contains::<NormalPrepass>());
+        for (active, hidden_edges, needs_visibility) in [
+            (true, HiddenEdges::Hidden, true),
+            (true, HiddenEdges::Full, false),
+            (true, HiddenEdges::Faded, true),
+            (false, HiddenEdges::Faded, false),
+        ] {
+            app.world_mut().entity_mut(camera).insert(SelectionOutline {
+                mask: default(),
+                coverage: default(),
+                colour: Color::WHITE,
+                rim: Color::NONE,
+                width_px: 2.0,
+                hidden_edges,
+                active,
+            });
+            app.update();
+            assert_eq!(
+                app.world().entity(camera).contains::<NormalPrepass>(),
+                needs_visibility
+            );
+            assert!(post_of(&app, camera).effects_off());
+        }
     }
 
     #[test]
@@ -5821,6 +5901,35 @@ mod tests {
 
     /// PBR 外观：选中换成橙红填色并挂上遮罩层（选中描边），取消回到同一枚类型色材质、摘掉遮罩层。
     /// 网格出生不带材质，第一帧靠 `Added<ModelMesh>` 补上。
+    #[test]
+    fn only_selected_meshes_missing_from_the_prepass_force_full_outlines() {
+        use selection_outline::ThroughOutline;
+        let owner = RefU64::from(7);
+        let mut view = test_view();
+        view.set_selection(vec![owner], Some(owner));
+        let mut app = materials_app(view);
+        let solid = spawn_model_mesh(&mut app, RefU64::from(40), owner, "PIPE");
+        let line = spawn_model_mesh(&mut app, RefU64::from(41), owner, "PIPE");
+        let glass = spawn_model_mesh(&mut app, RefU64::from(42), owner, "PIPE");
+        app.world_mut().get_mut::<ModelMesh>(line).unwrap().line = true;
+        app.world_mut().get_mut::<ModelMesh>(glass).unwrap().colour[3] = 96;
+        app.update();
+        assert!(!app.world().entity(solid).contains::<ThroughOutline>());
+        for part in [line, glass] {
+            assert!(app.world().entity(part).contains::<ThroughOutline>());
+        }
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .set_selection(vec![RefU64::from(40)], Some(RefU64::from(40)));
+        app.update();
+        for part in [line, glass] {
+            let entity = app.world().entity(part);
+            assert!(!entity.contains::<ThroughOutline>());
+            assert!(!entity.contains::<RenderLayers>());
+        }
+        assert!(app.world().entity(solid).contains::<RenderLayers>());
+    }
+
     #[test]
     fn selection_highlight_replaces_and_restores_the_type_material() {
         let refno = RefU64::from(42);
