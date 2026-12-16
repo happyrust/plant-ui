@@ -27,6 +27,7 @@ pub fn title_bar(
     d: Density,
     vm: &WorkbenchVm,
     vis: DockVisibility,
+    focused: bool,
     search: &mut super::search::State,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -41,13 +42,18 @@ pub fn title_bar(
             ui.set_height(d.title_bar_h());
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S2;
-                logo(ui, t, d);
-                ui.label(
-                    RichText::new(crate::help::PRODUCT_NAME)
-                        .font(Font::strong(d))
-                        .color(t.text_primary),
-                );
-                version_badge(ui, t, d, vm, cmds);
+                let compact = ui.available_width() < d.px(680.);
+                if ui.available_width() > d.px(415.) {
+                    logo(ui, t, d);
+                }
+                if ui.available_width() > d.px(340.) {
+                    ui.label(
+                        RichText::new(crate::help::PRODUCT_NAME)
+                            .font(Font::strong(d))
+                            .color(t.text_primary),
+                    );
+                    version_badge(ui, t, d, vm, cmds);
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // 空间管理摆在最右上角（对齐设计稿）：right_to_left 里最先添加 = 最靠角。
@@ -77,9 +83,33 @@ pub fn title_bar(
                     {
                         cmds.push(Cmd::ToggleTheme);
                     }
-                    notification_bell(ui, t, d);
-                    divider(ui, t, d);
-                    user_badge(ui, t, d, vm);
+                    if !compact || focused {
+                        if ui
+                            .add(widgets::tool_btn(
+                                t,
+                                d,
+                                if focused {
+                                    ph::CORNERS_IN
+                                } else {
+                                    ph::CORNERS_OUT
+                                },
+                                focused,
+                            ))
+                            .on_hover_text(if focused {
+                                "退出专注视图  F8"
+                            } else {
+                                "专注视图  F8"
+                            })
+                            .clicked()
+                        {
+                            cmds.push(Cmd::ToggleFocusView);
+                        }
+                    }
+                    if !compact {
+                        notification_bell(ui, t, d);
+                        divider(ui, t, d);
+                        user_badge(ui, t, d, vm);
+                    }
                     divider(ui, t, d);
                     super::search::search_box(ui, t, d, vm, search, cmds);
 
@@ -147,8 +177,8 @@ pub(super) fn command_bar(
                             .add(command_menu_action(
                                 d,
                                 ph::FOLDER_OPEN,
-                                "打开项目…",
-                                "选择配置",
+                                "当前项目…",
+                                "查看配置",
                             ))
                             .clicked()
                         {
@@ -161,6 +191,41 @@ pub(super) fn command_bar(
                         //
                         // 重新生成 / 清理跑着的时候也灰。那一趟正在逐个删掉（并重做）库里的产物，
                         // 中间插一次清场重装，重装的是一份删了一半的模型。
+                        let focused = ribbon.focused();
+                        if ui
+                            .add(command_menu_action(
+                                d,
+                                if focused {
+                                    ph::CORNERS_IN
+                                } else {
+                                    ph::CORNERS_OUT
+                                },
+                                if focused {
+                                    "退出专注视图"
+                                } else {
+                                    "专注视图"
+                                },
+                                "F8",
+                            ))
+                            .clicked()
+                        {
+                            cmds.push(Cmd::ToggleFocusView);
+                            ui.close();
+                        }
+                        if ui
+                            .add(command_menu_action(
+                                d,
+                                ph::ARROW_COUNTER_CLOCKWISE,
+                                "恢复默认布局",
+                                "重置分栏",
+                            ))
+                            .on_hover_text("恢复默认栏宽、面板和页签，保留工具收藏与主题")
+                            .clicked()
+                        {
+                            cmds.push(Cmd::ResetWorkbenchLayout);
+                            ui.close();
+                        }
+                        ui.separator();
                         let busy = vm.get_work_busy;
                         let regen = vm.regen_busy;
                         let label = if busy {
@@ -264,7 +329,7 @@ pub(super) fn command_bar(
                             .add(command_menu_action(
                                 d,
                                 ph::SHARE_NETWORK,
-                                "三维数据接口",
+                                "普通提资",
                                 "创建提资任务",
                             ))
                             .clicked()
@@ -278,19 +343,19 @@ pub(super) fn command_bar(
                             .add(command_menu_action(
                                 d,
                                 ph::SHIELD_CHECK,
-                                "三维数据提资",
+                                "检查提资",
                                 "先检查再提资",
                             ))
                             .clicked()
                         {
-                            cmds.push(Cmd::DataHandover(crate::data_handover::Action::Open));
+                            cmds.push(Cmd::DataHandover(crate::data_handover::Action::OpenChecked));
                             ui.close();
                         }
                         if ui
                             .add(command_menu_action(
                                 d,
                                 ph::HAND_POINTING,
-                                "手动提资接口",
+                                "手动提资",
                                 "手动创建提资任务",
                             ))
                             .clicked()
@@ -367,7 +432,7 @@ pub(super) fn command_bar(
     hairline(ui, t);
 }
 
-pub fn status_bar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
+pub fn status_bar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
     ui.spacing_mut().item_spacing.y = 0.0;
     hairline(ui, t);
     egui::Frame::new()
@@ -389,33 +454,39 @@ pub fn status_bar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
                         .font(Font::micro(d))
                         .color(t.text_muted),
                 );
-                access_point_chip(ui, t, d, vm);
-                divider(ui, t, d);
-                meta_icon(ui, d, ph::CURSOR, t.text_secondary);
-                // 多选时报主选中加余量：状态栏这一格只有一行，列不下整批，
-                // 而「属性面板在说哪一个」比「一共选了几个」更常被问到。
-                match vm.selection.primary() {
-                    Some(refno) => {
-                        let rest = vm.selection.len() - 1;
-                        let text = if rest > 0 {
-                            format!("{} +{rest}", refno.to_e3d_id())
-                        } else {
-                            refno.to_e3d_id()
-                        };
-                        ui.label(
-                            RichText::new(text)
-                                .font(Font::mono_micro(d))
-                                .color(t.text_secondary),
-                        )
-                    }
-                    None => ui.label(
-                        RichText::new("未选中")
-                            .font(Font::micro(d))
-                            .color(t.text_muted),
-                    ),
-                };
-
-                queue_count(ui, t, d, vm);
+                if ui.available_width() > d.px(880.) {
+                    access_point_chip(ui, t, d, vm);
+                }
+                if ui.available_width() > d.px(410.) {
+                    divider(ui, t, d);
+                    meta_icon(ui, d, ph::CURSOR, t.text_secondary);
+                    // 多选时报主选中加余量：状态栏这一格只有一行，列不下整批，
+                    // 而「属性面板在说哪一个」比「一共选了几个」更常被问到。
+                    match vm.selection.primary() {
+                        Some(refno) => {
+                            let rest = vm.selection.len() - 1;
+                            let text = if rest > 0 {
+                                format!("{} +{rest}", refno.to_e3d_id())
+                            } else {
+                                refno.to_e3d_id()
+                            };
+                            ui.label(
+                                RichText::new(text)
+                                    .font(Font::mono_micro(d))
+                                    .color(t.text_secondary),
+                            )
+                        }
+                        None => ui.label(
+                            RichText::new("未选中")
+                                .font(Font::micro(d))
+                                .color(t.text_muted),
+                        ),
+                    };
+                }
+                queue_count(ui, t, d, vm, cmds);
+                if ui.available_width() < d.px(170.) {
+                    return;
+                }
 
                 divider(ui, t, d);
                 ui.label(
@@ -570,60 +641,94 @@ fn access_point_row(ui: &mut Ui, t: &Tokens, d: Density, label: &str, value: &st
 ///
 /// 还没读到过快照就整格不画：「队列 0」与「还没拿到第一份快照」是两句话，
 /// 摆一个假的 0 会让人以为没活可干。
-fn queue_count(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
-    let queue = vm.queue;
-    if !vm.background_monitoring || !queue.known {
-        return;
-    }
-    divider(ui, t, d);
-    meta_icon(ui, d, ph::LIST_CHECKS, t.accent);
-    let text = if queue.paused {
-        format!("队列 {} · 已暂停", queue.active)
+fn queue_count(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    use super::Pane;
+    use crate::task_queue::Phase;
+    let q = &vm.queue;
+    let current = vm.data_source_ok && vm.background_monitoring && q.known && !q.unavailable;
+    let (label, tone) = if !vm.data_source_ok {
+        ("队列未连接".to_owned(), t.text_muted)
+    } else if !vm.background_monitoring {
+        ("队列未监控".to_owned(), t.text_muted)
+    } else if q.unavailable {
+        ("队列更新失败".to_owned(), t.warn)
+    } else if !q.known {
+        ("等待队列快照".to_owned(), t.text_muted)
+    } else if q.paused {
+        (format!("队列 {} · 已暂停", q.active), t.warn)
     } else {
-        format!("队列 {}", queue.active)
+        (format!("队列 {}", q.active), t.accent)
     };
-    ui.label(
-        RichText::new(text)
-            .font(Font::micro(d))
-            .color(if queue.paused {
-                t.warn
-            } else {
-                t.text_secondary
-            }),
-    );
-    // 跨项目过滤不许无声：不然人会对着一块空面板怀疑服务没连上。
-    if queue.filtered_out > 0 {
+    divider(ui, t, d);
+    let button = |ui: &mut Ui, label: String, color| {
+        ui.add(
+            egui::Button::new(RichText::new(label).font(Font::meta(d)).color(color))
+                .frame(false)
+                .small(),
+        )
+    };
+    let mut hint = "打开任务队列".to_owned();
+    if current && (q.filtered_out > 0 || q.malformed > 0) {
+        hint.push_str(&format!(
+            "\n已过滤 {} 条其他项目记录，{} 条记录缺少库号",
+            q.filtered_out, q.malformed
+        ));
+    }
+    if button(ui, format!("{}  {label}", ph::LIST_CHECKS), tone)
+        .on_hover_text(hint)
+        .clicked()
+    {
+        cmds.push(Cmd::FocusPane(Pane::TaskQueue));
+    }
+    if current && let Some((db, id)) = &q.incident {
+        if button(ui, format!("db{db} 异常"), t.danger)
+            .on_hover_text(format!("定位出错任务 {id}"))
+            .clicked()
+        {
+            cmds.push(Cmd::RevealTask(id.clone()));
+        }
+        if ui.available_width() >= d.px(96.)
+            && button(ui, "对应日志".into(), t.warn)
+                .on_hover_text(format!("只显示包含任务号 {id} 的日志"))
+                .clicked()
+        {
+            super::logs::filter_task(ui.ctx(), id);
+            cmds.push(Cmd::FocusPane(Pane::Logs));
+        }
+    } else if current
+        && ui.available_width() >= d.px(280.)
+        && let Some((db, phase)) = q.latest
+    {
+        let result = match phase {
+            Phase::Succeeded => "已完成",
+            Phase::Partial => "部分完成",
+            Phase::Failed => "失败",
+            _ => "未知",
+        };
         ui.label(
-            RichText::new(format!("已过滤 {} 条其它项目条目", queue.filtered_out))
+            RichText::new(format!("最近 db{db} {result}"))
                 .font(Font::micro(d))
                 .color(t.text_muted),
         );
     }
-    // 契约破损也不许无声：它往往不是「别的项目」，而是服务端给的历史行缺了 dbnum。
-    if queue.malformed > 0 {
-        ui.label(
-            RichText::new(format!("{} 条历史行缺 dbnum 未显示", queue.malformed))
-                .font(Font::micro(d))
-                .color(t.warn),
-        );
+    if current
+        && q.dead_letters > 0
+        && ui.available_width() >= d.px(108.)
+        && button(ui, format!("{} 个单元已停止重试", q.dead_letters), t.danger).clicked()
+    {
+        cmds.push(Cmd::FocusPane(Pane::TaskQueue));
     }
-    // 死信不进「队列 N」：那一格数的是还会被干掉的活，而这些非人工不动。
-    // 队列空成 0 的时候它更要在——那正是最容易以为「都干完了」的一刻。
-    if queue.dead_letters > 0 {
-        ui.label(
-            RichText::new(format!("{} 个单元已放弃重试", queue.dead_letters))
-                .font(Font::micro(d))
-                .color(t.danger),
-        );
+    if ui.available_width() >= d.px(98.) {
+        let label = vm.jobs.latest_receipt().unwrap_or("作业跟踪");
+        if button(ui, format!("{}  {label}", ph::STACK), t.text_secondary)
+            .on_hover_text("打开作业跟踪与提资回执")
+            .clicked()
+        {
+            cmds.push(Cmd::FocusPane(Pane::Jobs));
+        }
     }
 }
 
-// ---------------------------------------------------------------- 导航历史
-
-/// 命令栏最左那两枚：后退 / 前进。点击走一步，右键弹最近位置列表。
-///
-/// 启用态只看 `vm.nav` 两侧有没有条目；hover 文案念出目标的名字与页签——按钮上只有
-/// 一个箭头，说不出自己要去哪。
 fn nav_buttons(ui: &mut Ui, t: &Tokens, d: Density, nav: &NavHistoryVm, cmds: &mut Vec<Cmd>) {
     ui.spacing_mut().item_spacing.x = 2.0;
     for (step, icon) in [
@@ -1455,6 +1560,7 @@ mod tests {
                                     d,
                                     &vm,
                                     Default::default(),
+                                    false,
                                     &mut search,
                                     &mut Vec::new(),
                                 );
@@ -1518,7 +1624,7 @@ mod tests {
         let mut search = crate::workbench::search::State::default();
         let rendered = crate::workbench::painted_text(|ui| {
             let mut cmds = Vec::new();
-            super::title_bar(ui, &t, d, &vm, vis, &mut search, &mut cmds);
+            super::title_bar(ui, &t, d, &vm, vis, false, &mut search, &mut cmds);
             super::command_bar(ui, &t, d, &vm, &mut Default::default(), &mut cmds);
         });
         assert!(rendered.contains("三维布置平台"), "{rendered}");

@@ -14,8 +14,16 @@ use crate::style::widgets::{self, Eye, PaneNote, PaneState, RowIcon, RowTag, Tre
 use crate::vm::{DimensionsVm, RoomVm, RowVisibility, Selection, TreeRowVm, TreeVm, WorkbenchVm};
 use crate::{Cmd, ModelAction};
 
-/// Filter by occurrence, not by refno. Group references can appear under more
-/// than one parent. A reverse pass retains just the relevant ancestor paths.
+fn matches_query(row: &TreeRowVm, needle: &str) -> bool {
+    row.name.to_lowercase().contains(needle)
+        || row.full_name.to_lowercase().contains(needle)
+        || row.noun.to_lowercase().contains(needle)
+        || row.refno.to_string().contains(needle)
+        || row.refno.to_e3d_id().contains(needle)
+}
+
+/// Group references can appear under more than one parent. A reverse pass
+/// retains the relevant ancestor paths of each matching occurrence.
 pub fn filtered_rows(
     mut rows: Vec<TreeRowVm>,
     query: &str,
@@ -29,11 +37,7 @@ pub fn filtered_rows(
     let mut keep = vec![false; rows.len()];
     let mut needed_parent = None;
     for (i, row) in rows.iter_mut().enumerate().rev() {
-        let hit = row.name.to_lowercase().contains(&needle)
-            || row.full_name.to_lowercase().contains(&needle)
-            || row.noun.to_lowercase().contains(&needle)
-            || row.refno.to_string().contains(&needle)
-            || row.refno.to_e3d_id().contains(&needle);
+        let hit = matches_query(row, &needle);
         let ancestor = needed_parent == Some(row.depth);
         if hit || ancestor {
             keep[i] = true;
@@ -58,9 +62,16 @@ pub(super) struct Filter {
     text: String,
     undo: Option<Selection>,
     isolated_by_filter: bool,
+    pub(super) search_project: bool,
+    pub(super) other_editor: bool,
 }
 
 impl Filter {
+    pub(super) fn project_query(&self, ui: &Ui) -> Option<&str> {
+        let id = Id::unique("workbench-tree-filter");
+        (self.open && (self.search_project || ui.memory(|m| m.has_focus(id)))).then_some(&self.text)
+    }
+
     pub(super) fn summon(&mut self) {
         self.open = true;
         self.focus = true;
@@ -68,7 +79,10 @@ impl Filter {
 
     fn bar(&mut self, ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
         let id = Id::unique("workbench-tree-filter");
-        let mut close = self.open
+        let mut close = ui.is_enabled()
+            && self.open
+            && (!self.other_editor || ui.memory(|m| m.had_focus_last_frame(id)))
+            && ui.memory(|m| m.top_modal_layer().is_none())
             && !egui::Popup::is_any_open(ui.ctx())
             && (!ui.ctx().text_edit_focused() || ui.memory(|m| m.has_focus(id)))
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -121,6 +135,25 @@ impl Filter {
                 });
                 if self.open && !self.text.trim().is_empty() {
                     let ready = vm.tree_filter == self.text && !vm.tree_matches.is_empty();
+                    if vm.tree_filter == self.text
+                        && vm.tree_matches.is_empty()
+                        && matches!(&vm.tree, TreeVm::Ready(_))
+                    {
+                        let label = format!("在项目中搜索「{}」", self.text.trim());
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), d.px(26.)],
+                                egui::Button::new(egui::RichText::new(&label).color(t.accent))
+                                    .truncate(),
+                            )
+                            .on_hover_text(format!("{label}  Ctrl+K"))
+                            .clicked()
+                        {
+                            self.search_project = true;
+                            ui.ctx().request_repaint();
+                        }
+                        return;
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new(format!("{} 项", vm.tree_matches.len()))
@@ -210,7 +243,7 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                 if vm.tree_filter.trim().is_empty() {
                     "当前库下没有 SITE"
                 } else {
-                    "已加载节点中没有匹配项，按 Ctrl+K 全局定位"
+                    "已加载节点中没有匹配项"
                 },
             );
         }
@@ -237,7 +270,12 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                     let live = vm.view3d.as_ref().is_some_and(|v| v.live);
                     let primary = vm.selection.primary();
                     area.show_rows(ui, d.row_h(), rows.len(), |ui, range| {
+                        let needle = vm.tree_filter.trim().to_lowercase();
                         for row in &rows[range] {
+                            let mut tone = *t;
+                            if !needle.is_empty() && !matches_query(row, &needle) {
+                                tone.text_primary = t.text_muted;
+                            }
                             let meta = if row.loading {
                                 "加载中…"
                             } else {
@@ -261,7 +299,7 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                                 .scope_builder(UiBuilder::new().scope_id(id), |ui| {
                                     widgets::tree_row_ui(
                                         ui,
-                                        t,
+                                        &tone,
                                         d,
                                         TreeRow {
                                             depth: row.depth as usize,
@@ -759,6 +797,11 @@ pub(super) fn element_menu(
     // 分组节点（GPWL / GPSET）不摆这两项（分组计划 D6），见 [`is_group_node`]。
     if live && !is_group_node(noun) {
         ui.separator();
+        ui.label(
+            egui::RichText::new(format!("模型维护  ·  {} 项", targets.len()))
+                .font(Font::meta_strong(d))
+                .color(t.text_muted),
+        );
         let busy_hint = "已经有一趟重新生成 / 清理在跑了";
         let label = format!("{}  重新生成模型{suffix}", ph::ARROWS_CLOCKWISE);
         if ui
@@ -775,7 +818,7 @@ pub(super) fn element_menu(
         if ui
             .add_enabled(!regen_busy, egui::Button::new(label))
             .on_disabled_hover_text(busy_hint)
-            .on_hover_text("只删这个范围已生成的模型产物，不重算；需要时再右键「重新生成模型」")
+            .on_hover_text("仅删除所选范围的模型产物，保留源数据。需要时可重新生成")
             .clicked()
         {
             cmds.push(Cmd::CleanupModels {

@@ -14,31 +14,37 @@
 use egui::{Align2, Rect, RichText, ScrollArea, Sense, Ui, vec2};
 use egui_phosphor::regular as ph;
 
+use crate::Cmd;
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Status, Tokens, radius, space};
-use crate::style::widgets::{self, PaneNote, PaneState, button, status_tag, tool_btn};
-use crate::vm::{VirtualHoleRowVm, VirtualHoleTargetVm, WorkbenchVm};
+use crate::style::widgets::{button, status_tag, tool_btn};
 use crate::virtual_hole::VirtualHoleStatus;
-use crate::Cmd;
+use crate::vm::{VirtualHoleRowVm, VirtualHoleTargetVm, WorkbenchVm};
 
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
     let vh = &vm.virtual_holes;
     egui::Frame::new().fill(t.bg_panel).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
         ui.spacing_mut().item_spacing.y = 0.0;
-        toolbar(ui, t, d, vm, cmds);
-        ui.add_space(space::S2);
         if vh.holes.is_empty() && vh.row_errors.is_empty() {
-            note(
-                ui,
-                t,
-                d,
-                PaneState::Uninit,
-                ph::FILE_XLS,
-                "导入 AMS 虚拟孔洞表（xlsx / csv）开始预览",
-            );
+            egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = d.px(8.);
+                ui.label(RichText::new("导入虚拟孔洞表").font(Font::strong(d)).color(t.text_primary));
+                ui.label(RichText::new("选择 AMS 提资表（xlsx / csv）。按 RelyItemREF 匹配实体后可预览开孔效果。")
+                    .font(Font::meta(d)).color(t.text_secondary));
+                if ui.add_enabled(vm.data_source_ok, button(t,d,"选择文件").icon(ph::FILE_XLS).primary())
+                    .on_disabled_hover_text("连接数据源后可导入").clicked() {
+                    cmds.push(Cmd::ImportVirtualHoles);
+                }
+                ui.label(RichText::new(if vm.data_source_ok {
+                    "预览只改变内存中的网格。清除预览可恢复原始网格，保留导入记录。"
+                } else { "请先连接数据源。" }).font(Font::meta(d)).color(t.text_muted));
+            });
             return;
         }
+        toolbar(ui, t, d, vm, cmds);
+        ui.add_space(space::S2);
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -69,83 +75,86 @@ fn toolbar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
         .iter()
         .filter(|row| matches!(row.target, VirtualHoleTargetVm::Mapped(_)))
         .count();
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), d.px(36.0)));
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(0.0, d.px(3.0))))
-            .scope_id(egui::Id::unique("vh-toolbar")),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = d.px(space::S2);
-            if ui
-                .add(button(t, d, "导入").icon(ph::FILE_XLS).primary())
-                .on_hover_text("选择 xlsx / csv 提资表")
-                .clicked()
-            {
-                cmds.push(Cmd::ImportVirtualHoles);
-            }
-            let preview = ui.add_enabled(
-                mapped > 0 && vh.calculating == 0,
-                button(t, d, "全部预览").icon(ph::PLAY),
-            );
-            if preview.clicked() {
-                cmds.push(Cmd::PreviewVirtualHoles);
-            } else if preview.hovered() && mapped == 0 {
-                preview.on_hover_text(
-                    "先映射出目标：RelyItemREF 要能解析成参考号、且库里有这个元素",
-                );
-            }
-            let clear = ui.add_enabled(
-                vh.calculating > 0 || vh.done > 0 || !vh.holes.is_empty(),
-                button(t, d, "清除").icon(ph::TRASH),
-            );
-            if clear.clicked() {
-                cmds.push(Cmd::ClearVirtualHolePreview);
-            } else if clear.hovered() {
-                clear.on_hover_text("恢复所有原始网格，撤掉切削体；孔洞列表保留");
-            }
-            ui.add_space(d.px(space::S2));
-            let original = ui.add(tool_btn(t, d, ph::EYE, vh.show_original));
-            if original.clicked() {
-                cmds.push(Cmd::ShowVirtualHoleOriginal(!vh.show_original));
-            }
-            original.on_hover_text(if vh.show_original {
-                "此刻看原始网格；点切回布尔预览"
-            } else {
-                "看原始网格（布尔结果只改画面，不写回模型）"
-            });
-            let xray = ui.add(tool_btn(t, d, ph::SUN, vh.xray));
-            if xray.clicked() {
-                cmds.push(Cmd::SetVirtualHoleXRay(!vh.xray));
-            }
-            xray.on_hover_text("X-Ray：被开孔的实体半透明，看清孔洞在实体内部的样子");
-            if vh.calculating > 0 {
-                ui.add_space(d.px(space::S2));
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(d.px(4.), d.px(4.));
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(vm.data_source_ok, button(t, d, "导入").icon(ph::FILE_XLS))
+                    .on_disabled_hover_text("连接数据源后可导入")
+                    .on_hover_text("选择 xlsx / csv 提资表")
+                    .clicked()
+                {
+                    cmds.push(Cmd::ImportVirtualHoles);
+                }
+                if vh.holes.is_empty() {
+                    return;
+                }
                 ui.label(
-                    RichText::new(format!(
-                        "计算中 {}/{}",
-                        vh.done + vh.calculating,
-                        vh.holes.len()
-                    ))
-                    .font(Font::meta(d))
-                    .color(t.text_muted),
+                    RichText::new(format!("已匹配 {mapped}/{}", vh.holes.len()))
+                        .font(Font::meta(d))
+                        .color(t.text_secondary),
                 );
-                // 布尔回执是异步的：不催这一帧，界面会停在旧数字上不动。
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(200));
-            }
-        },
-    );
-    ui.painter()
-        .hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, t.border));
+                let preview = ui.add_enabled(
+                    mapped > 0 && vh.calculating == 0,
+                    button(t, d, "全部预览").icon(ph::PLAY),
+                );
+                if preview.clicked() {
+                    cmds.push(Cmd::PreviewVirtualHoles);
+                } else if mapped == 0 {
+                    preview.on_disabled_hover_text(
+                        "先映射出目标：RelyItemREF 要能解析成参考号、且库里有这个元素",
+                    );
+                }
+                if vh.done == 0 && vh.calculating == 0 {
+                    return;
+                }
+                let clear = ui.add_enabled(
+                    vh.calculating > 0 || vh.done > 0 || !vh.holes.is_empty(),
+                    button(t, d, "清除预览").icon(ph::ARROW_COUNTER_CLOCKWISE),
+                );
+                if clear.clicked() {
+                    cmds.push(Cmd::ClearVirtualHolePreview);
+                } else if clear.hovered() {
+                    clear.on_hover_text("恢复所有原始网格，撤掉切削体；孔洞列表保留");
+                }
+                ui.add_space(d.px(space::S2));
+                let original = ui.add(tool_btn(t, d, ph::EYE, vh.show_original));
+                if original.clicked() {
+                    cmds.push(Cmd::ShowVirtualHoleOriginal(!vh.show_original));
+                }
+                original.on_hover_text(if vh.show_original {
+                    "此刻看原始网格；点切回布尔预览"
+                } else {
+                    "看原始网格（布尔结果只改画面，不写回模型）"
+                });
+                let xray = ui.add(tool_btn(t, d, ph::SUN, vh.xray));
+                if xray.clicked() {
+                    cmds.push(Cmd::SetVirtualHoleXRay(!vh.xray));
+                }
+                xray.on_hover_text("X-Ray：被开孔的实体半透明，看清孔洞在实体内部的样子");
+                if vh.calculating > 0 {
+                    ui.add_space(d.px(space::S2));
+                    ui.label(
+                        RichText::new(format!(
+                            "计算中 {}/{}",
+                            vh.done + vh.calculating,
+                            vh.holes.len()
+                        ))
+                        .font(Font::meta(d))
+                        .color(t.text_muted),
+                    );
+                    // 布尔回执是异步的：不催这一帧，界面会停在旧数字上不动。
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                }
+            });
+        });
+    super::chrome::hairline(ui, t);
 }
 
-/// 一行孔洞：主行（编号 + 尺寸 + 状态）+ 次行（映射目标 + 动作）。
-///
-/// 整行可点选中；行上铺子 Ui 的 `max_rect` 是行内的两段，按钮的点击不会
-/// 冒泡成行选中（`scope_builder` 拿到的是独立子 Ui）。
 fn hole_row(
     ui: &mut Ui,
     t: &Tokens,
@@ -338,21 +347,6 @@ fn section_header(ui: &mut Ui, t: &Tokens, d: Density, title: &str, count: &str)
         Font::mono_micro(d),
         t.text_muted,
     );
-}
-
-fn note(ui: &mut Ui, t: &Tokens, d: Density, state: PaneState, icon: &str, text: &str) -> bool {
-    widgets::pane_note(
-        ui,
-        t,
-        d,
-        PaneNote {
-            state,
-            icon,
-            text,
-            detail: None,
-            retry: false,
-        },
-    )
 }
 
 #[cfg(test)]

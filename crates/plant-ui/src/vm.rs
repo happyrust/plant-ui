@@ -199,7 +199,7 @@ pub struct WorkbenchVm {
     /// 选中元素的房间归属（右键「查看所属房间」子菜单与「房间」页签共用），
     /// 随 `selection.primary` 与属性同拍预取。
     pub rooms: RoomVm,
-    /// 「房间」页签聚焦房间的详情，`Cmd::FocusRoom` 后由宿主填。
+    /// 「房间」页签聚焦房间的详情，预览或进入房间后由宿主填。
     pub room_detail: RoomDetailVm,
     /// 「房间树」面板（plant3d-web「房间」页签移植）：在册房间平铺一层，展开一间房是服务端聚合的
     /// 房间 → 专业 → 最小交付单元类型 → 单元 → 构件。行由宿主按展开状态展平，绘制层逐帧只读。
@@ -368,8 +368,12 @@ impl ModelLoadVm {
 
 /// 状态栏上的队列计数。队列视图被折起时由它叫住人，**不重复面板上的明细**
 /// ——同一组数字两处渲染就是两处维护。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct QueueStatusVm {
+    /// Last finished batch and newest incident from this project's filtered snapshot.
+    pub latest: Option<(u32, crate::task_queue::Phase)>,
+    pub incident: Option<(u32, String)>,
+    pub unavailable: bool,
     /// 还没干完的行数：运行中 + 排队中。
     pub active: usize,
     pub paused: bool,
@@ -382,7 +386,7 @@ pub struct QueueStatusVm {
     /// 已达重试上限、自动路径永不再碰的交付单元数。**不并进 `active`**：
     /// 那一格是「还有活在干」，而死信恰恰是「不会再有人干它了」，非人工不动。
     pub dead_letters: usize,
-    /// 读到过队列快照没有。没有的话这一格整个不画，不摆一个假的 0。
+    /// 是否读到过队列快照。没有快照时显示等待状态。
     pub known: bool,
 }
 

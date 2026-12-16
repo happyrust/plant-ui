@@ -405,6 +405,7 @@ pub enum PreviewStatus {
 #[derive(Debug, Default)]
 pub struct State {
     pub open: bool,
+    pub cancel_requested: bool,
     pub preview_open: bool,
     pub preview_status: PreviewStatus,
     pub preview_request: Option<PublishRequest>,
@@ -424,6 +425,8 @@ pub struct State {
     pub delete_confirmation_open: bool,
     pub deletion_candidates: Vec<DeletionCandidate>,
     pub pending_request: Option<PublishRequest>,
+    last_submitted: Option<PublishRequest>,
+    submit_failed: bool,
     #[cfg(target_arch = "wasm32")]
     pub pending_login_url: Option<String>,
     /// 从首次点击提交起，到宿主收到接口回执为止。
@@ -433,6 +436,43 @@ pub struct State {
 }
 
 impl State {
+    pub fn finish_publish(&mut self, success: bool) {
+        self.submitting = false;
+        self.delete_confirmation_open = false;
+        self.deletion_candidates.clear();
+        self.submit_failed = !success;
+        // The pending form excludes the one-off deletion choices. The user can
+        // keep editing the visible form while the original request is in flight.
+        let sent = self.pending_request.take();
+        if success {
+            self.last_submitted = sent;
+        }
+    }
+
+    pub fn clear_receipt(&mut self) {
+        self.last_submitted = None;
+        self.submit_failed = false;
+    }
+
+    pub(crate) fn has_draft(&self) -> bool {
+        self.request != PublishRequest::default()
+            && self.last_submitted.as_ref() != Some(&self.request)
+    }
+
+    pub fn cancel_top(&mut self) {
+        if self.delete_confirmation_open {
+            if !self.submitting {
+                self.delete_confirmation_open = false;
+                self.pending_request = None;
+                self.deletion_candidates.clear();
+            }
+        } else if self.preview_open {
+            self.preview_open = false;
+        } else if !self.submitting {
+            self.cancel_requested = true;
+        }
+    }
+
     pub fn start_preview(&mut self) -> Option<Cmd> {
         self.preview_open = true;
         self.preview_selected_instance = None;
@@ -466,6 +506,7 @@ impl State {
     }
 
     fn start_lookup(&mut self) -> Cmd {
+        self.submit_failed = false;
         let request = self.request.clone();
         self.pending_request = Some(request.clone());
         self.submitting = true;
@@ -525,6 +566,110 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseDraft {
+    Edit,
+    Keep,
+    Discard,
+}
+
+pub(crate) fn close_draft(
+    ctx: &egui::Context,
+    t: &Tokens,
+    d: Density,
+    name: &'static str,
+    requested: bool,
+    dirty: bool,
+) -> CloseDraft {
+    let id = egui::Id::unique(("close-publish-draft", name));
+    let pending = ctx.data(|m| m.get_temp::<bool>(id).unwrap_or(false));
+    if !(requested || pending) {
+        return CloseDraft::Edit;
+    }
+    if !dirty {
+        ctx.data_mut(|m| m.remove_temp::<bool>(id));
+        return CloseDraft::Keep;
+    }
+    let mut choice = None;
+    let modal = egui::Modal::new(id).show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - d.px(56.)).clamp(d.px(120.), d.px(366.)));
+        ui.spacing_mut().item_spacing.y = d.px(10.);
+        ui.label(
+            RichText::new(format!("关闭{name}？"))
+                .font(Font::title(d))
+                .color(t.text_primary),
+        );
+        ui.label(
+            RichText::new("还有未提交的内容。保留草稿后，可在本次会话中重新打开继续编辑。")
+                .font(Font::body(d))
+                .color(t.text_secondary),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(widgets::button(t, d, "保留草稿").primary())
+                .clicked()
+            {
+                choice = Some(CloseDraft::Keep);
+            }
+            if ui.add(widgets::button(t, d, "继续编辑")).clicked() {
+                choice = Some(CloseDraft::Edit);
+            }
+            if ui.add(widgets::button(t, d, "放弃修改")).clicked() {
+                choice = Some(CloseDraft::Discard);
+            }
+        });
+    });
+    let pending = choice.is_none() && !modal.should_close();
+    ctx.data_mut(|m| m.insert_temp(id, pending));
+    choice.unwrap_or(CloseDraft::Edit)
+}
+
+pub(crate) fn dialog_size(ctx: &egui::Context, d: Density, width: f32, height: f32) -> egui::Vec2 {
+    let bounds = ctx.content_rect().size() - egui::vec2(d.px(42.), d.px(82.));
+    egui::vec2(d.px(width), d.px(height)).min(bounds.max(egui::vec2(1., 1.)))
+}
+
+pub(crate) fn submit_hint(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    d: Density,
+    hint: &str,
+    show_receipt: bool,
+    failed: bool,
+) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(hint).font(Font::meta(d)).color(if failed {
+            t.danger
+        } else {
+            t.text_muted
+        }));
+        show_receipt
+            && ui
+                .link("作业跟踪")
+                .on_hover_text("查看提资回执，保留本次会话的表单内容")
+                .clicked()
+    })
+    .inner
+}
+
+pub(crate) fn project_line(ui: &mut egui::Ui, t: &Tokens, d: Density, project: &str, scope: &str) {
+    let project = if project.trim().is_empty() {
+        "当前项目"
+    } else {
+        project
+    };
+    let summary = format!("{project}  ·  {scope}");
+    ui.add(
+        egui::Label::new(
+            RichText::new(&summary)
+                .font(Font::meta(d))
+                .color(t.text_secondary),
+        )
+        .truncate(),
+    )
+    .on_hover_text(&summary);
+}
+
 pub fn show(
     ctx: &egui::Context,
     tokens: &Tokens,
@@ -541,208 +686,281 @@ pub fn show(
 
     let mut commands = Vec::new();
     let mut window_open = state.open;
-    egui::Window::new("三维数据接口")
+    let mut cancel = std::mem::take(&mut state.cancel_requested);
+    egui::Window::new("普通提资")
         .id(egui::Id::unique("data-publish-window"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut window_open)
         .collapsible(false)
         .resizable(false)
-        .fixed_size([density.px(560.0), density.px(400.0)])
+        .fixed_size(dialog_size(ctx, density, 560., 402.))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(space::S2, space::S2);
-            let label_width = density.px(72.0);
-            let field_width = (ui.available_width() - label_width - space::S3).max(density.px(360.0));
-
-            egui::Grid::new("data-publish-form")
-                .num_columns(2)
-                .spacing([space::S3, space::S2])
-                .show(ui, |ui| {
-                    ui.spacing_mut().interact_size.y = density.input_h();
-                    form_label(ui, tokens, density, label_width, "标题");
-                    widgets::text_input(
-                        ui,
-                        tokens,
-                        density,
-                        egui::Id::unique("data-publish-title"),
-                        &mut state.request.title,
-                        "请输入发布标题",
-                        field_width,
-                    );
-                    ui.end_row();
-
-                    form_label(ui, tokens, density, label_width, "提资内容");
-                    ComboBox::from_id_salt("data-publish-category")
-                        .selected_text(state.request.category.label())
-                        .width(field_width)
-                        .show_ui(ui, |ui| {
-                            for category in PublishCategory::ALL {
-                                ui.selectable_value(
-                                    &mut state.request.category,
-                                    category,
-                                    category.label(),
-                                );
-                            }
-                        });
-                    ui.end_row();
-                });
-
-            ui.add_space(space::S1);
-            ui.label(
-                RichText::new("提资元素")
-                    .font(Font::strong(density))
-                    .color(tokens.text_primary),
+            project_line(
+                ui,
+                tokens,
+                density,
+                &workbench.project,
+                &format!("已添加 {} 个元素", state.request.elements.len()),
             );
+            let narrow = ui.available_width() < density.px(400.);
+            let footer_h = density.px(if narrow { 112. } else { 76. });
+            ScrollArea::vertical()
+                .id_salt("publish-form-body")
+                .max_height((ui.available_height() - footer_h).max(density.px(36.)))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let label_width = density.px(72.0);
+                    let field_width =
+                        (ui.available_width() - label_width - space::S3 - 2.).max(density.px(80.));
 
-            let current_element = selected_workbench_element(workbench);
-            let already_added = current_element.as_ref().is_some_and(|candidate| {
-                state
-                    .request
-                    .elements
-                    .iter()
-                    .any(|element| element.refno == candidate.refno)
-            });
+                    egui::Grid::new("data-publish-form")
+                        .num_columns(2)
+                        .spacing([space::S3, space::S2])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().interact_size.y = density.input_h();
+                            form_label(ui, tokens, density, label_width, "标题");
+                            widgets::text_input(
+                                ui,
+                                tokens,
+                                density,
+                                egui::Id::unique("data-publish-title"),
+                                &mut state.request.title,
+                                "请输入发布标题",
+                                field_width,
+                            );
+                            ui.end_row();
 
-            ui.horizontal_top(|ui| {
-                ui.set_height(density.px(176.0));
-                ui.vertical(|ui| {
-                    ui.set_width(density.px(76.0));
-                    let add_hint = if current_element.is_none() {
-                        "请先在模型树或三维视图中选择元素"
-                    } else {
-                        "当前元素已经在提资列表中"
-                    };
-                    let add_response = ui
-                        .add_enabled(
-                            current_element.is_some() && !already_added,
-                            widgets::button(tokens, density, "添加").full_width(),
-                        )
-                        .on_disabled_hover_text(add_hint);
-                    if add_response.clicked()
-                        && let Some(element) = current_element.clone()
-                    {
-                        state.add_element(element);
-                    }
-
-                    let remove_response = ui.add_enabled(
-                        state.selected_refno.is_some(),
-                        widgets::button(tokens, density, "移除").full_width(),
-                    );
-                    if remove_response.clicked() {
-                        state.remove_selected();
-                    }
-
-                    let clear_response = ui.add_enabled(
-                        !state.request.elements.is_empty(),
-                        widgets::button(tokens, density, "清空").full_width(),
-                    );
-                    if clear_response.clicked() {
-                        state.clear_elements();
-                    }
-                });
-
-                egui::Frame::new()
-                    .fill(tokens.bg_input)
-                    .stroke(Stroke::new(1.0, tokens.border))
-                    .corner_radius(CornerRadius::same(radius::MD))
-                    .inner_margin(Margin::same(space::S2 as i8))
-                    .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(density.px(430.0), density.px(160.0)));
-                        ScrollArea::vertical()
-                            .id_salt("data-publish-elements")
-                            .auto_shrink([false, false])
-                            .max_height(density.px(160.0))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                if state.request.elements.is_empty() {
-                                    ui.centered_and_justified(|ui| {
-                                        ui.label(
-                                            RichText::new("尚未添加提资元素")
-                                                .font(Font::meta(density))
-                                                .color(tokens.text_muted),
+                            form_label(ui, tokens, density, label_width, "提资内容");
+                            ComboBox::from_id_salt("data-publish-category")
+                                .selected_text(state.request.category.label())
+                                .width(field_width)
+                                .show_ui(ui, |ui| {
+                                    for category in PublishCategory::ALL {
+                                        ui.selectable_value(
+                                            &mut state.request.category,
+                                            category,
+                                            category.label(),
                                         );
-                                    });
-                                    return;
-                                }
-
-                                // 外层 horizontal_top 的布局会传进 Frame 与 ScrollArea，不显式切成纵向时每行会横着排。
-                                ui.vertical(|ui| {
-                                    for element in &state.request.elements {
-                                        let selected = state.selected_refno == Some(element.refno);
-                                        let response = ui.selectable_label(
-                                            selected,
-                                            format!("{}    {}", element.name, element.refno),
-                                        );
-                                        if response.clicked() {
-                                            state.selected_refno = Some(element.refno);
-                                        }
                                     }
                                 });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(space::S1);
+                    ui.label(
+                        RichText::new("提资元素")
+                            .font(Font::strong(density))
+                            .color(tokens.text_primary),
+                    );
+
+                    let current_element = selected_workbench_element(workbench);
+                    let already_added = current_element.as_ref().is_some_and(|candidate| {
+                        state
+                            .request
+                            .elements
+                            .iter()
+                            .any(|element| element.refno == candidate.refno)
+                    });
+
+                    ui.horizontal_top(|ui| {
+                        ui.set_height(density.px(176.0));
+                        ui.vertical(|ui| {
+                            ui.set_width(density.px(76.0));
+                            let add_hint = if current_element.is_none() {
+                                "请先在模型树或三维视图中选择元素"
+                            } else {
+                                "当前元素已经在提资列表中"
+                            };
+                            let add_response = ui
+                                .add_enabled(
+                                    current_element.is_some() && !already_added,
+                                    widgets::button(tokens, density, "添加").full_width(),
+                                )
+                                .on_disabled_hover_text(add_hint);
+                            if add_response.clicked()
+                                && let Some(element) = current_element.clone()
+                            {
+                                state.add_element(element);
+                            }
+
+                            let remove_response = ui.add_enabled(
+                                state.selected_refno.is_some(),
+                                widgets::button(tokens, density, "移除").full_width(),
+                            );
+                            if remove_response.clicked() {
+                                state.remove_selected();
+                            }
+
+                            let clear_response = ui.add_enabled(
+                                !state.request.elements.is_empty(),
+                                widgets::button(tokens, density, "清空").full_width(),
+                            );
+                            if clear_response.clicked() {
+                                state.clear_elements();
+                            }
+                        });
+
+                        egui::Frame::new()
+                            .fill(tokens.bg_input)
+                            .stroke(Stroke::new(1.0, tokens.border))
+                            .corner_radius(CornerRadius::same(radius::MD))
+                            .inner_margin(Margin::same(space::S2 as i8))
+                            .show(ui, |ui| {
+                                ui.set_min_size(egui::vec2(
+                                    ui.available_width().max(1.),
+                                    density.px(160.0),
+                                ));
+                                ScrollArea::vertical()
+                                    .id_salt("data-publish-elements")
+                                    .auto_shrink([false, false])
+                                    .max_height(density.px(160.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        if state.request.elements.is_empty() {
+                                            ui.centered_and_justified(|ui| {
+                                                ui.label(
+                                                    RichText::new("尚未添加提资元素")
+                                                        .font(Font::meta(density))
+                                                        .color(tokens.text_muted),
+                                                );
+                                            });
+                                            return;
+                                        }
+
+                                        // 外层 horizontal_top 的布局会传进 Frame 与 ScrollArea，不显式切成纵向时每行会横着排。
+                                        ui.vertical(|ui| {
+                                            for element in &state.request.elements {
+                                                let selected =
+                                                    state.selected_refno == Some(element.refno);
+                                                let response = ui.selectable_label(
+                                                    selected,
+                                                    format!(
+                                                        "{}    {}",
+                                                        element.name, element.refno
+                                                    ),
+                                                );
+                                                if response.clicked() {
+                                                    state.selected_refno = Some(element.refno);
+                                                }
+                                            }
+                                        });
+                                    });
                             });
                     });
-            });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = space::S2;
-                let can_submit = !state.submitting
-                    && !state.delete_confirmation_open
-                    && !state.request.elements.is_empty();
-                let submit = ui.add_enabled(
-                    can_submit,
-                    widgets::button(tokens, density, "提交")
-                        .primary()
-                        .loading(state.submitting),
-                );
-                if !can_submit {
-                    submit
-                        .clone()
-                        .on_disabled_hover_text(if state.delete_confirmation_open {
-                            "请先关闭确认删除提资窗口"
-                        } else if state.submitting {
-                            "正在提交，请稍候"
-                        } else {
-                            "请至少添加一个元素"
-                        });
-                }
-                if submit.clicked() {
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        state.pending_login_url = None;
+                });
+            ui.separator();
+            let hint = if state.submitting {
+                "正在处理，请稍候"
+            } else if state.delete_confirmation_open {
+                "请先完成删除确认"
+            } else if state.submit_failed {
+                "提交未成功，内容已保留"
+            } else if state.last_submitted.as_ref() == Some(&state.request) {
+                "已提交，可查看本次回执"
+            } else if state.request.elements.is_empty() {
+                "先选择模型元素，再点击「添加」"
+            } else {
+                "提交后可在作业跟踪中查看回执"
+            };
+            let show_receipt = !state.submitting
+                && !state.delete_confirmation_open
+                && (state.submit_failed || state.last_submitted.as_ref() == Some(&state.request));
+            if submit_hint(ui, tokens, density, hint, show_receipt, state.submit_failed) {
+                commands.push(Cmd::FocusPane(crate::workbench::Pane::Jobs));
+                state.open = false;
+            }
+            ui.with_layout(
+                Layout::right_to_left(Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = space::S2;
+                    let can_submit = !state.submitting
+                        && !state.delete_confirmation_open
+                        && !state.request.elements.is_empty();
+                    let submit = ui.add_enabled(
+                        can_submit,
+                        widgets::button(tokens, density, "提交")
+                            .primary()
+                            .loading(state.submitting),
+                    );
+                    if !can_submit {
+                        submit
+                            .clone()
+                            .on_disabled_hover_text(if state.delete_confirmation_open {
+                                "请先关闭确认删除提资窗口"
+                            } else if state.submitting {
+                                "正在提交，请稍候"
+                            } else {
+                                "请至少添加一个元素"
+                            });
                     }
-                    commands.push(state.start_lookup());
-                }
-                if ui.add(widgets::button(tokens, density, "预览")).clicked()
-                    && let Some(cmd) = state.start_preview()
-                {
-                    commands.push(cmd);
-                }
-                let diag_avail = diagnose_availability(&state.request);
-                let diag_btn = ui.add_enabled(
-                    diag_avail.is_ok(),
-                    widgets::button(tokens, density, "提取诊断"),
-                );
-                let diag_btn = match diag_avail {
-                    Ok(()) => diag_btn.on_hover_text(
-                        "在浏览器打开元数据诊断页，自动带入当前范围并加载诊断信息",
-                    ),
-                    Err(reason) => diag_btn.on_disabled_hover_text(reason),
-                };
-                if diag_btn.clicked() {
-                    commands.push(Cmd::OpenMetadataDiagnose(
-                        MetadataDiagnoseLaunch::from_request(state.request.clone()),
-                    ));
-                }
-                #[cfg(target_arch = "wasm32")]
-                if let Some(url) = &state.pending_login_url
-                    && ui
-                        .add(widgets::button(tokens, density, "打开登录页"))
-                        .clicked()
-                {
-                    ctx.open_url(egui::OpenUrl::new_tab(url));
-                }
-            });
+                    if submit.clicked() {
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            state.pending_login_url = None;
+                        }
+                        commands.push(state.start_lookup());
+                    }
+                    if ui.add(widgets::button(tokens, density, "预览")).clicked()
+                        && let Some(cmd) = state.start_preview()
+                    {
+                        commands.push(cmd);
+                    }
+                    if !state.delete_confirmation_open
+                        && ui
+                            .add_enabled(
+                                !state.submitting,
+                                widgets::button(tokens, density, "取消"),
+                            )
+                            .clicked()
+                    {
+                        cancel = true;
+                    }
+                    let diag_avail = diagnose_availability(&state.request);
+                    let diag_btn = ui.add_enabled(
+                        diag_avail.is_ok(),
+                        widgets::button(tokens, density, "提取诊断"),
+                    );
+                    let diag_btn = match diag_avail {
+                        Ok(()) => diag_btn.on_hover_text(
+                            "在浏览器打开元数据诊断页，自动带入当前范围并加载诊断信息",
+                        ),
+                        Err(reason) => diag_btn.on_disabled_hover_text(reason),
+                    };
+                    if diag_btn.clicked() {
+                        commands.push(Cmd::OpenMetadataDiagnose(
+                            MetadataDiagnoseLaunch::from_request(state.request.clone()),
+                        ));
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(url) = &state.pending_login_url
+                        && ui
+                            .add(widgets::button(tokens, density, "打开登录页"))
+                            .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                    }
+                },
+            );
         });
 
-    state.open = window_open || (state.submitting && state.delete_confirmation_open);
+    let request_close = (!window_open || cancel)
+        && !state.submitting
+        && !state.delete_confirmation_open
+        && !state.preview_open;
+    let close = close_draft(
+        ctx,
+        tokens,
+        density,
+        "普通提资",
+        request_close,
+        state.has_draft(),
+    );
+    if close == CloseDraft::Discard {
+        *state = State::default();
+    }
+    state.open &= close == CloseDraft::Edit;
     if !state.open {
         #[cfg(target_arch = "wasm32")]
         {
@@ -784,7 +1002,7 @@ pub(crate) fn show_delete_confirmation(
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .fixed_size([density.px(420.0), density.px(300.0)])
+        .fixed_size(dialog_size(ctx, density, 420., 300.))
         .show(ctx, |ui| {
             ui.add_enabled_ui(!state.submitting, |ui| {
                 let widgets = &mut ui.visuals_mut().widgets;
@@ -818,7 +1036,7 @@ pub(crate) fn show_delete_confirmation(
                     .corner_radius(CornerRadius::same(radius::MD))
                     .inner_margin(Margin::same(space::S2 as i8))
                     .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(density.px(375.0), density.px(160.0)));
+                        ui.set_min_size(egui::vec2(ui.available_width().max(1.), density.px(160.)));
                         ScrollArea::vertical()
                             .id_salt("data-publish-delete-candidates")
                             .auto_shrink([false, false])
@@ -938,8 +1156,8 @@ pub(crate) fn show_preview(
 
     let viewport = ctx.input(|i| i.viewport_rect());
     let margin = density.px(24.0);
-    let max_w = (viewport.width() - margin).max(density.px(520.0));
-    let max_h = (viewport.height() - margin).max(density.px(360.0));
+    let max_w = (viewport.width() - margin - density.px(16.)).max(1.);
+    let max_h = (viewport.height() - margin - density.px(52.)).max(1.);
     let default_w = density.px(900.0).min(max_w);
     let default_h = density.px(580.0).min(max_h);
     let min_w = density.px(520.0).min(max_w);
@@ -2774,6 +2992,24 @@ fn preview_value(ui: &mut egui::Ui, tokens: &Tokens, density: Density, text: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_successful_snapshot_is_clean_even_if_the_form_changed_in_flight() {
+        let mut state = State::default();
+        assert!(!state.has_draft());
+        state.request.title = "原始标题".into();
+        state.start_lookup();
+        state.finish_publish(false);
+        assert!(state.has_draft());
+        state.start_lookup();
+        state.request.title = "新修改".into();
+        state.finish_publish(true);
+        assert!(state.has_draft());
+        state.request.title = "原始标题".into();
+        assert!(!state.has_draft());
+        state.clear_receipt();
+        assert!(state.has_draft());
+    }
 
     #[test]
     fn confirmation_submits_the_original_request_snapshot() {

@@ -119,9 +119,9 @@ impl Tool {
             Jobs => (ph::STACK, "作业跟踪"),
             Records => (ph::GIT_COMMIT, "增量记录"),
             Publish => (ph::SHARE_NETWORK, "普通提资"),
-            Check => (ph::SHIELD_CHECK, "先检查再提资"),
+            Check => (ph::SHIELD_CHECK, "检查提资"),
             Manual => (ph::HAND_POINTING, "手动提资"),
-            Project => (ph::FOLDER_OPEN, "打开项目"),
+            Project => (ph::FOLDER_OPEN, "当前项目"),
             Monitor => (
                 ph::PLUGS,
                 if vm.background_monitoring {
@@ -185,7 +185,7 @@ impl Tool {
             Publish => "使用普通提资流程",
             Check => "检查模型和房间归属，提交前再次复核",
             Manual => "手动创建提资任务",
-            Project => "选择项目配置",
+            Project => "查看当前项目和数据源信息",
             Monitor => "切换后台监控与手动取回",
             Console => "打开命令行",
             Logs => "查看应用日志",
@@ -334,7 +334,10 @@ impl Preferences {
 #[derive(Default)]
 pub(super) struct State {
     prefs: Preferences,
+    // F8 changes only the live presentation, even when other preferences are saved.
+    focus_mode: Option<Mode>,
     open: bool,
+    selection_at_open: Option<crate::vm::Selection>,
     anchor: egui::Pos2,
     preview: Option<Tool>,
     filter: String,
@@ -384,6 +387,7 @@ impl State {
     }
     fn summon(&mut self, anchor: egui::Pos2) {
         self.anchor = anchor;
+        self.selection_at_open = None;
         self.open = true;
         self.filter.clear();
         self.focus = true;
@@ -438,10 +442,26 @@ impl State {
         }
     }
     pub(super) fn height(&self, d: Density) -> f32 {
-        d.px(30.) + d.px(self.prefs.mode.height())
+        d.px(30.) + d.px(self.mode().height())
+    }
+
+    pub(super) fn focused(&self) -> bool {
+        self.focus_mode.is_some()
+    }
+
+    pub(super) fn set_focused(&mut self, on: bool) {
+        self.focus_mode = on.then_some(Mode::Tabs);
+    }
+
+    fn mode(&self) -> Mode {
+        self.focus_mode.unwrap_or(self.prefs.mode)
     }
 
     fn set_mode(&mut self, mode: Mode) {
+        if self.focused() {
+            self.focus_mode = Some(mode);
+            return;
+        }
         if self.prefs.mode != mode {
             self.prefs.mode = mode;
             if mode != Mode::Tabs {
@@ -451,7 +471,7 @@ impl State {
         }
     }
     fn toggle_fold(&mut self) {
-        self.set_mode(if self.prefs.mode == Mode::Tabs {
+        self.set_mode(if self.mode() == Mode::Tabs {
             self.prefs.expanded_mode
         } else {
             Mode::Tabs
@@ -460,7 +480,7 @@ impl State {
 
     fn switch_tab(&mut self, tab: usize) {
         self.prefs.tabs[self.prefs.workspace] = tab;
-        if self.prefs.mode == Mode::Tabs {
+        if self.mode() == Mode::Tabs {
             self.toggle_fold();
         }
         self.changed = true;
@@ -536,7 +556,7 @@ impl State {
             });
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let folded = self.prefs.mode == Mode::Tabs;
+            let folded = self.mode() == Mode::Tabs;
             if ui
                 .add(Button::new(if folded { ph::CARET_DOWN } else { ph::CARET_UP }).frame(false))
                 .on_hover_text(if folded {
@@ -595,10 +615,7 @@ impl State {
             (Mode::Compact, "紧凑图标"),
             (Mode::Tabs, "仅显示页签"),
         ] {
-            if ui
-                .selectable_label(self.prefs.mode == mode, label)
-                .clicked()
-            {
+            if ui.selectable_label(self.mode() == mode, label).clicked() {
                 self.set_mode(mode);
                 ui.close();
             }
@@ -686,7 +703,7 @@ impl State {
         let tab = &self.prefs.groups[self.prefs.workspace][group];
         let items = tab.items(group).to_vec();
         let large = tab.large;
-        let mode = self.prefs.mode;
+        let mode = self.mode();
         let compact = mode == Mode::Compact;
         let size = vec2(ui.available_width(), d.px(mode.height()));
         let (row, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -942,6 +959,12 @@ impl State {
         }
     }
 
+    fn selection_changed(&mut self, selection: &crate::vm::Selection) -> bool {
+        self.selection_at_open
+            .get_or_insert_with(|| selection.clone())
+            != selection
+    }
+
     pub(super) fn palette(
         &mut self,
         ui: &mut Ui,
@@ -951,6 +974,11 @@ impl State {
         cmds: &mut Vec<Cmd>,
     ) {
         let old = self.preview.take();
+        if self.open && self.selection_changed(&vm.selection) {
+            self.open = false;
+            self.focus = false;
+            ui.memory_mut(|m| m.surrender_focus(Self::input_id()));
+        }
         if self.open {
             let mut open = true;
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
@@ -981,7 +1009,7 @@ impl State {
                     .flat_map(|g| g.iter().copied())
                     .filter(|tool| tool.label(vm).1.to_lowercase().contains(&needle))
                     .collect();
-                let groups = if needle.is_empty() {
+                let mut groups = if needle.is_empty() {
                     vec![
                         ("收藏", self.prefs.favorites.clone()),
                         ("最近使用", self.prefs.recent.clone()),
@@ -989,6 +1017,22 @@ impl State {
                 } else {
                     vec![("搜索结果", results)]
                 };
+                let selected = format!("当前选择  ·  {} 项", vm.selection.len());
+                if needle.is_empty() && !vm.selection.is_empty() {
+                    groups.insert(
+                        0,
+                        (
+                            selected.as_str(),
+                            vec![
+                                Tool::Focus,
+                                Tool::Properties,
+                                Tool::Show,
+                                Tool::Hide,
+                                Tool::Isolate,
+                            ],
+                        ),
+                    );
+                }
                 let mut first = true;
                 egui::ScrollArea::vertical()
                     .max_height(d.px(430.).min(ui.ctx().content_rect().height() * 0.65))
@@ -1059,6 +1103,9 @@ impl State {
                 ui.memory_mut(|m| m.surrender_focus(Self::input_id()));
             }
         }
+        if !self.open {
+            self.selection_at_open = None;
+        }
         if old != self.preview {
             ui.ctx().request_repaint();
         }
@@ -1071,6 +1118,35 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_commands_expire_even_when_the_new_selection_has_the_same_length() {
+        let mut state = State::default();
+        let single = |n: u64| crate::vm::Selection::from_ordered(&[n.into()]);
+        state.summon(egui::Pos2::ZERO);
+        assert!(!state.selection_changed(&single(1)));
+        assert!(!state.selection_changed(&single(1)));
+        assert!(state.selection_changed(&single(2)));
+        state.summon(egui::Pos2::ZERO);
+        assert!(!state.selection_changed(&single(2)));
+        assert!(state.selection_changed(&Default::default()));
+    }
+
+    #[test]
+    fn focus_view_never_persists_an_incidental_fold() {
+        let mut state = State::default();
+        state.set_mode(Mode::Compact);
+        let saved = state.prefs.clone();
+        state.set_focused(true);
+        assert_eq!(state.mode(), Mode::Tabs);
+        state.switch_tab(2);
+        assert_eq!(state.mode(), Mode::Compact);
+        state.toggle_fold();
+        assert_eq!(state.prefs.mode, saved.mode);
+        state.set_focused(false);
+        assert_eq!(state.mode(), Mode::Compact);
+        assert_eq!(state.active(), 2);
+    }
+
     #[test]
     fn ribbon_mode_round_trips_and_folded_tabs_reopen_in_the_previous_mode() {
         let mut s = State::new(Preferences::default());

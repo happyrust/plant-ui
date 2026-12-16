@@ -40,6 +40,13 @@ pub struct History {
 }
 
 impl History {
+    pub(super) fn latest_receipt(&self) -> Option<&'static str> {
+        match &self.entries.front()?.outcome {
+            Outcome::Receipt { status, .. } => Some(*status),
+            Outcome::Task { .. } => None,
+        }
+    }
+
     fn push(&mut self, title: &str, outcome: Outcome) {
         self.entries.push_front(Entry {
             title: title.to_owned(),

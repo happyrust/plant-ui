@@ -619,6 +619,8 @@ pub enum Cmd {
     Reconnect,
     RetryProps(aios_core::RefU64),
     RetryRooms(aios_core::RefU64),
+    /// 只读取房间详情，不改变主选中、相机或可见集合。
+    PreviewRoom(aios_core::RefU64),
     /// 房间视图（`CONTEXT.md`「房间视图」）：隔离这间房的成员，把房间体画成半透明，相机对准
     /// 房间体，同时把这间房的详情填进「房间」页签。
     ///
@@ -691,6 +693,8 @@ pub enum Cmd {
     /// dock 布局是界面自身的状态而非数据，所以这条不进 Vm：宿主转手交给
     /// `WorkbenchState`（与 `FocusPane` 同一路），由绘制层按可见性重建 dock。
     ToggleDock(workbench::DockSide),
+    ToggleFocusView,
+    ResetWorkbenchLayout,
     /// 清空日志缓冲。
     ClearLogs,
     /// 提交一条命令；解析与执行由宿主负责。

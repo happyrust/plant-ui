@@ -1,7 +1,7 @@
 //! 「房间」页签（S13-B 稿）：选中元素的全部房间归属 + 聚焦房间的详情。
 //!
 //! 两层数据两种节奏：归属列表跟着选中预取（`vm.rooms`，与属性同拍），详情要
-//! 用户点了某间房才去查（`vm.room_detail`，`Cmd::FocusRoom` 触发）——详情带
+//! 用户点了某间房才去查（`vm.room_detail`，`Cmd::PreviewRoom` 触发）——详情带
 //! 全量成员集，跟着选中自动查会把轻查询养成重查询。所以本页签的空态不是错：
 //! 「还没点房间」就只画归属列表加一行提示。
 //!
@@ -267,7 +267,7 @@ fn summary(
     cmds: &mut Vec<Cmd>,
 ) {
     match detail {
-        RoomDetailVm::Uninit => hint_row(ui, t, d, "点击下方房间查看详情，双入口：右键菜单同款"),
+        RoomDetailVm::Uninit => hint_row(ui, t, d, "单击查看详情，进入房间后切换视角"),
         RoomDetailVm::Loading(None) => hint_row(ui, t, d, "房间详情加载中…"),
         RoomDetailVm::Failed(reason) => {
             egui::Frame::new()
@@ -329,6 +329,15 @@ fn summary(
                         .color(t.text_secondary),
                     );
                     ui.horizontal_wrapped(|ui| {
+                        if matches!(detail, RoomDetailVm::Loading(_)) {
+                            ui.colored_label(t.text_muted, "正在获取新房间详情…");
+                            return;
+                        }
+                        if live && ui.add(widgets::chip(t, d, "进入房间", true))
+                            .on_hover_text("隔离房间并取景，退出可恢复可见性")
+                            .clicked() {
+                            cmds.push(Cmd::FocusRoom(det.room));
+                        }
                         // 「在房间树查看」（plant3d-web 关联房间浮窗的同名入口）：切到房间树页签取这间房的
                         // 层级并展开。不吃 live 门禁——它是数据浏览，不是模型动作。
                         if ui
@@ -494,11 +503,13 @@ fn relation_row(
         );
     }
     if clickable {
-        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        let resp = resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("查看房间详情，保留当前视角");
         if resp.clicked()
             && let Some(room) = rel.room
         {
-            cmds.push(Cmd::FocusRoom(room));
+            cmds.push(Cmd::PreviewRoom(room));
         }
     }
 }

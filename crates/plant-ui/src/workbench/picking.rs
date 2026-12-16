@@ -35,6 +35,7 @@ pub(super) struct State {
     preview: Option<RefU64>,
     anchor: Option<(Pos2, Rect, [f32; 3])>,
     points: Vec<[f32; 3]>,
+    missed_surface: bool,
     project: String,
 }
 
@@ -56,6 +57,24 @@ fn anchor_shift(at: Pos2, old: Rect, new: Rect) -> f32 {
 
 // Leave the left camera toolbar and the title HUD clear even in a split pane.
 fn nav_bounds(rect: Rect, d: Density, measuring: bool) -> Option<Rect> {
+    if measuring
+        && rect.width() < d.px(245.)
+        && rect.width() >= d.px(108.)
+        && rect.height() >= d.px(94.)
+    {
+        let width = if rect.width() >= d.px(230.) {
+            rect.width() - d.px(76.)
+        } else {
+            rect.width() - d.px(16.)
+        };
+        return Some(Rect::from_min_size(
+            egui::pos2(
+                rect.right() - width - d.px(if rect.width() >= d.px(230.) { 16. } else { 8. }),
+                rect.bottom() - d.px(42.),
+            ),
+            vec2(width, d.px(34.)),
+        ));
+    }
     if rect.width() < d.px(245.) || rect.height() < d.px(112.) {
         return None;
     }
@@ -202,6 +221,7 @@ impl State {
             if self.points.len() >= 2 {
                 self.points.clear();
             }
+            self.missed_surface = false;
             self.points.push(hit.point_mm);
             return;
         }
@@ -230,7 +250,8 @@ impl State {
                 cmds.push(Cmd::SetSelection(Selection::default()));
             }
             if vm.measuring {
-                self.points.clear();
+                // A miss on a thin pipe should not discard the first point or the result.
+                self.missed_surface = true;
             }
         } else {
             let i = self.cycle_index(req.at, hits);
@@ -253,6 +274,7 @@ impl State {
             };
         }
         if !vm.measuring {
+            self.missed_surface = false;
             self.points.clear();
         }
         let Some(bar) = nav_bounds(rect, d, vm.measuring) else {
@@ -277,14 +299,22 @@ impl State {
         child.spacing_mut().button_padding.x = d.px(if wide { 6. } else { 4. });
         child.add_space(d.px(7.));
         if vm.measuring {
+            let compact = bar.width() < d.px(210.);
             let line = match self.points.as_slice() {
+                [a, b] if compact => format!("{:.2} mm", distance(*a, *b)),
+                [_] if self.missed_surface => "重选第二点".to_owned(),
+                [] if self.missed_surface => "重选第一点".to_owned(),
+                [_] if compact => "选第二点".to_owned(),
+                [] if compact => "选第一点".to_owned(),
                 [a, b] => format!("距离  {:.2} mm", distance(*a, *b)),
                 [_] => "请选择第二个表面点".to_owned(),
                 _ => "请选择第一个表面点".to_owned(),
             };
             child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(d.px(5.));
-                let exit = if bar.width() < d.px(230.) {
+                let exit = if bar.width() < d.px(135.) {
+                    ph::X
+                } else if bar.width() < d.px(230.) {
                     "结束"
                 } else {
                     "结束测距"
@@ -591,6 +621,19 @@ mod tests {
         }
     }
     #[test]
+    fn tiny_measurement_still_has_a_step_and_an_exit_below_the_room_strip() {
+        for d in Density::ALL {
+            for width in [125., 180., 229., 231., 244.] {
+                let view = Rect::from_min_size(egui::pos2(60., 30.), vec2(d.px(width), d.px(104.)));
+                let bar = nav_bounds(view, d, true).unwrap();
+                assert!(view.contains_rect(bar));
+                assert!(bar.top() > view.top() + d.px(40.));
+                assert!(nav_bounds(view, d, false).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn projected_measurement_stays_on_the_surface_after_camera_pan() {
         let mut matrix = [
             [1., 0., 0., 0.],
@@ -672,9 +715,17 @@ mod tests {
             other: false,
             append: false,
         };
-        state.receive(req, &[hit(2)], Rect::EVERYTHING, &vm, &mut out);
+        state.receive(req.clone(), &[hit(2)], Rect::EVERYTHING, &vm, &mut out);
+        state.receive(req.clone(), &[], Rect::EVERYTHING, &vm, &mut out);
+        assert!(state.missed_surface);
+        assert_eq!(state.points, [[0.; 3]]);
+        let mut end = hit(3);
+        end.point_mm = [0., 3., 4.];
+        state.receive(req.clone(), &[end], Rect::EVERYTHING, &vm, &mut out);
+        assert!(!state.missed_surface);
+        state.receive(req, &[], Rect::EVERYTHING, &vm, &mut out);
+        assert_eq!(distance(state.points[0], state.points[1]), 5.);
         assert!(out.is_empty());
-        assert_eq!(state.points.len(), 1);
     }
     #[test]
     fn inspector_compensates_for_the_new_optical_centre() {

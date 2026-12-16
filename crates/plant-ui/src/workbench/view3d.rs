@@ -154,7 +154,19 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             Color32::from_white_alpha(PLACEHOLDER_ALPHA)
         },
     );
-    let hud = hud(ui, t, d, rect, view, vm.room_view.as_ref(), cmds);
+    let compact = view.live
+        && (rect.width() < d.px(520.)
+            || rect.height() < d.px(300.)
+            || (vm.measuring && vm.room_view.is_some() && rect.width() < d.px(960.)));
+    let cube_visible = !compact || (rect.width() >= d.px(420.) && rect.height() >= d.px(245.));
+    let hud = if compact {
+        [
+            compact_hud(ui, t, d, rect, vm, cube_visible, cmds),
+            Rect::NOTHING,
+        ]
+    } else {
+        hud(ui, t, d, rect, view, vm.room_view.as_ref(), cmds)
+    };
     if !view.live {
         return;
     }
@@ -181,9 +193,21 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     } else {
         rect.top()
     };
-    let bar = toolbar(ui, t, d, rect, hud_bottom, vm, response.id, cmds);
+    let mut tools_rect = rect;
+    if vm.measuring && rect.width() < d.px(245.) {
+        tools_rect.max.y -= d.px(45.);
+    }
+    let bar = if rect.width() < d.px(165.) {
+        Rect::NOTHING
+    } else {
+        toolbar(ui, t, d, tools_rect, hud_bottom, vm, response.id, cmds)
+    };
     let nav = pick.navigation(ui, rect, t, d, vm, cmds);
-    let cube = viewcube::show(ui, t, d, view, rect, response.id, cmds);
+    let cube = if cube_visible {
+        viewcube::show(ui, t, d, view, rect, response.id, cmds)
+    } else {
+        Rect::NOTHING
+    };
     // 渲染统计贴在立方体下面，所以排在它后面画；放不下就整块不画（`Rect::NOTHING`，谁也挡不住）。
     let stats = view.stats.as_ref().map_or(Rect::NOTHING, |stats| {
         stats_panel(ui, t, d, rect, stats, cube, [hud[0], hud[1], bar, nav])
@@ -562,6 +586,9 @@ fn stats_panel(
     cube: Rect,
     avoid: [Rect; 4],
 ) -> Rect {
+    if view.height() < d.px(245.) || view.width() < d.px(280.) {
+        return Rect::NOTHING;
+    }
     let rows = stats.rows();
     let font = Font::mono_meta(d);
     let inset = d.px(HUD_INSET);
@@ -931,7 +958,7 @@ fn hud_room_controls(ui: &mut Ui, t: &Tokens, d: Density, room: &RoomViewVm, cmd
     }
     if ui
         .add(widgets::chip(t, d, "退出", false))
-        .on_hover_text("退出房间视图，恢复隔离前的可见性")
+        .on_hover_text("退出房间，恢复进入前的视角和可见性")
         .clicked()
     {
         cmds.push(Cmd::Model(ModelAction::ExitIsolate));
@@ -945,6 +972,116 @@ fn hud_room_controls(ui: &mut Ui, t: &Tokens, d: Density, room: &RoomViewVm, cmd
 /// 穿到拾取与相机上——与工具栏、立方体同一条规矩。
 ///
 /// 接着渲染器时，格距读数后面还有一枚「统计」芯片：拨渲染统计（[`stats_panel`]）展开 / 收起。
+fn compact_hud(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    view: Rect,
+    vm: &WorkbenchVm,
+    cube: bool,
+    cmds: &mut Vec<Cmd>,
+) -> Rect {
+    let inset = d.px(8.);
+    let reserve = if cube {
+        viewcube::reserved_right(d)
+    } else {
+        inset
+    };
+    let width = (view.width() - inset - reserve).min(d.px(if vm.room_view.is_some() {
+        328.
+    } else {
+        192.
+    }));
+    if width < d.px(82.) || view.height() < d.px(52.) {
+        return Rect::NOTHING;
+    }
+    let rect = Rect::from_min_size(view.min + vec2(inset, inset), vec2(width, d.px(32.)));
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("compact-view-info")
+            .max_rect(rect.shrink2(vec2(d.px(5.), 0.)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    row.set_clip_rect(ui.clip_rect().intersect(rect));
+    row.painter().rect_filled(rect, radius::MD, t.bg_elevated);
+    row.painter().rect_stroke(
+        rect,
+        radius::MD,
+        Stroke::new(1., t.border),
+        egui::StrokeKind::Inside,
+    );
+    row.spacing_mut().item_spacing.x = d.px(4.);
+    if let Some(room) = &vm.room_view {
+        if row
+            .add(widgets::chip(
+                t,
+                d,
+                if width < d.px(150.) { ph::X } else { "退出" },
+                false,
+            ))
+            .on_hover_text("退出房间，恢复视角和可见性")
+            .clicked()
+        {
+            cmds.push(Cmd::Model(ModelAction::ExitIsolate));
+        }
+        if width >= d.px(170.) {
+            row.menu_button(ph::DOTS_THREE, |ui| {
+                ui.label(format!("{}  ·  成员 {}", room.room_num, room.member_count));
+                let chip = truncation_chip(room);
+                if ui
+                    .selectable_label(chip.active, chip.label)
+                    .on_hover_text(chip.hint)
+                    .clicked()
+                {
+                    cmds.push(Cmd::SetTubeTruncation(!room.truncate));
+                    ui.close();
+                }
+                let (scope, hint) = room_scope_chip(room.only_room);
+                if ui
+                    .selectable_label(room.only_room, scope)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    cmds.push(Cmd::SetRoomViewOnlyRoom(!room.only_room));
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("房间范围与直段截断");
+        }
+        row.add(
+            egui::Label::new(
+                RichText::new(&room.room_num)
+                    .font(Font::meta_strong(d))
+                    .color(t.accent_strong),
+            )
+            .truncate(),
+        )
+        .on_hover_text(format!(
+            "房间视图 · {} · 成员 {}",
+            room.room_num, room.member_count
+        ));
+    } else if let Some(view) = &vm.view3d {
+        if row
+            .add(widgets::chip(t, d, "统计", view.stats.is_some()))
+            .clicked()
+        {
+            cmds.push(Cmd::SetViewportStats(view.stats.is_none()));
+        }
+        let info =
+            grid_cell(view).map_or_else(|| "实时模型".to_owned(), |cell| format!("一格 {cell}"));
+        row.add(
+            egui::Label::new(
+                RichText::new(info)
+                    .font(Font::meta(d))
+                    .color(t.text_secondary),
+            )
+            .truncate(),
+        );
+    }
+    rect
+}
+
 fn hud(
     ui: &mut Ui,
     t: &Tokens,

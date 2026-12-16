@@ -421,13 +421,15 @@ impl App {
             Action::Open | Action::OpenChecked => {
                 // 两扇窗共用预览与确认删除两扇子窗，同时开着会抢同一个子窗：后开的顶掉先开的。
                 // 旧窗一次提交在途时不顶——回包要落回它身上。
-                if self.data_publish_state.open && self.data_publish_state.submitting {
-                    self.logs.warn(
-                        &mut self.vm.logs,
-                        "「三维数据接口」正在提交，等它回来再打开「三维数据提资」",
-                    );
+                if self.data_publish_state.submitting
+                    || self.data_publish_state.delete_confirmation_open
+                    || self.manual_data_publish_state.submitting
+                {
+                    self.logs
+                        .warn(&mut self.vm.logs, "请先完成当前提资确认或等待提交结果");
                     return;
                 }
+                self.manual_data_publish_state.open = false;
                 self.data_publish_state.open = false;
                 if matches!(action, Action::OpenChecked) {
                     self.data_handover_state.request_checked();

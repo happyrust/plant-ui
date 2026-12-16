@@ -27,7 +27,11 @@ pub fn default_room_code_publish_title() -> String {
 #[derive(Debug)]
 pub struct State {
     pub open: bool,
+    pub cancel_requested: bool,
     pub submitting: bool,
+    pending: Option<RoomCodePublishRequest>,
+    last_submitted: Option<RoomCodePublishRequest>,
+    submit_failed: bool,
     title: String,
     cells: Vec<[String; 2]>,
     selected_row: Option<usize>,
@@ -38,7 +42,11 @@ impl Default for State {
     fn default() -> Self {
         Self {
             open: false,
+            cancel_requested: false,
             submitting: false,
+            pending: None,
+            last_submitted: None,
+            submit_failed: false,
             title: default_room_code_publish_title(),
             cells: vec![[String::new(), String::new()]; 4],
             selected_row: None,
@@ -47,25 +55,58 @@ impl Default for State {
     }
 }
 
-pub fn show(ctx: &egui::Context, tokens: &Tokens, density: Density, state: &mut State) -> Vec<Cmd> {
+pub fn show(
+    ctx: &egui::Context,
+    tokens: &Tokens,
+    density: Density,
+    project: &str,
+    state: &mut State,
+) -> Vec<Cmd> {
     if !state.open {
         return Vec::new();
     }
 
     let mut commands = Vec::new();
     let mut window_open = state.open;
-    egui::Window::new("手动提资接口")
+    let mut cancel = std::mem::take(&mut state.cancel_requested);
+    egui::Window::new("手动提资")
         .id(egui::Id::unique("manual-data-publish-window"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut window_open)
         .collapsible(false)
         .resizable(false)
-        .fixed_size([density.px(620.0), density.px(320.0)])
+        .fixed_size(crate::data_publish::dialog_size(ctx, density, 620., 356.))
         .show(ctx, |ui| {
+            let count = state
+                .cells
+                .iter()
+                .filter(|row| row.iter().all(|v| !v.trim().is_empty()))
+                .count();
+            crate::data_publish::project_line(
+                ui,
+                tokens,
+                density,
+                project,
+                &format!("将提交 {count} 行设备与房间号"),
+            );
             show_contents(ui, tokens, density, state, &mut commands);
+            cancel |= std::mem::take(&mut state.cancel_requested);
         });
 
-    state.open = window_open;
+    let dirty = state.has_draft();
+    use crate::data_publish::CloseDraft;
+    let close = crate::data_publish::close_draft(
+        ctx,
+        tokens,
+        density,
+        "手动提资",
+        (!window_open || cancel) && !state.submitting,
+        dirty,
+    );
+    if close == CloseDraft::Discard {
+        *state = State::default();
+    }
+    state.open &= close == CloseDraft::Edit;
     commands
 }
 
@@ -106,6 +147,7 @@ fn show_contents(
 
     let header_h = density.px(30.0);
     let row_h = density.px(32.0);
+    let table_height = (ui.available_height() - density.px(125.)).clamp(row_h, row_h * 5.);
     let pad_x = density.px(10.0);
 
     egui::Frame::new()
@@ -136,7 +178,7 @@ fn show_contents(
             ScrollArea::vertical()
                 .id_salt("manual-data-publish-table-scroll")
                 .auto_shrink([false, false])
-                .max_height(row_h * 5.0)
+                .max_height(table_height)
                 .show(ui, |ui| {
                     ui.set_width(table_width);
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -309,7 +351,41 @@ fn show_contents(
     }
 
     ui.add_space(space::S2);
-    ui.horizontal(|ui| {
+    let incomplete = state
+        .cells
+        .iter()
+        .position(|r| r[0].trim().is_empty() != r[1].trim().is_empty());
+    let hint = if state.submitting {
+        "正在提交，请稍候".to_owned()
+    } else if let Some(index) = incomplete {
+        format!("第 {} 行不完整，请补全或清空该行", index + 1)
+    } else if state.submit_failed {
+        "提交未成功，内容已保留".to_owned()
+    } else if state.submitted_unchanged() {
+        "已提交，可查看本次回执".to_owned()
+    } else if !state.has_entries() {
+        "至少填写一组设备名称与房间号".to_owned()
+    } else {
+        "提交后可在作业跟踪中查看回执".to_owned()
+    };
+    if incomplete.is_some() {
+        ui.label(
+            RichText::new(&hint)
+                .font(Font::meta(density))
+                .color(tokens.warn),
+        );
+    } else if crate::data_publish::submit_hint(
+        ui,
+        tokens,
+        density,
+        &hint,
+        !state.submitting && (state.submit_failed || state.submitted_unchanged()),
+        state.submit_failed,
+    ) {
+        commands.push(Cmd::FocusPane(crate::workbench::Pane::Jobs));
+        state.open = false;
+    }
+    ui.horizontal_wrapped(|ui| {
         ui.set_width(ui.available_width());
         if ui.add(widgets::button(tokens, density, "添加行")).clicked() {
             state.add_row();
@@ -327,14 +403,19 @@ fn show_contents(
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let submit = ui.add_enabled(
-                !state.submitting && state.has_entries(),
+                !state.submitting && incomplete.is_none() && state.has_entries(),
                 widgets::button(tokens, density, "提交")
                     .primary()
                     .loading(state.submitting),
             );
-            if submit.clicked() {
-                state.submitting = true;
-                commands.push(Cmd::SubmitRoomCodePublish(state.request()));
+            if ui
+                .add_enabled(!state.submitting, widgets::button(tokens, density, "取消"))
+                .clicked()
+            {
+                state.cancel_requested = true;
+            }
+            if submit.on_disabled_hover_text(&hint).clicked() {
+                commands.push(state.start_publish());
             }
         });
     });
@@ -422,6 +503,50 @@ fn draw_table_header(
 }
 
 impl State {
+    fn start_publish(&mut self) -> Cmd {
+        let request = self.request();
+        self.pending = Some(request.clone());
+        self.submitting = true;
+        self.submit_failed = false;
+        Cmd::SubmitRoomCodePublish(request)
+    }
+
+    pub fn finish_publish(&mut self, success: bool) {
+        self.submitting = false;
+        self.submit_failed = !success;
+        let sent = self.pending.take();
+        if success {
+            self.last_submitted = sent;
+        }
+    }
+
+    pub fn clear_receipt(&mut self) {
+        self.last_submitted = None;
+        self.submit_failed = false;
+    }
+
+    fn submitted_unchanged(&self) -> bool {
+        let Some(sent) = &self.last_submitted else {
+            return false;
+        };
+        self.title.trim() == sent.title
+            && self
+                .cells
+                .iter()
+                .map(|[name, room]| (name.trim(), room.trim()))
+                .filter(|(name, room)| !name.is_empty() || !room.is_empty())
+                .eq(sent
+                    .room_codes
+                    .iter()
+                    .map(|r| (r.name.as_str(), r.room_code.as_str())))
+    }
+
+    fn has_draft(&self) -> bool {
+        (self.title != default_room_code_publish_title()
+            || self.cells.iter().flatten().any(|s| !s.is_empty()))
+            && !self.submitted_unchanged()
+    }
+
     fn add_row(&mut self) {
         self.cells.push([String::new(), String::new()]);
         self.selected_row = Some(self.cells.len() - 1);
@@ -474,6 +599,24 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_receipt_covers_only_the_sent_rows_and_never_hides_a_partial_edit() {
+        let mut state = State::default();
+        assert!(!state.has_draft());
+        state.cells[0] = [" P-01 ".into(), "R286".into()];
+        state.start_publish();
+        state.finish_publish(false);
+        assert!(state.has_draft());
+        state.start_publish();
+        state.cells[1][0] = "P-02".into();
+        state.finish_publish(true);
+        assert!(state.has_draft());
+        state.cells[1][0].clear();
+        assert!(!state.has_draft());
+        state.clear_receipt();
+        assert!(state.has_draft());
+    }
 
     #[test]
     fn request_trims_fields_and_omits_empty_or_incomplete_rows() {

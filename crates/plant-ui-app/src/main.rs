@@ -3033,6 +3033,7 @@ impl App {
                         || self.namespace != info.ns
                     {
                         self.vm.jobs = Default::default();
+                        self.clear_publish_receipts();
                     }
                     self.vm.project = info.project;
                     self.desi_dbs = info.db_nums;
@@ -3048,6 +3049,7 @@ impl App {
                         },
                     );
                     self.mdb = info.mdb;
+                    self.vm.access_point.mdb.clone_from(&self.mdb);
                     self.namespace = info.ns.clone();
                     self.queue_poll.observe_tree(Some(info.observed_at));
                     self.refresh_anchors.clear();
@@ -4715,10 +4717,7 @@ impl App {
                     }
                 },
                 data::Evt::DataPublish(request, result) => {
-                    self.data_publish_state.submitting = false;
-                    self.data_publish_state.delete_confirmation_open = false;
-                    self.data_publish_state.pending_request = None;
-                    self.data_publish_state.deletion_candidates.clear();
+                    self.data_publish_state.finish_publish(result.is_ok());
                     #[cfg(target_arch = "wasm32")]
                     let result = result.map(|mut response| {
                         // 网页端只把未能自动打开的地址带回表单，不再异步弹窗。
@@ -4765,10 +4764,11 @@ impl App {
                 },
                 data::Evt::DataHandover(evt) => self.settle_data_handover(ctx, evt),
                 data::Evt::RoomCodePublish(result) => {
-                    self.manual_data_publish_state.submitting = false;
+                    self.manual_data_publish_state
+                        .finish_publish(result.is_ok());
                     self.handle_publish_result(
                         ctx,
-                        "手动提资接口",
+                        "手动提资",
                         "/send_room_code_to_data_center",
                         result,
                     );
@@ -5364,8 +5364,11 @@ impl App {
                     };
                     self.vm.search = search;
                 }
-                Cmd::OpenProjectPicker => self.project_picker_state.open = true,
-                Cmd::LoadProject(_) => self.project_picker_state.open = false,
+                Cmd::OpenProjectPicker => self.project_picker_state.open(),
+                Cmd::LoadProject(_) => {
+                    self.logs
+                        .warn(&mut self.vm.logs, "此部署由服务端指定项目，未切换数据源");
+                }
                 Cmd::OpenSettings => self.settings_state.open(),
                 Cmd::ToggleCommandSplit => self.state.toggle_command_split(),
                 Cmd::ToggleQueueHeight => self.state.toggle_queue_height(),
@@ -5396,8 +5399,25 @@ impl App {
                     self.request_service_versions();
                 }
                 Cmd::RefreshVersions => self.request_service_versions(),
-                Cmd::OpenDataPublish => self.data_publish_state.open = true,
-                Cmd::OpenManualDataPublish => self.manual_data_publish_state.open = true,
+                Cmd::OpenDataPublish | Cmd::OpenManualDataPublish
+                    if self.data_handover_state.form.submitting
+                        || self.data_handover_state.form.delete_confirmation_open
+                        || self.data_publish_state.submitting
+                        || self.data_publish_state.delete_confirmation_open
+                        || self.manual_data_publish_state.submitting =>
+                {
+                    self.logs
+                        .warn(&mut self.vm.logs, "请先完成当前提资确认或等待提交结果");
+                }
+                Cmd::OpenDataPublish => {
+                    self.manual_data_publish_state.open = false;
+                    self.data_publish_state.open = true;
+                }
+                Cmd::OpenManualDataPublish => {
+                    self.data_handover_state.open = false;
+                    self.data_publish_state.open = false;
+                    self.manual_data_publish_state.open = true;
+                }
                 Cmd::DataHandover(action) => self.apply_data_handover(action),
                 #[cfg(target_arch = "wasm32")]
                 Cmd::SubmitDataPublish(request) if !sim::enabled() => {
@@ -5418,7 +5438,10 @@ impl App {
                         })
                         .is_err()
                     {
-                        self.data_publish_state.submitting = false;
+                        self.data_publish_state.finish_publish(false);
+                        self.vm
+                            .jobs
+                            .receipt("普通提资", false, "数据请求线程不可用");
                         self.logs.error(
                             &mut self.vm.logs,
                             "提交数据发布请求失败",
@@ -5513,7 +5536,10 @@ impl App {
                         })
                         .is_err()
                     {
-                        self.manual_data_publish_state.submitting = false;
+                        self.manual_data_publish_state.finish_publish(false);
+                        self.vm
+                            .jobs
+                            .receipt("手动提资", false, "数据请求线程不可用");
                         self.logs.error(
                             &mut self.vm.logs,
                             "手动提资请求发送失败",
@@ -5680,6 +5706,7 @@ impl App {
                     });
                 }
                 Cmd::ReconnectQueueFeed => self.reopen_queue_feed(ctx),
+                Cmd::PreviewRoom(room) => self.request_room(room, RoomTarget::Pane),
                 Cmd::FocusRoom(room) => dirty |= self.focus_room(room),
                 Cmd::ShowRoomModel(room) => {
                     self.show_room_model(room);
@@ -5711,6 +5738,8 @@ impl App {
                 Cmd::SetViewportStats(on) => self.set_viewport_stats(on),
                 Cmd::FocusPane(pane) => self.state.focus(pane),
                 Cmd::ToggleDock(side) => self.state.toggle_dock(side),
+                Cmd::ToggleFocusView => self.state.toggle_focus(),
+                Cmd::ResetWorkbenchLayout => self.state.reset_layout(),
                 Cmd::OpenRoomBrowser => {
                     self.room_browser_state.open = true;
                     // 全表在途时只开窗不重发：这查询几十秒级，叠一份是纯浪费。
@@ -5804,9 +5833,14 @@ impl App {
                         // 隔离/恢复不写树的 pending 方向账——真实可见性会沿
                         // render_dirty 那条既有链路流回眼睛（ADR-0016）。
                         plant_ui::ModelAction::ExitIsolate => {
+                            let camera = self.room_view.return_camera();
                             self.leave_room_view();
                             self.view3d_commands
                                 .push(Cmd::Model(plant_ui::ModelAction::ExitIsolate));
+                            if let Some(pose) = camera {
+                                self.supersede_camera_intents();
+                                self.view3d_commands.push(Cmd::RestoreCamera(pose));
+                            }
                         }
                         action => self.view3d_commands.push(Cmd::Model(action)),
                     }
@@ -8194,8 +8228,14 @@ impl App {
         self.sync_update_notice();
     }
 
-    fn reset_for_reconnect(&mut self) {
+    fn clear_publish_receipts(&mut self) {
         self.data_handover_state.endpoint_changed();
+        self.data_publish_state.clear_receipt();
+        self.manual_data_publish_state.clear_receipt();
+    }
+
+    fn reset_for_reconnect(&mut self) {
+        self.clear_publish_receipts();
         self.drop_stale_handover_check();
         self.clear_room_xray();
         self.room_panel_cache.clear();
@@ -12825,7 +12865,42 @@ impl App {
             self.sent_look = Some(look);
             self.view3d_commands.push(Cmd::SetViewportLook(look));
         }
-        let mut cmds = workbench::show(ui, &t, d, &self.vm, &self.queue, &mut self.state);
+        // Route cancellation before the canvas, otherwise the same Esc may
+        // also stop measurement, close a filter or change the active selection.
+        if (self.manual_data_publish_state.open
+            || self.data_publish_state.open
+            || self.data_handover_state.open)
+            && !self.project_picker_state.open
+            && !self.settings_state.open
+            && !self.help_state.help_open
+            && !self.help_state.about_open
+            && !self.room_browser_state.open
+            && !self.model_update_state.open
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|mem| mem.top_modal_layer().is_none())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if self.manual_data_publish_state.open {
+                self.manual_data_publish_state.cancel_requested = true;
+            } else if self.data_publish_state.open {
+                self.data_publish_state.cancel_top();
+            } else {
+                self.data_handover_state.cancel_top();
+            }
+        }
+        let picker_open = self.project_picker_state.open;
+        let picker_commands =
+            project_picker::show(ui.ctx(), &t, d, &mut self.project_picker_state, &self.vm);
+        let mut cmds = if picker_open {
+            // Keep the scene painted, but don't route background gestures or shortcuts.
+            ui.scope(|ui| {
+                ui.disable();
+                workbench::show(ui, &t, d, &self.vm, &self.queue, &mut self.state);
+            });
+            picker_commands
+        } else {
+            workbench::show(ui, &t, d, &self.vm, &self.queue, &mut self.state)
+        };
         cmds.extend(data_publish::show(
             ui.ctx(),
             &t,
@@ -12852,6 +12927,7 @@ impl App {
             ui.ctx(),
             &t,
             d,
+            &self.vm.project,
             &mut self.manual_data_publish_state,
         ));
         cmds.extend(model_update::show(
@@ -12894,12 +12970,6 @@ impl App {
             d,
             &self.rooms_overview,
             &mut self.room_browser_state,
-        ));
-        cmds.extend(project_picker::show(
-            ui.ctx(),
-            &t,
-            d,
-            &mut self.project_picker_state,
         ));
         self.refresh_mesh_dir_status();
         let saved = settings::show(ui.ctx(), &t, d, &mut self.settings_state);
@@ -12972,7 +13042,7 @@ impl App {
             }
             if moved || data_moved {
                 self.vm.jobs = Default::default();
-                self.data_handover_state.endpoint_changed();
+                self.clear_publish_receipts();
                 self.drop_stale_handover_check();
                 self.request_service_versions();
             }

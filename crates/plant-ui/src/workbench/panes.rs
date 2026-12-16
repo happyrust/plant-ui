@@ -103,6 +103,7 @@ pub fn dock_style(ui: &Ui, t: &Tokens, d: Density) -> DockStyle {
     s.tab.hovered.corner_radius = CornerRadius::ZERO;
 
     s.separator.width = 1.0;
+    s.separator.extra = d.px(110.);
     s.separator.color_idle = t.border;
     s.separator.color_hovered = t.accent;
     s.separator.color_dragged = t.accent_strong;

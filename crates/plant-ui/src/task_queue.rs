@@ -1924,7 +1924,10 @@ fn mine(indexed: &HashMap<&str, &TaskEntry>, project: &str, task_id: &str) -> bo
 /// 任务表只补计时、单元计数与终态历史。同一个 dbnum 至多两行——一行运行中、一行排队中，
 /// 下面那行要说清自己是「上一批冻结之后新存的会话」，不能让人以为是重复项。
 pub fn rows(vm: &Vm) -> Vec<RowVm> {
-    let tasks = index_tasks(vm);
+    rows_with_index(vm, &index_tasks(vm))
+}
+
+fn rows_with_index(vm: &Vm, tasks: &HashMap<&str, &TaskEntry>) -> Vec<RowVm> {
     // 欠账与「上一批在跑」也先收成索引：逐行扫 `pending` / `queue.rows` 同样是
     // 积压态的平方项。
     let mut owed: HashMap<u32, usize> = HashMap::new();
@@ -1971,7 +1974,7 @@ pub fn rows(vm: &Vm) -> Vec<RowVm> {
     let mut position = 0usize;
 
     for row in &vm.queue.rows {
-        if !mine(&tasks, &vm.project, &row.task_id) {
+        if !mine(tasks, &vm.project, &row.task_id) {
             continue;
         }
         let entry = tasks.get(row.task_id.as_str()).copied();
@@ -2172,8 +2175,36 @@ pub fn dead_letters(vm: &Vm) -> usize {
 /// 状态栏那一格要的几个数。与面板共用同一份行推导——同一组数字两处各数各的，
 /// 迟早会对不上。
 pub fn status(vm: &Vm) -> crate::vm::QueueStatusVm {
-    let all = rows(vm);
+    let tasks = index_tasks(vm);
+    let all = rows_with_index(vm, &tasks);
+    let current = vm.loaded && !vm.monitoring_off && vm.error.is_none() && vm.tasks_error.is_none();
+    // The API can paginate by creation time. Compare actual completion times,
+    // falling back to the original order on ties and missing dates.
+    let done = all
+        .iter()
+        .filter(|r| current && r.phase.terminal())
+        .rev()
+        .map(|row| {
+            let at = tasks
+                .get(row.task_id.as_str())
+                .and_then(|entry| entry.finished_at.as_deref())
+                .and_then(parse);
+            (at, row)
+        });
+    let latest = done
+        .clone()
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, r)| (r.dbnum, r.phase));
+    let incident = done
+        .filter(|(_, r)| {
+            matches!(r.phase, Phase::Failed | Phase::Partial) && !r.task_id.trim().is_empty()
+        })
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, r)| (r.dbnum, r.task_id.clone()));
     crate::vm::QueueStatusVm {
+        latest,
+        incident,
+        unavailable: vm.error.is_some() || vm.tasks_error.is_some(),
         active: all.iter().filter(|row| row.phase.active()).count(),
         paused: vm.paused(),
         filtered_out: filtered_out(vm),
@@ -5259,6 +5290,51 @@ mod tests {
             start_sesno: start,
             end_sesno: end,
         }
+    }
+
+    #[test]
+    fn status_uses_finished_time_across_offsets_and_never_guesses_a_missing_task_id() {
+        let timed = |id, db, phase, stamp: &str| {
+            let mut task = entry(id, db, phase);
+            task.finished_at = Some(stamp.to_owned());
+            task
+        };
+        let mut state = vm(
+            vec![],
+            vec![
+                timed("first", 3, "failed", "2026-07-30T14:40:00+08:00"),
+                timed("later", 5, "partial", "2026-07-30T07:10:00Z"),
+                timed("last", 6, "succeeded", "2026-07-30T15:45:00+08:00"),
+            ],
+        );
+        assert_eq!(status(&state).latest, Some((6, Phase::Succeeded)));
+        assert_eq!(status(&state).incident, Some((5, "later".to_owned())));
+        state.tasks = vec![timed(" ", 7, "failed", "2026-07-30T18:15:00+08:00")];
+        assert!(status(&state).incident.is_none());
+    }
+
+    #[test]
+    fn status_incident_is_scoped_and_disappears_for_a_stale_snapshot() {
+        let mut other = entry("unrelated", 91, "failed");
+        other.project = "Other".into();
+        let mut state = vm(
+            vec![],
+            vec![
+                other,
+                entry("ok", 42, "succeeded"),
+                entry("bad", 31, "partial"),
+            ],
+        );
+        state.loaded = true;
+        let bar = status(&state);
+        assert_eq!(bar.latest, Some((42, Phase::Succeeded)));
+        assert_eq!(bar.incident, Some((31, "bad".to_owned())));
+        assert_eq!(bar.active, 0);
+        state.tasks_error = Some("offline".into());
+        assert!(status(&state).incident.is_none());
+        state.tasks_error = None;
+        state.monitoring_off = true;
+        assert!(status(&state).latest.is_none());
     }
 
     fn entry(task_id: &str, dbnum: u32, state: &str) -> TaskEntry {
