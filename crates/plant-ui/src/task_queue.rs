@@ -3532,13 +3532,13 @@ fn header(ui: &mut Ui, t: &Tokens, d: Density, actions: bool) {
     for (x, name) in [
         (c.db, "设计库"),
         (c.ty, "类型"),
-        (c.window, "保存窗口"),
+        (c.window, if c.compact { "" } else { "保存窗口" }),
         (c.state, "状态"),
         (c.note, "进度 / 说明"),
     ] {
         let g = layout(ui, name, Font::micro(d));
         // 面板窄的时候靠右的列会被挤没（行里的说明另起一行）：放不下的表头不画，不压到「计时 / 结果」上（GitHub #29）。
-        if x + g.size().x + d.px(6.0) > timer_left {
+        if name.is_empty() || x + g.size().x + d.px(6.0) > timer_left {
             continue;
         }
         ui.painter()
@@ -3549,7 +3549,7 @@ fn header(ui: &mut Ui, t: &Tokens, d: Density, actions: bool) {
         timer,
         t.text_muted,
     );
-    if actions {
+    if actions && !c.actions_below {
         let g = layout(ui, "操作", Font::micro(d));
         ui.painter().galley(
             pos2(c.action, rect.center().y - g.size().y / 2.0),
@@ -3560,6 +3560,8 @@ fn header(ui: &mut Ui, t: &Tokens, d: Density, actions: bool) {
 }
 
 struct Cols {
+    compact: bool,
+    actions_below: bool,
     dot: f32,
     db: f32,
     ty: f32,
@@ -3582,19 +3584,13 @@ struct Cols {
     right: f32,
 }
 
-/// 七个列位。
-///
-/// 左边四列按内容定宽（库号、类型、保存窗口都是定长的），「状态」与
-/// 「进度 / 说明」分掉剩下的宽度。**不能照画板那 1024 写死列位**：dock 里这块面板
-/// 可宽可窄，默认布局下它只有六百点上下，写死的话说明列会整个被挤掉——而
-/// 「上一批已冻结」那句恰恰是「同一个 dbnum 两行不是重复项」的全部依据。
-///
-/// 窄到连状态列都摆不下时，说明列让位给状态：一行先要说清它在干什么。
-/// 挤掉的说明由调用点在行下面另起一行补上，不会丢。
+/// 宽面板单行。窄面板把保存窗口和计时并排放在第二行，状态独占首行的剩余空间。
+/// 连这两行也放不下时，操作按钮下移，给文字留出整行宽度。
 fn cols(rect: Rect, d: Density, actions: bool) -> Cols {
     let pad = d.px(14.0);
     let right = rect.right() - pad;
-    let window = rect.left() + d.px(168.0);
+    // 类型标签后面还有模型来源、判决两枚图标。
+    let window = rect.left() + d.px(190.0);
     // 操作列只在 `/dbnums` 给了行的时候存在：判据全部来自那张表，没有它
     // 按钮一颗都画不出来，留一列空白只会让人以为坏了。三枚按钮：「提前执行」
     // 74 点 + 「重算模型（整库）」44 点 + 「清理模型（整库）」44 点（`Btn` 空标签 =
@@ -3611,20 +3607,30 @@ fn cols(rect: Rect, d: Density, actions: bool) -> Cols {
     } else {
         right
     };
-    let timer_right = if actions { action - d.px(10.0) } else { right };
-    // 时间对比会话号长（`08-01 09:12 → 08-07 14:33` vs `sesno 1 024 → 1 038`），
-    // 这一列随 ADR-0019 从 150 加宽到 180。
-    let after_window = window + d.px(180.0);
-    let note_end = timer_right - d.px(80.0);
-    let room = (note_end - after_window).max(0.0);
-    let state_w = d.px(168.0).min(room);
+    // 留足 28 点缩进、186 点保存窗口和 104 点长计时。
+    let actions_below = actions && action - rect.left() < d.px(28.0 + 186.0 + 104.0 + 10.0);
+    let timer_right = if actions && !actions_below {
+        action - d.px(10.0)
+    } else {
+        right
+    };
+    let after_window = window + d.px(186.0);
+    let compact = timer_right - after_window < d.px(168.0 + 104.0);
+    let state = if compact { window } else { after_window };
+    let note_end = if compact {
+        timer_right
+    } else {
+        timer_right - d.px(104.0)
+    };
     Cols {
+        compact,
+        actions_below,
         dot: rect.left() + pad,
         db: rect.left() + d.px(28.0),
         ty: rect.left() + d.px(108.0),
         window,
-        state: after_window,
-        note: after_window + state_w,
+        state,
+        note: (state + d.px(168.0)).min(note_end),
         note_end,
         timer_right,
         action,
@@ -3673,7 +3679,10 @@ fn queue_row(
     vm: &Vm,
     cmds: &mut Vec<Cmd>,
 ) -> (egui::Response, bool) {
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), d.px(ROW_H)));
+    let c = cols(ui.available_rect_before_wrap(), d, actions);
+    let row_h = d.px(ROW_H);
+    let height = if c.actions_below { 2.0 * row_h } else { row_h };
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
     let resp = ui.interact(rect, row_id(&row.task_id), Sense::click());
     if !ui.is_rect_visible(rect) {
         return (resp, true);
@@ -3686,16 +3695,29 @@ fn queue_row(
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, t.bg_hover);
     }
-    let c = cols(rect, d, actions);
-    let mid = rect.center().y;
+    let top = rect.top();
+    let timer_text = match &row.timer {
+        Timer::Queued(Some(elapsed)) => format!("已排 {}", clock(*elapsed)),
+        Timer::Running(Some(elapsed)) => format!("已用 {}", clock(*elapsed)),
+        Timer::Finished(Some(at)) => format!("{at} 结束"),
+        // 计时缺席就整格不画：一个从 0 开始爬的秒表比没有秒表更能骗人。
+        _ => String::new(),
+    };
+    let split = c.compact && (!row.window.is_empty() || !timer_text.is_empty());
+    let mid = top + row_h * if split { 0.25 } else { 0.5 };
+    let time_y = if split { top + row_h * 0.75 } else { mid };
+    let buttons = Rect::from_min_max(
+        pos2(rect.left(), rect.bottom() - row_h),
+        rect.right_bottom(),
+    );
     if actions && *gate != EarlyRun::Hidden {
-        early_run_button(ui, t, d, rect, &c, row.task_id.as_str(), gate, vm, cmds);
+        early_run_button(ui, t, d, buttons, &c, row.task_id.as_str(), gate, vm, cmds);
     }
     if actions && *rebuild != ModelRebuild::Hidden {
-        model_rebuild_button(ui, t, d, rect, &c, row.task_id.as_str(), rebuild, vm, cmds);
+        model_rebuild_button(ui, t, d, buttons, &c, row.task_id.as_str(), rebuild, vm, cmds);
     }
     if actions && *cleanup != ModelCleanup::Hidden {
-        model_cleanup_button(ui, t, d, rect, &c, row.task_id.as_str(), cleanup, vm, cmds);
+        model_cleanup_button(ui, t, d, buttons, &c, row.task_id.as_str(), cleanup, vm, cmds);
     }
 
     ui.painter()
@@ -3778,7 +3800,7 @@ fn queue_row(
     }
     text_at(
         ui,
-        pos2(c.window, mid),
+        pos2(if c.compact { c.db } else { c.window }, time_y),
         &row.window,
         Font::mono_meta(d),
         t.text_muted,
@@ -3793,13 +3815,6 @@ fn queue_row(
             .galley(pos2(c.state, mid - g.size().y / 2.0), g, tone);
     }
 
-    let timer_text = match &row.timer {
-        Timer::Queued(Some(elapsed)) => format!("已排 {}", clock(*elapsed)),
-        Timer::Running(Some(elapsed)) => format!("已用 {}", clock(*elapsed)),
-        Timer::Finished(Some(at)) => format!("{at} 结束"),
-        // 计时缺席就整格不画：一个从 0 开始爬的秒表比没有秒表更能骗人。
-        _ => String::new(),
-    };
     if !timer_text.is_empty() {
         let color = match &row.timer {
             Timer::Running(_) => t.text_secondary,
@@ -3807,7 +3822,7 @@ fn queue_row(
         };
         let g = layout(ui, &timer_text, Font::mono_meta(d));
         ui.painter().galley(
-            pos2(c.timer_right - g.size().x, mid - g.size().y / 2.0),
+            pos2(c.timer_right - g.size().x, time_y - g.size().y / 2.0),
             g,
             color,
         );
@@ -7263,6 +7278,63 @@ mod tests {
             },
         ];
         model
+    }
+
+    #[test]
+    fn web_queue_keeps_both_timestamps_clear_of_icons_and_elapsed_time() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::web_definitions(None));
+        let t = crate::style::theme_tokens::current();
+        let model = crowded();
+        let mut row = rows(&model).remove(0);
+        row.model_source = Some(ModelSource::Database);
+        row.verdict = Some(Verdict::Lagging);
+        row.verdict_label = Some("落后".into());
+        row.window = "08-01 09:12 → 08-07 14:33".into();
+        row.timer = Timer::Running(Some(Duration::from_secs(366_123)));
+        row.phase = Phase::Generating;
+        row.units_done = Some(127);
+        row.total_units = Some(512);
+        for d in Density::ALL {
+            for width in [380.0, 480.0, 550.0, 640.0, 820.0, 1024.0] {
+                for actions in [true, false] {
+                    let panel = panel_rect(vec2(width, 160.0));
+                    let mut texts = Vec::new();
+                    for _ in 0..2 {
+                        texts = painted_in(&ctx, "queue-web-fonts", panel, |ui| {
+                            header(ui, &t, d, actions);
+                            queue_row(
+                                ui,
+                                &t,
+                                d,
+                                &row,
+                                false,
+                                false,
+                                actions,
+                                &EarlyRun::Running,
+                                &ModelRebuild::NeedsInit,
+                                &ModelCleanup::NeedsInit,
+                                &model,
+                                &mut Vec::new(),
+                            );
+                        });
+                    }
+                    for label in [
+                        row.window.as_str(),
+                        "已用 101:42:03",
+                        "DESI",
+                        &row.state_text(false),
+                    ] {
+                        assert!(
+                            texts.iter().any(|(text, _)| text == label),
+                            "{label}: {texts:?}"
+                        );
+                    }
+                    let found = illegible(&texts, panel);
+                    assert!(found.is_empty(), "{d:?} {width} {actions}: {found:#?}");
+                }
+            }
+        }
     }
 
     /// 面板窄的时候不许叠字，也不许画到面板外面：通道正常、断开、不订阅三种，计数少的与多的各来一遍。

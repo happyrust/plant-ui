@@ -40,6 +40,8 @@ mod startup;
 mod virtual_hole;
 mod virtual_hole_pick;
 mod virtual_hole_session;
+#[cfg(target_arch = "wasm32")]
+mod web_fonts;
 
 use std::collections::{HashMap, HashSet};
 use web_time::{Duration, Instant};
@@ -64,6 +66,7 @@ use egui;
 use logs::Retry;
 use plant_ui::data_publish::{self, State as DataPublishState};
 use plant_ui::fonts;
+use plant_ui::help::product_title;
 use plant_ui::manual_data_publish::{self, State as ManualDataPublishState};
 use plant_ui::model_mutation;
 use plant_ui::model_update::{
@@ -126,9 +129,6 @@ fn main() {
 fn main() {}
 
 #[cfg(target_arch = "wasm32")]
-static WEB_ASSETS_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn preload_font(bytes: Vec<u8>) {
     fonts::set_web_regular_font(bytes);
@@ -173,7 +173,6 @@ pub fn start(canvas: String, config_json: String) -> Result<(), wasm_bindgen::Js
         .apply(plant_ui::ViewportLook::default());
     settings_store::set_browser_look(look);
     let assets_url = config.assets_url.unwrap_or_else(|| "assets".into());
-    let _ = WEB_ASSETS_URL.set(assets_url.clone());
     queue_schedule::listen();
     run(&canvas, assets_url);
     Ok(())
@@ -445,9 +444,9 @@ fn run_gallery(scene: &str) -> eframe::Result {
     let app = gallery::GalleryApp::with_scene(scene);
     // 场景窗口的标题带上场景名：一眼看得出这不是主程序。
     let title = if scene.is_empty() {
-        "rs-plant".to_owned()
+        product_title()
     } else {
-        format!("rs-plant 画廊 · {scene}")
+        format!("{} 画廊 · {scene}", product_title())
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -460,9 +459,8 @@ fn run_gallery(scene: &str) -> eframe::Result {
         options,
         Box::new(move |cc| {
             let (defs, _warnings) = fonts::definitions();
-            let weights_ready = defs.font_data.contains_key(fonts::MEDIUM);
             cc.egui_ctx.set_fonts(defs);
-            set_weight_families_ready(weights_ready);
+            set_weight_families_ready(true);
             theme_tokens::apply(&cc.egui_ctx, &Tokens::of(dark), Density::Standard);
             Ok(Box::new(app))
         }),
@@ -471,7 +469,7 @@ fn run_gallery(scene: &str) -> eframe::Result {
 
 fn run(canvas: &str, asset_root: String) {
     let window = Window {
-        title: "rs-plant".into(),
+        title: product_title(),
         resolution: (1600_u32, 1000_u32).into(),
         ..Default::default()
     };
@@ -789,7 +787,6 @@ fn reply_screenshot_to_egui(captured: On<ScreenshotCaptured>, replies: Query<&Sc
 fn show_app(
     mut contexts: EguiContexts,
     mut app: bevy::prelude::Local<Option<App>>,
-    #[cfg(target_arch = "wasm32")] mut web_font_applied: bevy::prelude::Local<bool>,
     mut view3d: bevy::prelude::ResMut<plant_ui_view3d::View3d>,
     tasks: bevy_wasm_tasks::Tasks,
     windows: bevy::prelude::Query<&Window, bevy::prelude::With<bevy::window::PrimaryWindow>>,
@@ -799,63 +796,16 @@ fn show_app(
     if first_frame {
         attach_inspection(ctx);
         #[cfg(target_arch = "wasm32")]
-        if fonts::has_web_regular_font() {
-            *web_font_applied = true;
-        } else {
-            let ctx_clone = ctx.clone();
-            let assets_url = WEB_ASSETS_URL
-                .get()
-                .cloned()
-                .unwrap_or_else(|| "assets".into());
-            wasm_bindgen_futures::spawn_local(async move {
-                let primary = format!(
-                    "{}/fonts/AlibabaPuHuiTi-2-55-Regular.ttf",
-                    assets_url.trim_end_matches('/')
-                );
-                let fallback = "/assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf".to_owned();
-                let mut candidates = vec![primary];
-                if candidates[0] != fallback {
-                    candidates.push(fallback);
-                }
-                let mut loaded = false;
-                for url in &candidates {
-                    let mut req = ehttp::Request::get(url);
-                    req.timeout = Some(std::time::Duration::from_secs(30));
-                    if let Ok(resp) = crate::http::fetch(req).await {
-                        if resp.ok && fonts::set_web_regular_font(resp.bytes) {
-                            let (defs, _) = fonts::definitions();
-                            ctx_clone.set_fonts(defs);
-                            ctx_clone.request_repaint();
-                            loaded = true;
-                            break;
-                        }
-                    }
-                }
-                if !loaded && !fonts::has_web_regular_font() {
-                    console_warn(&format!(
-                        "常规中文字体加载失败，已尝试: {}",
-                        candidates.join(", ")
-                    ));
-                }
-            });
-        }
+        web_fonts::install(ctx);
     }
     let app = app.get_or_insert_with(|| {
         let (defs, warnings) = fonts::definitions();
-        let weights_ready = defs.font_data.contains_key(fonts::MEDIUM);
         ctx.set_fonts(defs);
         // Bevy 在当前 egui pass 结束后才应用 set_fonts；本帧启用命名字体会直接 panic。
         set_weight_families_ready(false);
         theme_tokens::apply(ctx, &Tokens::light(), Density::Standard);
-        App::new(ctx.clone(), warnings, weights_ready, &tasks)
+        App::new(ctx.clone(), warnings, &tasks)
     });
-    #[cfg(target_arch = "wasm32")]
-    if !*web_font_applied && fonts::has_web_regular_font() {
-        let (defs, _) = fonts::definitions();
-        ctx.set_fonts(defs);
-        ctx.request_repaint();
-        *web_font_applied = true;
-    }
     if !first_frame && app.font_weights_pending {
         app.font_weights_pending = false;
         set_weight_families_ready(true);
@@ -2816,7 +2766,6 @@ impl App {
     fn new(
         ctx: egui::Context,
         font_warnings: Vec<String>,
-        font_weights_pending: bool,
         tasks: &bevy_wasm_tasks::Tasks<'_>,
     ) -> Self {
         let startup = settings_store::startup();
@@ -2998,7 +2947,7 @@ impl App {
             checked_mesh_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
             mesh_dir_pick: None,
-            font_weights_pending,
+            font_weights_pending: true,
             sent_viewport_grid: None,
             sent_look: None,
         };

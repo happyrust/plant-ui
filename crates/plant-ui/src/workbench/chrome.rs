@@ -43,26 +43,11 @@ pub fn title_bar(
                 ui.spacing_mut().item_spacing.x = space::S2;
                 logo(ui, t, d);
                 ui.label(
-                    RichText::new("布置平台")
+                    RichText::new(crate::help::PRODUCT_NAME)
                         .font(Font::strong(d))
                         .color(t.text_primary),
                 );
                 version_badge(ui, t, d, vm, cmds);
-                // 连接成功前没有工程标识，这一段整体不画（不摆空芯片）。
-                if !vm.project.is_empty() {
-                    divider(ui, t, d);
-                    ui.add(widgets::status_tag(
-                        t,
-                        d,
-                        &format!("项目名 {}", vm.project),
-                        Status::Info,
-                    ));
-                    ui.label(
-                        RichText::new(format!("项目代号 {}", vm.project_code))
-                            .font(Font::mono_meta(d))
-                            .color(t.text_muted),
-                    );
-                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // 空间管理摆在最右上角（对齐设计稿）：right_to_left 里最先添加 = 最靠角。
@@ -81,6 +66,32 @@ pub fn title_bar(
                     user_badge(ui, t, d, vm);
                     divider(ui, t, d);
                     super::search::search_box(ui, t, d, vm, search, cmds);
+
+                    // 标题和搜索先占位，工程信息从左填入余下的空隙。窄屏仍可在头像悬浮层查看。
+                    if !vm.project.is_empty() {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let name = format!("项目名 {}", vm.project);
+                            let tag = ui.painter().layout_no_wrap(
+                                name.clone(),
+                                Font::mono_micro(d),
+                                t.text_primary,
+                            );
+                            let tag_width = tag.size().x + 2.0 * d.px(7.0);
+                            if ui.available_width() < 1.0 + space::S2 + tag_width {
+                                return;
+                            }
+                            divider(ui, t, d);
+                            ui.add(widgets::status_tag(t, d, &name, Status::Info));
+                            let code = format!("项目代号 {}", vm.project_code);
+                            let label =
+                                ui.painter()
+                                    .layout_no_wrap(code, Font::mono_meta(d), t.text_muted);
+                            if !vm.project_code.is_empty() && label.size().x <= ui.available_width()
+                            {
+                                ui.label(label);
+                            }
+                        });
+                    }
                 });
             });
         });
@@ -295,13 +306,12 @@ pub fn command_bar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: 
                         ui.close();
                     }
                     ui.separator();
-                    let ver_tag = crate::help::app_version_tag();
                     if ui
                         .add(command_menu_action(
                             d,
                             ph::INFO,
-                            "关于 布置平台",
-                            &ver_tag,
+                            crate::help::ABOUT_TITLE,
+                            crate::help::PRODUCT_VERSION,
                         ))
                         .clicked()
                     {
@@ -741,7 +751,7 @@ fn logo(ui: &mut Ui, t: &Tokens, d: Density) {
 }
 
 fn version_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
-    let tag = crate::help::app_version_tag();
+    let tag = crate::help::PRODUCT_VERSION.to_owned();
     let galley = ui
         .painter()
         .layout_no_wrap(tag.clone(), Font::mono_micro(d), t.text_secondary);
@@ -802,15 +812,20 @@ fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
     } else {
         t.text_secondary
     };
-    let label_galley = ui.painter().layout_no_wrap(
-        label_text,
-        Font::meta(d),
-        text_color,
-    );
+    let label_galley = ui
+        .painter()
+        .layout_no_wrap(label_text, Font::meta(d), text_color);
     let pad_x = d.px(6.0);
     let avatar_size = d.px(22.0);
     let gap = d.px(6.0);
-    let pill_w = pad_x + avatar_size + gap + label_galley.size().x + pad_x;
+    // 长账号也要给搜索框留出一段可输入的宽度。
+    let full_width = 2.0 * pad_x + avatar_size + gap + label_galley.size().x;
+    let show_label = full_width <= d.px(240.0) && full_width + d.px(150.0) <= ui.available_width();
+    let pill_w = if show_label {
+        full_width
+    } else {
+        2.0 * pad_x + avatar_size
+    };
     let pill_h = d.px(28.0);
 
     let (rect, resp) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
@@ -835,11 +850,13 @@ fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
             initial_galley,
             avatar_fg,
         );
-        let text_pos = pos2(
-            rect.left() + pad_x + avatar_size + gap,
-            rect.center().y - label_galley.size().y * 0.5,
-        );
-        ui.painter().galley(text_pos, label_galley, text_color);
+        if show_label {
+            let text_pos = pos2(
+                rect.left() + pad_x + avatar_size + gap,
+                rect.center().y - label_galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, label_galley, text_color);
+        }
     }
 
     resp.on_hover_ui(|ui| user_detail_popup(ui, t, d, vm));
@@ -1370,7 +1387,90 @@ mod tests {
     }
 
     #[test]
-    fn title_bar_renders_frontend_version_and_tooltip_lists_backend_versions() {
+    fn web_title_and_search_share_the_bar_at_high_zoom() {
+        use crate::style::tokens::{Density, Tokens};
+        use egui::{Pos2, Rect, Shape, vec2};
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::web_definitions(None));
+        let mut vm = crate::vm::WorkbenchVm {
+            project: "乙烯装置".into(),
+            project_code: "1516".into(),
+            ..Default::default()
+        };
+        let mut search = crate::workbench::search::State::default();
+        let t = Tokens::light();
+        for d in Density::ALL {
+            for width in [560.0, 750.0, 960.0, 1500.0] {
+                for account in ["龘鑫淼", &"工程设计".repeat(24)] {
+                    vm.user = account.into();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 180.0));
+                    let mut labels = Vec::new();
+                    let mut field = None;
+                    for _ in 0..2 {
+                        ctx.begin_pass(egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        });
+                        egui::Area::new(egui::Id::unique("web-title"))
+                            .fixed_pos(screen.min)
+                            .fade_in(false)
+                            .show(&ctx, |ui| {
+                                ui.set_width(width);
+                                super::title_bar(
+                                    ui,
+                                    &t,
+                                    d,
+                                    &vm,
+                                    Default::default(),
+                                    &mut search,
+                                    &mut Vec::new(),
+                                );
+                            });
+                        let mut output = ctx.end_pass();
+                        output.textures_delta.clear();
+                        labels.clear();
+                        field = None;
+                        for clipped in output.shapes {
+                            match clipped.shape {
+                                Shape::Text(text) => labels.push((
+                                    text.galley.text().to_owned(),
+                                    text.galley.rect.translate(text.pos.to_vec2()),
+                                )),
+                                Shape::Rect(r) if r.fill == t.bg_input => field = Some(r.rect),
+                                _ => {}
+                            }
+                        }
+                    }
+                    let field = field.unwrap_or_else(|| panic!("{d:?} {width}: {labels:?}"));
+                    for name in [crate::help::PRODUCT_NAME, crate::help::PRODUCT_VERSION] {
+                        let (_, rect) = labels.iter().find(|(s, _)| s == name).unwrap();
+                        assert!(
+                            rect.right() < field.left(),
+                            "{d:?} {width}: {field:?} {labels:?}"
+                        );
+                    }
+                    assert!(
+                        labels.iter().any(|(s, _)| s.starts_with("搜索")),
+                        "{labels:?}"
+                    );
+                    if width == 1500.0 {
+                        assert!(
+                            labels.iter().any(|(s, _)| s == "项目名 乙烯装置"),
+                            "{labels:?}"
+                        );
+                        assert!(labels.iter().any(|(s, _)| s == "项目代号 1516"));
+                    }
+                    for (_, rect) in labels.iter().filter(|(s, _)| s.starts_with("项目")) {
+                        assert!(rect.right() < field.left(), "{labels:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn title_bar_renders_product_version_and_tooltip_lists_build_versions() {
         let mut vm = crate::vm::WorkbenchVm::default();
         vm.versions.backend_version = "0.1.55".into();
         vm.versions.data_service_version = "0.2".into();
@@ -1389,8 +1489,8 @@ mod tests {
             super::title_bar(ui, &t, d, &vm, vis, &mut search, &mut cmds);
             super::command_bar(ui, &t, d, &vm, &mut cmds);
         });
-        assert!(rendered.contains("布置平台"), "{rendered}");
-        assert!(rendered.contains(&crate::help::app_version_tag()), "{rendered}");
+        assert!(rendered.contains("三维布置平台"), "{rendered}");
+        assert!(rendered.contains("V1.0"), "{rendered}");
         assert!(rendered.contains("帮助"), "{rendered}");
     }
 }

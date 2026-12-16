@@ -37,7 +37,8 @@ Copy-Item (Join-Path $backendRoot "DbOption.toml") $backendRelease
 Copy-Item (Join-Path $backendRoot "bin") $backendRelease -Recurse
 Copy-Item (Join-Path $backendRoot "resource") $backendRelease -Recurse
 Copy-Item (Join-Path $backendRoot "rs_surreal") $backendRelease -Recurse
-Copy-Item (Join-Path $uiRoot "web\public") (Join-Path $backendRelease "web") -Recurse
+# Web 字体已嵌入 WASM，三份完整普惠体只复制到桌面端。
+Copy-Item (Join-Path $uiRoot "web\public") (Join-Path $backendRelease "web") -Recurse -Exclude 'AlibabaPuHuiTi-2-*.ttf'
 Copy-Item (Join-Path $uiTarget "release\rs-plant.exe") $pcRelease
 Copy-Item (Join-Path $uiRoot "DbOption.toml") $pcRelease
 Copy-Item (Join-Path $uiRoot "resource") $pcRelease -Recurse

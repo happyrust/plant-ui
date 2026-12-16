@@ -119,7 +119,11 @@ pub fn search_box(
     state: &mut State,
     cmds: &mut Vec<Cmd>,
 ) {
-    let (rect, _) = ui.allocate_exact_size(vec2(d.px(320.0), d.px(26.0)), Sense::hover());
+    let width = ui.available_width().min(d.px(320.0));
+    if width < d.px(24.0) {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(width, d.px(26.0)), Sense::hover());
     let id = Id::unique("chrome-search-input");
     let focused = ui.memory(|memory| memory.has_focus(id));
 
@@ -142,6 +146,11 @@ pub fn search_box(
     let summoned = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
 
     let text_rect = frame_and_text_rect(ui, t, d, rect, focused, state.input.is_empty());
+    let hint = if text_rect.width() >= d.px(104.0) {
+        "搜索名称或参考号"
+    } else {
+        "搜索"
+    };
     let mut field = ui.new_child(
         UiBuilder::new()
             .max_rect(text_rect)
@@ -156,7 +165,7 @@ pub fn search_box(
             .desired_width(text_rect.width())
             .font(Font::meta(d))
             .text_color(t.text_primary)
-            .hint_text(RichText::new("搜索名称或参考号").color(t.text_muted)),
+            .hint_text(RichText::new(hint).color(t.text_muted)),
     );
     if summoned {
         response.request_focus();
@@ -261,6 +270,9 @@ fn frame_and_text_rect(
         Stroke::new(1.0_f32, if focused { t.accent } else { t.border }),
         egui::StrokeKind::Inside,
     );
+    if rect.width() < d.px(76.0) {
+        return rect.shrink2(vec2(d.px(4.0), 0.0));
+    }
     let pad = d.px(10.0);
     let icon = painter.layout_no_wrap(
         ph::MAGNIFYING_GLASS.to_owned(),
@@ -274,7 +286,7 @@ fn frame_and_text_rect(
         t.text_muted,
     );
     let mut right = rect.right() - pad;
-    if empty && !focused {
+    if empty && !focused && rect.width() >= d.px(196.0) {
         let key = painter.layout_no_wrap("Ctrl K".to_owned(), Font::mono_micro(d), t.text_muted);
         let size = key.size();
         painter.galley(

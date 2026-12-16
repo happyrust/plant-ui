@@ -18,9 +18,8 @@ use egui::{
 
 use crate::style::tokens::{Density, Tokens, radius};
 
-/// 字重通过独立的字体家族表达；egui 没有字重轴。
-pub const FAMILY_MEDIUM: &str = "puhui-medium";
-pub const FAMILY_SEMIBOLD: &str = "puhui-semibold";
+/// 桌面端的独立字重和 Web 可变字体共用同一组家族名。
+pub use crate::fonts::{MEDIUM as FAMILY_MEDIUM, SEMIBOLD as FAMILY_SEMIBOLD};
 
 pub fn medium() -> FontFamily {
     FontFamily::Name(FAMILY_MEDIUM.into())
@@ -38,12 +37,10 @@ static DARK: AtomicBool = AtomicBool::new(true);
 
 /// 字重家族是否已经注册进 egui。
 ///
-/// egui 对未绑定字体的命名家族是**直接 panic**，而界面在 Bevy 资源就绪之前就已经
-/// 开始绘制——`setup_egui_fonts` 挂在资源加载完成上，比首帧晚。所以取字重字体前
-/// 必须先问一句，没就绪就退回常规字重，宁可少一层字重层次，也不能崩。
+/// egui 可能在下一帧才应用新字体。在此之前用常规家族，避免引用未绑定的字重。
 static WEIGHTS_READY: AtomicBool = AtomicBool::new(false);
 
-/// 由字体装配完成的那一刻调用，见 `egui_loader::egui_fonts::setup_egui_fonts`。
+/// 由宿主在字体装配完成时调用。
 pub fn set_weight_families_ready(ready: bool) {
     WEIGHTS_READY.store(ready, Ordering::Relaxed);
 }

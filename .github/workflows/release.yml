@@ -27,7 +27,7 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
           if ($env:GITHUB_REF_NAME -ne "v$version") { throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml $version" }
-          cargo build -p plant-ui-app --release --locked
+          cargo build -p rs-plant --bin rs-plant --release --locked
 
       - name: Build WASM
         shell: pwsh
@@ -38,7 +38,7 @@ jobs:
         run: |
           $name = "plant-ui-$env:GITHUB_REF_NAME-windows-x64"
           New-Item -ItemType Directory -Path $name | Out-Null
-          Copy-Item target/release/plant-ui-app.exe "$name/"
+          Copy-Item target/release/rs-plant.exe "$name/"
           Copy-Item DbOption.toml "$name/"
           Copy-Item resource "$name/resource" -Recurse
           Copy-Item web/public/assets "$name/assets" -Recurse
@@ -46,7 +46,8 @@ jobs:
 
           $wasmName = "plant-ui-$env:GITHUB_REF_NAME-wasm"
           New-Item -ItemType Directory -Path $wasmName | Out-Null
-          Copy-Item web/public/* "$wasmName/" -Recurse
+          # The Web fonts are embedded in WASM. Only the desktop package needs these TTFs.
+          Copy-Item web/public/* "$wasmName/" -Recurse -Exclude 'AlibabaPuHuiTi-2-*.ttf'
           Compress-Archive -Path "$wasmName/*" -DestinationPath "$wasmName.zip"
 
       - name: Publish GitHub release

@@ -723,7 +723,7 @@ pub enum Cmd {
     OpenSettings,
     /// 打开帮助与快捷键指引窗口。
     OpenHelp,
-    /// 打开「关于 布置平台」窗口并刷新前后端版本信息。
+    /// 打开「关于 三维布置平台」窗口并刷新前后端版本信息。
     OpenAbout,
     /// 手动刷新模型后端与数据服务版本信息。
     RefreshVersions,

@@ -12,7 +12,7 @@ members = [
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.1.23"
+version = "0.1.24"
 edition = "2024"
 
 [workspace.dependencies]
@@ -66,10 +66,12 @@ rfd = { version = "0.15", default-features = false }
 
 # egui 0.37 起 `default_fonts` 不再是缺省特性，原先缺省字体里的两款单色 emoji 也拆成了
 # `monochrome_emoji_fonts`。非 wasm32 目标在 `crates/plant-ui/Cargo.toml` 中开启这两个特性，
-# 使桌面端后备链与 0.35 一致（Hack / Ubuntu-Light / NotoEmoji / emoji-icon-font）；wasm32 端走外置常规字体。
+# 使桌面端后备链与 0.35 一致。Web 内置压缩中文、等宽和图标字体。
 # `experimental`：0.37 把文本框的内边距与最小高度挪进了主题，要钉回原值得实现 `StyleProvider`
 # （见 style/theme_tokens.rs），而这个 trait 只在该特性下公开。它只放开可见性，不改运行时行为。
 egui = { version = "0.37.0", features = ["experimental"] }
+ruzstd = "0.9.1"
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit", "inspection"] }
 egui_extras = "0.37"
 egui_dock = "0.22.0"

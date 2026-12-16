@@ -1,4 +1,4 @@
-//! 帮助菜单与「关于 布置平台」弹窗。
+//! 帮助菜单与「关于 三维布置平台」弹窗。
 //!
 //! 展示前端 (`plant-ui`) 版本、模型后端 (`aios-database` `/api/v1/health`) 版本与构建信息，
 //! 以及数据中心服务 (`rs-server` `/api/metadata/meta`) 版本，并提供常用操作与命令行指引。
@@ -12,6 +12,15 @@ use crate::style::widgets;
 use crate::vm::{ServiceVersionsVm, WorkbenchVm};
 use crate::workbench::Pane;
 use crate::Cmd;
+
+/// 产品版本独立于前端构建号，后者保留在版本详情和诊断报告里。
+pub const PRODUCT_NAME: &str = "三维布置平台";
+pub const PRODUCT_VERSION: &str = "V1.0";
+pub const ABOUT_TITLE: &str = "关于 三维布置平台";
+
+pub fn product_title() -> String {
+    format!("{PRODUCT_NAME} {PRODUCT_VERSION}")
+}
 
 /// 编译期注入的 `plant-ui` 前端版本号（与工作区 `Cargo.toml` 同步）。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -85,7 +94,8 @@ pub fn version_summary_text(vm: &WorkbenchVm) -> String {
     let v = &vm.versions;
     let ap = &vm.access_point;
     let mut lines = vec![
-        format!("布置平台 (plant-ui): {}", app_version_tag()),
+        product_title(),
+        format!("前端 (plant-ui): {}", app_version_tag()),
         format!("运行形态: {}", runtime_platform_label()),
     ];
 
@@ -179,7 +189,7 @@ fn clamped_window_rect(
     (default_pos, [default_w, default_h], [min_w, min_h], [max_w, max_h])
 }
 
-/// 绘制「使用指引与快捷键」及「关于 布置平台」浮窗。
+/// 绘制「使用指引与快捷键」及「关于 三维布置平台」浮窗。
 pub fn show(
     ctx: &egui::Context,
     t: &Tokens,
@@ -291,7 +301,7 @@ fn show_help_window(
             ui.separator();
             ui.horizontal(|ui| {
                 if ui
-                    .add(widgets::button(t, d, "关于 布置平台").icon(ph::INFO))
+                    .add(widgets::button(t, d, ABOUT_TITLE).icon(ph::INFO))
                     .clicked()
                 {
                     state.open_about();
@@ -330,7 +340,7 @@ fn show_about_window(
     let (default_pos, default_size, min_size, max_size) =
         clamped_window_rect(ctx, d, 520.0, 460.0, 420.0, 340.0);
 
-    egui::Window::new("关于 布置平台")
+    egui::Window::new(ABOUT_TITLE)
         .id(egui::Id::unique("plant-about-window"))
         .open(&mut open)
         .movable(true)
@@ -351,14 +361,14 @@ fn show_about_window(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
 
-                        // 顶部品牌与前端版本条
+                        // 顶部品牌与产品版本条
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new("布置平台")
+                                RichText::new(PRODUCT_NAME)
                                     .font(Font::strong(d))
                                     .color(t.text_primary),
                             );
-                            ui.add(widgets::status_tag(t, d, &app_version_tag(), Status::Info));
+                            ui.add(widgets::status_tag(t, d, PRODUCT_VERSION, Status::Info));
                             ui.add(widgets::status_tag(
                                 t,
                                 d,
@@ -691,6 +701,7 @@ mod tests {
         };
 
         let text = version_summary_text(&vm);
+        assert!(text.starts_with("三维布置平台 V1.0"), "{text}");
         assert!(text.contains(&app_version_tag()), "{text}");
         assert!(text.contains("v0.1.55"), "{text}");
         assert!(text.contains("0.1.55+g97739569"), "{text}");

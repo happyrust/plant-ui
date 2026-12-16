@@ -7036,7 +7036,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plant-csg"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "anyhow",
  "glam",
@@ -7060,7 +7060,7 @@ dependencies = [
 
 [[package]]
 name = "plant-room"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "glam",
  "parry3d",
@@ -7068,7 +7068,7 @@ dependencies = [
 
 [[package]]
 name = "plant-ui"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "aios_core",
  "chrono",
@@ -7077,14 +7077,16 @@ dependencies = [
  "egui_dock",
  "egui_extras",
  "glam",
+ "ruzstd",
  "serde",
  "serde_json",
+ "skrifa",
  "web-time",
 ]
 
 [[package]]
 name = "plant-ui-data"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "aios_core",
  "anyhow",
@@ -7098,7 +7100,7 @@ dependencies = [
 
 [[package]]
 name = "plant-ui-view3d"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "aios_core",
  "anyhow",
@@ -7799,7 +7801,7 @@ dependencies = [
 
 [[package]]
 name = "rs-plant"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "aios_core",
  "anyhow",
