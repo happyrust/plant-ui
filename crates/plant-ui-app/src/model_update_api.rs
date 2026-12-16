@@ -3075,6 +3075,18 @@ mod tests {
             .expect("tokio runtime");
 
         rt.block_on(async {
+            // 与应用启动一致，先读取各服务声明的能力，线框取回只查缓存。
+            for base in [&ams_url, &aps_url] {
+                let health = service_health(base)
+                    .await
+                    .unwrap_or_else(|err| panic!("读取 {base} 的服务能力失败: {err}"));
+                assert_eq!(
+                    health.capabilities.model_lines,
+                    Some(true),
+                    "{base} 未声明支持 model_lines"
+                );
+            }
+
             // 1. ams251007 (31,618 REFGLN grid lines)
             let grid_root = RefU64::from_two_nums(2013287551, 1);
             let grid_batches = model_lines(&ams_url, &[grid_root], "", "", "")
