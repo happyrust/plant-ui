@@ -3545,6 +3545,9 @@ impl App {
                         self.rebuild_room_tree();
                     }
                 }
+                data::Evt::SpatialRange { serial, result } => {
+                    self.vm.room_range.receive(serial, result)
+                }
                 data::Evt::SpatialRoomTree {
                     epoch,
                     room,
@@ -9068,6 +9071,30 @@ impl App {
 
     fn room_tree_action(&mut self, action: RoomTreeAction) {
         match action {
+            RoomTreeAction::RangeSelect(r) => self.set_selection(Selection::single(r)),
+            RoomTreeAction::Range(query, only) => {
+                let state = &mut self.vm.room_range;
+                if only.is_none() {
+                    state.reset();
+                    state.query = Some(query.clone());
+                } else if state.loading || state.query.as_ref() != Some(&query) {
+                    return;
+                }
+                state.serial = state.serial.wrapping_add(1);
+                state.error = None;
+                if self.read_face == settings::ReadFaceKind::Store {
+                    state.error = Some("范围查询需要切换到模型服务供数".into());
+                } else {
+                    state.loading = self.bridge.req.send(data::Req::SpatialRange {
+                        serial: state.serial,
+                        query,
+                        only,
+                    }).is_ok();
+                    if !state.loading {
+                        state.error = Some("数据查询线程已停止".into());
+                    }
+                }
+            }
             RoomTreeAction::Load => self.room_tree_load(false),
             RoomTreeAction::Refresh => self.room_tree_load(true),
             RoomTreeAction::SetFilter(text) => self.room_tree.set_filter(text),

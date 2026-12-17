@@ -225,6 +225,7 @@ pub struct WorkbenchVm {
     /// 「房间树」面板（plant3d-web「房间」页签移植）：在册房间平铺一层，展开一间房是服务端聚合的
     /// 房间 → 专业 → 最小交付单元类型 → 单元 → 构件。行由宿主按展开状态展平，绘制层逐帧只读。
     pub room_tree: RoomTreeVm,
+    pub room_range: crate::room_range::Results,
     /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0037）：gen-model 服务端建好的 PBS 树，逐层懒加载。
     /// 行由宿主按展开状态展平，绘制层逐帧只读。
     pub pbs_tree: PbsTreeVm,

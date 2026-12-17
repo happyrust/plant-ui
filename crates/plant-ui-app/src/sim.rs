@@ -2243,6 +2243,10 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             epoch,
             result: Ok(spatial_rooms_fixture()),
         },
+        Req::SpatialRange { serial, .. } => Evt::SpatialRange {
+            serial,
+            result: Err("演示数据不支持空间查询，请连接模型服务".into()),
+        },
         Req::SpatialRoomTree { epoch, room, only } => {
             let result = spatial_room_tree_fixture(room, only.as_ref());
             Evt::SpatialRoomTree {
@@ -2613,6 +2617,9 @@ fn spatial_room_tree_fixture(
         None => None,
     };
     Ok(TreeResponse {
+        tree_revision: None,
+        match_revision: None,
+        room_intersections: None,
         total_count: leaf_count,
         total_tube_count: Some(specs.iter().filter_map(|spec| spec.tube_count).sum()),
         tubes_truncated: false,
@@ -2623,6 +2630,7 @@ fn spatial_room_tree_fixture(
         inlined,
         delivery_unit_types: vec!["BRAN".into(), "EQUI".into()],
         rooms: vec![TreeRoom {
+            intersects_range: false,
             refno: refno.into(),
             room_num: room_num.into(),
             name: name.map(str::to_owned),

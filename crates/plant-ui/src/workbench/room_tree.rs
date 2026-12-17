@@ -26,6 +26,7 @@ use crate::{Cmd, ModelAction};
 #[derive(Default)]
 pub struct State {
     draft: String,
+    range: super::room_range::Form,
     /// 上一次与宿主对齐过的过滤词：只有宿主那份和它不同时才覆盖草稿，免得敲一半被上一帧的回执冲掉。
     synced: String,
 }
@@ -38,6 +39,9 @@ pub fn show(
     state: &mut State,
     cmds: &mut Vec<Cmd>,
 ) {
+    if state.range.show(ui, t, vm, cmds) {
+        return;
+    }
     match &vm.room_tree {
         // 第一次画出来才拉根清单（plant3d-web：页签不在前台不拉数据）。这一帧先画成加载态，
         // 宿主处理命令后下一帧就是 Loading，不会反复发。

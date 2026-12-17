@@ -188,6 +188,8 @@ pub struct TreeSpec {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TreeRoom {
+    #[serde(default)]
+    pub intersects_range: bool,
     pub refno: String,
     pub room_num: String,
     #[serde(default)]
@@ -209,6 +211,9 @@ fn default_true() -> bool {
 /// `GET /api/v1/spatial/rooms/{a_b}/tree?tubes=1`（与 `nearby/tree` 同形，`rooms[]` 恒一条）。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TreeResponse {
+    pub tree_revision: Option<String>,
+    pub match_revision: Option<String>,
+    pub room_intersections: Option<String>,
     /// 全树按 refno 去重的构件数
     #[serde(default)]
     pub total_count: usize,
@@ -744,6 +749,16 @@ pub fn flatten_room_tree(
         .rooms
         .iter()
         .find(|entry| parse_refno(&entry.refno) == Some(room))?;
+    Some(flatten_entry(room, tree, root, entry))
+}
+
+/// 用已定位的房间条目构建节点，避免在多房间结果中重复查找。
+pub(crate) fn flatten_entry(
+    room: RefU64,
+    tree: &TreeResponse,
+    root: Option<&RoomListItem>,
+    entry: &TreeRoom,
+) -> RoomTreeNode {
     let refno_str = room.to_string();
     let room_num = resolved_room_num(
         &entry.room_num,
@@ -865,7 +880,7 @@ pub fn flatten_room_tree(
         }
         node.children.push(spec_node);
     }
-    Some(node)
+    node
 }
 
 /// 把按 `unit=` / `other_noun=` 补回来的叶子合进已有的树：同一单元 refno / 同一 noun 组的
@@ -1078,6 +1093,8 @@ pub struct SelectModifiers {
 /// 「房间树」面板发出的动作，宿主取数、缓存、再转成既有的 [`crate::ModelAction`]。
 #[derive(Debug, Clone, PartialEq)]
 pub enum RoomTreeAction {
+    Range(crate::room_range::Query, Option<LeafSelector>),
+    RangeSelect(RefU64),
     /// 拉在册房间清单：面板第一次画出来（`RoomTreeVm::Idle`）或失败态上的「重试」。
     Load,
     /// 刷新钮：丢掉全部缓存（根清单与各房的树）重拉。
@@ -2199,6 +2216,9 @@ mod tests {
     /// BRAN 单元内联两个构件 + 两段直管，EQUI 单元叶子未内联，结构专业只有「其他构件」。
     fn sample_tree() -> TreeResponse {
         TreeResponse {
+            tree_revision: None,
+            match_revision: None,
+            room_intersections: None,
             total_count: 5,
             total_tube_count: Some(2),
             tubes_truncated: false,
@@ -2208,6 +2228,7 @@ mod tests {
             inlined: None,
             delivery_unit_types: vec!["BRAN".into(), "EQUI".into()],
             rooms: vec![TreeRoom {
+                intersects_range: false,
                 refno: "1_100".into(),
                 room_num: "R101".into(),
                 name: Some("控制室".into()),
