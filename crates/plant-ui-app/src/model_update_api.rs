@@ -13,7 +13,7 @@ mod model_record_union;
 #[path = "model_records_fetch.rs"]
 mod records_fetch;
 
-pub(crate) use records_fetch::{FetchOptions, ModelRecordsRequest};
+pub(crate) use records_fetch::{FetchOptions, MAX_MODEL_RECORDS_ROOTS, ModelRecordsRequest};
 
 use plant_ui::RefU64;
 use plant_ui::model_update::{Enqueued, Failure, Preview};
@@ -1008,6 +1008,92 @@ pub async fn task_changes(base: &str, task_id: &str) -> anyhow::Result<TaskChang
     .await
 }
 
+/// 手动取回模式下只在筛选页查水位。任务可能含上万条模型明细，只在初查或水位推进时读取。
+pub async fn increment_windows(
+    base: &str,
+    check: &plant_ui::increment_view::WindowCheck,
+) -> anyhow::Result<plant_ui::increment_view::WindowUpdate> {
+    let status = dbnum_report(base).await.context("读取增量入库进度失败")?;
+    let applied = status
+        .dbnums
+        .iter()
+        .find(|row| row.dbnum == check.dbnum)
+        .and_then(|row| u32::try_from(row.applied_sesno).ok())
+        .unwrap_or(0);
+    let tasks = if check.known == Some(applied) {
+        None
+    } else {
+        let page: TaskList = get(base, "/api/v1/tasks?kind=data_batch&limit=160")
+            .await
+            .context("读取已入库批次失败")?;
+        Some(page.tasks)
+    };
+    Ok(check.update(applied, tasks))
+}
+
+fn increment_path(query: &plant_ui::increment_view::Query) -> String {
+    use plant_ui::increment_view::Window;
+    let mut path = format!(
+        "/api/v1/increment-view?dbnum={}&by_name={}&by_unit={}&cursor={}&limit={}",
+        query.dbnum,
+        query.by_name,
+        query.by_unit,
+        query.cursor,
+        plant_ui::increment_view::PAGE_SIZE,
+    );
+    if query.ignore_coordinate_roundoff {
+        path.push_str("&ignore_coordinate_roundoff=true");
+    }
+    for (key, value) in [
+        ("project", &query.project),
+        ("mdb", &query.mdb),
+        ("namespace", &query.namespace),
+        ("site", &query.site),
+    ] {
+        if !value.is_empty() {
+            path.push_str(&format!("&{key}={}", urlencode(value)));
+        }
+    }
+    match &query.window {
+        Window::Batch(from, b) => path.push_str(&format!("&from={from}&b={b}")),
+        Window::Pinned(a, b) => path.push_str(&format!("&a={a}&b={b}")),
+        Window::Time { since, until } => {
+            for (key, value) in [("since", since), ("until", until)] {
+                if let Some(value) = value {
+                    path.push_str(&format!("&{key}={}", urlencode(value)));
+                }
+            }
+        }
+    }
+    path
+}
+
+pub async fn increment_view(
+    base: &str,
+    query: &plant_ui::increment_view::Query,
+) -> anyhow::Result<plant_ui::increment_view::Report> {
+    let mut req = ehttp::Request::get(format!("{base}{}", increment_path(query)));
+    req.timeout = Some(Duration::from_secs(320));
+    let response = crate::http::fetch(req)
+        .await
+        .map_err(transport)
+        .context("读取历史增量失败")?;
+    let report: plant_ui::increment_view::Report = request(response).map_err(|e| {
+        if failure_of(&e).code == ROUTE_MISSING {
+            anyhow::anyhow!("模型服务没有增量筛选接口，请升级后重试")
+        } else {
+            e
+        }
+    })?;
+    if !query.matches(&report) {
+        if query.ignore_coordinate_roundoff && !report.roundoff_applied() {
+            anyhow::bail!("坐标尾差筛选未生效，请检查服务版本或取消勾选");
+        }
+        anyhow::bail!("增量结果与筛选条件不一致，请重新查询或检查服务版本");
+    }
+    Ok(report)
+}
+
 /// 这次失败是不是「服务端没有这个端点」。
 ///
 /// 只认 404 / 405 与 `not_found`：那说明这一档在服务端已经不存在，答案是**可信的空**。
@@ -1734,6 +1820,15 @@ pub async fn model_records(
     records_fetch::collect(&transport, req, &FetchOptions::from_env(), progress).await
 }
 
+pub(crate) async fn model_records_by_scope(
+    base: &str,
+    req: &ModelRecordsRequest<'_>,
+    progress: &mut (dyn FnMut(usize, usize) + Send),
+) -> Vec<anyhow::Result<ModelRecords>> {
+    let transport = records_fetch::HttpRecordsTransport::new(base);
+    records_fetch::independent_scopes(&transport, req, &FetchOptions::from_env(), progress).await
+}
+
 const PML1_MAGIC: &[u8; 4] = b"PML1";
 const PMLE_MAGIC: &[u8; 4] = b"PMLE";
 const PML1_VERSION: u16 = 1;
@@ -1849,7 +1944,7 @@ static MODEL_CAPABILITIES: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, plant_ui::task_queue::HealthCapabilities>>,
 > = std::sync::LazyLock::new(Default::default);
 
-fn model_capabilities(base: &str) -> plant_ui::task_queue::HealthCapabilities {
+pub(crate) fn model_capabilities(base: &str) -> plant_ui::task_queue::HealthCapabilities {
     MODEL_CAPABILITIES.lock().unwrap_or_else(|e| e.into_inner())
         .get(base).cloned().unwrap_or_default()
 }
@@ -1985,7 +2080,7 @@ async fn post_text(base: &str, path: &str, body: String, timeout: Duration) -> a
     request_text(response)
 }
 
-async fn post_bytes(base: &str, path: &str, body: String, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+pub(crate) async fn post_bytes(base: &str, path: &str, body: String, timeout: Duration) -> anyhow::Result<Vec<u8>> {
     let mut req = ehttp::Request::post(format!("{base}{path}"), body.into_bytes());
     req.headers = ehttp::Headers::new(&[
         ("Accept", "application/octet-stream"),
@@ -1995,7 +2090,7 @@ async fn post_bytes(base: &str, path: &str, body: String, timeout: Duration) -> 
     let response = crate::http::fetch(req)
         .await
         .map_err(transport)
-        .context("请求模型线框服务失败")?;
+        .context("请求模型二进制数据失败")?;
     let status = response.status;
     if !response.ok {
         let text = response.text().unwrap_or("");
@@ -2083,6 +2178,101 @@ struct ErrorResponse {
 mod tests {
     use super::*;
     use plant_ui::model_update::FailForm;
+
+    // 直连隔离模型服务，逐页比对独立采集的 HTTP 报告，覆盖时间换算、切换口径和会话固定。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "需要 AIOS_DATABASE_URL 和 PLANT_UI_INCREMENT_CASES 指向只读验收现场及对照文件"]
+    fn live_increment_view_matches_captured_pages() -> anyhow::Result<()> {
+        use plant_ui::increment_view::{Query, Report, Window};
+        #[derive(Deserialize)]
+        struct Case {
+            dbnum: u32,
+            site: String,
+            since: String,
+            until: String,
+            project: String,
+            mdb: String,
+            namespace: String,
+            a: u32,
+            b: u32,
+            pages: std::collections::BTreeMap<String, Report>,
+        }
+        let base = std::env::var("AIOS_DATABASE_URL")?;
+        let case: Case = serde_json::from_reader(std::fs::File::open(std::env::var(
+            "PLANT_UI_INCREMENT_CASES",
+        )?)?)?;
+        let base = base.trim_end_matches('/').trim_end_matches("/api/v1");
+        let verify_roundoff = case.pages.keys().any(|k| k.starts_with("roundoff-"));
+        for (by_name, by_unit) in [(false, false), (true, false), (true, true), (false, true)] {
+            for cursor in [0, plant_ui::increment_view::PAGE_SIZE] {
+                let key = format!("{}{}-{cursor}", u8::from(by_name), u8::from(by_unit));
+                let expected = case.pages.get(&key).context("缺少对应的验收页")?;
+                let window = if !by_name && !by_unit && cursor == 0 {
+                    Window::Time {
+                        since: Some(case.since.clone()),
+                        until: Some(case.until.clone()),
+                    }
+                } else {
+                    Window::Pinned(case.a, case.b)
+                };
+                let query = Query {
+                    id: 1,
+                    dbnum: case.dbnum,
+                    project: case.project.clone(),
+                    mdb: case.mdb.clone(),
+                    namespace: case.namespace.clone(),
+                    site: case.site.clone(),
+                    window,
+                    by_name,
+                    by_unit,
+                    ignore_coordinate_roundoff: false,
+                    cursor,
+                };
+                let actual = futures::executor::block_on(increment_view(base, &query))?;
+                anyhow::ensure!(actual == *expected, "增量查看与对照页 {key} 不符");
+                if verify_roundoff && by_name {
+                    let filtered = Query { ignore_coordinate_roundoff: true, ..query };
+                    let key = format!("roundoff-{key}");
+                    let expected = case.pages.get(&key).context("缺少尾差筛选验收页")?;
+                    let actual = futures::executor::block_on(increment_view(base, &filtered))?;
+                    anyhow::ensure!(actual == *expected, "尾差筛选与对照页 {key} 不符");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn increment_view_encodes_identity_scope_and_pinned_window() {
+        use plant_ui::increment_view::{Query, Window};
+        let mut query = Query {
+            id: 7,
+            dbnum: 8000,
+            project: "A&B".into(),
+            mdb: "/ALL".into(),
+            namespace: "project".into(),
+            site: "/S 1".into(),
+            by_name: true,
+            by_unit: false,
+            ignore_coordinate_roundoff: false,
+            cursor: 100,
+            window: Window::Pinned(2, 6),
+        };
+        assert_eq!(
+            increment_path(&query),
+            "/api/v1/increment-view?dbnum=8000&by_name=true&by_unit=false&cursor=100&limit=100&project=A%26B&mdb=%2FALL&namespace=project&site=%2FS%201&a=2&b=6"
+        );
+        query.ignore_coordinate_roundoff = true;
+        assert!(increment_path(&query).contains("&ignore_coordinate_roundoff=true&"));
+        query.window = Window::Batch(3, 6);
+        assert!(increment_path(&query).ends_with("&from=3&b=6"));
+        query.window = Window::Time {
+            since: Some("2026-12-01T10:00:00+08:00".into()),
+            until: None,
+        };
+        assert!(increment_path(&query).ends_with("&since=2026-12-01T10%3A00%3A00%2B08%3A00"));
+    }
 
     #[test]
     fn element_attribute_request_carries_the_full_service_identity() {

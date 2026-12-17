@@ -614,6 +614,17 @@ impl View3d {
             }
         }
         record_model_visibility(&action, &mut self.desired_visibility);
+        // 同帧同向的连续显隐只遍历一次场景。反向、隔离、取景等命令始终保留原来的顺序。
+        if let ModelAction::SetVisible { refnos, visible } = &action
+            && let Some(ViewCommand::Model(ModelAction::SetVisible {
+                refnos: previous,
+                visible: direction,
+            })) = self.commands.back_mut()
+            && *direction == *visible
+        {
+            previous.extend_from_slice(refnos);
+            return;
+        }
         self.commands.push_back(ViewCommand::Model(action));
     }
 
@@ -1170,11 +1181,13 @@ impl ModelBatch {
     }
 }
 
-fn visibility_target_matches(targets: &[RefU64], refno: RefU64, _owner: RefU64) -> bool {
-    // App resolves tree/container scopes before sending SetVisible. Expanding
-    // owner again would hide visible siblings when replaying a hidden BRAN's
-    // own TUBI record. Match exactly, as desired_visibility already does.
-    targets.contains(&refno)
+// The app has expanded container scopes. Match exact refnos, never their owners.
+fn visibility_targets(targets: &[RefU64]) -> impl Fn(RefU64) -> bool + '_ {
+    let indexed = (targets.len() > 8).then(|| targets.iter().copied().collect::<HashSet<_>>());
+    move |refno| match &indexed {
+        Some(set) => set.contains(&refno),
+        None => targets.contains(&refno),
+    }
 }
 
 fn initial_model_visibility(
@@ -1209,13 +1222,13 @@ mod exact_visibility_tests {
     fn hiding_branch_geometry_does_not_hide_a_visible_member() {
         let branch = RefU64(26229);
         let visible_atta = RefU64(26233);
-        assert!(visibility_target_matches(&[branch], branch, branch));
-        assert!(!visibility_target_matches(&[branch], visible_atta, branch));
-        assert!(visibility_target_matches(
-            &[visible_atta],
-            visible_atta,
-            branch
-        ));
+        assert!(visibility_targets(&[branch])(branch));
+        assert!(!visibility_targets(&[branch])(visible_atta));
+        assert!(visibility_targets(&[visible_atta])(visible_atta));
+        let group = vec![branch; 32];
+        let matches = visibility_targets(&group);
+        assert!(matches(branch));
+        assert!(!matches(visible_atta));
     }
 }
 
@@ -2929,9 +2942,10 @@ fn apply_commands(
                     forget_model_state(&mut view, &removed);
                 }
                 ModelAction::SetVisible { refnos, visible } => {
+                    let selected = visibility_targets(&refnos);
                     let mut applied = Vec::new();
                     for (_, root, mut visibility) in &mut roots {
-                        if visibility_target_matches(&refnos, root.refno, root.owner) {
+                        if selected(root.refno) {
                             *visibility = if visible {
                                 Visibility::Visible
                             } else {
@@ -5181,6 +5195,27 @@ mod tests {
             ViewCamera,
         ));
         app
+    }
+
+    #[test]
+    fn adjacent_visibility_updates_coalesce_without_crossing_commands() {
+        let mut view = test_view();
+        let set = |id, visible| ModelAction::SetVisible {
+            refnos: vec![RefU64(id)],
+            visible,
+        };
+        view.model(set(1, true));
+        view.model(set(2, true));
+        view.model(set(1, false));
+        view.model(ModelAction::HideAll);
+        view.model(set(3, false));
+        assert_eq!(view.commands.len(), 4);
+        assert!(matches!(
+            view.commands.front(),
+            Some(ViewCommand::Model(ModelAction::SetVisible { refnos, visible: true }))
+                if *refnos == [RefU64(1), RefU64(2)]
+        ));
+        assert!(view.desired_visibility.values().all(|visible| !*visible));
     }
 
     #[test]

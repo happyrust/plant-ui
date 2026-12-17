@@ -1,7 +1,7 @@
 use aios_core::data_center::{ThreeDDatacenterRequest, ThreeDDatacenterResponse};
 use anyhow::Context;
 use plant_ui::data_publish::{
-    DeletionCandidate, DesignPhase, PreviewAttributeRow, PreviewInstanceRow, PreviewPayloadLayer,
+    DeletionCandidate, DesignPhase, IncrementPreview, PreviewAttributeRow, PreviewInstanceRow, PreviewPayloadLayer,
     PreviewRelationRow, PreviewSkippedRow, PublishCategory, PublishPreviewData, PublishRequest,
 };
 use plant_ui::manual_data_publish::RoomCodePublishRequest;
@@ -82,7 +82,11 @@ pub async fn submit(base: &str, request: &PublishRequest) -> anyhow::Result<Subm
     let url = format!("{base}{}", request.category.endpoint());
     eprintln!("[data_publish] POST {url}\n[data_publish] request: {body}");
     let mut req = http_request(url, body);
-    req.timeout = Some(Duration::from_secs(60));
+    req.timeout = Some(if request.category.preview_route().is_some() {
+        PUBLISH_TIMEOUT
+    } else {
+        Duration::from_secs(60)
+    });
     let response = crate::http::fetch(req)
         .await
         .map_err(anyhow::Error::msg)
@@ -90,6 +94,9 @@ pub async fn submit(base: &str, request: &PublishRequest) -> anyhow::Result<Subm
     let status = response.status;
     let body = response.text().context("数据服务响应不是 UTF-8")?;
     if !response.ok {
+        if status == 409 {
+            check_stale(body)?;
+        }
         anyhow::bail!("数据服务返回 HTTP {status}: {body}")
     }
 
@@ -272,7 +279,80 @@ struct RawSkippedNode {
     reason: String,
 }
 
+// 名称询问的默认时限为 330 秒，还需给专业提取和换码留出时间。
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(420);
+
+fn increment_body(request: &PublishRequest) -> anyhow::Result<serde_json::Value> {
+    let major = match request.category {
+        PublishCategory::Process => "gy",
+        PublishCategory::Electrical => "dq",
+        PublishCategory::Instrumentation => "yk",
+        PublishCategory::Ventilation => "tf",
+        PublishCategory::Room => anyhow::bail!("房间提资不支持增量预览"),
+    };
+    let mut body = request_body(request)?;
+    body["major"] = major.into();
+    body["include_name_keyed"] = true.into();
+    Ok(body)
+}
+
+async fn increment_preview(
+    base: &str,
+    request: &PublishRequest,
+) -> anyhow::Result<IncrementPreview> {
+    let url = format!("{}/preview_datacenter_publish", base.trim_end_matches('/'));
+    let mut req = http_request(url, increment_body(request)?.to_string());
+    req.timeout = Some(PUBLISH_TIMEOUT);
+    let response = crate::http::fetch(req)
+        .await
+        .map_err(|_| anyhow::anyhow!("请求增量预览失败，请检查数据服务连接"))?;
+    if !response.ok {
+        anyhow::bail!("增量预览失败（HTTP {}）", response.status);
+    }
+    let body = response.text().context("增量预览响应不是 UTF-8")?;
+    serde_json::from_str(body).context("解析增量预览失败")
+}
+
 pub async fn preview(base: &str, request: &PublishRequest) -> anyhow::Result<PublishPreviewData> {
+    let (metadata, increment) = futures::join!(
+        metadata_preview(base, request),
+        increment_preview(base, request)
+    );
+    combine_preview(metadata, increment)
+}
+
+fn combine_preview(
+    metadata: anyhow::Result<PublishPreviewData>,
+    increment: anyhow::Result<IncrementPreview>,
+) -> anyhow::Result<PublishPreviewData> {
+    match (metadata, increment) {
+        (Ok(mut data), Ok(view)) => {
+            if !view.has_name_details() {
+                data.warnings
+                    .push("数据服务仅提供改名影响，未返回名称增量判断。".into());
+            }
+            data.increment = Some(view);
+            Ok(data)
+        }
+        (Ok(mut data), Err(reason)) => {
+            data.warnings.push(format!("未取得增量预览 · {reason}"));
+            Ok(data)
+        }
+        (Err(_), Ok(view)) => Ok(PublishPreviewData {
+            increment: Some(view),
+            warnings: vec!["元数据提取失败，仅显示增量预览。".into()],
+            ..Default::default()
+        }),
+        (Err(error), Err(reason)) => {
+            Err(error.context(format!("增量预览和元数据预览均失败 · {reason}")))
+        }
+    }
+}
+
+async fn metadata_preview(
+    base: &str,
+    request: &PublishRequest,
+) -> anyhow::Result<PublishPreviewData> {
     if request.elements.is_empty() {
         anyhow::bail!("请至少添加一个提资元素");
     }
@@ -386,6 +466,7 @@ pub fn parse_preview_view(body: &str) -> anyhow::Result<PublishPreviewData> {
         })
         .collect();
     Ok(PublishPreviewData {
+        increment: None,
         datacenter_layer: result.datacenter_layer,
         elapsed_ms: view.elapsed_ms,
         datacenter,
@@ -572,6 +653,12 @@ fn request_body(request: &PublishRequest) -> anyhow::Result<serde_json::Value> {
                 "delete_refnos".into(),
                 serde_json::to_value(&request.delete_refnos)?,
             );
+        if !request.reviewed_delete_refnos.is_empty() {
+            body["reviewed_delete_refnos"] = serde_json::to_value(&request.reviewed_delete_refnos)?;
+        }
+        if let Some(targets) = &request.preview_targets {
+            body["preview_targets"] = serde_json::to_value(targets)?;
+        }
     }
     Ok(body)
 }
@@ -597,7 +684,37 @@ fn summarize_response_body(body: &str) -> String {
     out
 }
 
+#[derive(Debug)]
+pub struct PreviewStale(String);
+
+impl std::fmt::Display for PreviewStale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "预览已失效，请重新预览后提交。{}", self.0)
+    }
+}
+
+impl std::error::Error for PreviewStale {}
+
+fn check_stale(body: &str) -> anyhow::Result<()> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Rejection {
+        preview_stale: bool,
+        status_code: u32,
+        #[serde(default)]
+        result: String,
+    }
+    if let Ok(rejection) = serde_json::from_str::<Rejection>(body)
+        && rejection.preview_stale
+        && rejection.status_code == 409
+    {
+        return Err(PreviewStale(rejection.result).into());
+    }
+    Ok(())
+}
+
 fn three_d_response_body(body: &str) -> anyhow::Result<SubmitResult> {
+    check_stale(body)?;
     let response: ThreeDDatacenterResponse =
         serde_json::from_str(body).map_err(|error| {
             let preview = summarize_response_body(body);
@@ -641,6 +758,7 @@ mod tests {
                 name: "/PIPE-100".into(),
             }],
             delete_refnos: vec!["24383/66458".into(), "24383/66457".into()],
+            ..Default::default()
         }
     }
 
@@ -663,6 +781,75 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn preview_uses_the_same_payload_as_four_professions_with_reviewed_deletions() {
+        use plant_ui::data_publish::TargetSession;
+        for (category, major) in [
+            (PublishCategory::Process, "gy"),
+            (PublishCategory::Electrical, "dq"),
+            (PublishCategory::Instrumentation, "yk"),
+            (PublishCategory::Ventilation, "tf"),
+        ] {
+            let mut req = request(category);
+            req.reviewed_delete_refnos = req.delete_refnos.clone();
+            req.delete_refnos.pop();
+            req.preview_targets = Some(vec![TargetSession {
+                dbnum: 8000,
+                target_sesno: 25,
+            }]);
+            let body = request_body(&req).unwrap();
+            let mut view = increment_body(&req).unwrap();
+            assert_eq!(view["major"], major);
+            assert_eq!(view["include_name_keyed"], true);
+            view.as_object_mut().unwrap().remove("major");
+            view.as_object_mut().unwrap().remove("include_name_keyed");
+            assert_eq!(view, body);
+            assert_eq!(body["delete_refnos"], serde_json::json!(["24383/66458"]));
+            assert_eq!(
+                body["reviewed_delete_refnos"],
+                serde_json::json!(["24383/66458", "24383/66457"])
+            );
+            assert_eq!(body["preview_targets"][0]["target_sesno"], 25);
+        }
+        assert!(increment_body(&request(PublishCategory::Room)).is_err());
+    }
+
+    #[test]
+    fn old_service_and_partial_preview_failures_are_explicit() {
+        let old = serde_json::from_str(r#"{"renamed":[]}"#).unwrap();
+        let data = combine_preview(Ok(Default::default()), Ok(old)).unwrap();
+        assert!(data.warnings[0].contains("改名"));
+        let partial =
+            combine_preview(Ok(Default::default()), Err(anyhow::anyhow!("暂不可用"))).unwrap();
+        assert!(partial.increment.is_none() && !partial.warnings.is_empty());
+        let names = serde_json::from_str(r#"{"renamed":[],"name_keyed":{"used":true,"targets":[{"dbnum":8000,"target_sesno":26}]}}"#).unwrap();
+        let partial = combine_preview(Err(anyhow::anyhow!("元数据失败")), Ok(names)).unwrap();
+        assert!(partial.increment.unwrap().used() && !partial.warnings.is_empty());
+        assert!(
+            combine_preview(
+                Err(anyhow::anyhow!("元数据失败")),
+                Err(anyhow::anyhow!("预览失败"))
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stale_is_typed_and_unrelated_failures_are_not_stale() {
+        let mut body = serde_json::json!({
+            "Success":false,"Result":"会话变化","StatusCode":409,"PreviewStale":true,
+            "KeyValue":"","LoginUrl":""
+        });
+        let error = three_d_response_body(&body.to_string()).unwrap_err();
+        assert!(error.is::<PreviewStale>() && error.to_string().contains("重新预览"));
+        body["PreviewStale"] = false.into();
+        assert!(
+            !three_d_response_body(&body.to_string())
+                .unwrap_err()
+                .is::<PreviewStale>()
+        );
     }
 
     #[test]

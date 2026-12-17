@@ -6,17 +6,75 @@
 //! 它不认识 SurrealDB：这一面从头到尾没有一条打库的路，`service_face_never_touches_the_store`
 //! 钉着。地址每次调用时取 `model_update_api::base_url()`，与设置窗那一格同步。
 
+use std::collections::HashMap;
 use std::sync::mpsc;
+
+use futures::future::join_all;
+use plant_ui::ModelLineBatch;
 
 use plant_ui::task_queue::DbnumReport;
 use plant_ui_data::{Attr, EleTreeNode, RefU64};
 
-use super::{Identity, ModelInstancesReq, Progress, SearchOutcome, SubtreeBounds};
+use super::{Identity, ModelInstancesReq, Progress, SearchOutcome, ServiceIdentity, SubtreeBounds};
 use crate::data::{Evt, RoomsOutcome, SEARCH_LIMIT};
 use crate::model_update_api::{self, ModelRecords, ModelRecordsRequest};
 use crate::search_index::{Scope, SearchIndexState, SubstringHits};
 
 pub struct ServiceReadFace;
+
+async fn load_lines(
+    roots: &[RefU64],
+    identity: ServiceIdentity<'_>,
+) -> anyhow::Result<Vec<ModelLineBatch>> {
+    model_update_api::model_lines(
+        identity.base,
+        roots,
+        identity.project,
+        identity.mdb,
+        identity.namespace,
+    )
+    .await
+}
+
+// 线框最多三组在途，按请求顺序归位。避免把有借用的异步闭包保留在跨线程的模型任务里。
+async fn load_scope_lines(
+    roots: &[RefU64],
+    identity: ServiceIdentity<'_>,
+) -> Vec<Vec<ModelLineBatch>> {
+    const LIMIT: usize = model_update_api::MAX_MODEL_RECORDS_ROOTS;
+    let mut scopes = Vec::with_capacity(roots.len());
+    for window in roots.chunks(3 * LIMIT) {
+        let chunks = window.chunks(LIMIT);
+        let results = join_all(chunks.clone().map(|chunk| load_lines(chunk, identity))).await;
+        for (chunk, result) in chunks.zip(results) {
+            if let Some(lines) = result.ok().and_then(|lines| split_scope_lines(chunk, lines)) {
+                scopes.extend(lines);
+                continue;
+            }
+            // PML1 只带生成根。祖先查到子根或批量失败时只补查该组，仍允许实体单独显示。
+            for group in chunk.chunks(6) {
+                let retries = group.chunks(1).map(|single| load_lines(single, identity));
+                scopes.extend(join_all(retries).await.into_iter().map(Result::unwrap_or_default));
+            }
+        }
+    }
+    scopes
+}
+
+fn split_scope_lines(
+    roots: &[RefU64],
+    lines: Vec<ModelLineBatch>,
+) -> Option<Vec<Vec<ModelLineBatch>>> {
+    let indices: HashMap<_, _> = roots.iter().enumerate().map(|(i, r)| (*r, i)).collect();
+    if indices.len() != roots.len() {
+        return None;
+    }
+    let mut scopes = vec![Vec::new(); roots.len()];
+    for batch in lines {
+        scopes[*indices.get(&batch.root)?].push(batch);
+    }
+    Some(scopes)
+}
 
 impl ServiceReadFace {
     pub async fn subtree_bounds(
@@ -215,6 +273,32 @@ impl ServiceReadFace {
         Ok(records)
     }
 
+    /// 房间/多选的范围彼此独立，同时取实体和线框。先按根拆包，不能把并集缓存给每个眼睛。
+    pub async fn model_scopes(
+        &self,
+        roots: &[RefU64],
+        identity: ServiceIdentity<'_>,
+        progress: Progress<'_>,
+    ) -> Vec<anyhow::Result<ModelRecords>> {
+        let req = ModelRecordsRequest {
+            scope_roots: roots,
+            split_sites: &[],
+            project: identity.project,
+            mdb: identity.mdb,
+            namespace: identity.namespace,
+        };
+        let (mut records, lines) = futures::join!(
+            model_update_api::model_records_by_scope(identity.base, &req, progress),
+            load_scope_lines(roots, identity),
+        );
+        for (result, batches) in records.iter_mut().zip(lines) {
+            if let Ok(loaded) = result {
+                loaded.lines = batches;
+            }
+        }
+        records
+    }
+
     /// 这一面没有进程内缓存：每次读都是一次往返。
     pub async fn invalidate(&self) {}
 }
@@ -257,7 +341,34 @@ fn is_ancestor_target_not_found(error: &anyhow::Error) -> bool {
 mod tests {
     use plant_ui::task_queue::{DbnumReport, DbnumStatus};
 
-    use super::desi_dbnums;
+    use super::{desi_dbnums, split_scope_lines};
+    use plant_ui::{LineKind, ModelLineBatch};
+    use plant_ui_data::RefU64;
+
+    #[test]
+    fn grouped_lines_keep_all_kinds_and_refuse_ambiguous_descendants() {
+        let roots = [RefU64(1), RefU64(2), RefU64(3)];
+        let line = |root, kind| ModelLineBatch {
+            root,
+            dbnum: 1,
+            kind,
+            entry_count: 1,
+            segment_count: 1,
+            world_bounds: [[0.0; 3]; 2],
+            points: vec![0.0; 6],
+        };
+        let lines = vec![
+            line(roots[2], LineKind::Terrain),
+            line(roots[0], LineKind::Node),
+            line(roots[2], LineKind::Centreline),
+        ];
+        let split = split_scope_lines(&roots, lines.clone()).unwrap();
+        assert_eq!(split[0], [lines[1].clone()]);
+        assert!(split[1].is_empty());
+        assert_eq!(split[2], [lines[0].clone(), lines[2].clone()]);
+        assert!(split_scope_lines(&roots[..2], lines).is_none());
+        assert!(split_scope_lines(&[roots[0], roots[0]], Vec::new()).is_none());
+    }
 
     fn row(dbnum: u32, db_type: &str, epoch: u64, rows: u64, not_in_project: bool) -> DbnumStatus {
         DbnumStatus {

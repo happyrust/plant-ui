@@ -21,10 +21,10 @@
 //! （上限仍是后端声明的、且不超过 [`MAX_MODEL_RECORDS_ROOTS`]）。
 //!
 //! 传输抽成 [`RecordsTransport`]：真实现 [`HttpRecordsTransport`] 经 `crate::http` 发请求；单测用假应答替掉，
-//! 逻辑层对此一无所知。这一层仍是**整次成败**：任一成员读失败整次报错让调用点重来（与改前单根
-//! 失败的口径相同）；逐成员交付是期 2 的事（T3）。
+//! `collect` 读取并集，任一成员失败整次报错。`independent_scopes` 按根号高位分组，
+//! 保留各范围的顺序与错误，出错时只把受影响的一组拆成单根重试。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
@@ -404,6 +404,31 @@ fn split_batch_page(page: ModelRecordsBatchPage, members: &[RefU64]) -> Option<S
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    Site,
+    Direct,
+    // 每个眼睛的范围独立结算，不合并成一个选集，也不因别的范围失败而中断。
+    Independent,
+}
+
+/// 根号高位相同的目标可以同发。保留原下标，交错的库和乱序的响应都不会改变目标归属。
+fn scope_groups(members: &[RefU64], limit: usize) -> VecDeque<Vec<usize>> {
+    let mut groups = VecDeque::<Vec<usize>>::new();
+    let mut open = HashMap::new();
+    for (index, root) in members.iter().enumerate() {
+        let group = *open.entry(root.get_0()).or_insert_with(|| {
+            groups.push_back(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(index);
+        if groups[group].len() == limit {
+            open.remove(&root.get_0());
+        }
+    }
+    groups
+}
+
 /// 并发取成员时各路共用的账。锁只在同步段里拿，从不跨 `await`。
 struct Scheduler {
     /// 下一个还没派出去的成员下标。
@@ -415,7 +440,7 @@ struct Scheduler {
     /// 还在打包。批量请求没成或响应对不上就翻成 false，余下的一个一发。
     batching: bool,
     /// 是否按 `RECORDS_BATCH_RAMP` 从 1 起步探路（拆顶层 SITE 成员时开启；已知多叶直查跳过爬坡）。
-    use_ramp: bool,
+    mode: ReadMode,
     /// 有成员读失败：不再派新组，在途的做完就收。
     failed: bool,
     done: usize,
@@ -440,7 +465,7 @@ impl Shared<'_> {
         let done = {
             let mut sched = self.lock_sched();
             sched.done += 1;
-            if outcome.is_err() {
+            if outcome.is_err() && sched.mode != ReadMode::Independent {
                 sched.failed = true;
             }
             sched.done
@@ -483,7 +508,7 @@ impl Shared<'_> {
         }
         let fair_share = (total - sched.next).div_ceil(lanes.max(1));
         let size = if sched.batching {
-            let ramp = if sched.use_ramp {
+            let ramp = if sched.mode == ReadMode::Site {
                 RECORDS_BATCH_RAMP
                     .get(sched.issued)
                     .copied()
@@ -591,6 +616,11 @@ async fn read_group<T: RecordsTransport + ?Sized>(
     let Some((scope, split)) = split else {
         // 批量请求没成（旧后端不认这个形状、整批里有一根读失败、409 …）或响应对不上：这一组一个一个
         // 重问，这次读取余下的也不再打包——每个成员是空、是出错，由它自己那一发说了算。
+        // 独立范围只拆失败的这组，交回原有并发队列，避免一个坏根拖住其余库。
+        if shared.lock_sched().mode == ReadMode::Independent {
+            shared.regroup(group.into_iter().map(|index| vec![index]).collect());
+            return;
+        }
         shared.stop_batching();
         for index in group {
             read_single(transport, identity, members, page_size, index, shared).await;
@@ -635,27 +665,31 @@ async fn read_group<T: RecordsTransport + ?Sized>(
     }
 }
 
-/// 对一批成员（同库、互不包含）各取记录：有界并发、可打包。结果按**传入顺序**回；任一成员失败
-/// 整次报错。`progress` 先报 `(0, total)`，之后每收完一个成员报一次。
-async fn fetch_members<T: RecordsTransport + ?Sized>(
+/// 共用有界调度、分页及响应校验，按传入顺序保留每个根的结果。
+async fn read_members<T: RecordsTransport + ?Sized>(
     transport: &T,
     identity: Identity<'_>,
     members: &[RefU64],
     options: &FetchOptions,
     batch_max: usize,
-    use_ramp: bool,
+    mode: ReadMode,
     progress: &mut (dyn FnMut(usize, usize) + Send),
-) -> anyhow::Result<(Vec<ScopeRecords>, Tally)> {
+) -> (Vec<Option<anyhow::Result<ScopeRecords>>>, Tally) {
     let total = members.len();
     let lanes = options.concurrency.clamp(1, total.max(1));
     let batch_max = batch_max.clamp(1, MAX_MODEL_RECORDS_ROOTS);
+    let (next, regrouped) = if mode == ReadMode::Independent {
+        (total, scope_groups(members, batch_max))
+    } else {
+        (0, VecDeque::new())
+    };
     let shared = Shared {
         sched: Mutex::new(Scheduler {
-            next: 0,
+            next,
             issued: 0,
-            regrouped: VecDeque::new(),
+            regrouped,
             batching: batch_max > 1 && total > 1,
-            use_ramp,
+            mode,
             failed: false,
             done: 0,
             tally: Tally::default(),
@@ -690,6 +724,22 @@ async fn fetch_members<T: RecordsTransport + ?Sized>(
     let outcomes = outcomes
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    (outcomes, tally)
+}
+
+async fn fetch_members<T: RecordsTransport + ?Sized>(
+    transport: &T,
+    identity: Identity<'_>,
+    members: &[RefU64],
+    options: &FetchOptions,
+    batch_max: usize,
+    use_ramp: bool,
+    progress: &mut (dyn FnMut(usize, usize) + Send),
+) -> anyhow::Result<(Vec<ScopeRecords>, Tally)> {
+    let mode = if use_ramp { ReadMode::Site } else { ReadMode::Direct };
+    let (outcomes, tally) =
+        read_members(transport, identity, members, options, batch_max, mode, progress).await;
+    let total = members.len();
     // 先找失败：有成员失败时别的成员可能还没派出去（`None`），那不是内部错误。
     let mut scopes = Vec::with_capacity(total);
     let mut missing = None;
@@ -767,6 +817,58 @@ async fn decide_direct_batch<T: RecordsTransport + ?Sized>(
     }
     let declared = health_batch_max(transport).await;
     records_batch_limit(declared, override_value, RECORDS_MEMBER_BATCH)
+}
+
+/// 房间构件在同一请求中批读，仍以单个范围为单位去重、缓存和显隐。
+pub(crate) async fn independent_scopes<T: RecordsTransport + ?Sized>(
+    transport: &T,
+    req: &ModelRecordsRequest<'_>,
+    options: &FetchOptions,
+    progress: &mut (dyn FnMut(usize, usize) + Send),
+) -> Vec<anyhow::Result<ModelRecords>> {
+    let roots = req.scope_roots;
+    let override_value = options.batch_override.as_deref();
+    let limit = if roots.len() < 2 || override_disables_batching(override_value) {
+        1
+    } else {
+        records_batch_limit(
+            health_batch_max(transport).await,
+            override_value,
+            MAX_MODEL_RECORDS_ROOTS,
+        )
+    };
+    let identity = Identity {
+        project: req.project,
+        mdb: req.mdb,
+        namespace: req.namespace,
+    };
+    let (rows, mut tally) = read_members(
+        transport,
+        identity,
+        roots,
+        options,
+        limit,
+        ReadMode::Independent,
+        progress,
+    )
+    .await;
+    rows.into_iter()
+        .zip(roots)
+        .map(|(row, root)| {
+            let row = row.with_context(|| format!("范围 {root} 缺少查询结果"))??;
+            let mut out = ModelRecordUnion::default();
+            out.extend_scope(row.scope, row.records)?;
+            // 装载计时按范围累加，整批的请求数和字节数只记一次。
+            let stats = std::mem::take(&mut tally);
+            Ok(ModelRecords {
+                sources: out.sources(),
+                records: out.finish(),
+                requests: stats.requests,
+                bytes: stats.bytes,
+                lines: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 enum RootPlan {
@@ -865,7 +967,6 @@ pub(crate) async fn collect<T: RecordsTransport + ?Sized>(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Mutex;
 
     use super::*;
@@ -1149,6 +1250,72 @@ mod tests {
             concurrency,
             page_size,
             batch_override: batch_override.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn room_batch_groups_by_database_and_preserves_scope_order() {
+        let fake = Fake::new(|n| usize::from(n != 3));
+        let roots = ["5_1", "8_2", "5_3", "8_4", "5_5"].map(refno);
+        let mut progress = Vec::new();
+        let results = run(independent_scopes(
+            &fake,
+            &request(&roots, &[]),
+            &options(6, 5000, None),
+            &mut |done, total| progress.push((done, total)),
+        ));
+        assert_eq!(progress, (0..=5).map(|i| (i, 5)).collect::<Vec<_>>());
+        assert_eq!(fake.shapes(), ["5/1+5/3+5/5", "8/2+8/4"]);
+        let loaded: Vec<_> = results.into_iter().map(Result::unwrap).collect();
+        assert_eq!(loaded.iter().map(|r| r.requests).sum::<usize>(), 2);
+        assert_eq!(loaded.len(), 5);
+        for (scope, root) in loaded.iter().zip(roots) {
+            if root.get_1() == 3 {
+                assert!(scope.records.is_empty());
+            } else {
+                assert_eq!(scope.records.len(), 1);
+                assert_eq!(scope.records[0].refno.refno().get_0(), root.get_0() + 1);
+                assert_eq!(scope.records[0].refno.refno().get_1(), root.get_1() * 100);
+            }
+        }
+    }
+
+    #[test]
+    fn room_batch_pages_large_members_and_respects_health_limit() {
+        let mut fake = Fake::new(|n| if n == 2 { 7 } else { 1 });
+        fake.health = Some(health_with(Some(3)));
+        let results = run(independent_scopes(
+            &fake,
+            &request(&names(5), &[]),
+            &options(6, 3, None),
+            &mut |_, _| {},
+        ));
+        assert_eq!(&fake.batch_sizes()[..2], &[3, 2]);
+        assert_eq!(
+            results.into_iter().map(|r| r.unwrap().records.len()).collect::<Vec<_>>(),
+            [1, 7, 1, 1, 1]
+        );
+    }
+
+    #[test]
+    fn room_batch_one_failure_does_not_cancel_siblings_or_old_service() {
+        for health in [Some(health_with(Some(64))), None] {
+            let mut fake = Fake::new(|_| 1);
+            fake.health = health;
+            fake.batch_error = Some(Failure::new("conflict", "busy"));
+            fake.single_error = Some((refno("5_2"), Failure::new("internal", "bad member")));
+            let results = run(independent_scopes(
+                &fake,
+                &request(&names(7), &[]),
+                &options(2, 5000, None),
+                &mut |_, _| {},
+            ));
+            assert_eq!(fake.shapes().len(), 7 + usize::from(fake.health.is_some()));
+            assert_eq!(results.len(), 7);
+            for (i, result) in results.into_iter().enumerate() {
+                assert_eq!(result.is_err(), i == 1);
+            }
+            assert!(fake.in_flight.lock().unwrap().1 <= 2);
         }
     }
 
