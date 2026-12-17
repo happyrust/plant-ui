@@ -497,7 +497,12 @@ impl State {
             return;
         };
         let mut choose = None;
-        popup.show(|ui| {
+        // 首帧只有拾取提示。提前确定宽度，防止 egui 把后续整张操作
+        // 菜单挤进提示的宽度。矮屏依然能滚动到最后的复制项。
+        let screen = ui.ctx().content_rect().shrink(d.px(12.));
+        let width = d.px(238.).min(screen.width()).max(1.);
+        let height = screen.height().max(1.);
+        let mut items = |ui: &mut Ui| {
             context.resolve(vm, now, cmds);
             let Some(hits) = &context.hits else {
                 let wait = PICK_TIMEOUT - (now - context.started);
@@ -582,6 +587,15 @@ impl State {
                 cmds,
                 false,
             );
+        };
+        popup.width(width).show(|ui| {
+            ui.set_width(width);
+            ui.set_max_height(height);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .min_scrolled_height(1.)
+                .max_height(height)
+                .show(ui, &mut items);
         });
         if choose.is_some() {
             self.choices = choose;
