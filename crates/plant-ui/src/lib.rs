@@ -750,6 +750,7 @@ pub enum Cmd {
     OpenAbout,
     /// 手动刷新模型后端与数据服务版本信息。
     RefreshVersions,
+    RefreshAccount,
     /// 打开三维数据发布任务窗。
     OpenDataPublish,
     OpenManualDataPublish,

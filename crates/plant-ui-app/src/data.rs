@@ -451,6 +451,7 @@ pub enum Req {
     },
     /// 向数据中心（rs-server）查询当前已登录用户（`/get_user`）。
     FetchCurrentUser {
+        epoch: u64,
         base: String,
     },
     /// 并发查询模型后端 (`/api/v1/health`) 与数据服务 (`/api/metadata/meta`) 的版本号。
@@ -745,7 +746,7 @@ pub enum Evt {
     RoomCodePublish(anyhow::Result<crate::data_publish_api::SubmitResult>),
     /// 新入口「三维数据提资」的回包，见 `data_handover`。
     DataHandover(crate::data_handover::Evt),
-    CurrentUser(anyhow::Result<Option<crate::startup::AuthUser>>),
+    CurrentUser(u64, anyhow::Result<Option<crate::startup::AuthUser>>),
     ServiceVersions {
         backend_health: Result<plant_ui::task_queue::Health, String>,
         data_service: Result<crate::data_publish_api::DataServiceMeta, String>,
@@ -1704,9 +1705,9 @@ async fn handle_read(
                 let _ = evt_tx.send(Evt::DataHandover(evt));
             }
         }
-        Req::FetchCurrentUser { base } => {
+        Req::FetchCurrentUser { base, epoch } => {
             let result = crate::data_publish_api::fetch_current_user(&base).await;
-            let _ = evt_tx.send(Evt::CurrentUser(result));
+            let _ = evt_tx.send(Evt::CurrentUser(epoch, result));
         }
         Req::FetchServiceVersions {
             model_base,

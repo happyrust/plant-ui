@@ -113,7 +113,7 @@ pub fn title_bar(
                     }
                     if !compact {
                         divider(ui, t, d);
-                        user_badge(ui, t, d, vm);
+                        user_badge(ui, t, d, vm, cmds);
                     }
                     divider(ui, t, d);
                     super::search::search_box(ui, t, d, vm, search, cmds);
@@ -952,7 +952,7 @@ fn version_badge_tooltip(vm: &WorkbenchVm) -> String {
     lines.join("\n")
 }
 
-fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
+fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
     let profile = &vm.user_profile;
     let label_text = profile.badge_label(&vm.user);
     let initial = profile.avatar_initial(&vm.user);
@@ -977,7 +977,7 @@ fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
     };
     let pill_h = d.px(28.0);
 
-    let (rect, resp) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::click());
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
             ui.painter()
@@ -1008,7 +1008,37 @@ fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
         }
     }
 
-    resp.on_hover_ui(|ui| user_detail_popup(ui, t, d, vm));
+    let popup =
+        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    if !popup.is_open() {
+        resp.clone().on_hover_text("查看账号与登录状态");
+    }
+    popup.show(|ui| {
+        user_detail_popup(ui, t, d, vm);
+        if vm.account_failed {
+            widgets::notice(
+                ui,
+                t,
+                d,
+                Status::Warn,
+                "无法确认当前会话",
+                "检查数据服务连接后重试。",
+            );
+        }
+        if ui
+            .add_enabled(
+                !vm.account_loading,
+                widgets::button(t, d, "刷新登录状态")
+                    .icon(ph::ARROW_CLOCKWISE)
+                    .loading(vm.account_loading)
+                    .full_width(),
+            )
+            .on_disabled_hover_text("正在读取当前会话")
+            .clicked()
+        {
+            cmds.push(Cmd::RefreshAccount);
+        }
+    });
 }
 
 fn compact_auth_source(raw: &str) -> &str {
@@ -1043,7 +1073,9 @@ fn user_detail_popup(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
     };
     let display = profile.badge_label(&vm.user);
     let two_line_name = !chinese.is_empty() && !account.is_empty() && chinese != account;
-    let card_w = d.px(236.0);
+    let card_w = d
+        .px(276.0)
+        .min((ui.ctx().content_rect().width() - 32.).max(d.px(164.)));
     let header_h = if two_line_name {
         d.px(34.0)
     } else {
@@ -1109,7 +1141,11 @@ fn user_detail_popup(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (status_text, status_kind) = if profile.authenticated {
+                let (status_text, status_kind) = if vm.account_loading {
+                    ("查询中", Status::Info)
+                } else if vm.account_failed {
+                    ("待确认", Status::Warn)
+                } else if profile.authenticated {
                     ("已登录", Status::Success)
                 } else {
                     ("未登录", Status::Neutral)
@@ -1161,7 +1197,7 @@ fn user_detail_popup(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
                     user_detail_row(ui, t, d, "项目", &project_line, true, false);
                 }
                 ui.label(
-                    RichText::new("通过 /forward?token=... 自动登录")
+                    RichText::new("请从项目平台进入工作台完成登录，随后刷新登录状态。")
                         .font(Font::micro(d))
                         .color(t.text_muted),
                 );

@@ -13,6 +13,101 @@ use egui::{
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Status, Tokens, radius, space};
 
+pub fn close_on_escape(ctx: &egui::Context) -> bool {
+    !ctx.text_edit_focused()
+        && !egui::Popup::is_any_open(ctx)
+        && !crate::settings::shortcuts::composing(ctx)
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+/// Shared chrome for resizable workbench tools and fixed data-entry dialogs.
+pub fn panel_frame(t: &Tokens) -> egui::Frame {
+    egui::Frame::new()
+        .fill(t.bg_panel)
+        .corner_radius(radius::LG)
+        .stroke(Stroke::new(1., t.border_strong))
+}
+pub fn form_frame(t: &Tokens, d: Density) -> egui::Frame {
+    panel_frame(t).inner_margin(egui::Margin::same(d.px(space::S3).round() as i8))
+}
+pub fn panel_bounds(ctx: &egui::Context, d: Density) -> egui::Vec2 {
+    (ctx.content_rect().size() - egui::Vec2::splat(d.px(24.))).max(egui::Vec2::splat(1.))
+}
+
+/// Fixed-width heading. Both lines keep the action area reachable at high DPI.
+pub fn panel_title(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    icon: &str,
+    title: &str,
+    detail: &str,
+    reserved: f32,
+    tone: Status,
+) {
+    let (fg, bg) = t.status(tone);
+    let (chip, _) = ui.allocate_exact_size(egui::Vec2::splat(d.px(28.)), Sense::hover());
+    ui.painter().rect_filled(chip, radius::MD, bg);
+    ui.painter().text(
+        chip.center(),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        FontId::proportional(d.px(15.)),
+        fg,
+    );
+    let width = (ui.available_width() - d.px(reserved)).clamp(d.px(24.), d.px(420.));
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = d.px(2.);
+        for (text, font, color) in [
+            (title, Font::title(d), t.text_primary),
+            (detail, Font::meta(d), t.text_secondary),
+        ] {
+            if !text.is_empty() {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).font(font).color(color)).truncate(),
+                )
+                .on_hover_text(text);
+            }
+        }
+    });
+}
+
+pub fn notice(ui: &mut Ui, t: &Tokens, d: Density, tone: Status, headline: &str, detail: &str) {
+    let (fg, bg) = t.status(tone);
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(radius::MD)
+        .inner_margin(egui::Margin::symmetric(
+            d.px(space::S2) as i8,
+            d.px(space::S1) as i8,
+        ))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(1.));
+            ui.spacing_mut().item_spacing.y = d.px(2.);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(headline)
+                        .font(Font::meta_strong(d))
+                        .color(fg),
+                )
+                .wrap(),
+            );
+            if !detail.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(detail)
+                            .font(Font::body(d))
+                            .color(t.text_secondary),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            }
+        });
+}
+
 fn lay(ui: &Ui, text: &str, font: FontId) -> Arc<Galley> {
     ui.painter()
         .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)

@@ -3118,11 +3118,39 @@ impl App {
                 .info(&mut app.vm.logs, format_logged_in_user_log(&user));
         } else {
             #[cfg(target_arch = "wasm32")]
-            let _ = app.bridge.req.send(data::Req::FetchCurrentUser {
-                base: app.data_api_url.clone(),
-            });
+            app.request_account();
         }
         app
+    }
+
+    fn request_account(&mut self) {
+        if self.vm.account_loading {
+            return;
+        }
+        self.vm.account_epoch = self.vm.account_epoch.wrapping_add(1);
+        self.vm.account_failed = false;
+        self.vm.account_loading = self
+            .bridge
+            .req
+            .send(data::Req::FetchCurrentUser {
+                base: self.data_api_url.clone(),
+                epoch: self.vm.account_epoch,
+            })
+            .is_ok();
+        if !self.vm.account_loading {
+            self.vm.account_failed = true;
+        }
+    }
+
+    fn clear_account(&mut self) {
+        let fallback = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+        self.vm.user = fallback.clone();
+        self.vm.user_profile = UserProfileVm {
+            user_name: fallback,
+            authenticated: false,
+            auth_source: "未认证（匿名访问）".to_owned(),
+            ..Default::default()
+        };
     }
 
     fn pump_events(&mut self, ctx: &egui::Context) {
@@ -4943,7 +4971,15 @@ impl App {
                         result,
                     );
                 }
-                data::Evt::CurrentUser(result) => {
+                data::Evt::CurrentUser(epoch, result) => {
+                    if self.vm.account_epoch != epoch {
+                        continue;
+                    }
+                    self.vm.account_loading = false;
+                    self.vm.account_failed = result.is_err();
+                    if matches!(result, Ok(None)) {
+                        self.clear_account();
+                    }
                     if let Ok(Some(user)) = result {
                         let auth_source = if data_publish_api::auth_token().is_some() {
                             "普华跳转 (/forward)"
@@ -5044,7 +5080,7 @@ impl App {
                 self.vm.jobs.receipt(label, true, &response.message);
                 let mut message = format!("{label} 已提交（{endpoint}）：{}", response.message);
                 if let Some(login_url) = response.login_url.filter(|url| !url.trim().is_empty()) {
-                    message.push_str(&format!("；登录地址：{login_url}"));
+                    message.push_str("，正在打开登录页");
                     ctx.open_url(egui::OpenUrl {
                         url: login_url,
                         new_tab: true,
@@ -5618,6 +5654,7 @@ impl App {
                     self.request_service_versions();
                 }
                 Cmd::RefreshVersions => self.request_service_versions(),
+                Cmd::RefreshAccount => self.request_account(),
                 Cmd::OpenDataPublish | Cmd::OpenManualDataPublish
                     if self.data_handover_state.form.submitting
                         || self.data_handover_state.form.delete_confirmation_open
@@ -7617,9 +7654,11 @@ impl App {
 
     /// 打开虚拟孔洞表的文件选择。已经开着时再点只当没听见——对话框自己排队。
     fn open_hole_pick(&mut self) {
-        if self.hole_pick.is_some() {
+        if self.hole_pick.is_some() || !self.vm.data_source_ok {
             return;
         }
+        self.state.focus(Pane::VirtualHoles);
+        self.vm.hole_import_error = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.hole_pick = Some(HoleFilePick::open());
@@ -7630,10 +7669,10 @@ impl App {
         {
             match HoleFilePick::open() {
                 Some(pick) => self.hole_pick = Some(pick),
-                None => self.logs.warn(
-                    &mut self.vm.logs,
-                    "虚拟孔洞表选择器打不开（浏览器环境异常）",
-                ),
+                None => {
+                    self.vm.hole_import_error =
+                        Some("无法打开文件选择器，请检查浏览器的文件访问设置。".into())
+                }
             }
         }
     }
@@ -7649,9 +7688,11 @@ impl App {
             Err(error) => {
                 self.logs
                     .error(&mut self.vm.logs, "虚拟孔洞表导入失败", &error, None);
+                self.vm.hole_import_error = Some(error.to_string().chars().take(250).collect());
                 return;
             }
         };
+        self.vm.hole_import_error = None;
         let hole_count = report.holes.len();
         let error_count = report.row_errors.len();
         // 重导入是整份替换：旧会话进新帧（在途回执作废），切削体层整层换掉。
@@ -13301,6 +13342,7 @@ impl App {
         self.vm
             .shortcuts
             .clone_from(&self.settings_state.saved.shortcuts);
+        self.vm.hole_picking = self.hole_pick.is_some();
         self.vm.shortcuts_blocked = self.settings_state.open
             || self.project_picker_state.open
             || self.room_browser_state.open
@@ -13466,6 +13508,12 @@ impl App {
                 self.import_hole_file(file);
             }
             Some(HolePickPoll::Finished) => self.hole_pick = None,
+            #[cfg(target_arch = "wasm32")]
+            Some(HolePickPoll::Failed) => {
+                self.hole_pick = None;
+                self.vm.hole_import_error =
+                    Some("读取文件失败，请重新选择可访问的 xlsx 或 csv 文件。".into());
+            }
             _ => {}
         }
         if let Some(saved) = saved {
@@ -13487,10 +13535,12 @@ impl App {
             self.vm.access_point.model_api_url = self.model_api_url.clone();
             self.vm.access_point.data_api_url = self.data_api_url.clone();
             if data_moved {
+                self.vm.account_epoch = self.vm.account_epoch.wrapping_add(1);
+                self.vm.account_loading = false;
+                self.vm.account_failed = false;
+                self.clear_account();
                 #[cfg(target_arch = "wasm32")]
-                let _ = self.bridge.req.send(data::Req::FetchCurrentUser {
-                    base: self.data_api_url.clone(),
-                });
+                self.request_account();
             }
             // 换了服务地址，那条长连接还挂在旧地址上——不重开的话队列明细会一直
             // 指着一台没人管的服务。

@@ -161,6 +161,11 @@ pub struct WorkbenchVm {
     pub user: String,
     /// 当前用户的详细信息（标题栏右侧 user 徽章 hover 展示）。
     pub user_profile: UserProfileVm,
+    pub account_loading: bool,
+    pub account_failed: bool,
+    pub account_epoch: u64,
+    pub hole_import_error: Option<String>,
+    pub hole_picking: bool,
     /// 数据源是否就绪（状态栏指示点）。
     pub data_source_ok: bool,
     /// 数据树、属性与三维都越过同一个增量刷新屏障后递增。自动化用它确认自己

@@ -1304,13 +1304,6 @@ pub fn show(
     cmds
 }
 
-fn window_frame(t: &Tokens) -> egui::Frame {
-    egui::Frame::new()
-        .fill(t.bg_panel)
-        .corner_radius(CornerRadius::same(radius::LG))
-        .stroke(Stroke::new(1.0_f32, t.border_strong))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn show_window(
     ctx: &egui::Context,
@@ -1325,13 +1318,7 @@ fn show_window(
 ) {
     // 不锚在正中：添加元素要去模型树或三维视图里选，这扇窗得挪得开（拖窗口头），也收得起来。
     let viewport = ctx.input(|i| i.viewport_rect());
-    let margin = d.px(24.0);
-    let max = vec2(
-        (viewport.width() - margin).max(1.),
-        (viewport.height() - margin).max(1.),
-    );
-    // 矮视口（1536×864 这一档的屏很常见）上默认高度收一点，上下各让出一条：首次打开不压住顶上的工具条和
-    // 底下的状态条。右栏自己会滚，左栏的列表跟着短。
+    let max = widgets::panel_bounds(ctx, d);
     let roomy_h = (viewport.height() - d.px(160.0)).max(d.px(520.0));
     let size = vec2(d.px(1040.0).min(max.x), d.px(720.0).min(roomy_h).min(max.y));
     let pos = pos2(
@@ -1348,7 +1335,7 @@ fn show_window(
         .default_size(size)
         .min_size([d.px(880.0).min(max.x), d.px(520.0).min(max.y)])
         .max_size(max)
-        .frame(window_frame(t))
+        .frame(widgets::panel_frame(t))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             // 标签不接选字：窗口头上的字要让得出拖拽。
@@ -1439,7 +1426,7 @@ fn show_bar(
             viewport.top() + d.px(88.0),
         ))
         .fixed_size([w, d.px(52.0)])
-        .frame(window_frame(t))
+        .frame(widgets::panel_frame(t))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.style_mut().interaction.selectable_labels = false;
@@ -1517,23 +1504,16 @@ fn header(
 
 /// 窗口头左边：图标块 + 标题 + 副标题。
 fn title_block(ui: &mut Ui, t: &Tokens, d: Density, sub: &str) {
-    let (chip, _) = ui.allocate_exact_size(vec2(d.px(28.0), d.px(28.0)), Sense::hover());
-    fill(ui, chip, radius::MD, t.accent_bg, None);
-    glyph(ui, chip.center(), ph::SHARE_NETWORK, d.px(15.0), t.accent);
-    let width = (ui.available_width() - d.px(95.)).clamp(d.px(28.), d.px(370.));
-    ui.vertical(|ui| {
-        ui.set_width(width);
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(
-            RichText::new("检查提资")
-                .font(Font::title(d))
-                .color(t.text_primary),
-        );
-        ui.add(
-            egui::Label::new(RichText::new(sub).font(Font::meta(d)).color(t.text_muted)).truncate(),
-        )
-        .on_hover_text(sub);
-    });
+    widgets::panel_title(
+        ui,
+        t,
+        d,
+        ph::SHARE_NETWORK,
+        "检查提资",
+        sub,
+        95.,
+        Status::Info,
+    );
 }
 
 fn subtitle(queue: &task_queue::Vm) -> String {

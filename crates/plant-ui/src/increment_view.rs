@@ -7,6 +7,7 @@ use std::{
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 use egui::{ComboBox, ScrollArea, TextEdit, Ui};
+use crate::style::{tokens::Status, widgets};
 use serde::Deserialize;
 
 use crate::{
@@ -538,7 +539,15 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 ui.label("DB 号");
                 let before = self.db.clone();
-                ui.add(TextEdit::singleline(&mut self.db).desired_width(d.px(72.0)));
+                widgets::text_input(
+                    ui,
+                    t,
+                    d,
+                    ui.scope_id().with("increment-db"),
+                    &mut self.db,
+                    "DB",
+                    d.px(86.),
+                );
                 ComboBox::from_id_salt("view-dbs")
                     .selected_text("选择库")
                     .show_ui(ui, |ui| {
@@ -700,7 +709,7 @@ impl State {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            if collapsed && ui.button("修改筛选").clicked() {
+            if collapsed && ui.add(widgets::button(t, d, "修改筛选")).clicked() {
                 self.editing = true;
             }
             toggle |= ui.checkbox(&mut self.by_name, "按名称").changed();
@@ -724,7 +733,12 @@ impl State {
             } else {
                 self.ignore_roundoff = false;
             }
-            submit |= ui.button("查询").clicked();
+            let busy = self.waiting_for_window.is_some()
+                || self.request.is_some() && result.is_none() && !self.editing;
+            submit |= ui
+                .add_enabled(!busy, widgets::button(t, d, "查询").primary().loading(busy))
+                .on_disabled_hover_text("正在查询")
+                .clicked();
             if collapsed && let Some(r) = report.filter(|r| r.a.is_some()) {
                 let first = local_stamp(r.first_save.as_deref());
                 let last = local_stamp(r.last_save.as_deref());
@@ -800,7 +814,7 @@ impl State {
             return;
         }
         if let Some(e) = &self.error {
-            ui.colored_label(t.danger, e);
+            widgets::notice(ui, t, d, Status::Error, "请检查筛选条件", e);
             return;
         }
         let Some(q) = &self.request else {
@@ -814,7 +828,14 @@ impl State {
                     (self.next_window_check - now).clamp(1.0, 10.0),
                 ));
             if let Some(error) = &windows.error {
-                ui.colored_label(t.warn, format!("检查新批次失败，保留上次结果。{error}"));
+                widgets::notice(
+                    ui,
+                    t,
+                    d,
+                    Status::Warn,
+                    "检查新批次失败，保留上次结果",
+                    error,
+                );
             }
         }
         match result {
@@ -823,7 +844,10 @@ impl State {
                 ui.label("正在读取历史保存并比较…");
             }
             Some(Err(e)) => {
-                ui.colored_label(t.danger, e);
+                widgets::notice(ui, t, d, Status::Error, "增量查询失败", e);
+                if ui.add(widgets::button(t, d, "重试")).clicked() {
+                    self.submit(vm, pin, cursor, cmds);
+                }
             }
             Some(Ok(r)) => {
                 let page = draw_report(
