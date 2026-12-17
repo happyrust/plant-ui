@@ -13,7 +13,7 @@ mod model_record_union;
 #[path = "model_records_fetch.rs"]
 mod records_fetch;
 
-pub(crate) use records_fetch::{FetchOptions, ModelRecordsRequest};
+pub(crate) use records_fetch::{FetchOptions, MAX_MODEL_RECORDS_ROOTS, ModelRecordsRequest};
 
 use plant_ui::RefU64;
 use plant_ui::model_update::{Enqueued, Failure, Preview};
@@ -1734,6 +1734,15 @@ pub async fn model_records(
     records_fetch::collect(&transport, req, &FetchOptions::from_env(), progress).await
 }
 
+pub(crate) async fn model_records_by_scope(
+    base: &str,
+    req: &ModelRecordsRequest<'_>,
+    progress: &mut (dyn FnMut(usize, usize) + Send),
+) -> Vec<anyhow::Result<ModelRecords>> {
+    let transport = records_fetch::HttpRecordsTransport::new(base);
+    records_fetch::independent_scopes(&transport, req, &FetchOptions::from_env(), progress).await
+}
+
 const PML1_MAGIC: &[u8; 4] = b"PML1";
 const PMLE_MAGIC: &[u8; 4] = b"PMLE";
 const PML1_VERSION: u16 = 1;
@@ -1849,7 +1858,7 @@ static MODEL_CAPABILITIES: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, plant_ui::task_queue::HealthCapabilities>>,
 > = std::sync::LazyLock::new(Default::default);
 
-fn model_capabilities(base: &str) -> plant_ui::task_queue::HealthCapabilities {
+pub(crate) fn model_capabilities(base: &str) -> plant_ui::task_queue::HealthCapabilities {
     MODEL_CAPABILITIES.lock().unwrap_or_else(|e| e.into_inner())
         .get(base).cloned().unwrap_or_default()
 }
@@ -1985,7 +1994,7 @@ async fn post_text(base: &str, path: &str, body: String, timeout: Duration) -> a
     request_text(response)
 }
 
-async fn post_bytes(base: &str, path: &str, body: String, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+pub(crate) async fn post_bytes(base: &str, path: &str, body: String, timeout: Duration) -> anyhow::Result<Vec<u8>> {
     let mut req = ehttp::Request::post(format!("{base}{path}"), body.into_bytes());
     req.headers = ehttp::Headers::new(&[
         ("Accept", "application/octet-stream"),
@@ -1995,7 +2004,7 @@ async fn post_bytes(base: &str, path: &str, body: String, timeout: Duration) -> 
     let response = crate::http::fetch(req)
         .await
         .map_err(transport)
-        .context("请求模型线框服务失败")?;
+        .context("请求模型二进制数据失败")?;
     let status = response.status;
     if !response.ok {
         let text = response.text().unwrap_or("");
