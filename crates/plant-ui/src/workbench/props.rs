@@ -414,7 +414,22 @@ fn ready(
         let mut toggle_pin = None;
         area.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
-            for (title, rows) in ["常用字段", "通用属性", "元件属性", "UDA 属性"]
+            const SECTIONS: [&str; 4] = ["常用字段", "通用属性", "元件属性", "UDA 属性"];
+            let scope = ui.scope_id();
+            if needle.is_empty() {
+                ui.horizontal(|ui| {
+                    for (label, collapsed) in [("全部展开", false), ("全部折叠", true)] {
+                        if ui.small_button(label).clicked() {
+                            ui.data_mut(|store| {
+                                for title in SECTIONS {
+                                    store.insert_temp(scope.with(("props-sec", title)), collapsed);
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+            for (title, rows) in SECTIONS
                 .into_iter()
                 .zip(groups)
             {

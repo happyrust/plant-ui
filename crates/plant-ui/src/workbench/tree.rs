@@ -705,10 +705,15 @@ pub(super) fn element_menu(
         if grouped {
             ui.separator();
         }
-        for (icon, label, action) in [
+        ui.weak(if targets.len() > 1 {
+            format!("已选 {} 项 · 定位仅作用于当前对象", targets.len())
+        } else {
+            format!("当前对象 · {}", refno.to_e3d_id())
+        });
+        for (icon, label, key, action) in [
             (
                 ph::EYE,
-                format!("显示模型{suffix}"),
+                format!("显示模型{suffix}"), "V",
                 ModelAction::SetVisible {
                     refnos: targets.to_vec(),
                     visible: true,
@@ -716,7 +721,7 @@ pub(super) fn element_menu(
             ),
             (
                 ph::EYE_SLASH,
-                format!("隐藏模型{suffix}"),
+                format!("隐藏模型{suffix}"), "H",
                 ModelAction::SetVisible {
                     refnos: targets.to_vec(),
                     visible: false,
@@ -726,11 +731,17 @@ pub(super) fn element_menu(
             // `ModelAction::Focus(refno)`，落成哪条命令由 `model_cmd` 决定。
             (
                 ph::CROSSHAIR_SIMPLE,
-                "定位模型".to_owned(),
+                "定位模型".to_owned(), "F",
                 ModelAction::Focus(refno),
             ),
         ] {
-            if ui.button(format!("{icon}  {label}")).clicked() {
+            let button = egui::Button::new(format!("{icon}  {label}"));
+            let button = if targets.len() > 1 && key == "F" {
+                button
+            } else {
+                button.shortcut_text(key)
+            };
+            if ui.add(button).clicked() {
                 cmds.push(model_cmd(action));
                 ui.close();
             }
