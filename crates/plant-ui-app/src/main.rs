@@ -19,6 +19,8 @@ mod http;
 mod load_timing;
 mod logs;
 mod mbd_api;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod mesh_batch;
 mod model_update_api;
 mod model_update_ws;
 mod monitor_pref;
@@ -493,8 +495,11 @@ fn run(canvas: &str, asset_root: String) {
         #[cfg(not(target_arch = "wasm32"))]
         let source = plant_ui_view3d::mesh_source::source_builder();
         #[cfg(target_arch = "wasm32")]
-        let source =
-            plant_ui_view3d::mesh_source::source_builder(&asset_root, mesh_fetch_requested());
+        let source = plant_ui_view3d::mesh_source::source_builder(
+            &asset_root,
+            mesh_fetch_requested(),
+            mesh_batch::read,
+        );
         app.register_asset_source(plant_ui_view3d::mesh_source::SOURCE_NAME, source);
     }
     app.add_plugins(
@@ -1864,6 +1869,7 @@ struct App {
     /// 几何行的 owner。清理范围沿它补树上没展开的那一跳（P1-1）。
     model_owner: HashMap<RefU64, RefU64>,
     model_show_waiting: HashSet<RefU64>,
+    scope_batch: Option<ScopeBatch>,
     latest_mesh_progress: Option<plant_ui_view3d::MeshLoadProgress>,
     /// 装载链路的阶段计时（计划 T0）：`PLANT_UI_LOAD_TIMING=1` 时点眼睛开账、网格落定收账写一行；
     /// 关着恒 `None`，没有别的开销。
@@ -2540,6 +2546,65 @@ fn selection_after_removed_nodes(selection: &Selection, removed: &[RefU64]) -> S
     next
 }
 
+/// 一次多目标装载只在全部查询和网格都结算后写一条摘要。多个范围可能包含同一个元素。
+#[derive(Default)]
+struct ScopeBatch {
+    started_at: Option<Instant>,
+    total: usize,
+    directions: HashMap<RefU64, bool>,
+    elements: HashSet<RefU64>,
+    meshes: usize,
+    line_entries: usize,
+    memory_notes: std::collections::BTreeSet<String>,
+}
+
+impl ScopeBatch {
+    fn record(&mut self, target: RefU64, visible: bool, loaded: &model_update_api::ModelRecords) {
+        if loaded.records.is_empty() && loaded.lines.is_empty() {
+            return;
+        }
+        self.directions.insert(target, visible);
+        // 同一根的多条 TUBI 行分别携带网格，范围交集则只计一次。
+        for model in &loaded.records {
+            if !self.elements.contains(&model.refno.refno()) {
+                self.meshes += model.insts.len();
+            }
+        }
+        self.elements.extend(loaded.records.iter().map(|model| model.refno.refno()));
+        self.line_entries += loaded.lines.iter().map(|b| b.entry_count as usize).sum::<usize>();
+        if let Some(note) = loaded.memory_note() {
+            self.memory_notes.insert(note);
+        }
+    }
+
+    fn summary(&self, failures: usize) -> String {
+        let shown = self.directions.values().filter(|visible| **visible).count();
+        let hidden = self.directions.len() - shown;
+        let mut message = if failures > 0 {
+            format!("模型批量加载结束：{} 个目标，{failures} 项失败", self.total)
+        } else if self.directions.len() != self.total {
+            format!("模型批量查询结束：{} / {} 个目标有模型", self.directions.len(), self.total)
+        } else if hidden == 0 {
+            format!("模型显示完成：{shown} 个目标")
+        } else if shown == 0 {
+            format!("模型隐藏完成：{hidden} 个目标")
+        } else {
+            format!("模型加载完成：显示 {shown} 个、隐藏 {hidden} 个目标")
+        };
+        message.push_str(&format!("，{} 个元素、{} 个网格实例", self.elements.len(), self.meshes));
+        if self.line_entries > 0 {
+            message.push_str(&format!("、{} 条 3D 线框", self.line_entries));
+        }
+        if let Some(started_at) = self.started_at {
+            message.push_str(&format!("，耗时 {} ms", started_at.elapsed().as_millis()));
+        }
+        for note in &self.memory_notes {
+            message.push_str(note);
+        }
+        message
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ModelVisibilityPlan {
     resolved: Vec<RefU64>,
@@ -2553,11 +2618,12 @@ fn model_visibility_plan(
 ) -> ModelVisibilityPlan {
     let mut plan = ModelVisibilityPlan::default();
     let mut seen = HashSet::new();
+    let mut queued = HashSet::new();
     for target in targets {
         if let Some(models) = scopes.get(target) {
             plan.resolved
                 .extend(models.iter().copied().filter(|refno| seen.insert(*refno)));
-        } else if !pending.contains(target) {
+        } else if !pending.contains(target) && queued.insert(*target) {
             plan.query.push(*target);
         }
     }
@@ -2991,6 +3057,7 @@ impl App {
             loaded_models: HashSet::new(),
             model_owner: HashMap::new(),
             model_show_waiting: HashSet::new(),
+            scope_batch: None,
             latest_mesh_progress: None,
             load_timing: None,
             model_scope_failures: 0,
@@ -3031,8 +3098,21 @@ impl App {
             feed.poll();
         }
         let mut dirty = false;
-        while let Ok(evt) = self.bridge.evt.try_recv() {
+        // 同一窗口连续走原有逐目标结算逻辑，树、相机与三维视口只在窗口处理完后更新。
+        let mut scopes = Vec::new().into_iter();
+        let mut scope_epoch = 0;
+        while let Some(evt) = scopes
+            .next()
+            .map(|(target, result)| data::Evt::ModelScope(scope_epoch, target, result))
+            .or_else(|| self.bridge.evt.try_recv().ok())
+        {
             match evt {
+                data::Evt::ModelScopeBatch(epoch, batch) => {
+                    if epoch == self.model_scope_epoch {
+                        scope_epoch = epoch;
+                        scopes = batch.into_iter();
+                    }
+                }
                 data::Evt::Ready(Ok(info)) => {
                     // 供数模式跟着说一句：库供数是保留档，连上了也该看得出这次是哪条路。
                     let msg = format!(
@@ -3600,6 +3680,7 @@ impl App {
                             self.pending_incremental_models.clear();
                             self.pending_refreshes.clear();
                             self.model_show_waiting.clear();
+                            self.scope_batch = None;
                             self.latest_mesh_progress = None;
                             self.model_scope_failures = 0;
                             self.model_scopes.clear();
@@ -3746,6 +3827,10 @@ impl App {
                         }
                         other => other,
                     };
+                    if let (Some(batch), Ok(loaded)) = (&mut self.scope_batch, &result) {
+                        let visible = self.tree.pending_direction.get(&target).copied().unwrap_or(true);
+                        batch.record(target, visible, loaded);
+                    }
                     match result {
                         Ok(loaded) if loaded.records.is_empty() => {
                             if !loaded.lines.is_empty() {
@@ -3775,14 +3860,16 @@ impl App {
                                         visible,
                                     },
                                 );
-                                let element = self.tree.element(target);
-                                self.logs.info_of(
-                                    &mut self.vm.logs,
-                                    element,
-                                    format!(
-                                        "查询到 {line_entries} 条 3D 线框（{line_segments} 段）{memory_note}"
-                                    ),
-                                );
+                                if self.scope_batch.is_none() {
+                                    let element = self.tree.element(target);
+                                    self.logs.info_of(
+                                        &mut self.vm.logs,
+                                        element,
+                                        format!(
+                                            "查询到 {line_entries} 条 3D 线框（{line_segments} 段）{memory_note}"
+                                        ),
+                                    );
+                                }
                                 self.finish_model_progress("模型加载完成");
                                 self.pending_room_frame.take_if(|room| *room == target);
                                 dirty = true;
@@ -3916,19 +4003,19 @@ impl App {
                             self.model_scopes.insert(target, refs.clone());
                             // 登记成范围目标：取回工作重装时服务供数以它为祖先重查（ADR-0030 D3）。
                             self.scope_targets.insert(target);
-                            let element = self.tree.element(target);
-                            self.logs.info_of(
-                                &mut self.vm.logs,
-                                element,
-                                format!(
-                                    "查询到 {} 个元素、{} 个网格实例{memory_note}",
-                                    refs.len(),
-                                    mesh_count
-                                ),
-                            );
-
-                            // 用**最新**的方向操作模型：查询期间用户可能已经反向
-                            // 点过好几下，或者中途来过一次 HideAll。
+                            if self.scope_batch.is_none() {
+                                let element = self.tree.element(target);
+                                self.logs.info_of(
+                                    &mut self.vm.logs,
+                                    element,
+                                    format!(
+                                        "查询到 {} 个元素、{} 个网格实例{memory_note}",
+                                        refs.len(),
+                                        mesh_count
+                                    ),
+                                );
+                            }
+                            // 查询期间可能反向点过或执行过 HideAll，按最新显隐方向结算。
                             let visible = self
                                 .tree
                                 .pending_direction
@@ -3963,15 +4050,17 @@ impl App {
                                         total: new_meshes,
                                     });
                                 } else {
-                                    self.logs.info_of(
-                                        &mut self.vm.logs,
-                                        self.tree.element(target),
-                                        if visible {
-                                            "显示完成"
-                                        } else {
-                                            "隐藏完成"
-                                        },
-                                    );
+                                    if self.scope_batch.is_none() {
+                                        self.logs.info_of(
+                                            &mut self.vm.logs,
+                                            self.tree.element(target),
+                                            if visible {
+                                                "显示完成"
+                                            } else {
+                                                "隐藏完成"
+                                            },
+                                        );
+                                    }
                                     self.finish_model_progress(if visible {
                                         "模型显示完成"
                                     } else {
@@ -3999,15 +4088,17 @@ impl App {
                                         total,
                                     });
                                 } else {
-                                    self.logs.info_of(
-                                        &mut self.vm.logs,
-                                        self.tree.element(target),
-                                        if visible {
-                                            "显示完成"
-                                        } else {
-                                            "隐藏完成"
-                                        },
-                                    );
+                                    if self.scope_batch.is_none() {
+                                        self.logs.info_of(
+                                            &mut self.vm.logs,
+                                            self.tree.element(target),
+                                            if visible {
+                                                "显示完成"
+                                            } else {
+                                                "隐藏完成"
+                                            },
+                                        );
+                                    }
                                     self.finish_model_progress(if visible {
                                         "模型显示完成"
                                     } else {
@@ -4876,6 +4967,7 @@ impl App {
             }
         }
         if dirty {
+            self.update_scope_batch_progress();
             self.rebuild_tree();
         }
     }
@@ -4925,6 +5017,19 @@ impl App {
         self.model_progress_until = Some(Instant::now() + Duration::from_secs(4));
     }
 
+    fn update_scope_batch_progress(&mut self) {
+        if let Some(batch) = &self.scope_batch
+            && !self.model_scope_pending.is_empty()
+        {
+            self.model_progress_until = None;
+            self.vm.model_load = Some(ModelLoadVm::Loading {
+                label: "批量查询已有模型".into(),
+                done: batch.total.saturating_sub(self.model_scope_pending.len()),
+                total: batch.total,
+            });
+        }
+    }
+
     fn finish_model_progress(&mut self, success: impl Into<String>) {
         if !self.model_scope_pending.is_empty() {
             self.model_progress_until = None;
@@ -4937,6 +5042,9 @@ impl App {
             return;
         };
         let failures = std::mem::take(&mut self.model_scope_failures);
+        if let Some(batch) = self.scope_batch.take() {
+            self.logs.info(&mut self.vm.logs, batch.summary(failures));
+        }
         if succeeded {
             self.succeed_model_progress(success);
         } else {
@@ -5040,6 +5148,7 @@ impl App {
             total: progress.total,
         });
         if !progress.finished() {
+            self.update_scope_batch_progress();
             return;
         }
 
@@ -5065,7 +5174,9 @@ impl App {
                     "模型加载完成",
                 ),
             };
-            self.logs.info(&mut self.vm.logs, message);
+            if self.scope_batch.is_none() {
+                self.logs.info(&mut self.vm.logs, message);
+            }
             self.finish_model_progress(label);
         } else {
             let error = anyhow::anyhow!(progress.errors.join("\n"));
@@ -5078,6 +5189,7 @@ impl App {
             self.model_scope_failures += progress.errors.len();
             self.finish_model_progress("模型加载完成");
         }
+        self.update_scope_batch_progress();
     }
 
     /// 重试那条线上的一件事（`View3d::take_mesh_retry_events`）写进日志：哪些再点一次「显示」
@@ -7819,6 +7931,11 @@ impl App {
                 .or_insert(previous);
             self.tree.visibility_unavailable.remove(refno);
             self.tree.pending_direction.insert(*refno, visible);
+            if let Some(batch) = &mut self.scope_batch
+                && let Some(direction) = batch.directions.get_mut(refno)
+            {
+                *direction = visible;
+            }
         }
         if !refnos.is_empty() {
             self.pending_model_lines.push(
@@ -7856,7 +7973,7 @@ impl App {
             let still_loading = refnos
                 .iter()
                 .any(|refno| self.model_show_waiting.contains(refno));
-            if !still_loading {
+            if !still_loading && plan.query.is_empty() && self.scope_batch.is_none() {
                 let verb = if visible { "显示" } else { "隐藏" };
                 self.logs.info(
                     &mut self.vm.logs,
@@ -7917,6 +8034,16 @@ impl App {
                 if self.model_scope_pending.is_empty() && self.model_show_waiting.is_empty() {
                     self.model_scope_failures = 0;
                 }
+                if query.len() > 1 || self.scope_batch.is_some() {
+                    let pending = self.model_scope_pending.len();
+                    self.scope_batch
+                        .get_or_insert_with(|| ScopeBatch {
+                            started_at: Some(Instant::now()),
+                            total: pending,
+                            ..Default::default()
+                        })
+                        .total += query.len();
+                }
                 self.model_scope_pending.extend(query.iter().copied());
                 let verb = if visible { "显示" } else { "隐藏" };
                 self.logs.info(
@@ -7925,6 +8052,7 @@ impl App {
                 );
                 self.model_progress_until = None;
                 self.vm.model_load = Some(ModelLoadVm::Resolving("解析模型范围…".into()));
+                self.update_scope_batch_progress();
                 let targets = query;
                 let sent = self
                     .bridge
@@ -8094,6 +8222,7 @@ impl App {
         self.pending_incremental_models.clear();
         self.pending_refreshes.clear();
         self.model_show_waiting.clear();
+        self.scope_batch = None;
         self.latest_mesh_progress = None;
         self.model_scope_failures = 0;
         self.model_scopes.clear();
@@ -8315,6 +8444,7 @@ impl App {
         self.loaded_models.clear();
         self.model_owner.clear();
         self.model_show_waiting.clear();
+        self.scope_batch = None;
         self.pending_incremental_models.clear();
         self.pending_refreshes.clear();
         self.latest_mesh_progress = None;
@@ -12589,6 +12719,20 @@ mod tests {
             !passthrough.contains("supersede_camera_intents"),
             "点面只改朝向，不许撤账：{passthrough}"
         );
+    }
+
+    #[test]
+    fn room_log_counts_tube_instances_once_and_keeps_each_direction() {
+        let root = "9001_1010".parse().unwrap();
+        let sibling = RefU64(12);
+        let loaded = crate::sim::model_scope_fixture(root);
+        let mut batch = super::ScopeBatch { total: 2, ..Default::default() };
+        batch.record(root, true, &loaded);
+        batch.record(sibling, false, &loaded);
+        assert_eq!(batch.summary(0), "模型加载完成：显示 1 个、隐藏 1 个目标，1 个元素、3 个网格实例");
+        assert!(batch.summary(1).contains("1 项失败"));
+        let plan = model_visibility_plan(&[root, root, sibling], &Default::default(), &Default::default());
+        assert_eq!(plan.query, [root, sibling]);
     }
 
     #[test]

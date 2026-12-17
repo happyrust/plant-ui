@@ -505,14 +505,16 @@ pub struct PbsIntegrityHealth {
     pub dangling_edges: u64,
 }
 
-/// `/health.capabilities` 里本端读的格。别的格（整库能力、网格格式、打包取网格的上限…）这里不认，
-/// 要用时再加；没列出的键 serde 直接略过。
+/// 前端使用的服务能力，未声明或格式不符时退回兼容路径。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct HealthCapabilities {
     /// 批量形 `model/records` 一发最多带几个根（spec §4.5.2）。没声明、`null`、不是整数
     /// → `None` = 这个后端不打包。字面值宽松：一个声明格写坏了不该让整份 `/health` 解析失败。
     #[serde(default, deserialize_with = "lenient_u64")]
     pub model_records_batch_max_roots: Option<u64>,
+    /// PMB1 网格批读的键数上限。旧服务没有这一项。
+    #[serde(default, deserialize_with = "lenient_u64")]
+    pub mesh_batch_max_keys: Option<u64>,
     /// 独立 3D 线框端点 `POST /api/v1/model/lines` 是否可用（2026-11-27 全链路线框计划 D2/D3）。
     /// 老后端缺此格或非布尔 → `None`（客户端自动跳过，不报错）。
     #[serde(default, deserialize_with = "lenient_bool")]
@@ -6044,19 +6046,21 @@ mod tests {
         let declared: Health = serde_json::from_str(
             r#"{"project":"ProjAMS","data_read_mode":"direct",
                 "capabilities":{"dbnum_model_ensure":true,"model_lines":true,"model_records_batch_max_roots":64,
-                                "mesh_formats":["mesh","glb"]}}"#,
+                                "mesh_batch_max_keys":1024,"mesh_formats":["mesh","glb"]}}"#,
         )
         .unwrap();
         assert_eq!(
             declared.capabilities.model_records_batch_max_roots,
             Some(64)
         );
+        assert_eq!(declared.capabilities.mesh_batch_max_keys, Some(1024));
         assert_eq!(declared.capabilities.model_lines, Some(true));
         assert_eq!(declared.data_read_mode.as_deref(), Some("direct"));
 
         let legacy: Health = serde_json::from_str(r#"{"project":"ProjAMS"}"#).unwrap();
         assert_eq!(legacy.capabilities, HealthCapabilities::default());
         assert_eq!(legacy.capabilities.model_records_batch_max_roots, None);
+        assert_eq!(legacy.capabilities.mesh_batch_max_keys, None);
         assert_eq!(legacy.capabilities.model_lines, None);
 
         for odd in [r#""64""#, "64.5", "null", "-1", r#"{"max":64}"#] {

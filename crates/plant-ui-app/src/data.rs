@@ -606,7 +606,12 @@ pub enum Evt {
         done: usize,
         total: usize,
     },
-    /// 眼睛那一臂查 records 的进度（库供数每根一步；服务供数只有收尾那一拍）。
+    /// 一个窗口的结果一起交付，避免原生端在发送过程中只拿一部分目标取景。
+    ModelScopeBatch(
+        u64,
+        Vec<(RefU64, anyhow::Result<crate::model_update_api::ModelRecords>)>,
+    ),
+    /// 范围查询进度。多目标服务查询按协议批次汇报，组装完毕再交付模型。
     ModelScopeProgress {
         epoch: u64,
         target: RefU64,
@@ -2091,6 +2096,43 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
                         mdb,
                         namespace,
                     } => {
+                        // 普通房间一次交付完整包围盒。超大房间分窗，限制同时保留的范围结果。
+                        if targets.len() > 1
+                            && split_sites.is_empty()
+                            && !crate::sim::enabled()
+                            && let ReadFace::Service(service) = model_face.as_ref()
+                        {
+                            let identity = ServiceIdentity {
+                                base: &base,
+                                project: &project,
+                                mdb: &mdb,
+                                namespace: &namespace,
+                            };
+                            const WINDOW: usize = 1024;
+                            for (index, chunk) in targets.chunks(WINDOW).enumerate() {
+                                let mut progress = |done: usize, total: usize| {
+                                    if done > 0
+                                        && done < total
+                                        && done.is_multiple_of(crate::model_update_api::MAX_MODEL_RECORDS_ROOTS)
+                                    {
+                                        let _ = model_evt_tx.send(Evt::ModelScopeProgress {
+                                            epoch,
+                                            target: chunk[0],
+                                            done: index * WINDOW + done,
+                                            total: targets.len(),
+                                        });
+                                        model_ctx.request_repaint();
+                                    }
+                                };
+                                let results = service.model_scopes(chunk, identity, &mut progress).await;
+                                let batch = chunk.iter().copied().zip(results).collect();
+                                if model_evt_tx.send(Evt::ModelScopeBatch(epoch, batch)).is_err() {
+                                    return;
+                                }
+                                model_ctx.request_repaint();
+                            }
+                            continue;
+                        }
                         for target in targets {
                             // 顶层 SITE 拆成 ZONE 取（计划 T1）：只对宿主点名的那几个；其余目标
                             // 仍是一个祖先一发。

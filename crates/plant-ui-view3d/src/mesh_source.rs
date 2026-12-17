@@ -185,7 +185,11 @@ mod web {
     ///
     /// `asset_root` 是站点的资产根（与默认源同一个）；`concurrency` 是同时在途的请求数
     /// 上限，`None` 用缺省值。
-    pub fn source_builder(asset_root: &str, concurrency: Option<usize>) -> AssetSourceBuilder {
+    pub fn source_builder(
+        asset_root: &str,
+        concurrency: Option<usize>,
+        batch_read: BatchRead,
+    ) -> AssetSourceBuilder {
         let base: Arc<str> = super::web_mesh_base(asset_root).into();
         // 通道在这里建好、各个 reader 共用：名额和「服务还通不通」的账只能有一份。
         let fetcher = Arc::new(Fetcher::new(
@@ -198,17 +202,26 @@ mod web {
             Box::new(WebMeshReader {
                 base: Arc::clone(&base),
                 fetcher: Arc::clone(&fetcher),
+                batch_read,
             })
         })
     }
 
+    type BatchRead = fn(&str, &str) -> std::pin::Pin<Box<dyn Future<Output = Option<Vec<u8>>>>>;
+
     struct WebMeshReader {
         base: Arc<str>,
+        batch_read: BatchRead,
         fetcher: Arc<Fetcher<Browser>>,
     }
 
     impl AssetReader for WebMeshReader {
         async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+            if let Some(name) = path.to_str().and_then(|name| name.strip_suffix(".mesh"))
+                && let Some(bytes) = (self.batch_read)(&self.base, name).await
+            {
+                return Ok(VecReader::new(bytes));
+            }
             let url = format!("{}/{}", self.base, path.to_string_lossy());
             match self.fetcher.fetch(&url).await {
                 Ok(bytes) => Ok(VecReader::new(bytes)),
