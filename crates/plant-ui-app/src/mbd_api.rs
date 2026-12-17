@@ -1,8 +1,7 @@
 //! MBD 尺寸标注取数（`gen-model/.planning/2026-09-09-plant-ui-mbd-dimensions` Phase B1）。
 //!
-//! `GET {模型服务 base}/api/mbd/v2/pipe/{w0_w1}`。路径是 plant3d-web 先钉死的契约路径，
-//! 故意不在 `/api/v1` 下（服务端 `web_service/mbd.rs` 的说法）；服务就是设置窗那一格
-//! 「模型服务」（`model_update_api::base_url()`），同一进程同一端口，不新增连接配置。
+//! 先请求通用 /object（服务按项目区分 EM4 和 EM9），仅旧服务缺路由时走 /pipe。
+//! 两者同用设置中的模型服务地址，路径均在 /api/mbd/v2 下。
 //! 契约类型 path 依赖 `plant-mbd` 直接用（计划 D1：单一契约源；纯库，无 DB / HTTP /
 //! e3d 依赖）；本模块只做取数与错误分型，不解释几何。
 //!
@@ -49,8 +48,8 @@ impl std::fmt::Display for MbdError {
             Self::NotFound { message } | Self::Contract { message } => f.write_str(message),
             Self::NotDimensionable { message, issues } => {
                 f.write_str(message)?;
-                if !issues.is_empty() {
-                    write!(f, "（{} 条定位随详情）", issues.len())?;
+                for issue in issues {
+                    write!(f, "\n{}", issue_text(issue))?;
                 }
                 Ok(())
             }
@@ -61,26 +60,102 @@ impl std::fmt::Display for MbdError {
 
 impl std::error::Error for MbdError {}
 
+pub fn issue_text(issue: &MbdV2Issue) -> String {
+    let severity = match issue.severity {
+        plant_mbd::IssueSeverity::Error => "错误",
+        plant_mbd::IssueSeverity::Warning => "警告",
+        plant_mbd::IssueSeverity::Info => "提示",
+    };
+    let mut parts = vec![severity.to_owned()];
+    if let Some(refno) = &issue.refno {
+        parts.push(refno.clone());
+    }
+    if let Some(index) = issue.isoline_idx {
+        parts.push(format!("直段 {index}"));
+    }
+    if let Some(object) = &issue.object_refno {
+        parts.push(format!("对象 {object}"));
+    }
+    if let Some(rule) = &issue.rule_id {
+        parts.push(rule.clone());
+    }
+    parts.push(issue.message.clone());
+    parts.join(" · ")
+}
+
 /// 取一条 BRAN 的尺寸标注。
 pub async fn pipe_dimensions(
     base: &str,
     refno: aios_core::RefU64,
 ) -> Result<MbdV2PipeData, MbdError> {
-    let mut req = ehttp::Request::get(endpoint_url(base, refno));
-    req.timeout = Some(TIMEOUT);
-    let response = crate::http::fetch(req)
-        .await
-        .map_err(|message| MbdError::Unreachable { message })?;
-    classify(
-        response.ok,
-        response.status,
-        response.text().unwrap_or_default(),
-    )
+    for route in ["object", "pipe"] {
+        let mut req = ehttp::Request::get(endpoint_url(base, refno, route));
+        req.timeout = Some(TIMEOUT);
+        let response = crate::http::fetch(req)
+            .await
+            .map_err(|message| MbdError::Unreachable { message })?;
+        let body = response.text().unwrap_or_default();
+        if route == "object" && missing_route(response.status, body) {
+            continue;
+        }
+        let mut data = classify(response.ok, response.status, body)?;
+        validate_target(&data, refno)?;
+        if route == "pipe" {
+            data.meta
+                .notes
+                .push("旧服务缺少 /object，已使用管道兼容接口 /pipe".into());
+        }
+        return Ok(data);
+    }
+    unreachable!("only /object can request a retry")
 }
 
-/// refno 统一用下划线形（计划 R5）：免转义，日志与端点路径同形。
-fn endpoint_url(base: &str, refno: aios_core::RefU64) -> String {
-    format!("{}/api/mbd/v2/pipe/{refno}", base.trim_end_matches('/'))
+fn endpoint_url(base: &str, refno: aios_core::RefU64, route: &str) -> String {
+    format!("{}/api/mbd/v2/{route}/{refno}", base.trim_end_matches('/'))
+}
+
+// 带业务错误信封的 404 已经查过库，不能重发到旧接口掩盖原因。
+fn missing_route(status: u16, body: &str) -> bool {
+    status == 404
+        && !serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
+            ["code", "message"].iter().any(|key| {
+                v.get(key)
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
+        })
+}
+
+/// 直段表还含 Head、Tail 和 Head~24381_145019 一类合成测点，不能当构件号。
+pub fn parse_refno(text: &str) -> Option<aios_core::RefU64> {
+    let text = text.trim();
+    let text = text.strip_prefix('=').unwrap_or(text);
+    let (db, number) = text.split_once(['/', '_'])?;
+    if [db, number]
+        .iter()
+        .any(|part| part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let db = db.parse::<u32>().ok()?;
+    let number = number.parse::<u32>().ok()?;
+    (db != 0 && number != 0).then(|| aios_core::RefU64::from_two_nums(db, number))
+}
+
+fn validate_target(data: &MbdV2PipeData, refno: aios_core::RefU64) -> Result<(), MbdError> {
+    let matches = |s: &str| parse_refno(s) == Some(refno);
+    if data.annotation_type.is_some_and(|kind| !kind.is_pipe())
+        || !matches(&data.branch_refno)
+        || data
+            .subject
+            .as_ref()
+            .is_some_and(|s| !matches(&s.refno) || !s.noun.eq_ignore_ascii_case("BRAN"))
+    {
+        return Err(MbdError::Contract {
+            message: format!("返回的标注不属于管道分支 {refno}，已拒绝显示"),
+        });
+    }
+    Ok(())
 }
 
 fn classify(ok: bool, status: u16, body: &str) -> Result<MbdV2PipeData, MbdError> {
@@ -102,7 +177,7 @@ fn classify(ok: bool, status: u16, body: &str) -> Result<MbdV2PipeData, MbdError
         return Ok(data);
     }
     let envelope: ErrorEnvelope = serde_json::from_str(body).unwrap_or_default();
-    let coded = envelope.code.is_some();
+    let route_missing = missing_route(status, body);
     let code = envelope
         .code
         .unwrap_or_else(|| fallback_code(status).to_owned());
@@ -113,7 +188,7 @@ fn classify(ok: bool, status: u16, body: &str) -> Result<MbdV2PipeData, MbdError
     Err(match code.as_str() {
         // 裸 404（没有错误包封）不是「refno 不存在」，是路由缺席：现网还常见没有
         // /api/mbd/v2 的旧构建（计划 R1）。这句话要说人话，不然像时点不同步。
-        "not_found" if !coded => MbdError::Service {
+        "not_found" if route_missing => MbdError::Service {
             code: "endpoint_missing".to_owned(),
             message:
                 "模型服务没有尺寸标注端点（/api/mbd/v2）——多半是旧构建，请换新构建重启模型服务"
@@ -198,6 +273,24 @@ mod tests {
         )
     }
 
+    #[test]
+    fn only_real_members_and_equivalent_reference_spellings_are_accepted() {
+        let expected = "24381/145019".parse::<aios_core::RefU64>().unwrap();
+        for id in ["24381_145019", "=24381/145019", " 24381/145019 "] {
+            assert_eq!(parse_refno(id), Some(expected));
+        }
+        for id in [
+            "Head",
+            "Head~24381_145019",
+            "24381_145019@p3",
+            "0_0",
+            "1//2",
+            "9_3_6",
+        ] {
+            assert_eq!(parse_refno(id), None);
+        }
+    }
+
     /// 200 解进冻结契约：图元、meta、issues 的定位字段一个不少地穿过 HTTP 边界。
     #[test]
     fn a_success_body_decodes_into_the_frozen_contract() {
@@ -254,6 +347,10 @@ mod tests {
                 assert!(message.contains("成员结点视图"), "{message}");
                 assert_eq!(issues.len(), 1);
                 assert_eq!(issues[0].rule_id.as_deref(), Some("root.member_view"));
+                assert_eq!(
+                    issue_text(&issues[0]),
+                    "错误 · 24383/1 · root.member_view · owner 链不可读"
+                );
                 assert_eq!(issues[0].severity, IssueSeverity::Error);
             }
             other => panic!("expected NotDimensionable, got {other:?}"),
@@ -325,8 +422,51 @@ mod tests {
     fn the_request_path_uses_the_underscore_refno_form() {
         let refno: aios_core::RefU64 = "24383/99996".parse().unwrap();
         assert_eq!(
-            endpoint_url("http://127.0.0.1:8022/", refno),
+            endpoint_url("http://127.0.0.1:8022/", refno, "object"),
+            "http://127.0.0.1:8022/api/mbd/v2/object/24383_99996"
+        );
+        assert_eq!(
+            endpoint_url("http://127.0.0.1:8022/", refno, "pipe"),
             "http://127.0.0.1:8022/api/mbd/v2/pipe/24383_99996"
         );
+    }
+
+    #[test]
+    fn only_an_unstructured_404_can_fall_back() {
+        assert!(missing_route(404, "<html>404</html>"));
+        assert!(missing_route(404, ""));
+        for body in [r#"{"message":"对象不存在"}"#, r#"{"code":"not_found"}"#] {
+            assert!(!missing_route(404, body));
+        }
+        for status in [200, 405, 422, 500, 503] {
+            assert!(!missing_route(status, ""));
+        }
+    }
+
+    #[test]
+    fn only_pipe_packages_for_the_requested_branch_can_enter_the_view() {
+        let mut data = classify(true, 200, &success_body("source_mm")).unwrap();
+        let bran = "24383/99996".parse().unwrap();
+        validate_target(&data, bran).unwrap();
+        data.branch_refno = "24383_99996".into();
+        for kind in ["em4_pipe", "em9_pipe", "em9_pipe_supp", "civil"] {
+            data.annotation_type = Some(serde_json::from_value(serde_json::json!(kind)).unwrap());
+            assert_eq!(
+                validate_target(&data, bran).is_ok(),
+                kind.ends_with("_pipe")
+            );
+        }
+        data.annotation_type = None;
+        assert!(validate_target(&data, "24383/1".parse().unwrap()).is_err());
+        for (refno, noun, ok) in [
+            ("24383/99996", "BRAN", true),
+            ("24383_1", "BRAN", false),
+            ("24383_99996", "EQUI", false),
+        ] {
+            data.subject = Some(
+                serde_json::from_value(serde_json::json!({"refno":refno, "noun":noun})).unwrap(),
+            );
+            assert_eq!(validate_target(&data, bran).is_ok(), ok);
+        }
     }
 }

@@ -720,7 +720,7 @@ mod tests {
                 camera_rot: Default::default(),
                 axis_labels: Default::default(),
                 grid_cell_mm: 0.,
-                dimension_labels: Vec::new(),
+                dimension_projection: None,
                 hole_labels: Vec::new(),
                 background: None,
                 line_layers: Default::default(),

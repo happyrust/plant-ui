@@ -154,6 +154,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             Color32::from_white_alpha(PLACEHOLDER_ALPHA)
         },
     );
+    // 给标注留在模型纹理与所有 HUD 之间的绘制槽。控件排完版后再填，避让用同一帧的位置。
+    let mark_slot = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).add(Shape::Noop);
     let compact = view.live
         && (rect.width() < d.px(520.)
             || rect.height() < d.px(300.)
@@ -182,7 +184,6 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     let mut pick = super::picking::State::load(ui, response.id);
     pick.paint_measure(ui, rect, uv, vm, t, d);
     axis_labels(ui, t, d, rect, view);
-    dimension_labels(ui, t, d, rect, view, &view.dimension_labels);
     // 虚拟孔洞选中行的标签（ADR-0031）：同一套投影与画字，单独一份名单。
     dimension_labels(ui, t, d, rect, view, &view.hole_labels);
     // 浮层先画完再判拾取：工具栏、立方体、HUD、底部导航、渲染统计盖住的这几片是控件与读数，不是模型。
@@ -212,15 +213,21 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     let stats = view.stats.as_ref().map_or(Rect::NOTHING, |stats| {
         stats_panel(ui, t, d, rect, stats, cube, [hud[0], hud[1], bar, nav])
     });
-    let overlays = [bar, cube, hud[0], hud[1], stats, nav];
+    let (controls, over_label) = crate::mbd::overlay(
+        ui, &response, vm.measuring, mark_slot, rect, uv, view.dimension_projection.as_ref(),
+        &vm.dimensions, [bar, cube, hud[0], hud[1], stats, nav], t, d, cmds,
+    );
+    let overlays = [bar, cube, hud[0], hud[1], stats, nav, controls];
     let free = |p: egui::Pos2| rect.contains(p) && !overlays.iter().any(|r| r.contains(p));
     let to_uv = |pos: egui::Pos2| pointer_texture_uv(rect.size(), view.size, pos - rect.min);
-    let blocked = pick.interact(ui, &response, rect, vm, t, d, &free, &to_uv, cmds);
+    // 文字仅接管点选，缩放和拖动仍由视口处理。测量模式下标注让出拾点。
+    let pickable = |p| !over_label && free(p);
+    let blocked = pick.interact(ui, &response, rect, vm, t, d, &pickable, &to_uv, cmds);
     if !blocked {
         let zooming = ui.input(|i| i.smooth_scroll_delta.y) != 0.0
             && response.hovered()
             && ui.ctx().pointer_hover_pos().is_some_and(free);
-        hover_pick(ui, &response, rect, view, overlays, zooming, cmds);
+        hover_pick(ui, &response, rect, view, overlays, zooming || over_label, cmds);
         camera(ui, rect, view.size, overlays, &response, cmds);
         if zooming || response.dragged() {
             pick.reset_cycle();
@@ -303,7 +310,7 @@ fn camera(
     ui: &Ui,
     view: Rect,
     texture: Vec2,
-    blocked: [Rect; 6],
+    blocked: [Rect; 7],
     response: &egui::Response,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -388,12 +395,7 @@ fn axis_labels(ui: &mut Ui, t: &Tokens, d: Density, view: Rect, vm3d: &View3dVm)
     }
 }
 
-/// 悬空文字标签（尺寸标注层的尺寸数值 / 位号 / 辅助文字，计划 B3；虚拟孔洞层的
-/// 选中行标签，ADR-0031），画在宿主投影好的锚点上。
-///
-/// 与 [`axis_labels`] 同一套「纹理 UV → 视口点」换算；被裁掉的不画。字底垫一块面板色
-/// 圆角底——线画在三维里、字画在 egui 上，没有这块底，白字落在浅色构件上就读不出来。
-/// 首版不做遮挡剔除与避让：被管子挡住的锚点照样出字，字与字叠了也不挪。
+/// 虚拟孔洞的选中行标签，单独绘制，保持原有锚点及底色。
 fn dimension_labels(
     ui: &mut Ui,
     t: &Tokens,
@@ -752,7 +754,7 @@ fn hover_pick(
     response: &egui::Response,
     rect: Rect,
     view: &View3dVm,
-    overlays: [Rect; 6],
+    overlays: [Rect; 7],
     camera_busy: bool,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -1361,7 +1363,7 @@ mod tests {
                 camera_rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 axis_labels: [None; 3],
                 grid_cell_mm: 1_000.0,
-                dimension_labels: Vec::new(),
+                dimension_projection: None,
                 hole_labels: Vec::new(),
                 background: None,
                 line_layers: crate::LineLayerVisibility::default(),
@@ -1497,6 +1499,58 @@ mod tests {
             "滚轮落在渲染统计上却缩放了相机"
         );
         assert!(zooms(pos2(600.0, 350.0)) > 0, "空处的滚轮该照常缩放");
+    }
+
+    #[test]
+    fn mbd_caption_consumes_a_click_except_when_measuring() {
+        use crate::mbd::{Drawing, Kind, Label, Presentation, Projection, Record};
+        use crate::vm::{DimensionsDataVm, DimensionsVm};
+        let mut vm = live_vm(vec2(1200., 700.));
+        vm.view3d.as_mut().unwrap().dimension_projection = Some(Projection {
+            clip_from_mm: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            obstacles_mm: Default::default(),
+        });
+        let record = Record {
+            id: "caption".into(),
+            label: Some(Label { anchor: [0., 0., 0.5], text: "1000".into() }),
+            kind: Kind::Text,
+            category: Kind::Text,
+            presentation: Presentation::Plain,
+            lines: vec![],
+            detail: false,
+            companion_of: None,
+            function: None,
+            isoline: None,
+            object: None,
+            height_mm: None,
+            text_dir: None,
+            text_up: None,
+        };
+        vm.dimensions = DimensionsVm::Ready(DimensionsDataVm {
+            refno: RefU64(42),
+            drawing: Drawing { records: vec![record], ..Default::default() }.into(),
+            ..Default::default()
+        });
+        let at = pos2(600., 350.);
+        let normal = viewport_cmds_on(vm.clone(), click_at(at));
+        assert!(!normal.iter().any(|c| matches!(c, Cmd::PickViewport(_) | Cmd::HoverViewport(Some(_)))), "{normal:?}");
+        vm.measuring = true;
+        let measuring = viewport_cmds_on(vm, click_at(at));
+        assert!(measuring.iter().any(|c| matches!(c, Cmd::PickViewport(_))), "{measuring:?}");
+    }
+
+    #[test]
+    fn pipe_controls_consume_pointer_and_wheel_inside_the_panel() {
+        let mut vm = live_vm(vec2(1200.0, 700.0));
+        vm.dimensions = crate::vm::DimensionsVm::Loading(RefU64(123));
+        let spot = pos2(124., 70.);
+        let mut events = click_at(spot);
+        events.push(vec![egui::Event::PointerMoved(spot), egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: vec2(0.,40.), modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+        }]);
+        let cmds = viewport_cmds_on(vm, events);
+        assert!(!cmds.iter().any(|c|matches!(c, Cmd::PickViewport(_) | Cmd::Camera(_) | Cmd::HoverViewport(Some(_)))), "{cmds:?}");
     }
 
     /// 放不下就整块不画，不压到别的浮层上：视口矮到面板会伸出底边（或压上底部导航）时，那一片照常是视口，

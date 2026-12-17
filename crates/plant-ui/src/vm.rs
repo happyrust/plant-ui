@@ -536,10 +536,8 @@ pub struct View3dVm {
     /// 宿主的网格换档就按这个数落档，HUD 把它原样念出来——两边同源，读数才不会
     /// 与眼睛看见的格子对不上。独立壳没有网格，给 0 表示「无读数」。
     pub grid_cell_mm: f32,
-    /// 尺寸标注层的文字（计划 B3）：尺寸数值 / 位号 / 辅助文字，锚点已由宿主投影成
-    /// 纹理 UV（与 `axis_labels` 同机制），出画与相机身后的已经筛掉。绘制层只在锚点
-    /// 画字，首版不做遮挡剔除与避让。没挂标注时为空。
-    pub dimension_labels: Vec<DimensionLabelVm>,
+    /// 当前纹理对应的源空间投影及标注附近的可见构件。
+    pub dimension_projection: Option<crate::mbd::Projection>,
     /// 虚拟孔洞层的文字（ADR-0031 阶段二）：选中孔洞的编号 + 尺寸 + 深度，同一套
     /// 投影机制。没选中孔洞时为空。
     pub hole_labels: Vec<DimensionLabelVm>,
@@ -1432,7 +1430,7 @@ pub enum DimensionsVm {
     Off,
     /// 取数在途（服务端每次请求新开 `DbSet` 跑求解，大 BRAN 要几秒）。
     Loading(RefU64),
-    /// 取到了。B3 之前只有这份摘要；视口层接上后几何走 View3d 命令，不进 Vm。
+    /// 已通过整包校验，空包用空记录集和提示表达。
     Ready(DimensionsDataVm),
     /// 取数失败。`message` 是分好型的 `MbdError` 的人话（宿主拼好，绘制层不解析）。
     Failed { refno: RefU64, message: String },
@@ -1507,7 +1505,7 @@ pub enum VirtualHoleTargetVm {
     Missing,
 }
 
-/// 一条 BRAN 尺寸标注的摘要（B4 状态条 / tooltip 的数据源）。
+/// 一条 BRAN 的标注和简要诊断，筛选及相机变化不重新取数。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DimensionsDataVm {
     pub refno: RefU64,
@@ -1517,6 +1515,8 @@ pub struct DimensionsDataVm {
     pub issues: usize,
     /// 求解器的布局模式（契约 `meta.layout_mode`，如 `isodim_main`）。
     pub layout_mode: Option<String>,
+    pub drawing: std::sync::Arc<crate::mbd::Drawing>,
+    pub diagnostics: Vec<String>,
 }
 
 #[cfg(test)]

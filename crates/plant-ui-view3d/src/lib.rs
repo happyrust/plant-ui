@@ -134,9 +134,6 @@ const XRAY_COLOR: Color = Color::srgba_u8(89, 169, 255, 64);
 /// 线段本身是 `ModelMesh { line: true }`，材质由 `LookMaterials` 给。
 const INVALID_TUBI_DASH_MM: f32 = 100.0;
 const INVALID_TUBI_GAP_MM: f32 = 80.0;
-/// 尺寸标注层的线色（计划 B3）。不参与光照（`fallback_line_material`），免得随视角变暗；
-/// 取近白而不取管道黄 / 结构蓝那几档类型色，标注得一眼分得出不是构件。
-const DIMENSION_COLOR: Color = Color::srgb_u8(240, 240, 240);
 /// 开机默认网格线色（深色主题的 viewport token #46586A）。首帧 App 就会按当前主题发
 /// `SetViewportGrid` 盖掉，这里只求「主题命令到达前别闪一下别的颜色」。视口底色不归 Bevy 侧：
 /// 主相机清成透明，PBR 外观下露出绘制层按主题画在纹理底下的渐变，E3D 外观下由后处理合成段画进离屏图。
@@ -448,11 +445,8 @@ pub struct View3d {
     /// 隔离前的可见性快照（refno -> 是否可见）。`Some` = 正处于隔离中。
     /// 只记第一次：连续隔离退出时回到隔离前的世界，而不是上一间房。
     isolate_restore: Option<HashMap<RefU64, bool>>,
-    /// 尺寸标注层的文字（毫米锚点 + 文字），随 `Dimensions` 命令整层替换（计划 B3）。
-    dimension_labels: Vec<DimensionLabel>,
-    /// 上一帧把每条文字锚点投影到纹理上的结果，与 `dimension_labels` 同长同序；
-    /// 出画或在相机身后为 None。由 `publish_camera` 在变换传播之后写。
-    dimension_label_uvs: Vec<Option<[f32; 2]>>,
+    /// 仅在标注启用且场景发生变化时重建可见构件的障碍盒。
+    dimension_obstacles: Option<(RefU64, [[f32; 3]; 2], Arc<Vec<[[f32; 3]; 2]>>)>,
     /// 房间体图层的待办（直段截断计划 M2）：宿主经 `set_room_volume` 等交来，`room_clip` 按序执行。
     room_clip_ops: VecDeque<room_clip::RoomClipOp>,
     /// 房间体图层上一拍的回执；没有房间体时为 `None`。
@@ -554,6 +548,7 @@ impl View3d {
 
     /// 把一个盒子并进 `refno` 的包围盒。并集缓存是新鲜的就顺手扩上，不必重算。
     fn extend_model_bounds(&mut self, refno: RefU64, min: Vec3, max: Vec3) {
+        self.dimension_obstacles = None;
         extend_bounds(&mut self.bounds, refno, min, max);
         if !self.bounds_dirty {
             self.scene_aabb = Some(match self.scene_aabb {
@@ -564,6 +559,7 @@ impl View3d {
     }
 
     fn remove_bounds(&mut self, removed: &HashSet<RefU64>) {
+        self.dimension_obstacles = None;
         let before = self.bounds.len();
         self.bounds.retain(|refno, _| !removed.contains(refno));
         if self.bounds.len() != before {
@@ -572,6 +568,7 @@ impl View3d {
     }
 
     fn clear_bounds(&mut self) {
+        self.dimension_obstacles = None;
         self.bounds.clear();
         self.scene_aabb = None;
         self.bounds_dirty = false;
@@ -743,29 +740,40 @@ impl View3d {
         ));
     }
 
-    /// 挂一批尺寸标注线（计划 B3）。**整层替换**：上一批（不论哪条 BRAN 的）先撤，
-    /// 同时只挂一条 BRAN 的标注是宿主那边定的口径，这里不留叠加的口子。
-    pub fn set_dimensions(&mut self, batch: DimensionBatch) {
-        self.commands
-            .push_back(ViewCommand::Dimensions(Some(batch)));
+    /// 只将源毫米到裁剪空间的变换交给 egui，避免与测量点（已转轴）混用。
+    pub fn dimension_projection(&mut self, branch: RefU64, area: [[f32; 3]; 2]) -> plant_ui::mbd::Projection {
+        if self.dimension_obstacles.as_ref().is_none_or(|(id, bounds, _)| *id != branch || *bounds != area) {
+            let [min, max] = area.map(Vec3::from);
+            let margin = Vec3::splat(((max-min).max_element() * 0.25).max(500.));
+            let mut boxes = Vec::new();
+            for (&id, state) in &self.render_states {
+                // BRAN 自身的包围盒包括所有成员，不能用它封死整条管路。
+                if id == branch || !state.visible || state.mesh_loaded == 0 {
+                    continue;
+                }
+                if let Some(&(lo, hi)) = self.bounds.get(&id) {
+                    let mm = |x: f32, y: f32, z: f32| (Vec3::new(x, -z, y) * MM_PER_WORLD).to_array();
+                    let bounds = [mm(lo.x, lo.y, hi.z), mm(hi.x, hi.y, lo.z)];
+                    if Vec3::from(bounds[0]).cmple(max + margin).all()
+                        && Vec3::from(bounds[1]).cmpge(min - margin).all() {
+                        boxes.push(bounds);
+                    }
+                }
+            }
+            self.dimension_obstacles = Some((branch, area, Arc::new(boxes)));
+        }
+        plant_ui::mbd::Projection {
+            clip_from_mm: (self.clip_from_world * scene_transform().to_matrix()).to_cols_array_2d(),
+            obstacles_mm: self.dimension_obstacles.as_ref().unwrap().2.clone(),
+        }
     }
 
-    /// 撤掉尺寸标注层。没挂着时是无操作。
-    pub fn clear_dimensions(&mut self) {
-        self.commands.push_back(ViewCommand::Dimensions(None));
+    pub fn has_model_bounds(&self) -> bool {
+        !self.bounds.is_empty()
     }
 
     pub fn push_model_lines_op(&mut self, op: ModelLinesOp) {
         self.model_line_ops.push_back(op);
-    }
-
-    /// 本帧落在画内的尺寸标注文字：纹理 UV（文字中心）+ 文字。出画与相机身后的已筛掉；
-    /// 命令刚下、还没过一帧变换传播时是空的——晚一帧出字，比拿旧相机投一帧错位置好。
-    pub fn visible_dimension_labels(&self) -> impl Iterator<Item = ([f32; 2], &str)> + '_ {
-        self.dimension_labels
-            .iter()
-            .zip(&self.dimension_label_uvs)
-            .filter_map(|(label, uv)| uv.map(|uv| (uv, label.text.as_str())))
     }
 
     /// 加载失败、还没重试成功的网格数。
@@ -850,6 +858,9 @@ impl View3d {
             settled.push(state.publish(*refno));
             false
         });
+        if !settled.is_empty() {
+            self.dimension_obstacles = None;
+        }
         settled
     }
 
@@ -993,27 +1004,6 @@ pub enum MeshRetryEvent {
         recovered: usize,
         errors: Vec<String>,
     },
-}
-
-/// 尺寸标注层的一批线段（计划 B3）。
-///
-/// 坐标是 **PDMS 毫米（契约 `source_mm`）**，与模型几何过同一个装载变换（[`scene_transform`]：
-/// 0.01 缩放 + Z-up → Y-up 旋转），宿主不必自己换系、也不许吃契约里的 `source_to_design`
-/// ——那是网页设计系的事。契约到线段的翻译（尺寸线 + 延长线 + 箭头、弧按框架采样、虚线
-/// 切段）在宿主侧做完，这里只把线画出来；非有限的端点在建网格时丢弃。
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct DimensionBatch {
-    pub lines: Vec<DimensionLine>,
-    /// 文字（尺寸数值 / 位号 / 辅助文字）。字不进场景：视口逐帧把锚点投影成纹理 UV
-    /// 发布出去（`visible_dimension_labels`，与轴标签同机制），egui 侧在锚点画字。
-    pub labels: Vec<DimensionLabel>,
-}
-
-/// 尺寸标注层里的一条线段，两端毫米。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DimensionLine {
-    pub from: [f32; 3],
-    pub to: [f32; 3],
 }
 
 /// 尺寸标注层里的一条文字：`anchor` 是文字**中心**（毫米）。
@@ -1284,8 +1274,6 @@ enum ViewCommand {
     },
     /// 导航历史回放：相机回到这份位姿（位置 / 姿态 / 转心），0.3s 插值。
     Pose(CameraPose),
-    /// 尺寸标注层整层替换：`Some` 换成这一批，`None` 撤掉（计划 B3）。
-    Dimensions(Option<DimensionBatch>),
     /// 三维外观整份换（E3D 外观移植计划）。
     Look(ViewportLook),
 }
@@ -1298,16 +1286,6 @@ struct Headlight;
 
 #[derive(Component)]
 struct SceneRoot;
-
-/// 尺寸标注层的实体（计划 B3）。与 `SceneRoot` 平级而不挂在它底下：整场换模型
-/// （`Replace`）把 `SceneRoot` 连根拔掉时它不跟着消失——清不清层由宿主说
-/// （换场景 / 重连时宿主自己下 `clear_dimensions`），视口不替它猜。
-#[derive(Component)]
-struct DimensionLayer;
-
-/// 尺寸标注线共用的一枚不参与光照的材质。
-#[derive(Resource)]
-struct DimensionMaterial(Handle<StandardMaterial>);
 
 #[derive(Component, Clone, Copy)]
 struct ModelRoot {
@@ -1523,8 +1501,7 @@ fn setup(
         scene_aabb: None,
         bounds_dirty: false,
         isolate_restore: None,
-        dimension_labels: Vec::new(),
-        dimension_label_uvs: Vec::new(),
+        dimension_obstacles: None,
         room_clip_ops: VecDeque::new(),
         room_clip_status: None,
         room_frame_bounds: None,
@@ -1626,9 +1603,6 @@ fn setup(
         affects_lightmapped_meshes: false,
     });
     commands.insert_resource(XRayMaterial(materials.add(xray_material())));
-    commands.insert_resource(DimensionMaterial(
-        materials.add(fallback_line_material(DIMENSION_COLOR)),
-    ));
 
     // 地面网格（PDMS Z=0，过装载旋转即世界 y=0 面）与原点三色轴。
     let grid_mesh = meshes.add(build_grid_mesh(INITIAL_GRID_LEVEL, DEFAULT_GRID));
@@ -1817,12 +1791,6 @@ fn publish_camera(
         focus: orbit.focus.to_array(),
     };
     view.grid_cell_mm = grid.level * MM_PER_WORLD;
-    // 尺寸标注文字的锚点：毫米 → 世界 → 纹理 UV，与轴标签同一条投影（计划 B3）。
-    view.dimension_label_uvs = project_dimension_labels(&view.dimension_labels, |world| {
-        camera
-            .world_to_ndc(transform, world)
-            .and_then(ndc_to_texture_uv)
-    });
     // 虚拟孔洞选中行的标签：同一套投影（ADR-0031 阶段二）。
     view.hole_label_uvs = project_dimension_labels(&view.hole_labels, |world| {
         camera
@@ -1996,7 +1964,7 @@ fn ndc_to_texture_uv(ndc: Vec3) -> Option<[f32; 2]> {
 }
 
 /// 把每条尺寸标注文字的毫米锚点过装载变换，再交给 `project`（相机的世界点 → 纹理 UV）；
-/// 锚点非有限直接 None。与 `dimension_labels` 同长同序，egui 侧按下标对回文字。
+/// 锚点非有限直接 None。与输入标签同长同序，egui 侧按下标对回文字。
 fn project_dimension_labels(
     labels: &[DimensionLabel],
     mut project: impl FnMut(Vec3) -> Option<[f32; 2]>,
@@ -2072,27 +2040,6 @@ fn fallback_line_material(color: Color) -> StandardMaterial {
 fn scene_transform() -> Transform {
     Transform::from_scale(Vec3::splat(MODEL_SCALE))
         * Transform::from_rotation(Quat::from_rotation_x(-FRAC_PI_2))
-}
-
-/// 尺寸标注层的 `LineList` 网格：一批线段合进一个 mesh（计划 R2：大 BRAN 数百图元，
-/// 逐线段一个实体既费也断批）。端点非有限的线段丢掉；一条都不剩就不建。
-fn dimension_line_mesh(batch: &DimensionBatch) -> Option<Mesh> {
-    let positions: Vec<[f32; 3]> = batch
-        .lines
-        .iter()
-        .filter(|line| {
-            Vec3::from_array(line.from).is_finite() && Vec3::from_array(line.to).is_finite()
-        })
-        .flat_map(|line| [line.from, line.to])
-        .collect();
-    if positions.is_empty() {
-        return None;
-    }
-    let normals = vec![[0.0, 1.0, 0.0]; positions.len()];
-    let mut mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default());
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-    Some(mesh)
 }
 
 /// 在局部 `+Z` 的 `[0, 1]` 范围内生成真实长度虚线。两端都落在线段端点，实例原点
@@ -2707,61 +2654,23 @@ fn apply_commands(
     mut roots: Query<(Entity, &ModelRoot, &mut Visibility)>,
     tube_roots: Query<&TubeSegmentRoot>,
     meshes: Query<&ModelPickTarget>,
-    mut mesh_params: ParamSet<(MeshRayCast, ResMut<Assets<Mesh>>)>,
+    mut mesh_cast: MeshRayCast,
     mut grid: ResMut<GridState>,
-    dimension_layers: Query<Entity, With<DimensionLayer>>,
-    dimension_material: Res<DimensionMaterial>,
 ) {
     let Ok((camera_component, camera_global, mut camera_transform, mut projection)) =
         camera.single_mut()
     else {
         return;
     };
-    // `commands` 是延后落地的：同一帧里来两条 `Dimensions` 时，上面那个 Query 既还看得见
-    // 已经排队撤掉的旧层、又看不见刚 spawn 的新层。旧层只撤一遍，新层自己记着。
-    let mut dimension_layers_cleared = false;
-    let mut dimension_layer_spawned: Option<Entity> = None;
     while let Some(command) = view.commands.pop_front() {
         match command {
-            ViewCommand::Dimensions(batch) => {
-                if !dimension_layers_cleared {
-                    for entity in &dimension_layers {
-                        commands.entity(entity).despawn();
-                    }
-                    dimension_layers_cleared = true;
-                }
-                if let Some(entity) = dimension_layer_spawned.take() {
-                    commands.entity(entity).despawn();
-                }
-                // 文字随层整批换；投影等下一拍 `publish_camera`（要传播完的相机姿态）。
-                view.dimension_labels = batch
-                    .as_ref()
-                    .map(|batch| batch.labels.clone())
-                    .unwrap_or_default();
-                view.dimension_label_uvs.clear();
-                if let Some(mesh) = batch.as_ref().and_then(dimension_line_mesh) {
-                    let handle = mesh_params.p1().add(mesh);
-                    let entity = commands
-                        .spawn((
-                            Mesh3d(handle),
-                            MeshMaterial3d(dimension_material.0.clone()),
-                            scene_transform(),
-                            Visibility::Visible,
-                            DimensionLayer,
-                            NotShadowCaster,
-                            NotShadowReceiver,
-                        ))
-                        .id();
-                    dimension_layer_spawned = Some(entity);
-                }
-            }
             ViewCommand::Pick(uv) => {
                 view.picked = pick_hits(
                     uv,
                     camera_component,
                     camera_global,
                     &meshes,
-                    &mut mesh_params.p0(),
+                    &mut mesh_cast,
                 );
             }
             ViewCommand::Preview(target) => {
@@ -2791,7 +2700,7 @@ fn apply_commands(
                         camera_component,
                         camera_global,
                         &meshes,
-                        &mut mesh_params.p0(),
+                        &mut mesh_cast,
                         true,
                     )
                     .map(|(refno, _)| refno)
@@ -3071,7 +2980,7 @@ fn apply_commands(
                             camera_component,
                             camera_global,
                             &meshes,
-                            &mut mesh_params.p0(),
+                            &mut mesh_cast,
                             false,
                         ) {
                             orbit.focus = point;
@@ -3098,7 +3007,7 @@ fn apply_commands(
                             camera_component,
                             camera_global,
                             &meshes,
-                            &mut mesh_params.p0(),
+                            &mut mesh_cast,
                             false,
                         ) {
                             orbit.focus = point;
@@ -3530,8 +3439,7 @@ pub(crate) fn blank_view() -> View3d {
         scene_aabb: None,
         bounds_dirty: false,
         isolate_restore: None,
-        dimension_labels: Vec::new(),
-        dimension_label_uvs: Vec::new(),
+        dimension_obstacles: None,
         room_clip_ops: VecDeque::new(),
         room_clip_status: None,
         room_frame_bounds: None,
@@ -3616,57 +3524,26 @@ mod tests {
         }
     }
 
-    /// 尺寸标注层的一批线段合进一个 LineList：每条两顶点、按毫米原样落进网格（换系交给
-    /// 挂在实体上的装载变换），端点非有限的那条丢掉，一条都不剩就不建网格。
     #[test]
-    fn dimension_lines_share_one_line_list_in_millimetres() {
-        let batch = DimensionBatch {
-            lines: vec![
-                DimensionLine {
-                    from: [0.0, 0.0, 0.0],
-                    to: [1_000.0, 0.0, 0.0],
-                },
-                DimensionLine {
-                    from: [f32::NAN, 0.0, 0.0],
-                    to: [0.0, 1.0, 0.0],
-                },
-                DimensionLine {
-                    from: [0.0, 500.0, 0.0],
-                    to: [0.0, 500.0, 250.0],
-                },
-            ],
-            labels: Vec::new(),
-        };
-        let mesh = dimension_line_mesh(&batch).expect("两条有限线段");
-        assert_eq!(mesh.primitive_topology(), PrimitiveTopology::LineList);
-        let Some(VertexAttributeValues::Float32x3(positions)) =
-            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-        else {
-            panic!("尺寸标注线要有 Float32x3 位置");
-        };
-        assert_eq!(
-            positions,
-            &vec![
-                [0.0, 0.0, 0.0],
-                [1_000.0, 0.0, 0.0],
-                [0.0, 500.0, 0.0],
-                [0.0, 500.0, 250.0]
-            ]
-        );
-        assert!(dimension_line_mesh(&DimensionBatch::default()).is_none());
-        assert!(
-            dimension_line_mesh(&DimensionBatch {
-                lines: vec![DimensionLine {
-                    from: [0.0; 3],
-                    to: [f32::INFINITY, 0.0, 0.0],
-                }],
-                ..Default::default()
-            })
-            .is_none()
-        );
+    fn dimension_projection_uses_visible_members_and_excludes_the_aggregate() {
+        let mut view = test_view();
+        let branch = RefU64(1);
+        assert!(!view.has_model_bounds());
+        for id in [branch, RefU64(2), RefU64(3)] {
+            view.extend_model_bounds(id, Vec3::new(1., 2., -4.), Vec3::new(3., 6., -1.));
+            view.render_states.insert(id, RenderState {
+                visible: id != RefU64(3), mesh_total: 1, mesh_immediate: 0, mesh_loaded: 1, mesh_failed: 0,
+            });
+        }
+        let p = view.dimension_projection(branch, [[0.;3], [700.;3]]);
+        assert_eq!(p.obstacles_mm.as_slice(), &[[[100., 100., 200.], [300., 400., 600.]]]);
+        assert!(Arc::ptr_eq(&p.obstacles_mm, &view.dimension_projection(branch, [[0.;3], [700.;3]]).obstacles_mm));
+        record_applied_visibility(&mut view, vec![RefU64(2)], false);
+        view.take_render_states();
+        assert!(view.dimension_projection(branch, [[0.;3], [700.;3]]).obstacles_mm.is_empty());
     }
 
-    /// 文字锚点先过装载变换再交给相机投影，与 `dimension_labels` 同长同序；非有限的锚点
+    /// 文字锚点先过装载变换再交给相机投影，与输入标签同长同序；非有限的锚点
     /// 直接 None，不拿 NaN 去问相机。NDC → 纹理 UV 把相机身后与裁剪外的筛掉，左上为原点。
     #[test]
     fn dimension_label_anchors_are_projected_through_the_scene_transform() {

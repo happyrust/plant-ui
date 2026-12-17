@@ -85,7 +85,7 @@ use plant_ui::style::tokens::{Density, Tokens};
 use plant_ui::task_queue;
 use plant_ui::virtual_hole::{VirtualHoleOp, VirtualHoleReceipt, VirtualHoleStatus};
 use plant_ui::vm::{
-    AccessPointVm, CommandLineKind, CommandLineVm, DimensionLabelVm, DimensionsDataVm,
+    AccessPointVm, CommandLineKind, CommandLineVm, DimensionLabelVm,
     DimensionsVm, LogElement, ModelLoadVm, NavEntryVm, NavHistoryVm, PropKind, PropRowVm,
     PropsDataVm, PropsVm, RoomDetailDataVm, RoomMemberVm, RoomRelationVm, RoomTreeConfirmVm,
     RoomTreeDataVm, RoomTreeVm, RoomVm, RoomsDataVm, RowVisibility, SearchHitVm, SearchRunVm,
@@ -870,14 +870,11 @@ fn show_app(
         camera_rot: view3d.camera_rot,
         axis_labels: view3d.axis_labels,
         grid_cell_mm: view3d.grid_cell_mm,
-        // 尺寸标注文字：视口上一拍投影好的锚点（计划 B3），只带画内的那些。
-        dimension_labels: view3d
-            .visible_dimension_labels()
-            .map(|(uv, text)| DimensionLabelVm {
-                uv,
-                text: text.to_owned(),
-            })
-            .collect(),
+        dimension_projection: match &app.vm.dimensions {
+            DimensionsVm::Ready(data) => data.drawing.bounds_mm
+                .map(|area| view3d.dimension_projection(data.refno, area)),
+            _ => None,
+        },
         // 虚拟孔洞选中行的标签（ADR-0031）：同一套投影，单独一份名单。
         hole_labels: view3d
             .visible_hole_labels()
@@ -915,6 +912,21 @@ fn show_app(
     view3d.set_selection(app.vm.selection.to_vec(), app.vm.selection.primary());
     // 屏幕缩放一并下发：选中描边的宽度按逻辑点定，高分屏上要乘它。
     view3d.set_pixels_per_point(ctx.pixels_per_point());
+    // 同一入口覆盖重新生成、卸载及树节点删除。在途请求也要作废。
+    if app.vm.dimensions.refno().is_some() {
+        let affected = |id: &RefU64| {
+            dimension_affected(&app.vm.dimensions, *id, &app.tree.parent, &app.model_owner)
+        };
+        if app.pending_models.is_some()
+            || app.pending_refreshes.iter().any(|(stale, _)| stale.iter().any(affected))
+            || app.view3d_commands.iter().any(|cmd| {
+                matches!(cmd, Cmd::Model(plant_ui::ModelAction::Unload { refnos })
+                    if refnos.iter().any(affected))
+            })
+        {
+            app.clear_pipe_dimensions();
+        }
+    }
     if let Some(models) = app.pending_models.take() {
         view3d.load(models);
     }
@@ -924,10 +936,11 @@ fn show_app(
     for (stale, models) in app.pending_refreshes.drain(..) {
         view3d.refresh(stale, models);
     }
-    match app.pending_dimensions.take() {
-        Some(DimensionLayerUpdate::Set(batch)) => view3d.set_dimensions(batch),
-        Some(DimensionLayerUpdate::Clear) => view3d.clear_dimensions(),
-        None => {}
+    if std::mem::take(&mut app.frame_dimensions) && !view3d.has_model_bounds()
+        && let DimensionsVm::Ready(data) = &app.vm.dimensions
+        && let Some([min_mm, max_mm]) = data.drawing.bounds_mm
+    {
+        view3d.model(plant_ui::ModelAction::FocusBounds { min_mm, max_mm });
     }
     // 房间体图层按序交：换房间是「先撤旧的、再挂新的」两条，顺序不能乱。
     for update in app.room_view.drain() {
@@ -974,12 +987,6 @@ fn show_app(
         }
     }
     Ok(())
-}
-
-/// 交给视口的尺寸标注层指令（计划 B3）：整层换成这一批，或整层撤掉。
-enum DimensionLayerUpdate {
-    Set(plant_ui_view3d::DimensionBatch),
-    Clear,
 }
 
 /// 一次还没落地的树定位（ADR-0014）。
@@ -1784,10 +1791,8 @@ struct App {
     /// 或清层都进一帧：大 BRAN 的求解要跑几秒，那期间人早就右键了别的 BRAN 或点了隐藏，
     /// 晚到的旧结果靠它认出来丢掉——与搜索 / 清点同一套取消口径。
     dimensions_epoch: u64,
-    /// 等着交给视口的尺寸标注层指令（计划 B3）。与 `view3d_commands` 分开：那条队列装的是
-    /// `plant_ui::Cmd`，而这份线段批次是视口自己的类型，绘制层 crate 不该认识它。同一帧
-    /// 只留最后一条——换目标 / 清层都是整层替换，前一条还没交出去就已经作废。
-    pending_dimensions: Option<DimensionLayerUpdate>,
+    /// 仅在新包到达且没有已加载模型时自动取景一次。
+    frame_dimensions: bool,
     room_view: room_view::RoomView,
     /// 虚拟孔洞会话（ADR-0031）：孔洞列表、映射与布尔状态的编排账。内存-only，
     /// 布尔结果只换三维画面，不写回正式模型。
@@ -2109,6 +2114,24 @@ fn chain_hits_target(
         cur = parent;
     }
     false
+}
+
+/// 刷新较大范围时只查已排序的标注成员和父链，避免按每个模型遍历整棵树。
+fn dimension_affected(
+    dimensions: &DimensionsVm,
+    changed: RefU64,
+    parents: &HashMap<RefU64, RefU64>,
+    owners: &HashMap<RefU64, RefU64>,
+) -> bool {
+    let Some(branch) = dimensions.refno() else { return false };
+    if let DimensionsVm::Ready(data) = dimensions
+        && data.drawing.members.binary_search(&changed).is_ok()
+    {
+        return true;
+    }
+    chain_hits_target(changed, branch, &|id| {
+        parents.get(&id).or_else(|| owners.get(&id)).copied()
+    })
 }
 
 /// 只看本端缓存、不发请求地圈出一个目标的清理范围。
@@ -2941,7 +2964,7 @@ impl App {
             nav: nav_history::NavHistory::default(),
             camera_pose: None,
             dimensions_epoch: 0,
-            pending_dimensions: None,
+            frame_dimensions: false,
             room_view: room_view::RoomView::default(),
             hole_session: VirtualHoleSession::new(),
             pending_hole_ops: Vec::new(),
@@ -3234,43 +3257,23 @@ impl App {
                     };
                 }
                 data::Evt::ElementRooms { .. } => {}
-                // 尺寸标注回包（计划 B1 / B2 / B3）。帧号对不上 = 右键之后又换了目标或点了
-                // 隐藏，丢弃。对上了就落进 `vm.dimensions`（菜单据它把「查看」翻成「隐藏」，
-                // B4 的状态入口据它报数），几何翻成线段批次交给视口整层替换。
+                // 换分支或清除后丢弃晚到的回包，只把当前分支的完整记录交给覆盖层。
                 data::Evt::PipeDimensions {
                     epoch,
                     refno,
                     result,
-                } if epoch == self.dimensions_epoch => {
+                } if epoch == self.dimensions_epoch
+                    && matches!(self.vm.dimensions, DimensionsVm::Loading(id) if id == refno) =>
+                {
                     let el = self.tree.element(refno);
-                    self.vm.dimensions = match result {
-                        Ok(data) => {
-                            let mapped = dimension_layer::batch_of(&data);
-                            let msg = format!(
-                                "尺寸标注：BRAN {}，{} 个图元 → {} 条线 + {} 条文字，{} 条提示，布局 {}",
-                                data.branch_refno,
-                                data.primitives.len(),
-                                mapped.batch.lines.len(),
-                                mapped.batch.labels.len(),
-                                data.issues.len(),
-                                data.meta.layout_mode.as_deref().unwrap_or("-")
-                            );
-                            self.logs.info_of(&mut self.vm.logs, el.clone(), msg);
-                            if mapped.skipped > 0 {
-                                // 画面上少了东西必须说出来（fail-closed 只是不画半截，不是装没事）。
-                                self.logs.warn_of(
-                                    &mut self.vm.logs,
-                                    el,
-                                    format!("{} 个图元几何不合法，未画", mapped.skipped),
-                                );
-                            }
-                            self.pending_dimensions = Some(DimensionLayerUpdate::Set(mapped.batch));
-                            DimensionsVm::Ready(DimensionsDataVm {
-                                refno,
-                                primitives: data.primitives.len(),
-                                issues: data.issues.len(),
-                                layout_mode: data.meta.layout_mode.clone(),
-                            })
+                    self.vm.dimensions = match result.and_then(|data| dimension_layer::prepare(refno, &data)) {
+                        Ok(ready) => {
+                            self.frame_dimensions = !ready.drawing.records.is_empty();
+                            self.logs.info_of(&mut self.vm.logs, el, format!(
+                                "管道标注 {refno} · {} 个图元，{} 条记录，{} 条提示",
+                                ready.primitives, ready.drawing.records.len(), ready.issues
+                            ));
+                            DimensionsVm::Ready(ready)
                         }
                         Err(error) => {
                             let message = error.to_string();
@@ -7253,6 +7256,7 @@ impl App {
     /// 在途的旧取数回来时帧号对不上，宿主直接丢——与搜索 / 清点同一套取消口径。
     fn show_pipe_dimensions(&mut self, refno: RefU64) {
         self.dimensions_epoch = self.dimensions_epoch.wrapping_add(1);
+        self.frame_dimensions = false;
         self.vm.dimensions = DimensionsVm::Loading(refno);
         let sent = self.bridge.req.send(data::Req::PipeDimensions {
             epoch: self.dimensions_epoch,
@@ -7265,13 +7269,11 @@ impl App {
         }
     }
 
-    /// 清掉尺寸标注层。也进一帧：在途的取数回来不再上屏。重连 / 换项目 / 整场重装走的
-    /// 也是它——旧库的 refno 挂在层上，菜单会对着新库里同号的元素说「隐藏」；视口那一层
-    /// 与 `SceneRoot` 平级，整场换模型不会顺手把它带走，得由这里明说撤掉（计划 B3）。
+    /// 清层和切换项目都递增帧号，迟到的旧包不会再上屏。
     fn clear_pipe_dimensions(&mut self) {
         self.dimensions_epoch = self.dimensions_epoch.wrapping_add(1);
         self.vm.dimensions = DimensionsVm::Off;
-        self.pending_dimensions = Some(DimensionLayerUpdate::Clear);
+        self.frame_dimensions = false;
     }
 
     /// 会话 → 页签 Vm 的同步。会话是真值，`vm.virtual_holes` 是每帧抄过去的投影。
@@ -9473,7 +9475,7 @@ mod tests {
             .split_once("fn show_app(")
             .expect("每帧入口")
             .1
-            .split_once("enum DimensionLayerUpdate {")
+            .split_once("struct PendingLocate {")
             .expect("每帧入口结尾")
             .0;
         assert!(
@@ -11115,6 +11117,33 @@ mod tests {
         ]);
         tree.expanded.extend([site, zone, pipe, bran]);
         tree
+    }
+
+    #[test]
+    fn refresh_only_invalidates_dimensions_on_the_affected_branch() {
+        let branch = RefU64(11);
+        let parents = HashMap::from([(RefU64(12), branch), (RefU64(17), RefU64(17))]);
+        let owners = HashMap::from([(RefU64(13), RefU64(12))]);
+        use super::{DimensionsVm, dimension_affected};
+        let loading = DimensionsVm::Loading(branch);
+        let ready = DimensionsVm::Ready(plant_ui::vm::DimensionsDataVm {
+            refno: branch,
+            drawing: std::sync::Arc::new(plant_ui::mbd::Drawing {
+                members: vec![RefU64(14)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        for state in [&loading, &ready] {
+            for id in [11, 12, 13] {
+                assert!(dimension_affected(state, RefU64(id), &parents, &owners));
+            }
+            for id in [15, 17] {
+                assert!(!dimension_affected(state, RefU64(id), &parents, &owners));
+            }
+        }
+        assert!(dimension_affected(&ready, RefU64(14), &parents, &owners));
+        assert!(!dimension_affected(&DimensionsVm::Off, branch, &parents, &owners));
     }
 
     /// BRAN 归自己，成员上溯到所在 BRAN，PIPE / ZONE / EQUI 与不在树里的元素都没有靶子
@@ -13020,6 +13049,7 @@ impl App {
             // 换了服务地址，那条长连接还挂在旧地址上——不重开的话队列明细会一直
             // 指着一台没人管的服务。
             if moved {
+                self.clear_pipe_dimensions();
                 self.reset_fetch_state();
                 self.room_view.endpoint_changed();
                 self.vm.versions.backend_version.clear();

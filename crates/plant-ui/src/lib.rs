@@ -10,6 +10,7 @@ pub mod fonts;
 pub mod help;
 pub mod increment_records;
 pub mod manual_data_publish;
+pub mod mbd;
 pub mod model_mutation;
 pub mod model_update;
 pub mod pbs_tree;
