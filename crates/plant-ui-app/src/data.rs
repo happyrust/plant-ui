@@ -502,6 +502,8 @@ pub enum Req {
         source: RefU64,
         target: RefU64,
     },
+    /// 部署向导只读预览，不覆盖工作台的完整房间树。
+    DeploymentRoom { room: RefU64, dbnums: String },
     /// 一间房的层级树，或按 `only` 补一组叶子（`GET /api/v1/spatial/rooms/{a_b}/tree?tubes=1[&unit=|&other_noun=]`）。
     SpatialRoomTree {
         epoch: u64,
@@ -797,6 +799,10 @@ pub enum Evt {
     SpatialMeasure {
         epoch: u64,
         result: Result<plant_ui::room_range::Measurement, String>,
+    },
+    DeploymentRoom {
+        room: RefU64,
+        result: Result<Vec<RefU64>, String>,
     },
     /// 一间房的树 / 一组叶子回包。`room` / `only` 原样带回：宿主按它们找到是哪个节点在等。
     SpatialRoomTree {
@@ -1815,6 +1821,21 @@ async fn handle_read(
             {
                 let _ = evt_tx.send(Evt::SpatialRoomCounts { epoch, response });
             }
+        }
+        Req::DeploymentRoom { room, dbnums } => {
+            let identity = crate::spatial_api::Identity {
+                project: scope.project.clone(),
+                mdb: scope.mdb.clone(),
+                namespace: scope.ns.clone(),
+            };
+            let result = crate::deployment_preview::members(
+                &crate::model_update_api::base_url(),
+                &identity,
+                room,
+                &dbnums,
+            )
+            .await;
+            let _ = evt_tx.send(Evt::DeploymentRoom { room, result });
         }
         Req::SpatialMeasure { epoch, source, target } => {
             let identity = crate::spatial_api::Identity {

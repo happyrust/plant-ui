@@ -30,6 +30,7 @@ mod pbs_host;
 mod queue_poll;
 mod queue_schedule;
 mod read_face;
+mod deployment_preview;
 mod room_tree_actions;
 mod room_view;
 mod search_index;
@@ -864,6 +865,7 @@ fn show_app(
     if !render_states.is_empty() {
         app.sync_render_states(render_states);
     }
+    app.sync_deployment_receipt();
     // 直段的逐段回执（ADR-0033 阶段四）：房间树直段行的眼睛照它画。
     let tube_states = view3d.take_tube_render_states();
     if !tube_states.is_empty() {
@@ -1701,6 +1703,7 @@ struct App {
     /// URL 查询参数（`?tab=room_tree&room=<refno>`）带进来的首次跳转目标；连接就绪后消费一次。
     url_initial_tab_room_tree: bool,
     url_initial_room: Option<RefU64>,
+    deployment_preview: deployment_preview::Preview,
     /// 「加载模型」落地后要取景的目标：全部目标的范围查询都回来了才 `FocusGroup`（理由同
     /// `pending_room_frame`：范围没回来前视口手上没有它们的包围盒）。
     room_tree_frame: Option<Vec<RefU64>>,
@@ -2984,6 +2987,7 @@ impl App {
             },
         };
         let initial_user_name = initial_user_profile.badge_label(&fallback_name);
+        let (tab_room, initial_room) = url_initial_room_tree_requested();
         let mut app = Self {
             // 连接前不摆任何工程数据：项目 / 库标识等 Ready 事件带真实值。
             // 接入点是例外——它说的是「这次冲着谁去」，连不上时反而最该看得见。
@@ -3010,8 +3014,9 @@ impl App {
             room_tree_confirm: None,
             room_tree_reveal: None,
             room_tree_reveal_room: None,
-            url_initial_tab_room_tree: url_initial_room_tree_requested().0,
-            url_initial_room: url_initial_room_tree_requested().1,
+            url_initial_tab_room_tree: tab_room,
+            url_initial_room: initial_room,
+            deployment_preview: deployment_preview::Preview::initial(initial_room),
             room_tree_frame: None,
             room_tree_internal_selection: false,
             pbs: pbs_host::PbsHost::default(),
@@ -3593,6 +3598,10 @@ impl App {
                     self.rebuild_room_tree();
                 }
                 data::Evt::SpatialRooms { .. } => {}
+                data::Evt::DeploymentRoom { room, result } => {
+                    self.receive_deployment_preview(room, result);
+                    self.rebuild_room_tree();
+                }
                 data::Evt::SpatialRoomCounts { epoch, response } => {
                     if self.room_tree_actions.accept_counts(epoch)
                         && self.room_tree.apply_member_counts(response)
@@ -3924,6 +3933,7 @@ impl App {
                     self.model_scope_pending.remove(&target);
                     let spatial_read = self.spatial.readonly.remove(&target);
                     self.spatial.mask_dirty = true;
+                    let preview = self.deployment_preview.readonly.remove(&target);
                     // 装载计时（T0）：一个目标的记录回包到了；全部目标都回了 = 记录末页到。
                     if let Some(timing) = self.load_timing.as_mut() {
                         let (requests, bytes, records) =
@@ -3998,7 +4008,8 @@ impl App {
                             // 发不出去 / 已经试过的照旧收「未加载」，见 `mark_model_scope_unavailable`）。
                             let wants_show =
                                 self.tree.pending_direction.get(&target).copied() == Some(true);
-                            let readonly_show = self.pbs.readonly_targets.remove(&target) || spatial_read;
+                            let readonly_show =
+                                self.pbs.readonly_targets.remove(&target) || spatial_read || preview;
                             let auto = wants_show
                                 && !readonly_show
                                 && !self.auto_generate_attempted.contains(&target)
@@ -6594,6 +6605,7 @@ impl App {
         let targets: Vec<RefU64> = targets
             .into_iter()
             .filter(|target| !self.auto_generate_attempted.contains(target))
+            .filter(|target| !self.deployment_preview.readonly.contains(target))
             .collect();
         if targets.is_empty() {
             return Vec::new();
@@ -8400,6 +8412,7 @@ impl App {
                 if !sent {
                     for target in targets {
                         self.model_scope_pending.remove(&target);
+                        self.deployment_preview.readonly.remove(&target);
                         self.tree.pending_direction.remove(&target);
                         self.tree.visibility_unavailable.insert(target);
                     }
@@ -8551,6 +8564,7 @@ impl App {
         self.regenerate_refresh.clear();
         self.regenerate_previous_scopes.clear();
         self.model_scope_pending.clear();
+        self.deployment_preview.readonly.clear();
         // 在途的范围查询说的是清场前那个世界，回包一律作废。库级探针同帧换代，
         // 在途账一并摘掉，不然这一库就再也探不动了；已问出的结论（known）仍有效。
         self.focus_bounds_request.cancel();
@@ -9023,6 +9037,7 @@ impl App {
             RootsStatus::Unavailable(reason) => RoomTreeVm::Unavailable(reason),
             RootsStatus::Failed(reason) => RoomTreeVm::Failed(reason),
             RootsStatus::Ready { note } => {
+                let note = self.deployment_preview.note(note);
                 let tree = &self.tree;
                 let scopes = &self.model_scopes;
                 let eye = |refno: RefU64| EyeState {
@@ -9288,6 +9303,11 @@ impl App {
             RoomTreeAction::Isolate(id) => self.run_room_tree_action(id, RoomTreeDeferred::Isolate),
             RoomTreeAction::LoadModels { id, confirmed } => {
                 self.room_tree_confirm = None;
+                if confirmed && self.confirm_deployment_preview(&id) {
+                    self.rebuild_room_tree();
+                    return;
+                }
+                self.deployment_preview.cancel_confirmation();
                 // 「加载模型」落地后要取景，所以它也算取景意图。
                 self.supersede_camera_intents();
                 self.run_room_tree_action(
@@ -9298,7 +9318,10 @@ impl App {
                     },
                 );
             }
-            RoomTreeAction::CancelLoadModels => self.room_tree_confirm = None,
+            RoomTreeAction::CancelLoadModels => {
+                self.room_tree_confirm = None;
+                self.deployment_preview.cancel_confirmation();
+            }
         }
         self.rebuild_room_tree();
     }
@@ -9388,6 +9411,7 @@ impl App {
                     return;
                 }
                 if !confirmed && refnos.len() > LARGE_LOAD_CONFIRM_THRESHOLD {
+                    self.deployment_preview.cancel_confirmation();
                     self.room_tree_confirm = Some(RoomTreeConfirmVm {
                         id,
                         label,
@@ -9488,6 +9512,7 @@ impl App {
             self.rebuild_room_tree();
             return;
         }
+        self.begin_deployment_preview(room);
         match self.room_tree.reveal_room(room) {
             Some(id) => {
                 self.room_tree_reveal = Some(id);
@@ -9601,6 +9626,7 @@ impl App {
         self.room_tree_frame = None;
         self.room_view.cancel_frame();
         self.room_tree_actions.cancel_frame();
+        self.deployment_preview.frame = false;
         // PBS 树挂着的取景同理（ADR-0037）。
         self.pbs_tree_supersede_camera();
     }
