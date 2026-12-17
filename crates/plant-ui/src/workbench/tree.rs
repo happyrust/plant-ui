@@ -811,7 +811,7 @@ pub(super) fn element_menu(
             ui.separator();
         }
         ui.weak(if targets.len() > 1 {
-            format!("已选 {} 项 · 定位仅作用于当前对象", targets.len())
+            format!("已选 {} 项 · 定位 {}", targets.len(), refno.to_e3d_id())
         } else {
             format!("当前对象 · {}", refno.to_e3d_id())
         });
@@ -828,7 +828,7 @@ pub(super) fn element_menu(
             let command = tool.for_target(vm, Some(refno), &selection);
             let mut button = egui::Button::new(format!("{}  {label}", tool.label(vm).0));
             if let Some(action) = tool.binding()
-                && vm.selection == selection
+                && vm.selection.iter().eq(selection.iter())
                 && (tool != Tool::Focus || vm.selection.primary() == Some(refno))
             {
                 button = button.shortcut_text(vm.shortcuts.label(action));

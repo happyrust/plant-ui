@@ -284,53 +284,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             pick.reset_cycle();
         }
     }
-    if !blocked
-        && response.secondary_clicked()
-        && let Some(pointer) = response.interact_pointer_pos().filter(|p| free(*p))
-    {
-        pick.context_point = Some(pointer);
-    }
-    if !selection_bar.captured {
-        response.context_menu(|ui| {
-            if let Some(p) = pick.context_point.filter(|p| free(*p))
-                && ui.button(format!("{}  选择其他…", ph::STACK)).clicked()
-            {
-                pick.request(
-                    p,
-                    to_uv(p),
-                    true,
-                    ui.input(|i| i.modifiers),
-                    ui.input(|i| i.time),
-                    cmds,
-                );
-                ui.close();
-            }
-            if let Some(primary) = vm.selection.primary() {
-                ui.separator();
-                super::tree::element_menu(
-                    ui,
-                    vm,
-                    t,
-                    d,
-                    primary,
-                    vm.selection_noun.as_deref(),
-                    &vm.room_refnos,
-                    vm.selection_next_visible,
-                    &vm.selection.to_vec(),
-                    &vm.rooms,
-                    // 主选中能挂尺寸标注的 BRAN 由宿主对着已加载的树算好（计划 B2）。
-                    super::tree::ElementDimensions {
-                        branch: vm.selection_branch,
-                        layer: &vm.dimensions,
-                    },
-                    true,
-                    vm.regen_busy,
-                    cmds,
-                    false,
-                );
-            }
-        });
-    }
+    let context_click = (!blocked && response.secondary_clicked())
+        .then(|| response.interact_pointer_pos().filter(|p| free(*p)))
+        .flatten()
+        .map(|p| (p, to_uv(p)));
+    pick.context_menu(ui, &response, context_click, vm, t, d, cmds);
     pick.store(ui, response.id);
     if !blocked
         && !vm.shortcuts_blocked
@@ -1675,6 +1633,33 @@ mod tests {
             button(true),
             button(false),
         ]
+    }
+
+    #[test]
+    fn secondary_click_requests_one_ray_without_using_the_previous_primary() {
+        let mut vm = live_vm(vec2(1600., 900.));
+        vm.selection = Selection::single(RefU64(42));
+        let mut frames = click_at(pos2(524., 367.));
+        for e in frames.iter_mut().flatten() {
+            if let egui::Event::PointerButton { button, .. } = e {
+                *button = egui::PointerButton::Secondary;
+            }
+        }
+        frames.push(vec![]);
+        let cmds = viewport_cmds_on(vm, frames);
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| matches!(c, Cmd::PickViewport(_)))
+                .count(),
+            1
+        );
+        assert!(!cmds.iter().any(|c| matches!(
+            c,
+            Cmd::SelectElement(_)
+                | Cmd::SetSelection(_)
+                | Cmd::ChooseViewport { .. }
+                | Cmd::Model(_)
+        )));
     }
 
     /// 悬停预选：指针在视口里移动会发 `HoverViewport(Some(uv))`，离开视口发 `None`。
