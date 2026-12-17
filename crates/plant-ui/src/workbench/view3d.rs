@@ -159,7 +159,9 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             || rect.height() < d.px(300.)
             || (vm.measuring && vm.room_view.is_some() && rect.width() < d.px(960.)));
     let cube_visible = !compact || (rect.width() >= d.px(420.) && rect.height() >= d.px(245.));
-    let hud = if compact {
+    let hud = if compact && vm.measuring && vm.room_view.is_none() && rect.height() < d.px(150.) {
+        [Rect::NOTHING; 2]
+    } else if compact {
         [
             compact_hud(ui, t, d, rect, vm, cube_visible, cmds),
             Rect::NOTHING,
@@ -180,7 +182,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     }
 
     let mut pick = super::picking::State::load(ui, response.id);
-    pick.paint_measure(ui, rect, uv, vm, t, d);
+    pick.sync_view(vm, rect, cmds);
     axis_labels(ui, t, d, rect, view);
     dimension_labels(ui, t, d, rect, view, &view.dimension_labels);
     // 虚拟孔洞选中行的标签（ADR-0031）：同一套投影与画字，单独一份名单。
@@ -212,7 +214,14 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     let stats = view.stats.as_ref().map_or(Rect::NOTHING, |stats| {
         stats_panel(ui, t, d, rect, stats, cube, [hud[0], hud[1], bar, nav])
     });
-    let overlays = [bar, cube, hud[0], hud[1], stats, nav];
+    let occupied = [bar, cube, hud[0], hud[1], stats, nav];
+    let card = if vm.measuring {
+        let points = pick.paint_measure(ui, rect, uv, vm, t, d, &occupied);
+        pick.measure_card(ui, rect, t, d, &occupied, points)
+    } else {
+        Rect::NOTHING
+    };
+    let overlays = [bar, cube, hud[0], hud[1], stats, nav, card];
     let free = |p: egui::Pos2| rect.contains(p) && !overlays.iter().any(|r| r.contains(p));
     let to_uv = |pos: egui::Pos2| pointer_texture_uv(rect.size(), view.size, pos - rect.min);
     let blocked = pick.interact(ui, &response, rect, vm, t, d, &free, &to_uv, cmds);
@@ -226,7 +235,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             pick.reset_cycle();
         }
     }
-    if response.secondary_clicked()
+    if !blocked
+        && response.secondary_clicked()
         && let Some(pointer) = response.interact_pointer_pos().filter(|p| free(*p))
     {
         pick.context_point = Some(pointer);
@@ -303,7 +313,7 @@ fn camera(
     ui: &Ui,
     view: Rect,
     texture: Vec2,
-    blocked: [Rect; 6],
+    blocked: [Rect; 7],
     response: &egui::Response,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -514,12 +524,23 @@ fn tool_buttons(
 ) {
     for tool in Tool::BAR {
         let action = tool.action(&vm.selection);
+        let hint = match tool {
+            Tool::Show | Tool::Hide | Tool::Focus if vm.selection.len() > 1 => {
+                let (verb, key) = match tool {
+                    Tool::Show => ("显示", "V"),
+                    Tool::Hide => ("隐藏", "H"),
+                    _ => ("定位", "F"),
+                };
+                format!("{} ({key})", vm.selection.scope_label(verb))
+            }
+            _ => tool.hint().to_owned(),
+        };
         let resp = ui
             .add_enabled(
                 action.is_some(),
                 widgets::tool_btn(t, d, tool.icon(), false),
             )
-            .on_hover_text(tool.hint())
+            .on_hover_text(hint)
             .on_disabled_hover_text(tool.hint());
         if resp.clicked() {
             // 按过工具栏也算「在视口里操作」，键盘跟着回到视口。
@@ -752,7 +773,7 @@ fn hover_pick(
     response: &egui::Response,
     rect: Rect,
     view: &View3dVm,
-    overlays: [Rect; 6],
+    overlays: [Rect; 7],
     camera_busy: bool,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -1773,7 +1794,7 @@ mod tests {
         let picks: Vec<_> = cmds
             .iter()
             .filter_map(|cmd| match cmd {
-                Cmd::PickViewport(uv) => Some(*uv),
+                Cmd::PickViewport(request) => Some(request.uv),
                 _ => None,
             })
             .collect();

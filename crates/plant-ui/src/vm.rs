@@ -121,10 +121,24 @@ impl ServiceVersionsVm {
 /// 两仓库的数据边界后再补。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickHit {
+    pub noun: String,
     pub refno: RefU64,
     pub point_mm: [f32; 3],
     pub distance_mm: f32,
     pub name: String,
+}
+
+/// The same id travels through the render queue and back to the requesting viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickRequest {
+    pub id: u64,
+    pub uv: [f32; 2],
+}
+
+#[derive(Debug, Clone)]
+pub struct PickResult {
+    pub id: u64,
+    pub hits: Vec<PickHit>,
 }
 
 #[derive(Debug, Clone)]
@@ -189,7 +203,9 @@ pub struct WorkbenchVm {
     pub isolated: bool,
     /// One frame of ordered, visible, distinct ray intersections. Some(empty)
     /// is a genuine background click, distinct from not receiving a reply.
-    pub pick_result: Option<Vec<PickHit>>,
+    pub pick_result: Option<PickResult>,
+    /// Changes when the camera, geometry or visibility invalidates a ray's ordered hits.
+    pub pick_revision: u64,
     pub measuring: bool,
     /// Column-major world-to-clip transform of the current 3D texture.
     pub measurement_projection: Option<[[f32; 4]; 4]>,
@@ -487,10 +503,21 @@ impl Selection {
         self.items.contains(&refno)
     }
 
-    /// 属性面板跟随的那一个 = 最后一次点中的元素。
-    ///
-    /// 多选时属性面板仍然显示它，面板头另给一枚「已选 N 项」说明属性只对应其中
-    /// 一个。比多选时整块空掉有用，也比合并显示公共属性诚实——求交集是另一件事。
+    /// 查看集合中的成员时，保留原始顺序与 Shift 区间的锚点。
+    pub fn set_primary(&mut self, refno: RefU64) {
+        if self.contains(refno) {
+            self.cursor = Some(refno);
+        }
+    }
+
+    pub(crate) fn scope_label(&self, verb: &str) -> String {
+        match (verb, self.len()) {
+            ("定位", n) if n > 1 => "定位主项".into(),
+            (_, n) if n > 1 => format!("{verb} {n} 项"),
+            _ => verb.into(),
+        }
+    }
+
     pub fn primary(&self) -> Option<RefU64> {
         self.cursor.or_else(|| self.items.last().copied())
     }
@@ -1794,4 +1821,22 @@ mod tests {
         assert_eq!(bran.visibility, RowVisibility::Shown);
         assert!(!bran.next_visible);
     }
+}
+
+#[test]
+fn inspecting_a_member_preserves_order_and_shift_anchor() {
+    let ids = [RefU64(11), RefU64(22), RefU64(33), RefU64(44)];
+    let mut s = Selection::from_ordered(&ids[..3]);
+    s.set_primary(ids[1]);
+    assert_eq!(s.to_vec(), &ids[..3]);
+    assert_eq!(s.primary(), Some(ids[1]));
+    s.set_primary(ids[3]);
+    assert_eq!(s.primary(), Some(ids[1]));
+    assert_eq!(s.scope_label("定位"), "定位主项");
+    assert_eq!(s.scope_label("隔离"), "隔离 3 项");
+    s.range(&ids, ids[3]);
+    assert_eq!(s.to_vec(), ids);
+    s.set_primary(ids[1]);
+    s.toggle(ids[1]);
+    assert_eq!(s.primary(), Some(ids[3]));
 }

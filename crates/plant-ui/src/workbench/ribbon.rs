@@ -137,6 +137,18 @@ impl Tool {
             Help => (ph::QUESTION, "使用指引"),
         }
     }
+    fn display_name(self, vm: &WorkbenchVm) -> String {
+        if vm.selection.len() > 1 {
+            match self {
+                Self::Show => return vm.selection.scope_label("显示"),
+                Self::Hide => return vm.selection.scope_label("隐藏"),
+                Self::Focus => return vm.selection.scope_label("定位"),
+                Self::Isolate if !vm.isolated => return vm.selection.scope_label("隔离"),
+                _ => {}
+            }
+        }
+        self.label(vm).1.to_owned()
+    }
     fn pressed(self, vm: &WorkbenchVm) -> bool {
         match self {
             Self::Isolate => vm.isolated,
@@ -593,7 +605,8 @@ impl State {
 
     fn section_menu(&mut self, ui: &mut Ui, tools: &[Tool], vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
         for &tool in tools {
-            let (icon, label) = tool.label(vm);
+            let icon = tool.label(vm).0;
+            let label = tool.display_name(vm);
             let check = tool.command(vm);
             let btn = Button::new(format!("{icon}   {label}")).selected(tool.pressed(vm));
             let resp = ui.add_enabled(check.is_ok(), btn);
@@ -738,7 +751,8 @@ impl State {
                         Sense::click_and_drag(),
                     );
                     let cmd = tool.command(vm);
-                    let (icon, name) = tool.label(vm);
+                    let icon = tool.label(vm).0;
+                    let name = tool.display_name(vm);
                     let active = hot == Some(tool) || tool.pressed(vm);
                     let hover = resp.hovered() && cmd.is_ok();
                     let fg = if cmd.is_err() {
@@ -792,10 +806,11 @@ impl State {
                         icon_color,
                     );
                     if !compact {
-                        let label = if panel_width_fits(&p, name, rect.width() - 4., d) {
-                            name
+                        let full = panel_width_fits(&p, &name, rect.width() - 4., d);
+                        let label = if full {
+                            &name
                         } else {
-                            tool.short_label(name)
+                            tool.short_label(tool.label(vm).1)
                         };
                         p.text(
                             pos2(rect.center().x, rect.bottom() - d.px(14.)),
@@ -803,6 +818,32 @@ impl State {
                             label,
                             Font::body(d),
                             fg,
+                        );
+                    }
+                    if (compact || !panel_width_fits(&p, &name, rect.width() - 4., d))
+                        && vm.selection.len() > 1
+                        && matches!(tool, Tool::Show | Tool::Hide | Tool::Focus | Tool::Isolate)
+                        && !(tool == Tool::Isolate && vm.isolated)
+                    {
+                        let count = vm.selection.len();
+                        let tag = if tool == Tool::Focus {
+                            "主".into()
+                        } else if count > 99 {
+                            "99+".into()
+                        } else {
+                            count.to_string()
+                        };
+                        let badge = Rect::from_min_size(
+                            rect.min + vec2(1., 1.),
+                            vec2(d.px(if tag.len() >= 3 { 22. } else { 17. }), d.px(14.)),
+                        );
+                        p.rect_filled(badge, 4., t.accent_bg);
+                        p.text(
+                            badge.center(),
+                            Align2::CENTER_CENTER,
+                            tag,
+                            Font::micro(d),
+                            t.accent,
                         );
                     }
                     if self.prefs.favorites.contains(&tool) && !compact {
@@ -1048,7 +1089,8 @@ impl State {
                             }
                             for tool in items {
                                 ui.horizontal(|ui| {
-                                    let (icon, name) = tool.label(vm);
+                                    let icon = tool.label(vm).0;
+                                    let name = tool.display_name(vm);
                                     let fav = self.prefs.favorites.contains(&tool);
                                     let enabled = tool.command(vm);
                                     let r = ui.add_sized(

@@ -419,7 +419,8 @@ pub struct View3d {
     /// 已不再展示/写入、但上一帧的 egui paint job 或 render world 仍可能引用的目标。
     /// 再等一个确认完成的渲染帧才同时注销 TextureId 与 Image asset。
     retired_resize: VecDeque<RetiredResize>,
-    picked: Option<Vec<plant_ui::vm::PickHit>>,
+    picked: Option<plant_ui::vm::PickResult>,
+    pub pick_revision: u64,
     selected: HashSet<RefU64>,
     /// 主选中 = 宿主 `Selection::primary()`（最后一次点中的那一个），E3D 口径的 CE：E3D 外观下
     /// 它染 CE yellow，其余选中染 highlight white；PBR 外观下两者同色。总在 `selected` 里。
@@ -591,6 +592,18 @@ impl View3d {
     }
 
     pub fn model(&mut self, action: ModelAction) {
+        if matches!(
+            action,
+            ModelAction::SetVisible { .. }
+                | ModelAction::SetTubeSegmentsVisible { .. }
+                | ModelAction::Unload { .. }
+                | ModelAction::HideAll
+                | ModelAction::ShowAll
+                | ModelAction::Isolate { .. }
+                | ModelAction::ExitIsolate
+        ) {
+            self.pick_revision = self.pick_revision.wrapping_add(1);
+        }
         if let ModelAction::Unload { refnos } = &action {
             let removed: HashSet<_> = refnos.iter().copied().collect();
             for batch in &mut self.pending_models {
@@ -605,9 +618,11 @@ impl View3d {
     }
 
     pub fn pick(&mut self, uv: [f32; 2]) {
-        // TODO(诊断): 拾取排查完删除。
-        diag(format!("[诊断] UI 发出拾取 uv={uv:?}"));
-        self.commands.push_back(ViewCommand::Pick(uv));
+        self.request_pick(plant_ui::vm::PickRequest { id: 0, uv });
+    }
+
+    pub fn request_pick(&mut self, request: plant_ui::vm::PickRequest) {
+        self.commands.push_back(ViewCommand::Pick(request));
     }
 
     /// 指针掠过视口（E3D 的 active 预选）。`None` = 指针离开视口或落在浮层上，撤掉悬停色。
@@ -729,6 +744,10 @@ impl View3d {
     }
 
     pub fn take_pick_hits(&mut self) -> Option<Vec<plant_ui::vm::PickHit>> {
+        self.take_pick_result().map(|result| result.hits)
+    }
+
+    pub fn take_pick_result(&mut self) -> Option<plant_ui::vm::PickResult> {
         self.picked.take()
     }
 
@@ -1270,7 +1289,7 @@ fn diag(msg: String) {
 enum ViewCommand {
     Camera(CameraGesture),
     Model(ModelAction),
-    Pick([f32; 2]),
+    Pick(plant_ui::vm::PickRequest),
     Preview(Option<RefU64>),
     Anchor(Vec3, f32),
     /// 指针掠过视口：`Some(uv)` 按该位置求命中，`None` 撤掉悬停色。与 `Pick` 分开——
@@ -1337,9 +1356,11 @@ struct ModelMesh {
 }
 
 /// 拾取只依赖模型身份，不依赖它使用 StandardMaterial 还是专用虚线材质。
-#[derive(Component, Clone, Copy)]
+#[derive(Component, Clone)]
 struct ModelPickTarget {
     refno: RefU64,
+    // 子网格和剖切断面共享同一份类型，树未展开时也能识别命中对象。
+    noun: Arc<str>,
 }
 
 /// 房间面板共用的一枚半透明材质；换房间只替换目标集合。
@@ -1510,6 +1531,7 @@ fn setup(
         prepared_resize: None,
         retired_resize: VecDeque::new(),
         picked: None,
+        pick_revision: 0,
         clip_from_world: Mat4::IDENTITY,
         selected: HashSet::new(),
         primary: None,
@@ -1810,7 +1832,11 @@ fn publish_camera(
     ];
     // 导航历史抄走的就是这一份：位置与姿态取自全局变换、转心取自轨道相机——
     // 三者同一拍，回放时才不会「位置对了、第一下旋转绕错心」。
-    view.clip_from_world = camera.clip_from_view() * transform.to_matrix().inverse();
+    let clip = camera.clip_from_view() * transform.to_matrix().inverse();
+    if view.clip_from_world != clip {
+        view.pick_revision = view.pick_revision.wrapping_add(1);
+        view.clip_from_world = clip;
+    }
     view.camera_pose = CameraPose {
         position: transform.translation().to_array(),
         rotation: rotation.to_array(),
@@ -2245,6 +2271,7 @@ fn load_models(
     let Some(mut batch) = view.pending_models.pop_front() else {
         return;
     };
+    view.pick_revision = view.pick_revision.wrapping_add(1);
     let replace = batch.clears_scene();
     let stale = batch.take_stale();
     if !stale.is_empty() {
@@ -2336,6 +2363,10 @@ fn load_models(
             spawned.push((refno, visible, mesh_total, mesh_immediate));
             // 整条记录就是一段直段（e3d-model 派生行 / 服务供数的 `generic = TUBI`）。旧的
             // `tubi_relate` 路径 generic 缺省成 PIPE，那一路靠实例上的 `is_tubi`。
+            let pick = ModelPickTarget {
+                refno,
+                noun: Arc::from(model.generic.trim()),
+            };
             let tube_record = model.generic.eq_ignore_ascii_case("TUBI");
             let straight_component = room_clip::is_straight_component(&model.generic);
             let mut root = scene.spawn((model.world_trans, visibility, ModelRoot { refno, owner }));
@@ -2373,7 +2404,7 @@ fn load_models(
                                 line: true,
                                 room_shell,
                             },
-                            ModelPickTarget { refno },
+                            pick.clone(),
                             NotShadowCaster,
                             NotShadowReceiver,
                             tube,
@@ -2396,7 +2427,7 @@ fn load_models(
                                 line: false,
                                 room_shell,
                             },
-                            ModelPickTarget { refno },
+                            pick.clone(),
                         ));
                         // 直段与直管件：房间视图截断时从这里记下的原样出发（直段截断计划 M3）。
                         if inst.is_tubi || tube_record {
@@ -2489,6 +2520,9 @@ fn update_mesh_progress(mut view: ResMut<View3d>, assets: Res<AssetServer>) {
         if !was_settled && state.settled() {
             settled_now.push(refno);
         }
+    }
+    if !settled_now.is_empty() {
+        view.pick_revision = view.pick_revision.wrapping_add(1);
     }
     view.render_dirty.extend(settled_now);
     let total = view.loading_meshes.len();
@@ -2755,14 +2789,18 @@ fn apply_commands(
                     dimension_layer_spawned = Some(entity);
                 }
             }
-            ViewCommand::Pick(uv) => {
+            ViewCommand::Pick(request) => {
                 view.picked = pick_hits(
-                    uv,
+                    request.uv,
                     camera_component,
                     camera_global,
                     &meshes,
                     &mut mesh_params.p0(),
-                );
+                )
+                .map(|hits| plant_ui::vm::PickResult {
+                    id: request.id,
+                    hits,
+                });
             }
             ViewCommand::Preview(target) => {
                 if view.hovered != target {
@@ -3377,14 +3415,17 @@ fn frame_bounds(
 
 /// 拾取：屏幕上一点 → 命中的模型 refno 与落点。`quiet` = 不打诊断日志——悬停是连续动作，
 /// 每次移动都打两行会把日志刷满；点击是一次性动作，日志留着排查。
-fn unique_hits(hits: impl IntoIterator<Item = (RefU64, Vec3, f32)>) -> Vec<plant_ui::vm::PickHit> {
+fn unique_hits<'a>(
+    hits: impl IntoIterator<Item = (RefU64, &'a str, Vec3, f32)>,
+) -> Vec<plant_ui::vm::PickHit> {
     let mut seen = HashSet::new();
     hits.into_iter()
-        .filter(|(id, p, distance)| p.is_finite() && distance.is_finite() && seen.insert(*id))
-        .map(|(refno, p, distance)| plant_ui::vm::PickHit {
+        .filter(|(id, _, p, distance)| p.is_finite() && distance.is_finite() && seen.insert(*id))
+        .map(|(refno, noun, p, distance)| plant_ui::vm::PickHit {
             refno,
             point_mm: (p * MM_PER_WORLD).to_array(),
             distance_mm: distance * MM_PER_WORLD,
+            noun: noun.to_owned(),
             name: String::new(),
         })
         .collect()
@@ -3412,7 +3453,8 @@ fn pick_hits(
         cast.cast_ray(ray, &settings)
             .iter()
             .filter_map(|(entity, hit)| {
-                Some((meshes.get(*entity).ok()?.refno, hit.point, hit.distance))
+                let target = meshes.get(*entity).ok()?;
+                Some((target.refno, target.noun.as_ref(), hit.point, hit.distance))
             }),
     ))
 }
@@ -3468,12 +3510,14 @@ fn surface_hit(
 #[test]
 fn select_other_deduplicates_submeshes_preserving_depth_and_units() {
     let hits = unique_hits([
-        (RefU64(8), Vec3::X, 1.),
-        (RefU64(8), Vec3::Y, 2.),
-        (RefU64(2), Vec3::Z, 3.),
+        (RefU64(8), "BRAN", Vec3::X, 1.),
+        (RefU64(8), "TUBI", Vec3::Y, 2.),
+        (RefU64(2), "ELBO", Vec3::Z, 3.),
     ]);
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].point_mm, [100., 0., 0.]);
+    assert_eq!(hits[0].noun, "BRAN");
+    assert_eq!(hits[1].noun, "ELBO");
     assert_eq!(hits[1].refno, RefU64(2));
     assert_eq!(hits[1].distance_mm, 300.);
 }
@@ -3517,6 +3561,7 @@ pub(crate) fn blank_view() -> View3d {
         prepared_resize: None,
         retired_resize: VecDeque::new(),
         picked: None,
+        pick_revision: 0,
         clip_from_world: Mat4::IDENTITY,
         selected: HashSet::new(),
         primary: None,

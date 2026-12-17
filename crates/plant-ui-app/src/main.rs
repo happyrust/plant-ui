@@ -815,10 +815,26 @@ fn show_app(
             app.settings_state.saved.density,
         );
     }
-    app.vm.pick_result = view3d.take_pick_hits();
-    if let Some(hits) = &mut app.vm.pick_result {
-        for hit in hits {
-            hit.name = app.tree.label(hit.refno);
+    app.vm.pick_revision = view3d.pick_revision;
+    app.vm.pick_result = view3d.take_pick_result();
+    if let Some(result) = &mut app.vm.pick_result {
+        // One pass over the local cache, even when many components overlap.
+        let mut wanted: HashMap<_, _> =
+            result.hits.iter_mut().map(|hit| (hit.refno, hit)).collect();
+        for node in app
+            .tree
+            .root_nodes()
+            .chain(app.tree.children.values().flatten())
+        {
+            if wanted.is_empty() {
+                break;
+            }
+            if let Some(hit) = wanted.remove(&node.refno.refno()) {
+                if !node.noun.trim().is_empty() {
+                    hit.noun.clone_from(&node.noun);
+                }
+                hit.name.clone_from(&node.name);
+            }
         }
     }
     // 装载计时（T0）：帧间隔在取网格进度之前量，落定那一帧也算进「期间」。
@@ -948,7 +964,7 @@ fn show_app(
     let window_px = windows.single().ok().map(|window| window.physical_size());
     for command in app.view3d_commands.drain(..) {
         match command {
-            Cmd::PickViewport(uv) => view3d.pick(uv),
+            Cmd::PickViewport(request) => view3d.request_pick(request),
             Cmd::PreviewViewport(target) => view3d.preview(target),
             Cmd::AnchorViewport { world_mm, shift } => view3d.anchor_viewport(world_mm, shift),
             Cmd::HoverViewport(uv) => view3d.hover(uv),

@@ -816,7 +816,7 @@ pub enum Cmd {
     ReconnectQueueFeed,
     /// 点击三维视口；坐标是离屏渲染纹理的归一化 UV。
     /// 测量态下宿主把它当取点，否则当模型拾取——判断哪一种归宿主。
-    PickViewport([f32; 2]),
+    PickViewport(vm::PickRequest),
     /// A confirmed viewport choice. A preview never edits the selection.
     ChooseViewport {
         refno: RefU64,

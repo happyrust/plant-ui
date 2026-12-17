@@ -32,10 +32,10 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                                 "{}  {}",
                                 ph::CUBE_FOCUS,
                                 if vm.isolated {
-                                    "退出隔离"
+                                    "退出隔离".to_owned()
                                 } else {
-                                    "隔离"
-                                }
+                                    vm.selection.scope_label("隔离")
+                                },
                             ))
                             .selected(vm.isolated),
                         )
@@ -53,7 +53,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                     if ui
                         .add_enabled(
                             live,
-                            egui::Button::new(format!("{}  定位", ph::CROSSHAIR_SIMPLE)),
+                            egui::Button::new(format!(
+                                "{}  {}",
+                                ph::CROSSHAIR_SIMPLE,
+                                vm.selection.scope_label("定位")
+                            )),
                         )
                         .clicked()
                         && let Some(r) = vm.selection.primary()
@@ -66,8 +70,22 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                 });
             });
     }
+    let tab_id = ui.scope_id().with(("inspect-member", &vm.project));
     if vm.selection.len() > 1 {
-        return multiple(ui, t, d, vm, cmds);
+        let mut inspect = ui.data(|m| m.get_temp::<bool>(tab_id)).unwrap_or(false);
+        multiple(ui, t, d, vm, cmds, &mut inspect);
+        ui.data_mut(|m| m.insert_temp(tab_id, inspect));
+        if !inspect {
+            return;
+        }
+        if matches!(&vm.props, PropsVm::Loading(_) | PropsVm::Uninit)
+            || matches!(&vm.props,PropsVm::Ready(data) if Some(data.refno)!=vm.selection.primary())
+        {
+            note(ui, t, d, PaneState::Loading, ph::SPINNER, "主项属性加载中…");
+            return;
+        }
+    } else {
+        ui.data_mut(|m| m.remove::<bool>(tab_id));
     }
     match &vm.props {
         PropsVm::Uninit => {
@@ -123,78 +141,113 @@ fn common_value<'a>(mut values: impl Iterator<Item = &'a str>) -> &'a str {
     }
 }
 
-fn multiple(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+fn type_counts(items: &[crate::vm::SelectionSummary]) -> String {
+    let mut counts = std::collections::BTreeMap::new();
+    for item in items {
+        let kind = if item.noun.is_empty() {
+            "未加载"
+        } else {
+            item.noun.as_str()
+        };
+        *counts.entry(kind).or_insert(0usize) += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(noun, count)| format!("{noun} × {count}"))
+        .collect::<Vec<_>>()
+        .join("   ·   ")
+}
+
+fn multiple(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    vm: &WorkbenchVm,
+    cmds: &mut Vec<Cmd>,
+    inspect: &mut bool,
+) {
     let items = &vm.selection_summary;
     egui::Frame::new()
-        .inner_margin(Margin::same(10))
+        .inner_margin(Margin::symmetric(8, 5))
         .fill(t.bg_panel)
         .show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            ui.label(
-                RichText::new(format!("已选择 {} 个对象", vm.selection.len()))
-                    .font(Font::strong(d))
-                    .color(t.text_primary),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new("共同属性")
-                    .font(Font::meta_strong(d))
-                    .color(t.text_secondary),
-            );
-            let dbs: Vec<_> = items
-                .iter()
-                .map(|r| r.dbnum.map(|db| db.to_string()).unwrap_or_default())
-                .collect();
-            for (key, value) in [
-                ("类型", common_value(items.iter().map(|s| s.noun.as_str()))),
-                ("设计库", common_value(dbs.iter().map(String::as_str))),
-                ("名称", common_value(items.iter().map(|s| s.name.as_str()))),
-                ("参考号", "多个值"),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [d.px(65.), d.row_h()],
-                        egui::Label::new(RichText::new(key).color(t.text_muted)),
-                    );
-                    ui.add(
-                        egui::Label::new(RichText::new(value).color(if value == "多个值" {
-                            t.accent
-                        } else {
-                            t.text_primary
-                        }))
-                        .truncate(),
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = d.px(4.);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("已选 {} 项", vm.selection.len()))
+                        .font(Font::strong(d))
+                        .color(t.text_primary),
+                );
+                let counts = type_counts(items);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&counts)
+                            .font(Font::meta(d))
+                            .color(t.text_secondary),
                     )
-                    .on_hover_text(value);
-                });
-            }
-            ui.separator();
-            ui.label(RichText::new("选择集").font(Font::meta_strong(d)));
-            ScrollArea::vertical().id_salt("selection-list").show_rows(
-                ui,
-                d.row_h(),
-                items.len(),
-                |ui, range| {
+                    .truncate(),
+                )
+                .on_hover_text(counts);
+            });
+            let list_h = (ui.available_height() * 0.28).clamp(d.row_h(), d.row_h() * 5.);
+            ScrollArea::vertical()
+                .id_salt("selection-list")
+                .max_height(list_h)
+                .show_rows(ui, d.row_h(), items.len(), |ui, range| {
                     for item in &items[range] {
                         ui.push_id(item.refno.0, |ui| {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = d.px(3.);
                                 let primary = vm.selection.primary() == Some(item.refno);
-                                if ui
-                                    .add_sized(
-                                        [
-                                            (ui.available_width() - d.px(35.)).max(d.px(20.)),
-                                            d.row_h(),
-                                        ],
-                                        egui::Button::new(&item.name).selected(primary).truncate(),
+                                let title = if primary {
+                                    format!("主项  ·  {}", item.name)
+                                } else {
+                                    item.name.clone()
+                                };
+                                let name = ui.add_sized(
+                                    [(ui.available_width() - d.px(57.)).max(1.), d.row_h()],
+                                    egui::Button::new(
+                                        RichText::new(title)
+                                            .font(Font::meta(d))
+                                            .color(if primary { t.accent } else { t.text_primary }),
                                     )
+                                    .selected(primary)
+                                    .truncate(),
+                                );
+                                if name
                                     .on_hover_text(format!(
-                                        "查看单项属性  {}",
+                                        "切换主项，保留多选和视角\n{}  {}  {}",
+                                        item.noun,
+                                        item.name,
                                         item.refno.to_e3d_id()
                                     ))
                                     .clicked()
                                 {
-                                    cmds.push(Cmd::LocateElement(item.refno));
+                                    let mut selection = vm.selection.clone();
+                                    selection.set_primary(item.refno);
+                                    cmds.push(Cmd::SetSelection(selection));
+                                    *inspect = true;
                                 }
-                                if ui.button(ph::X).on_hover_text("从选择集中移除").clicked()
+                                if ui
+                                    .add_sized(
+                                        [d.px(24.), d.row_h()],
+                                        egui::Button::new(ph::CURSOR_CLICK).frame(false),
+                                    )
+                                    .on_hover_text("仅选此项")
+                                    .clicked()
+                                {
+                                    cmds.push(Cmd::SetSelection(crate::vm::Selection::single(
+                                        item.refno,
+                                    )));
+                                }
+                                if ui
+                                    .add_sized(
+                                        [d.px(24.), d.row_h()],
+                                        egui::Button::new(ph::X).frame(false),
+                                    )
+                                    .on_hover_text("从选择集中移除")
+                                    .clicked()
                                 {
                                     let mut selection = vm.selection.clone();
                                     selection.toggle(item.refno);
@@ -203,8 +256,54 @@ fn multiple(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                             });
                         });
                     }
-                },
-            );
+                });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(inspect, false, "共同属性");
+                ui.selectable_value(inspect, true, "主项属性");
+                if *inspect {
+                    ui.label(
+                        RichText::new("只读")
+                            .font(Font::meta(d))
+                            .color(t.text_muted),
+                    );
+                }
+            });
+            if *inspect {
+                return;
+            }
+            ScrollArea::vertical()
+                .id_salt("common-properties")
+                .show(ui, |ui| {
+                    let dbs: Vec<_> = items
+                        .iter()
+                        .map(|r| r.dbnum.map(|db| db.to_string()).unwrap_or_default())
+                        .collect();
+                    for (key, value) in [
+                        ("类型", common_value(items.iter().map(|s| s.noun.as_str()))),
+                        ("设计库", common_value(dbs.iter().map(String::as_str))),
+                        ("名称", common_value(items.iter().map(|s| s.name.as_str()))),
+                        ("参考号", "多个值"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [d.px(65.), d.row_h()],
+                                egui::Label::new(RichText::new(key).color(t.text_muted)),
+                            );
+                            ui.add(
+                                egui::Label::new(RichText::new(value).color(
+                                    if value == "多个值" {
+                                        t.accent
+                                    } else {
+                                        t.text_primary
+                                    },
+                                ))
+                                .truncate(),
+                            )
+                            .on_hover_text(value);
+                        });
+                    }
+                });
         });
 }
 
@@ -298,7 +397,7 @@ fn ready(
             );
             let note = if count == 0 {
                 "没有匹配字段"
-            } else if editable {
+            } else if editable && vm.selection.len() <= 1 {
                 "编辑仅本次有效"
             } else {
                 "只读"
@@ -328,6 +427,7 @@ fn ready(
                         title,
                         &rows,
                         !needle.is_empty(),
+                        vm.selection.len() > 1,
                         &mut toggle_pin,
                         cmds,
                     );
@@ -371,11 +471,15 @@ fn current_element(
                 } else {
                     format!("{} {}", data.noun, data.name)
                 };
-                ui.label(
-                    RichText::new(title)
-                        .font(Font::title(d))
-                        .color(t.text_primary),
-                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&title)
+                            .font(Font::title(d))
+                            .color(t.text_primary),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(title);
             });
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(d.px(4.), d.px(3.));
@@ -482,6 +586,7 @@ fn section(
     title: &str,
     rows: &[&PropRowVm],
     filtering: bool,
+    read_only: bool,
     toggle_pin: &mut Option<String>,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -539,7 +644,11 @@ fn section(
                     ui.spacing_mut().item_spacing.x = 0.;
                     ui.vertical(|ui| {
                         ui.set_width((width - tools).max(1.));
-                        prop_row(ui, t, d, data, row, i % 2 == 0, cmds);
+                        if read_only {
+                            readonly_row(ui, t, d, row, i % 2 == 0);
+                        } else {
+                            prop_row(ui, t, d, data, row, i % 2 == 0, cmds);
+                        }
                     });
                     let pin = ui.add_sized(
                         [tools, d.row_h()],
@@ -578,6 +687,22 @@ fn editor_keys() -> egui::EventFilter {
     }
 }
 
+fn readonly_row(ui: &mut Ui, t: &Tokens, d: Density, row: &PropRowVm, zebra: bool) {
+    prop_row_ui(
+        ui,
+        t,
+        d,
+        PropRow {
+            key: &format!("{} {}", ph::LOCK_SIMPLE, row.key),
+            value: &row.value,
+            mono: true,
+            zebra,
+            muted: row.muted,
+        },
+    )
+    .on_hover_text(format!("{}  ·  只读", row.attr));
+}
+
 fn prop_row(
     ui: &mut Ui,
     t: &Tokens,
@@ -588,19 +713,7 @@ fn prop_row(
     cmds: &mut Vec<Cmd>,
 ) {
     if !row.kind.editable() {
-        prop_row_ui(
-            ui,
-            t,
-            d,
-            PropRow {
-                key: &format!("{} {}", ph::LOCK_SIMPLE, row.key),
-                value: &row.value,
-                mono: true,
-                zebra,
-                muted: row.muted,
-            },
-        )
-        .on_hover_text(format!("{}  ·  只读", row.attr));
+        readonly_row(ui, t, d, row, zebra);
         return;
     }
 
