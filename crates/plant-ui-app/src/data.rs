@@ -488,6 +488,8 @@ pub enum Req {
     /// 不走读面：树是 gen-model 服务端聚合的（ADR 0068：单元根派生、跨房去重、直段补全），库供数没有
     /// 第二条路（计划 D2）——库供数下宿主不发这条，面板显一句注释。`epoch` 认帧：刷新 / 重连之后晚到的旧清单丢。
     SpatialRooms { epoch: u64 },
+    /// 部署向导只读预览，不覆盖工作台的完整房间树。
+    DeploymentRoom { room: RefU64, dbnums: String },
     /// 一间房的层级树，或按 `only` 补一组叶子（`GET /api/v1/spatial/rooms/{a_b}/tree?tubes=1[&unit=|&other_noun=]`）。
     SpatialRoomTree {
         epoch: u64,
@@ -752,6 +754,10 @@ pub enum Evt {
     SpatialRoomCounts {
         epoch: u64,
         response: plant_ui::room_tree::RoomsResponse,
+    },
+    DeploymentRoom {
+        room: RefU64,
+        result: Result<Vec<RefU64>, String>,
     },
     /// 一间房的树 / 一组叶子回包。`room` / `only` 原样带回：宿主按它们找到是哪个节点在等。
     SpatialRoomTree {
@@ -1730,6 +1736,21 @@ async fn handle_read(
             {
                 let _ = evt_tx.send(Evt::SpatialRoomCounts { epoch, response });
             }
+        }
+        Req::DeploymentRoom { room, dbnums } => {
+            let identity = crate::spatial_api::Identity {
+                project: scope.project.clone(),
+                mdb: scope.mdb.clone(),
+                namespace: scope.ns.clone(),
+            };
+            let result = crate::deployment_preview::members(
+                &crate::model_update_api::base_url(),
+                &identity,
+                room,
+                &dbnums,
+            )
+            .await;
+            let _ = evt_tx.send(Evt::DeploymentRoom { room, result });
         }
         Req::SpatialRoomTree { epoch, room, only } => {
             let identity = crate::spatial_api::Identity {

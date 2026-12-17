@@ -245,6 +245,10 @@ fn fail(tree: &mut RoomTreeModel, id: RoomNodeId, reason: &str) -> String {
 impl App {
     pub(super) fn reset_room_tree(&mut self) {
         self.room_tree_actions.reset(&mut self.room_tree);
+        let readonly = std::mem::take(&mut self.deployment_preview.readonly);
+        self.deployment_preview.invalidate();
+        self.deployment_preview = Default::default();
+        self.deployment_preview.readonly = readonly;
         self.room_tree_confirm = None;
         self.room_tree_reveal = None;
         self.room_tree_reveal_room = None;

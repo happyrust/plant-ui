@@ -2234,6 +2234,10 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             epoch,
             result: Ok(spatial_rooms_fixture()),
         },
+        Req::DeploymentRoom { room, .. } => Evt::DeploymentRoom {
+            room,
+            result: Err("演示模式没有项目设计库，无法预览部署结果".into()),
+        },
         Req::SpatialRoomTree { epoch, room, only } => {
             let result = spatial_room_tree_fixture(room, only.as_ref());
             Evt::SpatialRoomTree {
