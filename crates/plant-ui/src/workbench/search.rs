@@ -681,10 +681,21 @@ mod tests {
         vm: &WorkbenchVm,
         events: Vec<egui::Event>,
     ) -> Vec<crate::Cmd> {
+        draw_with_canvas_focus(ctx, state, vm, events, true)
+    }
+
+    fn draw_with_canvas_focus(
+        ctx: &egui::Context,
+        state: &mut super::State,
+        vm: &WorkbenchVm,
+        events: Vec<egui::Event>,
+        focused: bool,
+    ) -> Vec<crate::Cmd> {
         use super::{Id, search_box};
         let mut cmds = Vec::new();
         ctx.begin_pass(egui::RawInput {
             events,
+            focused,
             ..Default::default()
         });
         egui::Area::new(Id::unique("search-test")).show(ctx, |ui| {
@@ -704,6 +715,12 @@ mod tests {
 
     #[test]
     fn search_waits_for_ime_commit_and_discards_cancelled_preedit() {
+        for focused in [true, false] {
+            check_composition(focused);
+        }
+    }
+
+    fn check_composition(focused: bool) {
         use egui::{Event, ImeEvent};
         use super::{Cmd, State};
         let ctx = egui::Context::default();
@@ -712,7 +729,9 @@ mod tests {
             data_source_ok: true,
             ..Default::default()
         };
-        let run = |state: &mut State, events| draw_search(&ctx, state, &vm, events);
+        // Web 上焦点会从画布转到隐藏的 input，但同一个 egui 输入框仍在编辑。
+        let run =
+            |state: &mut State, events| draw_with_canvas_focus(&ctx, state, &vm, events, focused);
         let preedit = |text: &str| {
             Event::Ime(ImeEvent::Preedit {
                 text: text.into(),
@@ -726,6 +745,7 @@ mod tests {
             vec![preedit("zhong")],
             vec![],
             vec![preedit("中")],
+            vec![],
             vec![preedit("")],
             vec![],
         ] {

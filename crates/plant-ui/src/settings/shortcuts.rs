@@ -281,22 +281,34 @@ impl Bindings {
 
 pub(crate) fn composing(ctx: &Context) -> bool {
     let id = egui::Id::unique("plant-ime-composition");
-    let old = ctx.data(|m| m.get_temp::<bool>(id).unwrap_or_default());
+    // Web 的隐藏输入框会拿走画布焦点。只要仍在同一编辑框中，预编辑就
+    // 属于它。切换编辑框、提交和取消都结束本次组合。
+    let owner = ctx.memory(|m| m.focused());
+    let old = ctx.data(|m| m.get_temp::<egui::Id>(id));
     let (active, event) = ctx.input(|i| {
-        let mut active = old && i.focused;
+        let mut active = old.filter(|&widget| Some(widget) == owner);
         let mut changed = false;
         for e in &i.events {
             if let Event::Ime(ime) = e {
                 changed = true;
-                active = matches!(ime,ImeEvent::Preedit{text,..} if !text.is_empty());
+                match ime {
+                    ImeEvent::Preedit { text, .. } if !text.is_empty() => active = owner,
+                    ImeEvent::Preedit { .. } | ImeEvent::Commit(_) => active = None,
+                    _ => {}
+                }
             }
         }
         (active, changed)
     });
     if old != active {
-        ctx.data_mut(|m| m.insert_temp(id, active));
+        ctx.data_mut(|m| match active {
+            Some(widget) => {
+                m.insert_temp(id, widget);
+            }
+            None => m.remove::<egui::Id>(id),
+        });
     }
-    active || event
+    active.is_some() || event
 }
 
 #[derive(Default)]
@@ -493,6 +505,35 @@ mod tests {
                     assert!(matches!(&i.events[..], [Event::Key {..}, Event::Text(k), Event::Paste(text)] if k == "k" && text == "/1RX-345"));
                 });
             }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn composition_follows_the_editor_across_canvas_blur_but_never_another_field() {
+        let ctx = Context::default();
+        let first = egui::Id::unique("name-editor");
+        let second = egui::Id::unique("filter-editor");
+        for other in [Some(second), None] {
+            for step in 0..=2 {
+                ctx.begin_pass(egui::RawInput {
+                    focused: false,
+                    events: if step == 0 {
+                        vec![Event::Ime(ImeEvent::Preedit {
+                            text: "guan".into(),
+                            active_range_chars: None,
+                        })]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                });
+                ctx.memory_mut(|m| match if step < 2 { Some(first) } else { other } {
+                    Some(id) => m.request_focus(id),
+                    None => m.surrender_focus(first),
+                });
+                assert_eq!(composing(&ctx), step < 2);
+                ctx.end_pass().textures_delta.clear();
+            }
         }
     }
 
