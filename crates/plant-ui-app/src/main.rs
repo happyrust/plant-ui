@@ -873,11 +873,11 @@ fn show_app(
     });
     // 导航历史抄的相机：这一帧的位姿，与下面 `camera_rot` 同拍。
     app.vm.isolated = view3d.is_isolated();
-    app.vm.selection_center_mm = app
+    app.vm.selection_bounds_mm = app
         .vm
         .selection
         .primary()
-        .and_then(|r| view3d.model_center_mm(r).map(|point| (r, point)));
+        .and_then(|r| view3d.model_bounds_mm(r).map(|bounds| (r, bounds)));
     app.vm.measurement_projection = (app.vm.measuring || !app.vm.selection.is_empty()).then(|| {
         (view3d.clip_from_world
             * bevy::prelude::Mat4::from_scale(bevy::prelude::Vec3::splat(

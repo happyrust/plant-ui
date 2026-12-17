@@ -25,8 +25,6 @@ pub enum HolePickPoll {
     /// 还在等（对话框弹着 / 文件读着）——宿主该安排下一帧再问。
     Waiting,
     /// 这趟结束、没拿到文件（取消 / 线程断了）——宿主撤掉选择器。
-    // 浏览器端没有「取消」事件，这个变体只在原生端构造。
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Finished,
     #[cfg(target_arch = "wasm32")]
     Failed,

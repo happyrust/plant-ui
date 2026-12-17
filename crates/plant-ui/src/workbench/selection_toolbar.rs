@@ -23,66 +23,90 @@ pub(super) struct Overlay {
     pub captured: bool,
 }
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct Anchor {
+    pub point: Option<Pos2>,
+    pub bounds: Option<Rect>,
+}
+
 fn place(
     view: Rect,
-    target: Option<Pos2>,
+    anchor: Anchor,
     sizes: [Vec2; 3],
     occupied: &[Rect],
     gap: f32,
     previous: Option<Placement>,
     frozen: bool,
 ) -> Option<Placement> {
+    let target = anchor.point;
     let clear = |r: Rect| view.contains_rect(r) && !occupied.iter().any(|o| o.intersects(r));
     if let Some(old) = previous
         && clear(old.rect)
         && (old.rect.size() - sizes[old.variant]).length() < 1.
         && (frozen
-            || (old.target == target
-                || old
-                    .target
-                    .zip(target)
-                    .is_some_and(|(a, b)| a.distance(b) < 2.)))
+            || (anchor.bounds.is_none_or(|b| !old.rect.intersects(b))
+                && (old.target == target
+                    || old
+                        .target
+                        .zip(target)
+                        .is_some_and(|(a, b)| a.distance(b) < 2.))))
     {
         return Some(old);
     }
-    let fits = |r: &Rect| clear(*r) && target.is_none_or(|p| !r.expand(gap * 0.7).contains(p));
-    for (variant, size) in sizes.into_iter().enumerate() {
-        if let Some(p) = target {
-            for offset in [
-                vec2(gap, -gap - size.y),
-                vec2(-gap - size.x, -gap - size.y),
-                vec2(gap, gap),
-                vec2(-gap - size.x, gap),
-            ] {
-                let rect = Rect::from_min_size(p + offset, size);
-                if fits(&rect) {
-                    return Some(Placement {
-                        rect,
-                        variant,
-                        target,
-                    });
+    // 先让出整件，再在构件铺满画布时退回保护拾取点。HUD 始终不能覆盖。
+    for obstacle in anchor.bounds.into_iter().map(Some).chain([None]) {
+        let fits = |r: &Rect| {
+            clear(*r)
+                && target.is_none_or(|p| !r.expand(gap * 0.7).contains(p))
+                && obstacle.is_none_or(|b| !r.intersects(b))
+        };
+        for (variant, size) in sizes.into_iter().enumerate() {
+            if let Some(p) = target {
+                let b = obstacle.unwrap_or_else(|| Rect::from_min_max(p, p));
+                let above = b.top() - gap - size.y;
+                let below = b.bottom() + gap;
+                let right = b.right() + gap;
+                let left = b.left() - gap - size.x;
+                for origin in [
+                    pos2(p.x + gap, above),
+                    pos2(p.x - gap - size.x, above),
+                    pos2(p.x + gap, below),
+                    pos2(p.x - gap - size.x, below),
+                    pos2(right, p.y - size.y / 2.),
+                    pos2(left, p.y - size.y / 2.),
+                    pos2(p.x - size.x / 2., above),
+                    pos2(p.x - size.x / 2., below),
+                ] {
+                    let rect = Rect::from_min_size(origin, size);
+                    if fits(&rect) {
+                        return Some(Placement {
+                            rect,
+                            variant,
+                            target,
+                        });
+                    }
                 }
             }
-        }
-        let xs = [
-            view.center().x - size.x / 2.,
-            view.right() - size.x,
-            view.left(),
-        ];
-        let ys = [
-            view.top(),
-            view.bottom() - size.y,
-            view.center().y - size.y / 2.,
-        ];
-        for y in ys {
-            for x in xs {
-                let rect = Rect::from_min_size(pos2(x, y), size);
-                if fits(&rect) {
-                    return Some(Placement {
-                        rect,
-                        variant,
-                        target,
-                    });
+            let xs = [
+                view.center().x - size.x / 2.,
+                view.right() - size.x,
+                view.left(),
+            ];
+            let ys = [
+                view.top(),
+                view.bottom() - size.y,
+                view.center().y - size.y / 2.,
+            ];
+            for y in ys {
+                for x in xs {
+                    let rect = Rect::from_min_size(pos2(x, y), size);
+                    if fits(&rect) {
+                        return Some(Placement {
+                            rect,
+                            variant,
+                            target,
+                        });
+                    }
                 }
             }
         }
@@ -125,7 +149,7 @@ pub(super) fn show(
     rect: Rect,
     vm: &WorkbenchVm,
     occupied: &[Rect],
-    target: Option<Pos2>,
+    anchor: Anchor,
     response: &egui::Response,
     choosing: bool,
     cmds: &mut Vec<Cmd>,
@@ -215,7 +239,7 @@ pub(super) fn show(
     .map(|width| vec2(width + d.px(8.), h + d.px(6.)));
     let Some(placement) = place(
         rect.shrink(d.px(8.)),
-        target,
+        anchor,
         sizes,
         occupied,
         d.px(12.),
@@ -314,24 +338,22 @@ fn avoids_controls_target_and_clipped_edges_at_every_size() {
     for (width, variant) in [(320., 0), (150., 1), (55., 2)] {
         let view = Rect::from_min_size(pos2(0., 0.), vec2(width, 200.));
         let target = view.center();
-        let first = place(view, Some(target), sizes, &[], 12., None, false).unwrap();
+        let anchor = Anchor {
+            point: Some(target),
+            bounds: None,
+        };
+        let first = place(view, anchor, sizes, &[], 12., None, false).unwrap();
         assert_eq!(first.variant, variant);
-        let moved = place(
-            view,
-            Some(target),
-            sizes,
-            &[first.rect],
-            12.,
-            Some(first),
-            false,
-        )
-        .unwrap();
+        let moved = place(view, anchor, sizes, &[first.rect], 12., Some(first), false).unwrap();
         assert!(!first.rect.intersects(moved.rect));
         assert!(!moved.rect.contains(target));
-        assert!(place(view, None, sizes, &[view], 12., None, false).is_none());
+        assert!(place(view, Anchor::default(), sizes, &[view], 12., None, false).is_none());
         let locked = place(
             view,
-            Some(first.rect.center()),
+            Anchor {
+                point: Some(first.rect.center()),
+                bounds: Some(view),
+            },
             sizes,
             &[],
             12.,
@@ -341,4 +363,32 @@ fn avoids_controls_target_and_clipped_edges_at_every_size() {
         .unwrap();
         assert_eq!(locked.rect, first.rect);
     }
+}
+
+#[test]
+fn clears_the_whole_projected_pipe_even_if_its_center_has_not_moved() {
+    let view = Rect::from_min_max(pos2(256., 195.), pos2(1072., 733.));
+    let pipe = Rect::from_min_max(pos2(555., 360.), pos2(816., 640.));
+    let sizes = [vec2(208., 34.), vec2(153., 34.), vec2(37., 34.)];
+    let mut anchor = Anchor {
+        point: Some(pos2(664., 465.)),
+        bounds: None,
+    };
+    let old = place(view, anchor, sizes, &[], 12., None, false).unwrap();
+    assert!(old.rect.intersects(pipe));
+    anchor.bounds = Some(pipe);
+    let above = place(view, anchor, sizes, &[], 12., Some(old), false).unwrap();
+    assert_eq!(above.rect.bottom(), pipe.top() - 12.);
+    let over_viewport = Anchor {
+        bounds: Some(view),
+        ..anchor
+    };
+    let fallback = place(view, over_viewport, sizes, &[], 12., None, false).unwrap();
+    assert!(!fallback.rect.contains(anchor.point.unwrap()));
+    assert_eq!(
+        place(view, anchor, sizes, &[], 12., Some(old), true)
+            .unwrap()
+            .rect,
+        old.rect
+    );
 }

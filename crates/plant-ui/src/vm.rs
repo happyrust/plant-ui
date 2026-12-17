@@ -219,7 +219,7 @@ pub struct WorkbenchVm {
     /// Column-major world-to-clip transform of the current 3D texture.
     pub camera_pose: Option<crate::CameraPose>,
     pub hide_selection_toolbar: bool,
-    pub selection_center_mm: Option<(RefU64, [f32; 3])>,
+    pub selection_bounds_mm: Option<(RefU64, [[f32; 3]; 2])>,
     pub measurement_projection: Option<[[f32; 4]; 4]>,
     pub selection_summary: Vec<SelectionSummary>,
     /// 属性视图（M1-3）。

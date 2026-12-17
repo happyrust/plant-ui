@@ -337,6 +337,44 @@ fn project_point(matrix: &[[f32; 4]; 4], point: [f32; 3]) -> Option<[f32; 2]> {
     uv.iter().all(|x| x.is_finite()).then_some(uv)
 }
 
+// 在裁切前投影全部角点，避免缩放后八个角都在屏外却遗漏画布内的部分。
+fn projected_bounds(
+    matrix: &[[f32; 4]; 4],
+    bounds: [[f32; 3]; 2],
+    rect: Rect,
+    uv: Rect,
+) -> Option<Rect> {
+    let mut projected = Rect::NOTHING;
+    for mask in 0_usize..8 {
+        let corner = std::array::from_fn(|axis| bounds[(mask >> axis) & 1][axis]);
+        let [u, v] = project_point(matrix, corner)?;
+        let p = rect.min + ((egui::pos2(u, v) - uv.min) / uv.size()) * rect.size();
+        if !p.is_finite() {
+            return None;
+        }
+        projected.extend_with(p);
+    }
+    let clipped = projected.intersect(rect);
+    clipped.is_positive().then_some(clipped)
+}
+
+#[test]
+fn projected_bounds_handles_cropped_texture_offscreen_and_invalid_depth() {
+    let m = glam::Mat4::IDENTITY.to_cols_array_2d();
+    let rect = Rect::from_min_max(egui::pos2(10., 10.), egui::pos2(210., 110.));
+    let uv = Rect::from_min_max(egui::pos2(0.25, 0.), egui::pos2(0.75, 1.));
+    let bounds = [[-0.75, -0.5, 0.1], [0.75, 0.5, 0.9]];
+    assert_eq!(
+        projected_bounds(&m, bounds, rect, uv),
+        Some(Rect::from_min_max(
+            egui::pos2(10., 35.),
+            egui::pos2(210., 85.)
+        ))
+    );
+    assert!(projected_bounds(&m, [[0.6, 0., 0.1], bounds[1]], rect, uv).is_none());
+    assert!(projected_bounds(&m, [[0., 0., -0.1], bounds[1]], rect, uv).is_none());
+}
+
 impl State {
     // Preserve completed points when the camera moves. Their old depth stacks,
     // unanswered rays and hover previews are only valid in the original view.
@@ -371,14 +409,35 @@ impl State {
         self.choices.is_some() || self.pending.as_ref().is_some_and(|p| p.other)
     }
 
-    pub(super) fn selection_anchor(&self, vm: &WorkbenchVm, rect: Rect, uv: Rect) -> Option<Pos2> {
-        let matrix = vm.measurement_projection.as_ref()?;
-        let primary = vm.selection.primary()?;
-        let (_, point) = self
+    pub(super) fn selection_anchor(
+        &self,
+        vm: &WorkbenchVm,
+        rect: Rect,
+        uv: Rect,
+    ) -> super::selection_toolbar::Anchor {
+        let (Some(matrix), Some(primary)) =
+            (vm.measurement_projection.as_ref(), vm.selection.primary())
+        else {
+            return Default::default();
+        };
+        let bounds = vm
+            .selection_bounds_mm
+            .filter(|(id, _)| *id == primary)
+            .map(|(_, b)| b);
+        let point = self
             .selected_point
-            .or(vm.selection_center_mm)
-            .filter(|p| p.0 == primary)?;
-        super::view3d::texture_uv_to_view(rect, uv, project_point(matrix, point)?)
+            .filter(|(id, _)| *id == primary)
+            .map(|(_, p)| p)
+            .or_else(|| {
+                bounds.map(|[lo, hi]| std::array::from_fn(|axis| lo[axis] * 0.5 + hi[axis] * 0.5))
+            })
+            .and_then(|p| project_point(matrix, p))
+            .and_then(|p| super::view3d::texture_uv_to_view(rect, uv, p));
+        let bounds = bounds.and_then(|b| projected_bounds(matrix, b, rect, uv));
+        super::selection_toolbar::Anchor {
+            point: point.or_else(|| bounds.map(|b| b.center())),
+            bounds,
+        }
     }
 
     pub fn load(ui: &Ui, id: Id) -> Self {

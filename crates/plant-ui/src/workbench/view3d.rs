@@ -1895,7 +1895,7 @@ mod tests {
         let mut vm = live_vm(vec2(1200., 700.));
         vm.selection = Selection::from_ordered(&[RefU64(1), RefU64(2)]);
         vm.measurement_projection = Some(glam::Mat4::IDENTITY.to_cols_array_2d());
-        vm.selection_center_mm = Some((RefU64(2), [0., 0., 0.5]));
+        vm.selection_bounds_mm = Some((RefU64(2), [[0., 0., 0.5]; 2]));
         let position = pos2(633., 320.);
         let mut frames = click_at(position);
         frames.push(vec![egui::Event::MouseWheel {

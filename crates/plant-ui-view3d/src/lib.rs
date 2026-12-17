@@ -553,14 +553,15 @@ impl View3d {
         self.interacting_until.is_some()
     }
 
-    /// 把一个盒子并进 `refno` 的包围盒。并集缓存是新鲜的就顺手扩上，不必重算。
-    /// Same cached world bounds as Focus. No mesh or subtree scan per frame.
-    pub fn model_center_mm(&self, refno: RefU64) -> Option<[f32; 3]> {
+    /// 复用定位命令的世界包围盒，不逐帧遍历网格。
+    pub fn model_bounds_mm(&self, refno: RefU64) -> Option<[[f32; 3]; 2]> {
         let &(min, max) = self.bounds.get(&refno)?;
-        let center = (min + max) * (0.5 * MM_PER_WORLD);
-        center.is_finite().then(|| center.to_array())
+        let bounds = [min, max].map(|p| p * MM_PER_WORLD);
+        (min.cmple(max).all() && bounds.iter().all(|p| p.is_finite()))
+            .then(|| bounds.map(|p| p.to_array()))
     }
 
+    /// 把一个盒子并进构件的包围盒，缓存有效时同步更新场景范围。
     fn extend_model_bounds(&mut self, refno: RefU64, min: Vec3, max: Vec3) {
         extend_bounds(&mut self.bounds, refno, min, max);
         if !self.bounds_dirty {
