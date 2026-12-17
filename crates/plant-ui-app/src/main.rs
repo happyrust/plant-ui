@@ -463,7 +463,7 @@ fn run_gallery(scene: &str) -> eframe::Result {
             let (defs, _warnings) = fonts::definitions();
             cc.egui_ctx.set_fonts(defs);
             set_weight_families_ready(true);
-            theme_tokens::apply(&cc.egui_ctx, &Tokens::of(dark), Density::Standard);
+            theme_tokens::apply(&cc.egui_ctx, &Tokens::of(dark), app.density);
             Ok(Box::new(app))
         }),
     )
@@ -677,6 +677,14 @@ fn viewport_fits_window(size: [u32; 2], window_px: Option<bevy::prelude::UVec2>)
 fn setup_ui_camera(mut commands: Commands, mut egui: ResMut<EguiGlobalSettings>) {
     // 三维插件也会创建摄像机；明确绑定，避免 egui 把主界面画进离屏纹理。
     egui.auto_create_primary_context = false;
+    // Web 通过 TextAgent 从 DOM 读取逐事件修饰键、输入法和文本。画布若再转发
+    // winit 键盘事件，同一帧按下并释放 Ctrl+K 会额外写入一个普通 k。
+    // 保留 Bevy 自身的键盘状态与指针修饰键，桌面继续使用原键盘输入。
+    #[cfg(target_arch = "wasm32")]
+    {
+        egui.input_system_settings
+            .run_write_keyboard_input_messages_system = false;
+    }
     // egui 自己按羽化做边缘抗锯齿；界面相机再开 MSAA 只是把整窗多算几遍（空闲时 GPU 大头就在这）。
     commands.spawn((Camera2d, bevy::render::view::Msaa::Off, PrimaryEguiContext));
 }
@@ -873,7 +881,13 @@ fn show_app(
     });
     // 导航历史抄的相机：这一帧的位姿，与下面 `camera_rot` 同拍。
     app.vm.isolated = view3d.is_isolated();
-    app.vm.measurement_projection = app.vm.measuring.then(|| {
+    // 主项可能仍在等待加载。只读已选构件的缓存，避免在大选择集上逐帧全量查找。
+    app.vm.selection_bounds_mm = app.vm.selection.primary().and_then(|primary| {
+        std::iter::once(primary)
+            .chain(app.vm.selection.iter().filter(|r| *r != primary).take(32))
+            .find_map(|r| view3d.model_bounds_mm(r).map(|bounds| (r, bounds)))
+    });
+    app.vm.measurement_projection = (app.vm.measuring || !app.vm.selection.is_empty()).then(|| {
         (view3d.clip_from_world
             * bevy::prelude::Mat4::from_scale(bevy::prelude::Vec3::splat(
                 plant_ui_view3d::MODEL_SCALE,
@@ -881,6 +895,7 @@ fn show_app(
         .to_cols_array_2d()
     });
     app.camera_pose = Some(view3d.camera_pose);
+    app.vm.camera_pose = app.camera_pose;
     // 渲染统计量不量跟着设置里那一格走（HUD 上的「统计」拨的就是它）；值没变时视口那边什么都不做。
     view3d.set_stats_enabled(app.settings_state.saved.viewport_stats);
     app.vm.view3d = Some(View3dVm {
@@ -908,7 +923,7 @@ fn show_app(
             })
             .collect(),
         // 视口底色跟着视口此刻生效的外观走（E3D 外观移植计划）：纹理空白处透明，底色由绘制层画。
-        background: if app.settings_state.saved.e3d_background {
+        background: if app.settings_state.preview().e3d_background {
             look_background(view3d.look())
         } else {
             None
@@ -927,7 +942,7 @@ fn show_app(
             app.ui(ui);
         });
     // 主选中一并下发：E3D 外观把它染 CE 黄，其余选中染 highlight 白。
-    let appearance = &app.settings_state.saved;
+    let appearance = app.settings_state.preview();
     view3d.set_theme_background((!appearance.e3d_background).then(|| {
         let palette = appearance.theme.tokens();
         (palette.viewport_top, palette.viewport_bottom)
@@ -974,6 +989,7 @@ fn show_app(
             Cmd::AnchorViewport { world_mm, shift } => view3d.anchor_viewport(world_mm, shift),
             Cmd::HoverViewport(uv) => view3d.hover(uv),
             Cmd::Camera(gesture) => view3d.camera(gesture),
+            Cmd::ToggleProjection => view3d.toggle_projection(),
             Cmd::Model(action) => view3d.model(action),
             // 视口不可能比窗口大：比窗口还大的请求来自 egui 还没拿到真窗口尺寸的头几帧（浏览器里按缺省的
             // 10000×10000 布局），按它建图会要一张六七千像素见方的渲染目标（超采样再翻倍），WebGL2 分不出来还丢上下文。
@@ -1056,6 +1072,7 @@ struct TreeModel {
     expanded: HashSet<RefU64>,
     /// 子层查询在途的节点。
     loading: HashSet<RefU64>,
+    failed_children: HashSet<RefU64>,
     /// 三维回执上来的**实际渲染结果**，按模型参考号记（ADR-0016）。
     /// 树上任何一行的 eye 都由它聚合出来，容器行也不例外。
     visibility: HashMap<RefU64, ModelVisibility>,
@@ -1246,6 +1263,7 @@ impl TreeModel {
             nodes: &[EleTreeNode],
             depth: u16,
             branch: Option<RefU64>,
+            parent_path: u64,
             on_path: &mut HashSet<RefU64>,
             rows: &mut Vec<TreeRowVm>,
         ) {
@@ -1263,7 +1281,18 @@ impl TreeModel {
                 } else {
                     branch
                 };
+                use std::hash::{Hash, Hasher};
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                (parent_path, refno, group.and_then(|g| g.via)).hash(&mut hash);
+                let path_id = hash.finish();
                 rows.push(TreeRowVm {
+                    path_id,
+                    load_failed: model.failed_children.contains(&refno)
+                        || model
+                            .visibility
+                            .get(&refno)
+                            .is_some_and(|state| state.mesh_failed > 0 && state.mesh_loaded == 0),
+                    visibility_unknown: model.visibility_unavailable.contains(&refno),
                     refno,
                     depth,
                     name: tree_label(n, model.full_names),
@@ -1297,6 +1326,7 @@ impl TreeModel {
                         kids,
                         depth + 1,
                         dimension_branch,
+                        path_id,
                         on_path,
                         rows,
                     );
@@ -1314,6 +1344,7 @@ impl TreeModel {
             &self.roots,
             0,
             None,
+            0,
             &mut on_path,
             &mut rows,
         );
@@ -1325,6 +1356,7 @@ impl TreeModel {
             &self.group_roots,
             0,
             None,
+            1,
             &mut on_path,
             &mut rows,
         );
@@ -1362,6 +1394,7 @@ impl TreeModel {
         } else {
             self.stored_views.remove(&parent);
         }
+        self.failed_children.remove(&parent);
         self.children.insert(parent, level.nodes);
     }
 
@@ -1807,6 +1840,7 @@ struct App {
     nav: nav_history::NavHistory,
     /// 视口这一帧发布的相机位姿。入栈 / 走一步时抄给历史；独立壳没有相机时为 `None`。
     camera_pose: Option<CameraPose>,
+    camera_move: Option<(CameraPose, Option<Instant>)>,
     /// 尺寸标注取数的帧号（`Req::PipeDimensions`，计划 B1）。每次右键「查看尺寸标注」
     /// 或清层都进一帧：大 BRAN 的求解要跑几秒，那期间人早就右键了别的 BRAN 或点了隐藏，
     /// 晚到的旧结果靠它认出来丢掉——与搜索 / 清点同一套取消口径。
@@ -1840,6 +1874,9 @@ struct App {
     tree: TreeModel,
     /// 还没落地的那一次树定位。同时只留一个：连续定位只完成最后一次。
     pending_locate: Option<PendingLocate>,
+    follow_target: Option<RefU64>,
+    prop_sequence: u64,
+    reference_jump: Option<(RefU64, u64)>,
     logs: logs::LogBuffer,
     pending_models: Option<Vec<plant_ui::ModelRecord>>,
     pending_incremental_models: Vec<Vec<plant_ui::ModelRecord>>,
@@ -3028,6 +3065,7 @@ impl App {
             pending_room_frame: None,
             nav: nav_history::NavHistory::default(),
             camera_pose: None,
+            camera_move: None,
             dimensions_epoch: 0,
             pending_dimensions: None,
             room_view: room_view::RoomView::default(),
@@ -3046,6 +3084,9 @@ impl App {
                 ..TreeModel::default()
             },
             pending_locate: None,
+            follow_target: None,
+            prop_sequence: 0,
+            reference_jump: None,
             logs: logs::LogBuffer::default(),
             pending_models: None,
             pending_incremental_models: Vec::new(),
@@ -3092,11 +3133,39 @@ impl App {
                 .info(&mut app.vm.logs, format_logged_in_user_log(&user));
         } else {
             #[cfg(target_arch = "wasm32")]
-            let _ = app.bridge.req.send(data::Req::FetchCurrentUser {
-                base: app.data_api_url.clone(),
-            });
+            app.request_account();
         }
         app
+    }
+
+    fn request_account(&mut self) {
+        if self.vm.account_loading {
+            return;
+        }
+        self.vm.account_epoch = self.vm.account_epoch.wrapping_add(1);
+        self.vm.account_failed = false;
+        self.vm.account_loading = self
+            .bridge
+            .req
+            .send(data::Req::FetchCurrentUser {
+                base: self.data_api_url.clone(),
+                epoch: self.vm.account_epoch,
+            })
+            .is_ok();
+        if !self.vm.account_loading {
+            self.vm.account_failed = true;
+        }
+    }
+
+    fn clear_account(&mut self) {
+        let fallback = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+        self.vm.user = fallback.clone();
+        self.vm.user_profile = UserProfileVm {
+            user_name: fallback,
+            authenticated: false,
+            auth_source: "未认证（匿名访问）".to_owned(),
+            ..Default::default()
+        };
     }
 
     fn pump_events(&mut self, ctx: &egui::Context) {
@@ -3174,6 +3243,10 @@ impl App {
                     self.vm.room_refnos.clear();
                     self.panel_rooms.clear();
                     let _ = self.bridge.req.send(data::Req::PanelRooms);
+                    if self.room_browser_state.open {
+                        self.rooms_overview.begin_query();
+                        let _ = self.bridge.req.send(data::Req::RoomsOverview);
+                    }
                     // 换面之后的重装（ADR-0026 热切，计划 §5.3）：清场前的快照到这儿才
                     // 移进取回工作那一格，随后走取回工作那条现成路——`clear_scene_for_reload`
                     // 见已有快照就不重拍（此刻场景是空的，重拍只会拍到空白），
@@ -3208,6 +3281,11 @@ impl App {
                     dirty = true;
                 }
                 data::Evt::Ready(Err(e)) => {
+                    self.vm.data_source_ok = false;
+                    if self.room_browser_state.open {
+                        self.rooms_overview =
+                            RoomBrowserVm::Failed("数据源连接失败，请重新连接".into());
+                    }
                     self.vm.tree =
                         TreeVm::Failed(format!("数据源连接失败：{}", logs::error_chain(&e)));
                     self.logs.error(
@@ -3234,6 +3312,7 @@ impl App {
                     dirty = true;
                 }
                 data::Evt::Children(refno, Err(e)) => {
+                    self.tree.failed_children.insert(refno);
                     // 展开失败就收回箭头，别让行卡在「加载中」。
                     self.tree.loading.remove(&refno);
                     self.tree.expanded.remove(&refno);
@@ -3250,7 +3329,26 @@ impl App {
                     dirty = true;
                 }
                 // 晚到的旧选中结果直接丢弃，属性面板只认当前选中。
-                data::Evt::Props(refno, result) if self.vm.selection.primary() == Some(refno) => {
+                data::Evt::Props(refno, sequence, result)
+                    if self.reference_jump == Some((refno, sequence)) =>
+                {
+                    self.reference_jump = None;
+                    match result {
+                        Ok(attrs) if !attrs.is_empty() => {
+                            self.select(refno);
+                            self.vm.props = PropsVm::Ready(self.build_props(refno, attrs));
+                            self.prop_sequence = self.prop_sequence.wrapping_add(1);
+                        }
+                        _ => self.logs.warn(
+                            &mut self.vm.logs,
+                            "引用不可用或无权查看，保留当前选择".to_owned(),
+                        ),
+                    }
+                }
+                data::Evt::Props(refno, sequence, result)
+                    if self.vm.selection.primary() == Some(refno)
+                        && sequence == self.prop_sequence =>
+                {
                     self.vm.props = match result {
                         // 空表不画成一张只剩 refno 的表：库供数下它另有由来，替它说出来。
                         Ok(kvs) if kvs.is_empty() => match empty_props_verdict(
@@ -3527,6 +3625,7 @@ impl App {
                     result,
                 } => self.pbs_tree_on_refnos(epoch, node, result),
                 data::Evt::PbsRebuild { epoch, result } => self.pbs_tree_on_rebuild(epoch, result),
+                data::Evt::RoomsOverview(_) if !self.vm.data_source_ok => {}
                 data::Evt::RoomsOverview(result) => {
                     self.rooms_overview = match result {
                         Ok(rows) => {
@@ -4244,6 +4343,7 @@ impl App {
                     }
                     dirty = true;
                 }
+                data::Evt::ResolvedName(..) if !self.vm.data_source_ok => {}
                 data::Evt::ResolvedName(name, result) => match result {
                     // `/名称` 与 `=参考号` 之后走的是同一条定位路径，只有回执文案不同。
                     Ok(Some(refno)) => {
@@ -4898,7 +4998,15 @@ impl App {
                         result,
                     );
                 }
-                data::Evt::CurrentUser(result) => {
+                data::Evt::CurrentUser(epoch, result) => {
+                    if self.vm.account_epoch != epoch {
+                        continue;
+                    }
+                    self.vm.account_loading = false;
+                    self.vm.account_failed = result.is_err();
+                    if matches!(result, Ok(None)) {
+                        self.clear_account();
+                    }
                     if let Ok(Some(user)) = result {
                         let auth_source = if data_publish_api::auth_token().is_some() {
                             "普华跳转 (/forward)"
@@ -4999,7 +5107,7 @@ impl App {
                 self.vm.jobs.receipt(label, true, &response.message);
                 let mut message = format!("{label} 已提交（{endpoint}）：{}", response.message);
                 if let Some(login_url) = response.login_url.filter(|url| !url.trim().is_empty()) {
-                    message.push_str(&format!("；登录地址：{login_url}"));
+                    message.push_str("，正在打开登录页");
                     ctx.open_url(egui::OpenUrl {
                         url: login_url,
                         new_tab: true,
@@ -5292,6 +5400,16 @@ impl App {
         let mut dirty = false;
         for cmd in cmds {
             match cmd {
+                Cmd::SelectElement(_)
+                | Cmd::ChooseViewport { .. }
+                | Cmd::InspectReference(_)
+                | Cmd::LocateElement(_)
+                | Cmd::RevealTree(_)
+                | Cmd::SearchElements { .. }
+                    if !self.vm.data_source_ok =>
+                {
+                    continue;
+                }
                 Cmd::SelectElement(refno) => self.select(refno),
                 Cmd::SetSelection(selection) => self.set_selection(selection),
                 Cmd::ChooseViewport { refno, append } => {
@@ -5299,9 +5417,8 @@ impl App {
                         let mut selection = self.vm.selection.clone();
                         selection.append(refno);
                         self.set_selection(selection);
-                        dirty |= matches!(self.reveal_tree(refno, false, false), Locate::Ready);
                     } else {
-                        dirty |= matches!(self.locate(refno, false), Locate::Ready);
+                        self.select(refno);
                     }
                 }
                 // 日志行上点元素名过来的定位。祖先链要现查时这一帧还没什么可展平的，
@@ -5309,8 +5426,31 @@ impl App {
                 Cmd::LocateElement(refno) => {
                     dirty |= matches!(self.locate(refno, false), Locate::Ready);
                 }
-                Cmd::FilterTree(query) => {
-                    if self.vm.tree_filter != query {
+                Cmd::InspectReference(refno) => {
+                    self.prop_sequence = self.prop_sequence.wrapping_add(1);
+                    self.reference_jump = Some((refno, self.prop_sequence));
+                    if self
+                        .bridge
+                        .req
+                        .send(data::Req::Props(refno, self.prop_sequence))
+                        .is_err()
+                    {
+                        self.reference_jump = None;
+                        self.logs
+                            .warn(&mut self.vm.logs, "属性服务未连接，保留当前选择".to_owned());
+                    }
+                }
+                Cmd::RevealTree(refno) => {
+                    self.state.focus(Pane::ModelTree);
+                    self.state.end_tree_filter();
+                    self.vm.tree_filter.clear();
+                    self.vm.tree_scope = Default::default();
+                    self.reveal_tree(refno, false, false);
+                    dirty = true;
+                }
+                Cmd::FilterTree(query, scope) => {
+                    if self.vm.tree_filter != query || self.vm.tree_scope != scope {
+                        self.vm.tree_scope = scope;
                         self.vm.tree_filter = query;
                         dirty |= matches!(self.vm.tree, TreeVm::Ready(_));
                     }
@@ -5331,9 +5471,15 @@ impl App {
                 // 独立应用里派发层就是这里：先只落到内存 Vm，写回 SurrealDB 要连
                 // 会话号、撤销、依赖重算一起做，归 M3-3 命令派发接现有 Event。
                 Cmd::EditAttr { refno, attr, value } => {
+                    if self.vm.selection.len() != 1
+                        || self.vm.selection.primary() != Some(refno)
+                        || !matches!(&self.vm.props, PropsVm::Ready(data) if data.refno == refno && data.common.iter().chain(&data.attrs).chain(&data.udas).any(|r| r.attr == attr && r.can_edit()))
+                    {
+                        continue;
+                    }
                     self.vm.props.edit(refno, &attr, value.clone());
                     let el = self.tree.element(refno);
-                    let msg = format!("{attr} = {value}（仅改内存，未写回数据库）");
+                    let msg = format!("已修改 {attr}（仅改内存，未写回数据库）");
                     self.logs.warn_of(&mut self.vm.logs, el, msg);
                 }
                 Cmd::GetWork => self.get_work(),
@@ -5545,6 +5691,7 @@ impl App {
                     self.request_service_versions();
                 }
                 Cmd::RefreshVersions => self.request_service_versions(),
+                Cmd::RefreshAccount => self.request_account(),
                 Cmd::OpenDataPublish | Cmd::OpenManualDataPublish
                     if self.data_handover_state.form.submitting
                         || self.data_handover_state.form.delete_confirmation_open
@@ -5869,24 +6016,45 @@ impl App {
                 // 一行——变化要等下一拍轮询，界面上那句「已提交 · 等下一拍」说的
                 // 就是这件事。
                 Cmd::RetryPendingUnit { dbnum, root_refno } => {
-                    if !self.model_service_executable() {
+                    if self.queue.project != self.vm.project
+                        || !self.vm.background_monitoring
+                        || !self.queue.retry_current(dbnum, &root_refno)
+                        || !self.model_service_executable()
+                    {
+                        self.state.queue_retry_failed(&root_refno);
                         continue;
                     }
-                    self.logs.info(
-                        &mut self.vm.logs,
-                        format!(
-                            "已提交复活 db{dbnum} 的 {root_refno}：重试次数清零，等调度器下一轮取它"
-                        ),
-                    );
-                    let _ = self.bridge.req.send(data::Req::RetryPendingUnit {
-                        base: self.model_api_url.clone(),
-                        project: self.vm.project.clone(),
-                        mdb: self.mdb.clone(),
-                        namespace: self.namespace.clone(),
-                        root_refno,
-                    });
+                    if self
+                        .bridge
+                        .req
+                        .send(data::Req::RetryPendingUnit {
+                            base: self.model_api_url.clone(),
+                            project: self.vm.project.clone(),
+                            mdb: self.mdb.clone(),
+                            namespace: self.namespace.clone(),
+                            root_refno: root_refno.clone(),
+                        })
+                        .is_err()
+                    {
+                        self.state.queue_retry_failed(&root_refno);
+                        self.logs.error(
+                            &mut self.vm.logs,
+                            "重试未发送，后台连接已关闭",
+                            &anyhow::anyhow!("队列请求通道已关闭"),
+                            None,
+                        );
+                    } else {
+                        self.logs.info(
+                            &mut self.vm.logs,
+                            format!("已提交重试 db{dbnum} · {root_refno}，等待调度器处理"),
+                        );
+                    }
                 }
-                Cmd::ReconnectQueueFeed => self.reopen_queue_feed(ctx),
+                Cmd::ReconnectQueueFeed => {
+                    self.reopen_queue_feed(ctx);
+                    self.poll_queue_now();
+                    ctx.request_repaint();
+                }
                 Cmd::PreviewRoom(room) => self.request_room(room, RoomTarget::Pane),
                 Cmd::FocusRoom(room) => dirty |= self.focus_room(room),
                 Cmd::ShowRoomModel(room) => {
@@ -5936,7 +6104,11 @@ impl App {
                 Cmd::OpenRoomBrowser => {
                     self.room_browser_state.open = true;
                     // 全表在途时只开窗不重发：这查询几十秒级，叠一份是纯浪费。
-                    if !self.rooms_overview.loading() {
+                    if !self.vm.data_source_ok {
+                        if matches!(self.vm.tree, TreeVm::Failed(_)) {
+                            self.reconnect();
+                        }
+                    } else if !self.rooms_overview.loading() {
                         self.rooms_overview.begin_query();
                         let _ = self.bridge.req.send(data::Req::RoomsOverview);
                     }
@@ -6045,16 +6217,55 @@ impl App {
                     self.supersede_camera_intents_for_fit();
                     self.view3d_commands.push(command);
                 }
+                Cmd::Camera(gesture) => {
+                    use plant_ui::CameraGesture;
+                    match gesture {
+                        CameraGesture::Begin { .. } => {
+                            self.finish_camera_move();
+                            self.camera_move = self.camera_pose.map(|pose| (pose, None));
+                        }
+                        CameraGesture::End => {
+                            if let Some((_, end)) = &mut self.camera_move {
+                                *end = Some(Instant::now() + Duration::from_millis(40));
+                                ctx.request_repaint_after(Duration::from_millis(55));
+                            }
+                        }
+                        CameraGesture::Zoom { .. } => {
+                            if let Some(pose) = self.camera_pose {
+                                self.camera_move.get_or_insert((pose, None)).1 =
+                                    Some(Instant::now() + Duration::from_millis(220));
+                                ctx.request_repaint_after(Duration::from_millis(235));
+                            }
+                        }
+                        CameraGesture::Drag(_) => {}
+                    }
+                    self.view3d_commands.push(Cmd::Camera(gesture));
+                }
+                Cmd::ToggleProjection => {
+                    self.finish_camera_move();
+                    self.camera_move = self
+                        .camera_pose
+                        .map(|pose| (pose, Some(Instant::now() + Duration::from_millis(60))));
+                    self.view3d_commands.push(Cmd::ToggleProjection);
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Cmd::RestoreCamera(pose) => {
+                    self.finish_camera_move();
+                    self.supersede_camera_intents();
+                    self.camera_move = self
+                        .camera_pose
+                        .map(|start| (start, Some(Instant::now() + Duration::from_millis(450))));
+                    self.view3d_commands.push(Cmd::RestoreCamera(pose));
+                    ctx.request_repaint_after(Duration::from_millis(470));
+                }
                 command @ (Cmd::PickViewport(_)
                 | Cmd::HoverViewport(_)
                 | Cmd::PreviewViewport(_)
                 | Cmd::AnchorViewport { .. }
-                | Cmd::Camera(_)
                 | Cmd::ResizeViewport(_)
                 | Cmd::SetViewportGrid(_)
                 | Cmd::SetViewportLook(_)
                 | Cmd::SnapView { fit: false, .. }
-                | Cmd::RestoreCamera(_)
                 | Cmd::RetryFailedMeshes
                 | Cmd::RetryRecoverableMeshes) => self.view3d_commands.push(command),
                 Cmd::Navigate(step) => {
@@ -6092,6 +6303,15 @@ impl App {
             return false;
         }
         self.push_command_line(CommandLineKind::Input, input);
+        if !self.vm.data_source_ok
+            && matches!(
+                parsed,
+                ParsedCommand::LocateName(_) | ParsedCommand::LocateRef(_)
+            )
+        {
+            self.command_error("数据源尚未连接，请在模型树中重试");
+            return false;
+        }
 
         match parsed {
             ParsedCommand::Empty => false,
@@ -7082,6 +7302,7 @@ impl App {
     /// 展开到位，不在就现查一条，滚动等子层回来。不切换 MDB、不生成或显示三维、
     /// 不动相机。
     fn reveal_tree(&mut self, refno: RefU64, from_command: bool, selects: bool) -> Locate {
+        self.follow_target = None;
         if let Some(chain) = self.tree.ancestors(refno) {
             // 链来自本端缓存：目标既然在 `tree.parent` 里，它那一行本来就在树上，
             // 没有「父分支比目标还老」这回事，不必重查。
@@ -7238,7 +7459,7 @@ impl App {
         let Some(refno) = self.vm.tree_reveal else {
             return false;
         };
-        matches!(&self.vm.tree, TreeVm::Ready(rows) if rows.iter().any(|r| r.refno == refno))
+        matches!(&self.vm.tree, TreeVm::Ready(rows) if rows.iter().any(|r| r.refno == refno && r.group.is_none()))
     }
 
     /// 每帧末尾结算待滚动：行已经画出来了就把请求收掉，还没有就留着。
@@ -7364,8 +7585,29 @@ impl App {
         if self.vm.selection == selection {
             return;
         }
+        self.finish_camera_move();
         let before = self.vm.selection.primary();
+        self.reference_jump = None;
         self.vm.selection = selection;
+        if before != self.vm.selection.primary() {
+            if self
+                .pending_locate
+                .as_ref()
+                .is_some_and(|p| Some(p.target) != self.vm.selection.primary())
+            {
+                self.end_locate();
+            }
+            self.follow_target = self
+                .vm
+                .selection
+                .primary()
+                .filter(|_| self.settings_state.saved.follow_selection);
+        }
+        if self.vm.tree_scope == workbench::tree::TreeScope::Selected
+            && matches!(self.vm.tree, TreeVm::Ready(_))
+        {
+            self.rebuild_tree();
+        }
         self.refresh_selection_summary();
         self.sync_selection_branch();
         if before != self.vm.selection.primary() {
@@ -7474,9 +7716,11 @@ impl App {
 
     /// 打开虚拟孔洞表的文件选择。已经开着时再点只当没听见——对话框自己排队。
     fn open_hole_pick(&mut self) {
-        if self.hole_pick.is_some() {
+        if self.hole_pick.is_some() || !self.vm.data_source_ok {
             return;
         }
+        self.state.focus(Pane::VirtualHoles);
+        self.vm.hole_import_error = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.hole_pick = Some(HoleFilePick::open());
@@ -7487,10 +7731,10 @@ impl App {
         {
             match HoleFilePick::open() {
                 Some(pick) => self.hole_pick = Some(pick),
-                None => self.logs.warn(
-                    &mut self.vm.logs,
-                    "虚拟孔洞表选择器打不开（浏览器环境异常）",
-                ),
+                None => {
+                    self.vm.hole_import_error =
+                        Some("无法打开文件选择器，请检查浏览器的文件访问设置。".into())
+                }
             }
         }
     }
@@ -7506,9 +7750,11 @@ impl App {
             Err(error) => {
                 self.logs
                     .error(&mut self.vm.logs, "虚拟孔洞表导入失败", &error, None);
+                self.vm.hole_import_error = Some(error.to_string().chars().take(250).collect());
                 return;
             }
         };
+        self.vm.hole_import_error = None;
         let hole_count = report.holes.len();
         let error_count = report.row_errors.len();
         // 重导入是整份替换：旧会话进新帧（在途回执作废），切削体层整层换掉。
@@ -7671,8 +7917,17 @@ impl App {
     }
 
     fn refetch_props(&mut self, refno: RefU64) {
+        self.reference_jump = None;
+        self.prop_sequence = self.prop_sequence.wrapping_add(1);
         self.vm.props.begin_query();
-        let _ = self.bridge.req.send(data::Req::Props(refno));
+        if self
+            .bridge
+            .req
+            .send(data::Req::Props(refno, self.prop_sequence))
+            .is_err()
+        {
+            self.vm.props = PropsVm::Failed("属性服务未连接".into());
+        }
     }
 
     /// 房间归属随选中预取（计划决定 5）：查询极轻，右键菜单打开的瞬间就有现成数据。
@@ -7821,6 +8076,18 @@ impl App {
 
     /// 把此刻当成一个「地方」记进导航历史：选择集 + 有焦点的页签 + 房间聚焦 + 相机。
     /// 回放期间（`nav.navigating`）由栈自己挡掉，不在调用点判。
+    fn finish_camera_move(&mut self) {
+        if let Some((start, _)) = self.camera_move.take() {
+            let entry = nav_history::NavEntry {
+                selection: self.vm.selection.clone(),
+                pane: self.state.active_pane(),
+                room: self.room_view.nav_room(),
+                camera: self.camera_pose,
+            };
+            self.nav.camera_move(entry, start);
+            self.sync_nav_vm();
+        }
+    }
     fn record_nav(&mut self) {
         let entry = nav_history::NavEntry {
             selection: self.vm.selection.clone(),
@@ -7838,16 +8105,22 @@ impl App {
     /// `RestoreCamera` 的 0.3s 插值；房间只还详情不重做隔离 / 取景——那一下会把刚
     /// 还回去的相机顶掉，而且隔离改的是整个场景的可见性，不该由「后退」悄悄做。
     fn navigate(&mut self, step: NavStep) {
+        self.finish_camera_move();
         let Some(entry) = self.nav.step(step, self.camera_pose) else {
             return;
         };
         self.nav.navigating = true;
-        if let Some(primary) = entry.selection.primary() {
+        if entry.selection == self.vm.selection {
+            // Camera-only history should never refetch properties or move the tree.
+        } else if let Some(primary) = entry.selection.primary() {
             // `locate` 先把主选中落成单选并把树带过去；多选再整体换回来。
             self.locate(primary, false);
             if entry.selection.len() > 1 {
                 self.set_selection(entry.selection.clone());
             }
+        }
+        if entry.selection.is_empty() {
+            self.set_selection(Selection::default());
         }
         if let Some(pane) = entry.pane {
             self.state.focus(pane);
@@ -7940,6 +8213,9 @@ impl App {
     /// `Cmd::Model(SetVisible)` 与 [`Self::show_room_model`] 共用它——房间模型
     /// 与树上点眼睛是同一件事，加载与进度反馈那一整套没有第二份的道理。
     fn set_model_visible(&mut self, refnos: Vec<RefU64>, visible: bool) {
+        if !self.vm.data_source_ok && visible {
+            return;
+        }
         // 再点一次「显示」，顺带把早先没取到、再试可能就成的网格重取一遍（连接断过、服务报过错的
         // 那些）；隐藏方向不发。没有这样的网格时视口什么也不做，日志里也不添东西。
         self.view3d_commands
@@ -8360,6 +8636,7 @@ impl App {
         self.tree.stored_views.clear();
         self.tree.expanded.clear();
         self.tree.loading.clear();
+        self.tree.failed_children.clear();
         self.tree.roots.clear();
         self.tree.group_roots.clear();
         self.rebuild_tree();
@@ -8375,6 +8652,11 @@ impl App {
 
     fn reconnect(&mut self) {
         self.reset_for_reconnect();
+        self.search_epoch = self.search_epoch.wrapping_add(1);
+        self.vm.search = SearchVm {
+            coverage: self.read_face,
+            ..SearchVm::default()
+        };
         self.logs.info(&mut self.vm.logs, "正在重连数据源…");
         let _ = self.bridge.req.send(data::Req::Reconnect);
     }
@@ -8480,6 +8762,10 @@ impl App {
         self.vm.selection_summary.clear();
         self.state.end_tree_filter();
         self.vm.tree_filter.clear();
+        self.follow_target = None;
+        self.reference_jump = None;
+        self.prop_sequence = self.prop_sequence.wrapping_add(1);
+        self.vm.tree_scope = Default::default();
         self.vm.tree_matches.clear();
         self.tree = TreeModel::default();
         self.tube_visibility.clear();
@@ -8506,6 +8792,7 @@ impl App {
         self.room_view.reset(&mut self.vm);
         // 历史栈上的 refno 属于旧接入点：同一个号未必还是同一个元素，整栈作废。
         self.nav.clear();
+        self.camera_move = None;
         self.sync_nav_vm();
         // 尺寸标注层挂的是旧库的 BRAN：清掉，在途的取数回来也不再上屏。
         self.clear_pipe_dimensions();
@@ -8528,12 +8815,10 @@ impl App {
         self.reset_room_tree();
         // PBS 树同理：旧接入点的整份丢掉。
         self.pbs_tree_reset();
-        // 换库了，旧库的房间总览不作数。窗口开着就顺手重拉，关着就等下次打开。
+        // 立即清空旧库的房间总览。窗口开着时由 Ready 发起查询。
+        self.rooms_overview = RoomBrowserVm::Idle;
         if self.room_browser_state.open {
             self.rooms_overview.begin_query();
-            let _ = self.bridge.req.send(data::Req::RoomsOverview);
-        } else {
-            self.rooms_overview = RoomBrowserVm::Idle;
         }
     }
 
@@ -8658,6 +8943,9 @@ impl App {
     }
 
     fn rebuild_tree(&mut self) {
+        if !self.vm.data_source_ok {
+            return;
+        }
         // 方向落地与展平放在一处：eye 与「下一次点击往哪边翻」是同一份数据算出来的
         // 两个字段，分开更新迟早会出现图标已经变了、方向还停在上一次的那一帧。
         settle_pending_directions(
@@ -8667,12 +8955,16 @@ impl App {
             &self.tree.visibility,
         );
         self.vm.tree_matches.clear();
-        self.vm.tree = if self.vm.tree_filter.trim().is_empty() {
+        self.vm.tree = if self.vm.tree_filter.trim().is_empty()
+            && self.vm.tree_scope == workbench::tree::TreeScope::All
+        {
             TreeVm::Ready(self.tree.flatten(&self.model_scopes))
         } else {
-            let (rows, matches) = workbench::tree::filtered_rows(
+            let (rows, matches) = workbench::tree::scoped_rows(
                 self.tree.flatten_cached(&self.model_scopes, true),
                 &self.vm.tree_filter,
+                self.vm.tree_scope,
+                &self.vm.selection,
             );
             self.vm.tree_matches = matches;
             TreeVm::Ready(rows)
@@ -13104,7 +13396,32 @@ impl App {
 
 impl App {
     fn ui(&mut self, ui: &mut egui::Ui) {
+        if self
+            .camera_move
+            .is_some_and(|(_, deadline)| deadline.is_some_and(|t| Instant::now() >= t))
+        {
+            self.finish_camera_move();
+        }
         self.pump_events(ui.ctx());
+        if !self.settings_state.saved.follow_selection {
+            self.follow_target = None;
+        }
+        if self.follow_target.is_some()
+            && self.state.is_pane_active(Pane::ModelTree)
+            && self.vm.tree_filter.trim().is_empty()
+            && self.vm.tree_scope == workbench::tree::TreeScope::All
+            && !ui.ctx().text_edit_focused()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !self.settings_state.open
+            && ui.memory(|m| m.top_modal_layer().is_none())
+            && ui.input(|i| !i.pointer.any_down() && i.smooth_scroll_delta == egui::Vec2::ZERO)
+            && let Some(target) = self.follow_target.take()
+            && self.vm.selection.primary() == Some(target)
+            && self.pending_locate.is_none()
+            && matches!(self.reveal_tree(target, false, false), Locate::Ready)
+        {
+            self.rebuild_tree();
+        }
         // 上一趟模型变更刚落定的话，排着队的下一批在画这一帧之前就接上，进度框不闪。
         self.drain_auto_generate_queue();
         self.tick_model_progress();
@@ -13113,7 +13430,22 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         let t = theme_tokens::current();
-        let d = self.settings_state.saved.density;
+        let d = self.settings_state.preview().density;
+        self.vm
+            .shortcuts
+            .clone_from(&self.settings_state.saved.shortcuts);
+        self.vm.hole_picking = self.hole_pick.is_some();
+        self.vm.shortcuts_blocked = self.settings_state.open
+            || self.project_picker_state.open
+            || self.room_browser_state.open
+            || self.model_update_state.open
+            || self.help_state.help_open
+            || self.help_state.about_open
+            || self.manual_data_publish_state.open
+            || self.data_publish_state.open
+            || self.data_handover_state.open;
+        self.vm.hide_selection_toolbar =
+            self.vm.shortcuts_blocked || !self.settings_state.preview().selection_toolbar;
         // 首帧与每次换主题，把网格线色送给三维侧（视口底色由绘制层画，不经三维侧）。对着当前生效令牌
         // 比对而不是监听设置变更：主题的写入口不止设置窗一处，这里只认结果。
         if self.sent_viewport_grid != Some(t.viewport_grid) {
@@ -13122,7 +13454,7 @@ impl App {
                 .push(Cmd::SetViewportGrid(t.viewport_grid));
         }
         // 同理把三维外观送下去：首帧一次，之后只在已存设置变了时发（设置窗「保存」落到 saved 的那一帧）。
-        let look = self.settings_state.saved.look;
+        let look = self.settings_state.preview().look;
         if self.sent_look != Some(look) {
             // 首次启动说一句：默认已经不是老的 PBR 画面了，知道去哪切回。这台设备跑不了边线 / 伪阴影时不说有。
             if self.sent_look.is_none() && look.mode == plant_ui::LookMode::E3d {
@@ -13243,7 +13575,13 @@ impl App {
             &mut self.room_browser_state,
         ));
         self.refresh_mesh_dir_status();
+        let prior_theme = self.settings_state.preview().theme;
         let saved = settings::show(ui.ctx(), &t, d, &mut self.settings_state);
+        let preview = self.settings_state.preview();
+        if prior_theme != preview.theme || d != preview.density {
+            theme_tokens::apply(ui.ctx(), &preview.theme.tokens(), preview.density);
+            ui.ctx().request_repaint();
+        }
         cmds.extend(plant_ui::help::show(
             ui.ctx(),
             &t,
@@ -13262,6 +13600,12 @@ impl App {
                 self.import_hole_file(file);
             }
             Some(HolePickPoll::Finished) => self.hole_pick = None,
+            #[cfg(target_arch = "wasm32")]
+            Some(HolePickPoll::Failed) => {
+                self.hole_pick = None;
+                self.vm.hole_import_error =
+                    Some("读取文件失败，请重新选择可访问的 xlsx 或 csv 文件。".into());
+            }
             _ => {}
         }
         if let Some(saved) = saved {
@@ -13283,10 +13627,12 @@ impl App {
             self.vm.access_point.model_api_url = self.model_api_url.clone();
             self.vm.access_point.data_api_url = self.data_api_url.clone();
             if data_moved {
+                self.vm.account_epoch = self.vm.account_epoch.wrapping_add(1);
+                self.vm.account_loading = false;
+                self.vm.account_failed = false;
+                self.clear_account();
                 #[cfg(target_arch = "wasm32")]
-                let _ = self.bridge.req.send(data::Req::FetchCurrentUser {
-                    base: self.data_api_url.clone(),
-                });
+                self.request_account();
             }
             // 换了服务地址，那条长连接还挂在旧地址上——不重开的话队列明细会一直
             // 指着一台没人管的服务。

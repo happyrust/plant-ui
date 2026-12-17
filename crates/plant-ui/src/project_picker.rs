@@ -64,11 +64,7 @@ pub fn show(
     let mut close = false;
     let mut confirm = false;
     let size = ctx.content_rect().size();
-    let frame = egui::Frame::new()
-        .corner_radius(8.)
-        .fill(t.bg_panel)
-        .stroke(egui::Stroke::new(1., t.border))
-        .inner_margin(egui::Margin::same(d.px(14.) as i8));
+    let frame = widgets::form_frame(t, d);
     let response = egui::Modal::new(egui::Id::unique("plant-project-picker"))
         .frame(frame)
         .show(ctx, |ui| {
@@ -77,11 +73,24 @@ pub fn show(
             );
             ui.spacing_mut().item_spacing.y = d.px(8.);
             ui.horizontal(|ui| {
-                ui.heading(if fixed {
-                    "当前项目"
-                } else {
-                    "选择项目"
-                });
+                widgets::panel_title(
+                    ui,
+                    t,
+                    d,
+                    egui_phosphor::regular::FOLDER_OPEN,
+                    if fixed {
+                        "当前项目"
+                    } else {
+                        "选择项目"
+                    },
+                    if fixed {
+                        "当前工作台的数据范围"
+                    } else {
+                        "切换后重新加载项目数据"
+                    },
+                    42.,
+                    crate::style::tokens::Status::Info,
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close |= ui
                         .add(widgets::tool_btn(t, d, egui_phosphor::regular::X, false))

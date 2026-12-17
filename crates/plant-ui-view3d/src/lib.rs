@@ -553,7 +553,15 @@ impl View3d {
         self.interacting_until.is_some()
     }
 
-    /// 把一个盒子并进 `refno` 的包围盒。并集缓存是新鲜的就顺手扩上，不必重算。
+    /// 复用定位命令的世界包围盒，不逐帧遍历网格。
+    pub fn model_bounds_mm(&self, refno: RefU64) -> Option<[[f32; 3]; 2]> {
+        let &(min, max) = self.bounds.get(&refno)?;
+        let bounds = [min, max].map(|p| p * MM_PER_WORLD);
+        (min.cmple(max).all() && bounds.iter().all(|p| p.is_finite()))
+            .then(|| bounds.map(|p| p.to_array()))
+    }
+
+    /// 把一个盒子并进构件的包围盒，缓存有效时同步更新场景范围。
     fn extend_model_bounds(&mut self, refno: RefU64, min: Vec3, max: Vec3) {
         extend_bounds(&mut self.bounds, refno, min, max);
         if !self.bounds_dirty {
@@ -737,6 +745,10 @@ impl View3d {
 
     /// 导航历史回放：把相机送回一份记下的位姿。走 Snap 那条 0.3s 插值动画，
     /// 中途任何手势立即让位——与 ViewCube 跳视角同一条规矩。
+    pub fn toggle_projection(&mut self) {
+        self.commands.push_back(ViewCommand::ToggleProjection);
+    }
+
     pub fn restore_camera(&mut self, pose: CameraPose) {
         self.commands.push_back(ViewCommand::Pose(pose));
     }
@@ -1316,6 +1328,7 @@ enum ViewCommand {
     },
     /// 导航历史回放：相机回到这份位姿（位置 / 姿态 / 转心），0.3s 插值。
     Pose(CameraPose),
+    ToggleProjection,
     /// 尺寸标注层整层替换：`Some` 换成这一批，`None` 撤掉（计划 B3）。
     Dimensions(Option<DimensionBatch>),
     /// 三维外观整份换（E3D 外观移植计划）。
@@ -1515,6 +1528,7 @@ fn setup(
         max_texture_dim,
         camera_rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         camera_pose: CameraPose {
+            ortho_height: None,
             position: [0.0; 3],
             rotation: Quat::IDENTITY.to_array(),
             focus: [0.0; 3],
@@ -1851,6 +1865,8 @@ fn publish_camera(
         view.clip_from_world = clip;
     }
     view.camera_pose = CameraPose {
+        ortho_height: (camera.clip_from_view().w_axis.w == 1.)
+            .then(|| 2. / camera.clip_from_view().y_axis.y.abs()),
         position: transform.translation().to_array(),
         rotation: rotation.to_array(),
         focus: orbit.focus.to_array(),
@@ -2822,7 +2838,14 @@ fn apply_commands(
                 }
             }
             ViewCommand::Anchor(point, shift) => {
-                if let Projection::Perspective(perspective) = &*projection {
+                if let Projection::Orthographic(p) = &*projection {
+                    let height = p.area.height();
+                    if shift.is_finite() && height.is_finite() {
+                        let offset = camera_transform.rotation * Vec3::X * (height * shift);
+                        orbit.focus += offset;
+                        camera_transform.translation += offset;
+                    }
+                } else if let Projection::Perspective(perspective) = &*projection {
                     let depth = (point - camera_transform.translation)
                         .dot(camera_transform.rotation * Vec3::NEG_Z);
                     if depth > 0. && depth.is_finite() && shift.is_finite() {
@@ -2900,6 +2923,7 @@ fn apply_commands(
                             projection.far = projection.far.max(radius * 4.0);
                         }
                         dist = radius * 2.8;
+                        frame_orthographic(&mut projection, radius);
                     }
                 }
                 orbit.focus = focus;
@@ -2907,7 +2931,18 @@ fn apply_commands(
             }
             // 导航历史回放：终点就是记下的那份位姿，不再按焦点 / 距离重算——
             // 重算出来的是「朝着同一个转心的另一个机位」，不是人离开时看到的那一幅。
+            ViewCommand::ToggleProjection => {
+                let height = match &*projection {
+                    Projection::Perspective(p) => Some(
+                        2. * camera_transform.translation.distance(orbit.focus).max(0.1)
+                            * (p.fov * 0.5).tan(),
+                    ),
+                    _ => None,
+                };
+                set_projection(&mut projection, height);
+            }
             ViewCommand::Pose(pose) => {
+                set_projection(&mut projection, pose.ortho_height);
                 orbit.focus = Vec3::from_array(pose.focus);
                 orbit.anim = Some(SnapAnim {
                     from_pos: camera_transform.translation,
@@ -3134,7 +3169,12 @@ fn apply_commands(
                             orbit_camera(&mut camera_transform, orbit.focus, x, y);
                         }
                         Some(CameraMotion::Pan) => {
-                            let distance = camera_transform.translation.distance(orbit.focus);
+                            let distance = match &*projection {
+                                Projection::Orthographic(p) => {
+                                    p.area.height() / (0.0015 * view.size.y.max(1) as f32)
+                                }
+                                _ => camera_transform.translation.distance(orbit.focus),
+                            };
                             let delta = (camera_transform.rotation * Vec3::X * -x
                                 + camera_transform.rotation * Vec3::Y * y)
                                 * distance
@@ -3155,13 +3195,69 @@ fn apply_commands(
                         ) {
                             orbit.focus = point;
                         }
-                        zoom_camera(&mut camera_transform, orbit.focus, amount);
+                        if let Projection::Orthographic(p) = &mut *projection {
+                            let factor = (amount * -0.002).exp().clamp(0.2, 5.);
+                            let next = (p.scale * factor).clamp(0.001, 1_000_000.);
+                            let ratio = next / p.scale;
+                            let screen_delta = Vec3::new(
+                                (anchor[0] - 0.5) * p.area.width(),
+                                (0.5 - anchor[1]) * p.area.height(),
+                                0.,
+                            );
+                            let delta = camera_transform.rotation * screen_delta * (1. - ratio);
+                            camera_transform.translation += delta;
+                            p.scale = next;
+                        } else {
+                            zoom_camera(&mut camera_transform, orbit.focus, amount);
+                        }
                     }
                     CameraGesture::End => orbit.motion = None,
                 }
             }
         }
     }
+}
+
+fn set_projection(projection: &mut Projection, height: Option<f32>) {
+    use bevy::camera::ScalingMode;
+    if let Some(span) = height.filter(|v| v.is_finite() && *v > 0.) {
+        *projection = Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::FixedVertical {
+                viewport_height: 1.,
+            },
+            scale: span.clamp(0.001, 1_000_000.),
+            near: 0.01,
+            far: 1_000_000.,
+            ..OrthographicProjection::default_3d()
+        });
+    } else if !matches!(projection, Projection::Perspective(_)) {
+        *projection = Projection::Perspective(PerspectiveProjection {
+            far: 1_000_000.,
+            ..default()
+        });
+    }
+}
+
+fn frame_orthographic(projection: &mut Projection, radius: f32) {
+    if let Projection::Orthographic(p) = projection {
+        let aspect = p.area.width() / p.area.height().max(0.001);
+        p.scale = (2.3 * radius / aspect.clamp(0.1, 1.)).clamp(0.001, 1_000_000.);
+    }
+}
+
+#[test]
+fn projection_round_trip_and_portrait_framing() {
+    let mut p = Projection::default();
+    set_projection(&mut p, Some(12.));
+    let Projection::Orthographic(ref mut ortho) = p else {
+        panic!()
+    };
+    assert_eq!(ortho.scale, 12.);
+    ortho.area = Rect::new(0., 0., 50., 100.);
+    frame_orthographic(&mut p, 5.);
+    assert!(matches!(&p,Projection::Orthographic(x) if x.scale>=20.));
+    set_projection(&mut p, None);
+    assert!(matches!(p, Projection::Perspective(_)));
 }
 
 fn zoom_camera(camera: &mut Transform, focus: Vec3, amount: f32) {
@@ -3410,6 +3506,7 @@ fn frame_bounds(
 ) {
     orbit.focus = (min + max) * 0.5;
     let radius = (max - min).length().max(0.1) * 0.5;
+    frame_orthographic(projection, radius);
     if let Projection::Perspective(projection) = projection {
         projection.far = projection.far.max(radius * 4.0);
     }
@@ -3547,6 +3644,7 @@ pub(crate) fn blank_view() -> View3d {
         max_texture_dim: DEFAULT_MAX_TEXTURE_DIM,
         camera_rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         camera_pose: CameraPose {
+            ortho_height: None,
             position: [0.0; 3],
             rotation: Quat::IDENTITY.to_array(),
             focus: [0.0; 3],

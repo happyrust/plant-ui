@@ -621,41 +621,43 @@ pub(crate) fn close_draft(
         return CloseDraft::Keep;
     }
     let mut choice = None;
-    let modal = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - d.px(56.)).clamp(d.px(120.), d.px(366.)));
-        ui.spacing_mut().item_spacing.y = d.px(10.);
-        ui.label(
-            RichText::new(format!("关闭{name}？"))
-                .font(Font::title(d))
-                .color(t.text_primary),
-        );
-        ui.label(
-            RichText::new("还有未提交的内容。保留草稿后，可在本次会话中重新打开继续编辑。")
-                .font(Font::body(d))
-                .color(t.text_secondary),
-        );
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(widgets::button(t, d, "保留草稿").primary())
-                .clicked()
-            {
-                choice = Some(CloseDraft::Keep);
-            }
-            if ui.add(widgets::button(t, d, "继续编辑")).clicked() {
-                choice = Some(CloseDraft::Edit);
-            }
-            if ui.add(widgets::button(t, d, "放弃修改")).clicked() {
-                choice = Some(CloseDraft::Discard);
-            }
+    let modal = egui::Modal::new(id)
+        .frame(widgets::form_frame(t, d))
+        .show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - d.px(56.)).clamp(d.px(120.), d.px(366.)));
+            ui.spacing_mut().item_spacing.y = d.px(10.);
+            ui.label(
+                RichText::new(format!("关闭{name}？"))
+                    .font(Font::title(d))
+                    .color(t.text_primary),
+            );
+            ui.label(
+                RichText::new("还有未提交的内容。保留草稿后，可在本次会话中重新打开继续编辑。")
+                    .font(Font::body(d))
+                    .color(t.text_secondary),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(widgets::button(t, d, "保留草稿").primary())
+                    .clicked()
+                {
+                    choice = Some(CloseDraft::Keep);
+                }
+                if ui.add(widgets::button(t, d, "继续编辑")).clicked() {
+                    choice = Some(CloseDraft::Edit);
+                }
+                if ui.add(widgets::button(t, d, "放弃修改")).clicked() {
+                    choice = Some(CloseDraft::Discard);
+                }
+            });
         });
-    });
     let pending = choice.is_none() && !modal.should_close();
     ctx.data_mut(|m| m.insert_temp(id, pending));
     choice.unwrap_or(CloseDraft::Edit)
 }
 
 pub(crate) fn dialog_size(ctx: &egui::Context, d: Density, width: f32, height: f32) -> egui::Vec2 {
-    let bounds = ctx.content_rect().size() - egui::vec2(d.px(42.), d.px(82.));
+    let bounds = widgets::panel_bounds(ctx, d) - egui::vec2(d.px(18.), d.px(58.));
     egui::vec2(d.px(width), d.px(height)).min(bounds.max(egui::vec2(1., 1.)))
 }
 
@@ -689,15 +691,25 @@ pub(crate) fn project_line(ui: &mut egui::Ui, t: &Tokens, d: Density, project: &
         project
     };
     let summary = format!("{project}  ·  {scope}");
-    ui.add(
-        egui::Label::new(
-            RichText::new(&summary)
-                .font(Font::meta(d))
-                .color(t.text_secondary),
-        )
-        .truncate(),
-    )
-    .on_hover_text(&summary);
+    egui::Frame::new()
+        .fill(t.bg_header)
+        .corner_radius(crate::style::tokens::radius::MD)
+        .inner_margin(egui::Margin::symmetric(
+            d.px(space::S2) as i8,
+            d.px(space::S1) as i8,
+        ))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&summary)
+                        .font(Font::meta_strong(d))
+                        .color(t.text_secondary),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&summary);
+        });
 }
 
 pub fn show(
@@ -718,6 +730,7 @@ pub fn show(
     let mut window_open = state.open;
     let mut cancel = std::mem::take(&mut state.cancel_requested);
     egui::Window::new("普通提资")
+        .frame(widgets::form_frame(tokens, density))
         .id(egui::Id::unique("data-publish-window"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut window_open)
@@ -1028,6 +1041,7 @@ pub(crate) fn show_delete_confirmation(
     let mut close_requested = false;
     let mut confirmed = false;
     egui::Window::new("确认删除提资")
+        .frame(widgets::form_frame(tokens, density))
         .id(egui::Id::unique("data-publish-delete-confirmation"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut open)
@@ -1077,11 +1091,13 @@ pub(crate) fn show_delete_confirmation(
                     .corner_radius(CornerRadius::same(radius::MD))
                     .inner_margin(Margin::same(space::S2 as i8))
                     .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(ui.available_width().max(1.), density.px(160.)));
+                        let list_h = (ui.available_height() - density.btn_h() - density.px(24.))
+                            .clamp(density.px(34.), density.px(160.));
+                        ui.set_min_size(egui::vec2(ui.available_width().max(1.), list_h));
                         ScrollArea::vertical()
                             .id_salt("data-publish-delete-candidates")
                             .auto_shrink([false, false])
-                            .max_height(density.px(160.0))
+                            .max_height(list_h)
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 if state.deletion_candidates.is_empty() {
@@ -1124,10 +1140,17 @@ pub(crate) fn show_delete_confirmation(
                 if confirm.clicked() {
                     confirmed = true;
                 }
-                if ui
-                    .add_enabled(!state.submitting, widgets::button(tokens, density, "取消"))
-                    .clicked()
-                {
+                let cancel =
+                    ui.add_enabled(!state.submitting, widgets::button(tokens, density, "取消"));
+                let was_open = ui
+                    .data_mut(|m| m.get_temp::<u64>(cancel.id))
+                    .unwrap_or_default();
+                let frame = ui.ctx().cumulative_frame_nr();
+                if frame > was_open + 1 && !state.submitting {
+                    cancel.request_focus();
+                }
+                ui.data_mut(|m| m.insert_temp(cancel.id, frame));
+                if cancel.clicked() {
                     close_requested = true;
                 }
             });
@@ -1221,6 +1244,7 @@ pub(crate) fn show_preview(
     }
 
     egui::Window::new("预览提取数据")
+        .frame(widgets::form_frame(tokens, density))
         .id(egui::Id::unique("data-publish-preview-window"))
         .open(&mut open)
         .movable(true)

@@ -2382,7 +2382,8 @@ mod tests {
         assert_eq!(room_change(&unit), Some(("—".into(), "R113, R345".into())));
         let tip = room_change_tooltip(&unit);
         assert!(
-            tip.contains("开工前：无房间归属") && tip.contains("R113 · 面板 24381_1204 · 2 个构件"),
+            tip.contains("开工前：无房间归属")
+                && tip.contains("R113 · 面板 24381_1204 · 2 个构件"),
             "{tip}"
         );
 

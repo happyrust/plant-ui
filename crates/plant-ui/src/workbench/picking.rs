@@ -45,6 +45,64 @@ const TOLERANCE: f32 = 4.;
 const HOLD: f64 = 0.5;
 const PICK_TIMEOUT: f64 = 2.0;
 
+fn next_pick_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A secondary click owns one ray. Never borrow a previous primary or a hover
+/// hit, even while the renderer is busy. A menu action and “选择其他” must see
+/// the same depth stack.
+#[derive(Clone)]
+struct ContextPick {
+    id: u64,
+    at: Pos2,
+    started: f64,
+    selection: Arc<Selection>,
+    account: u64,
+    generation: u64,
+    hits: Option<Arc<[PickHit]>>,
+}
+
+impl ContextPick {
+    fn start(at: Pos2, uv: [f32; 2], now: f64, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) -> Self {
+        let id = next_pick_id();
+        cmds.push(Cmd::PickViewport(crate::vm::PickRequest { id, uv }));
+        Self {
+            id,
+            at,
+            started: now,
+            selection: Arc::new(vm.selection.clone()),
+            account: vm.account_epoch,
+            generation: vm.refresh_generation,
+            hits: None,
+        }
+    }
+
+    fn current(&self, vm: &WorkbenchVm) -> bool {
+        self.account == vm.account_epoch
+            && self.generation == vm.refresh_generation
+            && *self.selection == vm.selection
+    }
+
+    fn resolve(&mut self, vm: &WorkbenchVm, now: f64, cmds: &mut Vec<Cmd>) {
+        if self.hits.is_some() || now - self.started >= PICK_TIMEOUT || !self.current(vm) {
+            return;
+        }
+        let Some(result) = vm.pick_result.as_ref().filter(|r| r.id == self.id) else {
+            return;
+        };
+        self.hits = Some(result.hits.as_slice().into());
+        if !vm.measuring
+            && let Some(hit) = result.hits.first()
+            && !self.selection.contains(hit.refno)
+        {
+            self.selection = Arc::new(Selection::single(hit.refno));
+            cmds.push(Cmd::SelectElement(hit.refno));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Pending {
     id: u64,
@@ -254,7 +312,7 @@ impl Choices {
 
 #[derive(Clone, Default)]
 pub(super) struct State {
-    pub context_point: Option<Pos2>,
+    context: Option<ContextPick>,
     hold: Option<(Pos2, f64)>,
     suppress_release: bool,
     pending: Option<Pending>,
@@ -266,6 +324,7 @@ pub(super) struct State {
     view_rect: Option<Rect>,
     preview: Option<RefU64>,
     anchor: Option<(Pos2, Rect, [f32; 3])>,
+    selected_point: Option<(crate::RefU64, [f32; 3])>,
     measure: Measurement,
     project: String,
 }
@@ -336,11 +395,52 @@ fn project_point(matrix: &[[f32; 4]; 4], point: [f32; 3]) -> Option<[f32; 2]> {
     uv.iter().all(|x| x.is_finite()).then_some(uv)
 }
 
+// 在裁切前投影全部角点，避免缩放后八个角都在屏外却遗漏画布内的部分。
+fn projected_bounds(
+    matrix: &[[f32; 4]; 4],
+    bounds: [[f32; 3]; 2],
+    rect: Rect,
+    uv: Rect,
+) -> Option<Rect> {
+    let mut projected = Rect::NOTHING;
+    for mask in 0_usize..8 {
+        let corner = std::array::from_fn(|axis| bounds[(mask >> axis) & 1][axis]);
+        let [u, v] = project_point(matrix, corner)?;
+        let p = rect.min + ((egui::pos2(u, v) - uv.min) / uv.size()) * rect.size();
+        if !p.is_finite() {
+            return None;
+        }
+        projected.extend_with(p);
+    }
+    let clipped = projected.intersect(rect);
+    clipped.is_positive().then_some(clipped)
+}
+
+#[test]
+fn projected_bounds_handles_cropped_texture_offscreen_and_invalid_depth() {
+    let m = glam::Mat4::IDENTITY.to_cols_array_2d();
+    let rect = Rect::from_min_max(egui::pos2(10., 10.), egui::pos2(210., 110.));
+    let uv = Rect::from_min_max(egui::pos2(0.25, 0.), egui::pos2(0.75, 1.));
+    let bounds = [[-0.75, -0.5, 0.1], [0.75, 0.5, 0.9]];
+    assert_eq!(
+        projected_bounds(&m, bounds, rect, uv),
+        Some(Rect::from_min_max(
+            egui::pos2(10., 35.),
+            egui::pos2(210., 85.)
+        ))
+    );
+    assert!(projected_bounds(&m, [[0.6, 0., 0.1], bounds[1]], rect, uv).is_none());
+    assert!(projected_bounds(&m, [[0., 0., -0.1], bounds[1]], rect, uv).is_none());
+}
+
 impl State {
     // Preserve completed points when the camera moves. Their old depth stacks,
     // unanswered rays and hover previews are only valid in the original view.
     pub(super) fn sync_view(&mut self, vm: &WorkbenchVm, rect: Rect, cmds: &mut Vec<Cmd>) {
         let new_session = self.project != vm.project || self.measuring != vm.measuring;
+        if new_session || self.selected_point.as_ref().map(|p| p.0) != vm.selection.primary() {
+            self.selected_point = None;
+        }
         if new_session || self.revision != vm.pick_revision || self.view_rect != Some(rect) {
             if self.preview.take().is_some() {
                 cmds.push(Cmd::PreviewViewport(None));
@@ -348,7 +448,7 @@ impl State {
             self.pending = None;
             self.hold = None;
             self.choices = None;
-            self.context_point = None;
+            self.context = None;
             self.cycle = None;
             if new_session {
                 self.project.clone_from(&vm.project);
@@ -360,6 +460,184 @@ impl State {
             }
             self.revision = vm.pick_revision;
             self.view_rect = Some(rect);
+        }
+    }
+
+    pub(super) fn context_menu(
+        &mut self,
+        ui: &Ui,
+        response: &egui::Response,
+        click: Option<(Pos2, [f32; 2])>,
+        vm: &WorkbenchVm,
+        t: &Tokens,
+        d: Density,
+        cmds: &mut Vec<Cmd>,
+    ) {
+        let popup = egui::Popup::context_menu(response);
+        let id = popup.get_id();
+        let now = ui.input(|i| i.time);
+        if let Some((at, uv)) = click {
+            self.pending = None;
+            self.hold = None;
+            self.context = Some(ContextPick::start(at, uv, now, vm, cmds));
+        } else if !popup.is_open()
+            || response.clicked()
+            || (response.contains_pointer() && ui.input(|i| i.pointer.any_pressed()))
+            || ui.input(|i| i.key_pressed(Key::Escape))
+            || ui.memory(|m| m.top_modal_layer().is_some())
+            || !self.context.as_ref().is_some_and(|c| c.current(vm))
+        {
+            self.context = None;
+            if popup.is_open() {
+                egui::Popup::close_id(ui.ctx(), id);
+            }
+            return;
+        }
+        let Some(context) = self.context.as_mut() else {
+            return;
+        };
+        let mut choose = None;
+        // 首帧只有拾取提示。提前确定宽度，防止 egui 把后续整张操作
+        // 菜单挤进提示的宽度。矮屏依然能滚动到最后的复制项。
+        let screen = ui.ctx().content_rect().shrink(d.px(12.));
+        let width = d.px(238.).min(screen.width()).max(1.);
+        let height = screen.height().max(1.);
+        let mut items = |ui: &mut Ui| {
+            context.resolve(vm, now, cmds);
+            let Some(hits) = &context.hits else {
+                let wait = PICK_TIMEOUT - (now - context.started);
+                if wait > 0. {
+                    ui.weak("正在拾取构件…");
+                    ui.ctx()
+                        .request_repaint_after(Duration::from_secs_f64(wait));
+                } else {
+                    ui.weak("拾取超时，请重新右键选择");
+                }
+                return;
+            };
+            let Some(hit) = hits.first() else {
+                ui.weak("此处没有可见构件");
+                if ui
+                    .button(format!("{}  适应全部", ph::CORNERS_OUT))
+                    .clicked()
+                {
+                    cmds.push(Cmd::Model(ModelAction::FitAll));
+                    ui.close();
+                }
+                return;
+            };
+            if ui.button(format!("{}  选择其他…", ph::STACK)).clicked() {
+                choose = Some(Choices {
+                    request: Pending {
+                        id: context.id,
+                        at: context.at,
+                        other: true,
+                        append: append(ui.input(|i| i.modifiers)),
+                    },
+                    hits: hits.clone(),
+                    cursor: 0,
+                    replace: None,
+                });
+                ui.close();
+            }
+            if vm.measuring {
+                return;
+            }
+            ui.separator();
+            let target = hit.refno;
+            let primary = vm.selection.primary() == Some(target);
+            let row = match &vm.tree {
+                crate::vm::TreeVm::Ready(rows) if !primary => {
+                    rows.iter().find(|r| r.refno == target)
+                }
+                _ => None,
+            };
+            let (noun, next_visible, branch) = if primary {
+                (
+                    vm.selection_noun.as_deref(),
+                    vm.selection_next_visible,
+                    vm.selection_branch,
+                )
+            } else if let Some(row) = row {
+                (
+                    Some(row.noun.as_str()),
+                    row.next_visible,
+                    row.dimension_branch,
+                )
+            } else {
+                (None, false, None)
+            };
+            super::tree::element_menu(
+                ui,
+                vm,
+                t,
+                d,
+                target,
+                noun.or(Some(&hit.noun)),
+                &vm.room_refnos,
+                next_visible,
+                &context.selection.to_vec(),
+                &vm.rooms,
+                super::tree::ElementDimensions {
+                    branch,
+                    layer: &vm.dimensions,
+                },
+                true,
+                vm.regen_busy,
+                cmds,
+                false,
+            );
+        };
+        popup.width(width).show(|ui| {
+            ui.set_width(width);
+            ui.set_max_height(height);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .min_scrolled_height(1.)
+                .max_height(height)
+                .show(ui, &mut items);
+        });
+        if choose.is_some() {
+            self.choices = choose;
+            cmds.push(Cmd::HoverViewport(None));
+        }
+        if !egui::Popup::is_id_open(ui.ctx(), id) {
+            self.context = None;
+        }
+    }
+
+    pub(super) fn choosing(&self) -> bool {
+        self.choices.is_some() || self.pending.as_ref().is_some_and(|p| p.other)
+    }
+
+    pub(super) fn selection_anchor(
+        &self,
+        vm: &WorkbenchVm,
+        rect: Rect,
+        uv: Rect,
+    ) -> super::selection_toolbar::Anchor {
+        let (Some(matrix), Some(primary)) =
+            (vm.measurement_projection.as_ref(), vm.selection.primary())
+        else {
+            return Default::default();
+        };
+        let bounds = vm
+            .selection_bounds_mm
+            .filter(|(id, _)| *id == primary || vm.selection.contains(*id))
+            .map(|(_, b)| b);
+        let point = self
+            .selected_point
+            .filter(|(id, _)| *id == primary)
+            .map(|(_, p)| p)
+            .or_else(|| {
+                bounds.map(|[lo, hi]| std::array::from_fn(|axis| lo[axis] * 0.5 + hi[axis] * 0.5))
+            })
+            .and_then(|p| project_point(matrix, p))
+            .and_then(|p| super::view3d::texture_uv_to_view(rect, uv, p));
+        let bounds = bounds.and_then(|b| projected_bounds(matrix, b, rect, uv));
+        super::selection_toolbar::Anchor {
+            point: point.or_else(|| bounds.map(|b| b.center())),
+            bounds,
         }
     }
 
@@ -383,8 +661,7 @@ impl State {
         now: f64,
         cmds: &mut Vec<Cmd>,
     ) {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = next_pick_id();
         self.requested_at = now;
         self.pending = Some(Pending {
             id,
@@ -430,6 +707,7 @@ impl State {
         if vm.selection.is_empty() {
             self.anchor = Some((request.at, rect, hit.point_mm));
         }
+        self.selected_point = Some((hit.refno, hit.point_mm));
         cmds.push(Cmd::ChooseViewport {
             refno: hit.refno,
             append: request.append,
@@ -868,6 +1146,112 @@ mod tests {
         }
     }
     #[test]
+    fn right_click_uses_front_hit_for_focus_and_preserves_the_group_and_range_anchor() {
+        let order = [RefU64(5), RefU64(7), RefU64(9)];
+        let mut selection = Selection::from_ordered(&order[1..]);
+        selection.set_primary(order[2]);
+        let mut vm = WorkbenchVm {
+            selection: selection.clone(),
+            ..Default::default()
+        };
+        let mut cmds = Vec::new();
+        let mut menu = ContextPick::start(Pos2::ZERO, [0.4, 0.3], 1., &vm, &mut cmds);
+        assert!(matches!(&cmds[..], [Cmd::PickViewport(r)] if r.id == menu.id));
+        cmds.clear();
+        vm.pick_result = Some(crate::vm::PickResult {
+            id: menu.id,
+            hits: vec![hit(7), hit(9)],
+        });
+        menu.resolve(&vm, 1.1, &mut cmds);
+        assert!(cmds.is_empty());
+        assert_eq!(menu.hits.as_deref().unwrap()[0].refno, order[1]);
+        assert_eq!(*menu.selection, selection);
+        let mut extended = (*menu.selection).clone();
+        extended.range(&order, order[0]);
+        assert_eq!(extended.to_vec(), order[..2]);
+        let mut other = ContextPick::start(Pos2::ZERO, [0.2, 0.5], 2., &vm, &mut cmds);
+        cmds.clear();
+        other.resolve(&vm, 2.1, &mut cmds);
+        assert!(other.hits.is_none() && cmds.is_empty());
+        vm.pick_result = Some(crate::vm::PickResult {
+            id: other.id,
+            hits: vec![hit(5), hit(7)],
+        });
+        other.resolve(&vm, 2.2, &mut cmds);
+        other.resolve(&vm, 2.3, &mut cmds);
+        assert_eq!(cmds, vec![Cmd::SelectElement(order[0])]);
+        assert_eq!(*other.selection, Selection::single(order[0]));
+        vm.selection = Selection::single(order[0]);
+        assert!(other.current(&vm));
+        assert!(!menu.current(&vm));
+    }
+
+    #[test]
+    fn context_pick_ignores_stale_rays_misses_and_measurement_selection() {
+        for case in [
+            "empty",
+            "late",
+            "measurement",
+            "account",
+            "refresh",
+            "primary",
+            "project",
+            "camera",
+            "size",
+        ] {
+            let mut vm = WorkbenchVm {
+                selection: Selection::from_ordered(&[RefU64(2), RefU64(3)]),
+                measuring: case == "measurement",
+                ..Default::default()
+            };
+            let mut state = State::default();
+            let mut cmds = Vec::new();
+            state.sync_view(&vm, Rect::EVERYTHING, &mut cmds);
+            let menu = ContextPick::start(Pos2::ZERO, [0.4, 0.3], 1., &vm, &mut cmds);
+            vm.pick_result = Some(crate::vm::PickResult {
+                id: menu.id,
+                hits: if case == "empty" {
+                    vec![]
+                } else {
+                    vec![hit(5)]
+                },
+            });
+            state.context = Some(menu);
+            cmds.clear();
+            let mut rect = Rect::EVERYTHING;
+            match case {
+                "account" => vm.account_epoch += 1,
+                "refresh" => vm.refresh_generation += 1,
+                "primary" => vm.selection.set_primary(RefU64(2)),
+                "project" => vm.project.push('B'),
+                "camera" => vm.pick_revision += 1,
+                "size" => rect = Rect::NOTHING,
+                _ => {}
+            }
+            state.sync_view(&vm, rect, &mut cmds);
+            if let Some(c) = &mut state.context {
+                c.resolve(
+                    &vm,
+                    if case == "late" {
+                        1. + PICK_TIMEOUT
+                    } else {
+                        1.3
+                    },
+                    &mut cmds,
+                );
+                assert_eq!(
+                    c.hits.is_some(),
+                    matches!(case, "empty" | "measurement"),
+                    "{case}"
+                );
+            } else {
+                assert!(matches!(case, "project" | "camera" | "size"));
+            }
+            assert!(cmds.is_empty(), "{case}: {cmds:?}");
+        }
+    }
+
+    #[test]
     fn unnamed_hits_keep_model_type_and_only_one_reference() {
         let mut h = hit(9);
         let id = h.refno.to_e3d_id();
@@ -1048,4 +1432,24 @@ mod tests {
         let after = Rect::from_min_size(Pos2::ZERO, vec2(800., 500.));
         assert!((anchor_shift(egui::pos2(600., 200.), before, after) + 0.3).abs() < 1e-6);
     }
+}
+
+#[test]
+fn missing_primary_keeps_the_visible_member_clear_without_changing_the_selection() {
+    let mut vm = WorkbenchVm::default();
+    vm.measurement_projection = Some(glam::Mat4::IDENTITY.to_cols_array_2d());
+    vm.selection = crate::vm::Selection::from_ordered(&[crate::RefU64(1), crate::RefU64(2)]);
+    let bounds = [[-0.25, -0.25, 0.1], [0.25, 0.25, 0.9]];
+    vm.selection_bounds_mm = Some((crate::RefU64(1), bounds));
+    let state = State::default();
+    let rect = Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(800., 600.));
+    let anchor = state.selection_anchor(
+        &vm,
+        rect,
+        Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+    );
+    assert!(anchor.bounds.unwrap().contains(rect.center()));
+    assert_eq!(vm.selection.primary(), Some(crate::RefU64(2)));
+    vm.selection_bounds_mm = Some((crate::RefU64(3), bounds));
+    assert!(state.selection_anchor(&vm, rect, rect).point.is_none());
 }

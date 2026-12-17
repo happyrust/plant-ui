@@ -15,7 +15,8 @@ use crate::{
     model_update::BatchStatus,
     style::{
         theme_tokens::Font,
-        tokens::{Density, Tokens, space},
+        tokens::{Density, Status, Tokens, space},
+        widgets,
     },
     task_queue::{KIND_DATA_BATCH, TaskEntry, Vm},
 };
@@ -658,6 +659,7 @@ impl State {
         let mut submit = std::mem::take(&mut self.run_site_query);
         let mut toggle = false;
         let mut roundoff_changed = false;
+        let mut retry = false;
         ui.spacing_mut().item_spacing.y = d.px(space::S1);
         ui.add_space(d.px(space::S1));
         // 底栏扣除页签后约 160 点高，查到结果后让出空间。换页和切换口径不展开表单。
@@ -676,7 +678,15 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 ui.label("DB 号");
                 let before = self.db.clone();
-                ui.add(TextEdit::singleline(&mut self.db).desired_width(d.px(72.0)));
+                widgets::text_input(
+                    ui,
+                    t,
+                    d,
+                    ui.scope_id().with("increment-db"),
+                    &mut self.db,
+                    "DB",
+                    d.px(86.),
+                );
                 ComboBox::from_id_salt("view-dbs")
                     .selected_text("选择库")
                     .show_ui(ui, |ui| {
@@ -870,7 +880,7 @@ impl State {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            if collapsed && ui.button("修改筛选").clicked() {
+            if collapsed && ui.add(widgets::button(t, d, "修改筛选")).clicked() {
                 self.editing = true;
             }
             toggle |= ui
@@ -894,13 +904,19 @@ impl State {
                     .checkbox(&mut self.units_by_ref, "按最小交付单元查看")
                     .changed();
             }
-            if !collapsed {
-                submit |= ui
-                    .add(
-                        egui::Button::new(RichText::new("查询").color(t.accent_ink))
-                            .fill(t.accent_strong),
-                    )
-                    .clicked();
+            let busy = self.waiting_for_window.is_some()
+                || self.request.is_some() && result.is_none() && !self.editing;
+            if !collapsed || busy {
+                let failed = !edited && matches!(result, Some(Err(_)));
+                let label = if failed { "重试" } else { "查询" };
+                if ui
+                    .add_enabled(!busy, widgets::button(t, d, label).primary().loading(busy))
+                    .on_disabled_hover_text("正在查询")
+                    .clicked()
+                {
+                    retry = failed;
+                    submit = true;
+                }
                 if report.is_some() && ui.button("收起筛选").clicked() {
                     self.editing = false;
                 }
@@ -922,6 +938,10 @@ impl State {
                     "按名称只显示变化的最小交付单元，隐藏纯换号。未指定范围时优先看最近已入库批次。",
                 );
             }
+        }
+        if retry && let Some(q) = &self.request {
+            self.submit(vm, pin, q.cursor, cmds);
+            return;
         }
         // 单独切换尾差时先复查同一会话对。后续仍按原有节奏跟随新的入库批次。
         if roundoff_changed && !edited && !submit && !toggle && pin.is_some() {
@@ -972,7 +992,7 @@ impl State {
             return;
         }
         if let Some(e) = &self.error {
-            ui.colored_label(t.danger, e);
+            query_error(ui, t, d, "请检查筛选条件", e);
             return;
         }
         let Some(q) = &self.request else {
@@ -996,7 +1016,14 @@ impl State {
                     (self.next_window_check - now).clamp(1.0, 10.0),
                 ));
             if let Some(error) = &windows.error {
-                ui.colored_label(t.warn, format!("检查新批次失败，保留上次结果。{error}"));
+                widgets::notice(
+                    ui,
+                    t,
+                    d,
+                    Status::Warn,
+                    "检查新批次失败，保留上次结果",
+                    error,
+                );
             }
         }
         match result {
@@ -1005,7 +1032,7 @@ impl State {
                 ui.label("正在读取历史保存并比较…");
             }
             Some(Err(e)) => {
-                ui.colored_label(t.danger, e);
+                query_error(ui, t, d, "增量查询失败", e);
             }
             // 紧凑底栏编辑条件时只显示表单，避免旧结果的工具栏被截在底边。
             Some(Ok(_)) if self.editing && ui.available_height() < d.px(95.) => {}
@@ -1020,6 +1047,16 @@ impl State {
                 }
             }
         }
+    }
+}
+
+// 默认底栏留给反馈的空间只有一行，先显示可操作的原因。
+fn query_error(ui: &mut Ui, t: &Tokens, d: Density, title: &str, detail: &str) {
+    if ui.available_height() < d.px(52.) {
+        ui.add(egui::Label::new(RichText::new(detail).color(t.danger)).truncate())
+            .on_hover_text(detail);
+    } else {
+        widgets::notice(ui, t, d, Status::Error, title, detail);
     }
 }
 

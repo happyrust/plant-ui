@@ -1293,6 +1293,8 @@ pub struct Vm {
     /// 欠账那一段整段不画——不是「欠账清零」，是这一档不存在了；缺省 `false`，
     /// 老服务端一切照旧。
     pub pending_unsupported: bool,
+    /// A failed refresh retains the previous read-only list but must not permit a stale retry.
+    pub pending_stale: bool,
     /// 已登记的库及其异常 / 阻断 / 排除标志。队列里没有这些行，它们进「本期不执行」。
     pub dbnums: Vec<DbnumStatus>,
     /// 逐单元明细，按 task_id 分桶。
@@ -1449,6 +1451,7 @@ impl Vm {
         self.health = poll.health;
         // 端点不在 = 这一档服务端已经没有了：清空并记下来，欠账段整段不画。
         // 真取不到才沿用上一份快照（那是「暂时看不见」，不是「没有」）。
+        self.pending_stale = !poll.pending_known || poll.pending_unsupported;
         self.pending_unsupported = poll.pending_unsupported;
         if self.pending_unsupported {
             self.pending.clear();
@@ -2178,6 +2181,125 @@ pub fn dead_letters(vm: &Vm) -> usize {
     vm.pending.iter().filter(|unit| unit.dead).count()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskNotice {
+    pub task_id: String,
+    pub dbnum: u32,
+    pub phase: Phase,
+    pub note: String,
+    pub finished: Option<String>,
+}
+
+impl TaskNotice {
+    pub fn issue(&self) -> bool {
+        matches!(self.phase, Phase::Failed | Phase::Partial)
+    }
+    fn from_row(row: &RowVm, entry: Option<&TaskEntry>) -> Self {
+        let outcome = entry.and_then(|e| e.result.as_ref());
+        let issue = matches!(row.phase, Phase::Failed | Phase::Partial);
+        let detail = outcome
+            .and_then(|o| {
+                o.units
+                    .iter()
+                    .filter(|u| u.status == UnitStatus::Failed)
+                    .find_map(|u| u.message.as_deref().filter(|m| !m.trim().is_empty()))
+            })
+            .or_else(|| {
+                outcome
+                    .and_then(|o| o.batch.as_ref()?.message.as_deref())
+                    .filter(|m| !m.trim().is_empty())
+            })
+            .or_else(|| {
+                outcome
+                    .and_then(|o| o.detail.as_deref())
+                    .filter(|m| !m.trim().is_empty())
+            });
+        let note = if issue {
+            detail.filter(|v| !v.trim().is_empty())
+        } else {
+            None
+        }
+        .or_else(|| (!row.note.trim().is_empty()).then_some(row.note.as_str()))
+        .or(row.verdict_note.as_deref())
+        .unwrap_or(if issue {
+            "服务未返回失败原因，可查看任务日志"
+        } else {
+            ""
+        });
+        Self {
+            task_id: row.task_id.clone(),
+            dbnum: row.dbnum,
+            phase: row.phase,
+            note: note.trim().chars().take(768).collect(),
+            finished: entry.and_then(|e| e.finished_at.as_deref()).and_then(hhmm),
+        }
+    }
+}
+
+impl Vm {
+    pub fn retry_current(&self, dbnum: u32, root: &str) -> bool {
+        self.loaded
+            && !self.monitoring_off
+            && !self.pending_stale
+            && !self.pending_unsupported
+            && self.error.is_none()
+            && self.tasks_error.is_none()
+            && self.can_execute()
+            && !root.trim().is_empty()
+            && self
+                .pending
+                .iter()
+                .any(|u| u.dbnum == dbnum && u.root_refno == root)
+    }
+
+    pub(crate) fn notification_targets(&self, notice: &TaskNotice) -> Vec<&PendingModelUnit> {
+        if !notice.issue()
+            || !self.loaded
+            || self.monitoring_off
+            || self.pending_stale
+            || self.pending_unsupported
+            || self.error.is_some()
+            || self.tasks_error.is_some()
+        {
+            return Vec::new();
+        }
+        let Some(entry) = self.task(&notice.task_id).filter(|e| {
+            e.dbnum == Some(notice.dbnum)
+                && !self.project.trim().is_empty()
+                && e.project == self.project
+                && matches!(e.state.as_str(), "partial" | "failed")
+        }) else {
+            return Vec::new();
+        };
+        let Some(outcome) = entry
+            .result
+            .as_ref()
+            .filter(|o| !o.is_absorbed() && (o.project.is_empty() || o.project == self.project))
+        else {
+            return Vec::new();
+        };
+        let Some(batch) = outcome
+            .batch
+            .as_ref()
+            .filter(|b| b.dbnum == notice.dbnum && b.status != BatchStatus::Failed)
+        else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        outcome
+            .units
+            .iter()
+            .filter(|unit| {
+                unit.status == UnitStatus::Failed
+                    && unit.dbnum == notice.dbnum
+                    && !unit.root_refno.trim().is_empty()
+                    && seen.insert(unit.root_refno.as_str())
+            })
+            .filter_map(|unit| pending_for_task(&self.pending, notice.dbnum, batch.end_sesno, unit))
+            .collect()
+    }
+}
+
 /// 状态栏那一格要的几个数。与面板共用同一份行推导——同一组数字两处各数各的，
 /// 迟早会对不上。
 pub fn status(vm: &Vm) -> crate::vm::QueueStatusVm {
@@ -2208,10 +2330,15 @@ pub fn status(vm: &Vm) -> crate::vm::QueueStatusVm {
     recent.reverse();
     recent.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     let mut recent_tasks = Vec::new();
+    let mut ids = HashSet::new();
     for (_, row) in recent {
-        if !recent_tasks.iter().any(|(_, id, _)| id == &row.task_id) {
-            recent_tasks.push((row.dbnum, row.task_id.clone(), row.phase));
-            if recent_tasks.len() == 5 {
+        if ids.insert(row.task_id.as_str()) {
+            let entry = tasks.get(row.task_id.as_str()).copied();
+            if entry.is_some_and(|e| !e.project.is_empty() && e.project != vm.project) {
+                continue;
+            }
+            recent_tasks.push(TaskNotice::from_row(row, entry));
+            if recent_tasks.len() == 20 {
                 break;
             }
         }
@@ -2224,6 +2351,7 @@ pub fn status(vm: &Vm) -> crate::vm::QueueStatusVm {
         .map(|(_, r)| (r.dbnum, r.task_id.clone()));
     crate::vm::QueueStatusVm {
         latest,
+        project: vm.project.clone(),
         recent_tasks,
         incident,
         unavailable: vm.error.is_some() || vm.tasks_error.is_some(),
@@ -2438,7 +2566,26 @@ impl State {
         self.in_flight.remove(root_refno);
     }
 
-    fn settle_retries(&mut self, pending: &[PendingModelUnit]) {
+    pub(crate) fn is_retrying(&self, root: &str) -> bool {
+        self.in_flight.contains_key(root)
+    }
+
+    pub(crate) fn retry_notice(&mut self, vm: &Vm, notice: &TaskNotice, root: &str) -> Option<Cmd> {
+        if self.is_retrying(root) || !vm.retry_current(notice.dbnum, root) {
+            return None;
+        }
+        let unit = vm
+            .notification_targets(notice)
+            .into_iter()
+            .find(|u| u.root_refno == root)?;
+        self.in_flight.insert(root.into(), unit.attempts);
+        Some(Cmd::RetryPendingUnit {
+            dbnum: unit.dbnum,
+            root_refno: root.to_owned(),
+        })
+    }
+
+    pub(crate) fn settle_retries(&mut self, pending: &[PendingModelUnit]) {
         self.in_flight.retain(|root, attempts| {
             pending
                 .iter()
@@ -5016,11 +5163,17 @@ fn pending_line(
         }
         if ui
             .add_enabled(
-                vm.can_execute(),
+                vm.retry_current(unit.dbnum, &unit.root_refno),
                 widgets::button(t, d, "立刻重试").icon(ph::ARROW_COUNTER_CLOCKWISE),
             )
             .on_hover_text("清零重试次数并叫醒调度器；不排新的数据批次，结果等下一拍轮询")
-            .on_disabled_hover_text(execution_disabled_hint(vm))
+            .on_disabled_hover_text(
+                if vm.pending_stale || vm.error.is_some() || vm.tasks_error.is_some() {
+                    "记录尚未刷新，请稍后重试"
+                } else {
+                    execution_disabled_hint(vm)
+                },
+            )
             .clicked()
         {
             in_flight.insert(unit.root_refno.clone(), unit.attempts);
@@ -5315,6 +5468,58 @@ mod tests {
     }
 
     #[test]
+    fn notices_share_retry_locks_and_match_project_batch_and_unit() {
+        use crate::model_update::{Outcome, BatchResult};
+        let mut task = entry("task-a", 6, "partial");
+        task.result = Some(Outcome {
+            batch: Some(BatchResult {
+                dbnum: 6,
+                end_sesno: 22,
+                status: BatchStatus::Applied,
+                ..Default::default()
+            }),
+            units: vec![UnitResult {
+                dbnum: 6,
+                root_refno: "6/2".into(),
+                status: UnitStatus::Failed,
+                message: Some("网格生成超时".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut model = vm(vec![], vec![task]);
+        let mut state = State::default();
+        model.pending.push(PendingModelUnit {
+            dbnum: 6,
+            root_refno: "6/2".into(),
+            source_end_sesno: 21,
+            attempts: 3,
+            ..Default::default()
+        });
+        let notice = status(&model).recent_tasks.remove(0);
+        assert_eq!(notice.note, "网格生成超时");
+        assert!(model.notification_targets(&notice).is_empty());
+        model.pending[0].source_end_sesno = 22;
+        assert_eq!(model.notification_targets(&notice).len(), 1);
+        assert!(matches!(
+            state.retry_notice(&model, &notice, "6/2"),
+            Some(Cmd::RetryPendingUnit { dbnum: 6, .. })
+        ));
+        assert!(state.retry_notice(&model, &notice, "6/2").is_none());
+        state.retry_failed("6/2");
+        model.pending_stale = true;
+        assert!(state.retry_notice(&model, &notice, "6/2").is_none());
+        model.pending_stale = false;
+        model.project = "another".into();
+        assert!(status(&model).recent_tasks.is_empty());
+        assert!(state.retry_notice(&model, &notice, "6/2").is_none());
+        model.project = "ProjAMS".into();
+        model.tasks_error = Some("offline".into());
+        assert!(status(&model).recent_tasks.is_empty());
+        assert!(state.retry_notice(&model, &notice, "6/2").is_none());
+    }
+
+    #[test]
     fn status_uses_finished_time_across_offsets_and_never_guesses_a_missing_task_id() {
         let timed = |id, db, phase, stamp: &str| {
             let mut task = entry(id, db, phase);
@@ -5334,7 +5539,7 @@ mod tests {
             status(&state)
                 .recent_tasks
                 .iter()
-                .map(|t| t.1.as_str())
+                .map(|t| t.task_id.as_str())
                 .collect::<Vec<_>>(),
             ["last", "later", "first"]
         );

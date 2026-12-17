@@ -5,7 +5,7 @@
 //! 再点 B——回到 A 时要的是走之前看到的那一幅，不是刚点中 A 时的。做法是每次入栈 /
 //! 后退 / 前进之前先把当前相机写回当前条目。
 //!
-//! 浏览器语义：站在栈中间做新操作，前向分支截断。纯转视角不入栈（否则每拖一下都进
+//! 浏览器语义：站在栈中间做新操作，前向分支截断。一次相机手势在结束后只记一条（不会每个增量都进
 //! 一条），相机只是条目的一个属性。上限 [`CAP`]，满了丢最老的。
 //!
 //! 这里只有纯逻辑，不认识 Vm 也不认识视口——回放做什么（选中 / 树定位 / 页签 / 相机）
@@ -77,6 +77,25 @@ impl NavHistory {
 
     /// 走一步。先把此刻的相机写回当前条目（前进也要能回到刚才的画面），再移游标，
     /// 交出目标条目的副本；走不动（栈空 / 到头 / 下标越界 / 原地）时 `None`。
+    pub fn camera_move(&mut self, mut entry: NavEntry, start: CameraPose) {
+        if self.navigating || entry.camera == Some(start) {
+            return;
+        }
+        let end = entry.camera;
+        entry.camera = Some(start);
+        self.record(entry.clone(), Some(start));
+        if let Some(cursor) = self.cursor {
+            self.entries.truncate(cursor + 1);
+            self.entries[cursor].camera = Some(start);
+        }
+        entry.camera = end;
+        self.entries.push(entry);
+        if self.entries.len() > CAP {
+            self.entries.remove(0);
+        }
+        self.cursor = Some(self.entries.len() - 1);
+    }
+
     pub fn step(&mut self, step: NavStep, leaving_camera: Option<CameraPose>) -> Option<NavEntry> {
         let cursor = self.cursor?;
         let target = match step {
@@ -121,10 +140,27 @@ mod tests {
 
     fn cam(x: f32) -> Option<CameraPose> {
         Some(CameraPose {
+            ortho_height: None,
             position: [x, 0.0, 0.0],
             rotation: [0.0, 0.0, 0.0, 1.0],
             focus: [0.0; 3],
         })
+    }
+
+    #[test]
+    fn one_camera_gesture_is_one_reversible_step() {
+        let mut history = NavHistory::default();
+        let mut item = entry(9);
+        item.camera = cam(7.);
+        history.camera_move(item.clone(), cam(2.).unwrap());
+        assert_eq!(history.entries().len(), 2);
+        assert_eq!(history.step(NavStep::Back, None).unwrap().camera, cam(2.));
+        assert_eq!(
+            history.step(NavStep::Forward, None).unwrap().camera,
+            cam(7.)
+        );
+        history.camera_move(item, cam(7.).unwrap());
+        assert_eq!(history.entries().len(), 2);
     }
 
     fn primary(entry: &NavEntry) -> u64 {

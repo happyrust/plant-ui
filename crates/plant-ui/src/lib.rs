@@ -187,8 +187,11 @@ pub enum CameraGesture {
 ///
 /// 导航历史记的就是它——「回到上一次操作的地方」里的「地方」有一半是相机。
 /// 三个量缺一不可：只记姿态回不到原位，只记位置转起来会绕错心。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CameraPose {
+    /// Vertical span in world units. None selects a perspective camera.
+    #[serde(default)]
+    pub ortho_height: Option<f32>,
     pub position: [f32; 3],
     /// 四元数 `(x, y, z, w)`。
     pub rotation: [f32; 4],
@@ -596,6 +599,7 @@ pub enum Cmd {
     /// 与 `SnapView` 走同一条 0.3s 插值动画，中途任何手势立即让位。绘制层不会发它
     /// ——它和 `ResizeViewport` / `SetViewportGrid` 一样，只是借这条队列过路。
     RestoreCamera(CameraPose),
+    ToggleProjection,
     /// 模型树上的选择集变更（Ctrl 加减 / Shift 区间）。
     ///
     /// 绘制层算好**结果**整体交出，而不是发「加了谁减了谁」：区间要按可见行序算，
@@ -604,9 +608,12 @@ pub enum Cmd {
     /// 定位到元素：选中它、把树上挡着的祖先一路展开、再把行滚进视野。
     /// 与 `SelectElement` 分开，是因为树上点行本来就看得见，不该跟着跳。
     LocateElement(aios_core::RefU64),
+    /// Reveal the canonical path without changing the selection or camera.
+    RevealTree(aios_core::RefU64),
+    InspectReference(aios_core::RefU64),
     /// 展开 / 折叠模型树节点；子层未加载时由 App 侧懒加载。
     ToggleExpand(aios_core::RefU64),
-    FilterTree(String),
+    FilterTree(String, workbench::tree::TreeScope),
     /// 属性面板提交了一次改值（回车或失焦）。`attr` 是真实属性名，
     /// `value` 是已按类型校验过的显示串。
     EditAttr {
@@ -743,6 +750,7 @@ pub enum Cmd {
     OpenAbout,
     /// 手动刷新模型后端与数据服务版本信息。
     RefreshVersions,
+    RefreshAccount,
     /// 打开三维数据发布任务窗。
     OpenDataPublish,
     OpenManualDataPublish,

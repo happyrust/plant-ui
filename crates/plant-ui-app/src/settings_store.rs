@@ -283,13 +283,20 @@ pub fn browser_look() -> Option<plant_ui::ViewportLook> {
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct BrowserPreferences {
+    #[serde(default)]
+    shortcuts: plant_ui::settings::shortcuts::Bindings,
     theme: plant_ui::settings::Theme,
     #[serde(default)]
     e3d_background: bool,
     #[serde(default)]
     selection_appearance: plant_ui::settings::SelectionAppearance,
     density: plant_ui::style::tokens::Density,
+    #[serde(default)]
     tree_full_names: bool,
+    #[serde(default)]
+    selection_toolbar: Option<bool>,
+    #[serde(default)]
+    follow_selection: bool,
     #[serde(default)]
     tools: plant_ui::workbench::ribbon::Preferences,
 }
@@ -298,11 +305,14 @@ struct BrowserPreferences {
 impl From<&Settings> for BrowserPreferences {
     fn from(s: &Settings) -> Self {
         Self {
+            shortcuts: s.shortcuts.clone(),
             theme: s.theme,
             e3d_background: s.e3d_background,
             selection_appearance: s.selection_appearance,
             density: s.density,
             tree_full_names: s.tree_full_names,
+            selection_toolbar: Some(s.selection_toolbar),
+            follow_selection: s.follow_selection,
             tools: s.tools.clone(),
         }
     }
@@ -322,11 +332,14 @@ pub fn restore_browser_preferences(s: &mut Settings) {
         && let Ok(Some(text)) = store.get_item(APPEARANCE)
         && let Ok(prefs) = serde_json::from_str::<BrowserPreferences>(&text)
     {
+        s.shortcuts = prefs.shortcuts;
         s.theme = prefs.theme;
         s.e3d_background = prefs.e3d_background;
         s.selection_appearance = prefs.selection_appearance;
         s.density = prefs.density;
         s.tree_full_names = prefs.tree_full_names;
+        s.selection_toolbar = prefs.selection_toolbar.unwrap_or(true);
+        s.follow_selection = prefs.follow_selection;
         s.tools = prefs.tools;
     }
 }
@@ -398,11 +411,22 @@ mod tests {
         );
         let map = payload.as_object_mut().unwrap();
         map.remove("selection_appearance");
+        map.remove("shortcuts");
+        map.remove("selection_toolbar");
+        map.remove("follow_selection");
+        map.remove("tree_full_names");
+        map.insert("density".into(), serde_json::json!("Compact"));
+        map.insert("theme".into(), serde_json::json!("Dark"));
         let previous: super::BrowserPreferences = serde_json::from_value(payload).unwrap();
         assert_eq!(
             previous.selection_appearance,
             SelectionAppearance::default()
         );
+        assert!(!previous.tree_full_names);
+        assert_eq!(previous.theme, plant_ui::settings::Theme::Dark);
+        assert_eq!(previous.density, plant_ui::style::tokens::Density::Compact);
+        assert!(previous.selection_toolbar.unwrap_or(true));
+        assert!(!previous.follow_selection);
         let settings = Settings {
             selection_appearance: SelectionAppearance {
                 style: SelectionStyle::OutlineOnly,
@@ -426,6 +450,9 @@ mod tests {
             read_face: ReadFaceKind::Store,
             tree_source: TreeSourceKind::Db,
             mesh_dir: "D:/models/meshes".into(),
+            shortcuts: Default::default(),
+            selection_toolbar: false,
+            follow_selection: true,
             tree_full_names: true,
             generate_on_display: false,
             e3d_background: true,

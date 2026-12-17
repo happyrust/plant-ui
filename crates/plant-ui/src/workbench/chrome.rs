@@ -5,8 +5,8 @@
 //! 侧，等 M4-4 定下数据边界后再补，宁可少一格。
 
 use egui::{
-    Align, Color32, CornerRadius, Key, KeyboardShortcut, Layout, Margin, Modifiers, PointerButton,
-    Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align, Color32, CornerRadius, Layout, Margin, PointerButton, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -16,6 +16,7 @@ use crate::style::tokens::{Density, Status, Tokens, radius, space};
 use crate::style::widgets;
 use crate::vm::{ModelLoadVm, NavEntryVm, NavHistoryVm, WorkbenchVm};
 use crate::{Cmd, NavStep};
+use crate::settings::shortcuts::{Action, Bindings};
 
 /// 右键列表最多列几条。栈上限 50，全摆出来是一屏菜单；围着游标取最近的十来条，
 /// 再远的多按几次箭头也到得了。
@@ -29,6 +30,8 @@ pub fn title_bar(
     vis: DockVisibility,
     focused: bool,
     search: &mut super::search::State,
+    queue: &crate::task_queue::Vm,
+    retries: &mut crate::task_queue::State,
     cmds: &mut Vec<Cmd>,
 ) {
     // 栏体(Frame)与 hairline 必须严丝合缝：全局 item_spacing.y=6 会把
@@ -95,20 +98,22 @@ pub fn title_bar(
                                 },
                                 focused,
                             ))
-                            .on_hover_text(if focused {
-                                "退出专注视图  F8"
-                            } else {
-                                "专注视图  F8"
-                            })
+                            .on_hover_text(format!(
+                                "{}专注视图  {}",
+                                if focused { "退出" } else { "" },
+                                vm.shortcuts.label(Action::FocusMode)
+                            ))
                             .clicked()
                         {
                             cmds.push(Cmd::ToggleFocusView);
                         }
                     }
+                    if !compact || ui.available_width() > d.px(148.) {
+                        notification_bell(ui, t, d, vm, queue, retries, cmds);
+                    }
                     if !compact {
-                        notification_bell(ui, t, d, vm, cmds);
                         divider(ui, t, d);
-                        user_badge(ui, t, d, vm);
+                        user_badge(ui, t, d, vm, cmds);
                     }
                     divider(ui, t, d);
                     super::search::search_box(ui, t, d, vm, search, cmds);
@@ -165,9 +170,12 @@ pub(super) fn command_bar(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = space::S1;
-                    nav_shortcuts(ui, &vm.nav, cmds);
-                    nav_buttons(ui, t, d, &vm.nav, cmds);
-                    divider(ui, t, d);
+                    nav_shortcuts(ui, vm, cmds);
+                    let tight = ui.available_width() < d.px(548.);
+                    if !tight {
+                        nav_buttons(ui, t, d, &vm.nav, &vm.shortcuts, cmds);
+                        divider(ui, t, d);
+                    }
                     let project = ui.add(command_menu_button(d, "项目", true));
                     let project_popup = egui::Popup::menu(&project);
                     open_menu_marker(ui, t, d, &project, project_popup.is_open());
@@ -191,6 +199,13 @@ pub(super) fn command_bar(
                         //
                         // 重新生成 / 清理跑着的时候也灰。那一趟正在逐个删掉（并重做）库里的产物，
                         // 中间插一次清场重装，重装的是一份删了一半的模型。
+                        if tight {
+                            ui.horizontal(|ui| {
+                                nav_buttons(ui, t, d, &vm.nav, &vm.shortcuts, cmds);
+                                ui.label("视图历史");
+                            });
+                            ui.separator();
+                        }
                         let focused = ribbon.focused();
                         if ui
                             .add(command_menu_action(
@@ -205,7 +220,7 @@ pub(super) fn command_bar(
                                 } else {
                                     "专注视图"
                                 },
-                                "F8",
+                                &vm.shortcuts.label(Action::FocusMode),
                             ))
                             .clicked()
                         {
@@ -318,7 +333,9 @@ pub(super) fn command_bar(
                             ui.close();
                         }
                     });
-                    update_notice_chip(ui, t, d, vm);
+                    if !tight {
+                        update_notice_chip(ui, t, d, vm);
+                    }
 
                     let create = ui.add(command_menu_button(d, "创建", true));
                     let create_popup = egui::Popup::menu(&create);
@@ -414,7 +431,7 @@ pub(super) fn command_bar(
                     });
 
                     divider(ui, t, d);
-                    ribbon.tabs(ui, t, d, cmds);
+                    ribbon.tabs(ui, t, d, vm, cmds);
                 },
             );
             let tools_h = bar_height - d.px(30.);
@@ -729,7 +746,14 @@ fn queue_count(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut
     }
 }
 
-fn nav_buttons(ui: &mut Ui, t: &Tokens, d: Density, nav: &NavHistoryVm, cmds: &mut Vec<Cmd>) {
+fn nav_buttons(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    nav: &NavHistoryVm,
+    keys: &Bindings,
+    cmds: &mut Vec<Cmd>,
+) {
     ui.spacing_mut().item_spacing.x = 2.0;
     for (step, icon) in [
         (NavStep::Back, ph::ARROW_LEFT),
@@ -741,21 +765,28 @@ fn nav_buttons(ui: &mut Ui, t: &Tokens, d: Density, nav: &NavHistoryVm, cmds: &m
         };
         let response = ui
             .add_enabled(target.is_some(), widgets::tool_btn(t, d, icon, false))
-            .on_hover_text(nav_hint(step, target))
-            .on_disabled_hover_text(nav_hint(step, None));
+            .on_hover_text(nav_hint(step, target, keys))
+            .on_disabled_hover_text(nav_hint(step, None, keys));
         if response.clicked() {
             cmds.push(Cmd::Navigate(step));
         }
         // 禁用的那枚接不到右键；栈非空时至少有一枚是亮的，列表从它那儿开。
         if !nav.is_empty() {
-            egui::Popup::context_menu(&response).show(|ui| nav_menu(ui, t, d, nav, cmds));
+            egui::Popup::context_menu(&response).show(|ui| nav_menu(ui, t, d, nav, keys, cmds));
         }
     }
     ui.spacing_mut().item_spacing.x = space::S1;
 }
 
 /// 右键弹出的最近位置列表：新的在上，当前项高亮，点一条直接跳。
-fn nav_menu(ui: &mut Ui, t: &Tokens, d: Density, nav: &NavHistoryVm, cmds: &mut Vec<Cmd>) {
+fn nav_menu(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    nav: &NavHistoryVm,
+    keys: &Bindings,
+    cmds: &mut Vec<Cmd>,
+) {
     ui.set_min_width(d.px(260.0));
     ui.label(
         RichText::new("最近位置")
@@ -800,9 +831,13 @@ fn nav_menu(ui: &mut Ui, t: &Tokens, d: Density, nav: &NavHistoryVm, cmds: &mut 
     }
     ui.separator();
     ui.label(
-        RichText::new("Alt+← / Alt+→ · 鼠标侧键")
-            .font(Font::micro(d))
-            .color(t.text_muted),
+        RichText::new(format!(
+            "{} / {} · 鼠标侧键",
+            keys.label(Action::Back),
+            keys.label(Action::Forward)
+        ))
+        .font(Font::micro(d))
+        .color(t.text_muted),
     );
 }
 
@@ -817,18 +852,21 @@ fn nav_menu_range(len: usize, cursor: usize, rows: usize) -> std::ops::Range<usi
 }
 
 /// `Alt+←` / `Alt+→` 与鼠标侧键。文本框有焦点时不吃键——`Alt+←` 在输入框里另有含义。
-fn nav_shortcuts(ui: &mut Ui, nav: &NavHistoryVm, cmds: &mut Vec<Cmd>) {
-    if ui.memory(|m| m.focused().is_some()) {
+fn nav_shortcuts(ui: &mut Ui, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    if !ui.is_enabled()
+        || vm.shortcuts_blocked
+        || ui.ctx().text_edit_focused()
+        || egui::Popup::is_any_open(ui.ctx())
+        || ui.memory(|m| m.top_modal_layer().is_some())
+        || crate::settings::shortcuts::composing(ui.ctx())
+    {
         return;
     }
-    let (back, forward) = ui.input_mut(|i| {
-        (
-            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::ArrowLeft))
-                || i.pointer.button_released(PointerButton::Extra1),
-            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::ArrowRight))
-                || i.pointer.button_released(PointerButton::Extra2),
-        )
-    });
+    let nav = &vm.nav;
+    let back = vm.shortcuts.consume(ui.ctx(), Action::Back)
+        || ui.input(|i| i.pointer.button_released(PointerButton::Extra1));
+    let forward = vm.shortcuts.consume(ui.ctx(), Action::Forward)
+        || ui.input(|i| i.pointer.button_released(PointerButton::Extra2));
     if back && nav.back_target().is_some() {
         cmds.push(Cmd::Navigate(NavStep::Back));
     }
@@ -838,10 +876,10 @@ fn nav_shortcuts(ui: &mut Ui, nav: &NavHistoryVm, cmds: &mut Vec<Cmd>) {
 }
 
 /// 箭头的 hover 文案：写出目标与快捷键；没有目标就说没有，不留一枚沉默的灰按钮。
-fn nav_hint(step: NavStep, target: Option<&NavEntryVm>) -> String {
+fn nav_hint(step: NavStep, target: Option<&NavEntryVm>, keys: &Bindings) -> String {
     let (verb, key) = match step {
-        NavStep::Back => ("后退", "Alt+←"),
-        _ => ("前进", "Alt+→"),
+        NavStep::Back => ("后退", keys.label(Action::Back)),
+        _ => ("前进", keys.label(Action::Forward)),
     };
     match target {
         Some(entry) => match pane_name(entry.pane) {
@@ -926,7 +964,7 @@ fn version_badge_tooltip(vm: &WorkbenchVm) -> String {
     lines.join("\n")
 }
 
-fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
+fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
     let profile = &vm.user_profile;
     let label_text = profile.badge_label(&vm.user);
     let initial = profile.avatar_initial(&vm.user);
@@ -951,7 +989,7 @@ fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
     };
     let pill_h = d.px(28.0);
 
-    let (rect, resp) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::click());
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
             ui.painter()
@@ -982,7 +1020,37 @@ fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
         }
     }
 
-    resp.on_hover_ui(|ui| user_detail_popup(ui, t, d, vm));
+    let popup =
+        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    if !popup.is_open() {
+        resp.clone().on_hover_text("查看账号与登录状态");
+    }
+    popup.show(|ui| {
+        user_detail_popup(ui, t, d, vm);
+        if vm.account_failed {
+            widgets::notice(
+                ui,
+                t,
+                d,
+                Status::Warn,
+                "无法确认当前会话",
+                "检查数据服务连接后重试。",
+            );
+        }
+        if ui
+            .add_enabled(
+                !vm.account_loading,
+                widgets::button(t, d, "刷新登录状态")
+                    .icon(ph::ARROW_CLOCKWISE)
+                    .loading(vm.account_loading)
+                    .full_width(),
+            )
+            .on_disabled_hover_text("正在读取当前会话")
+            .clicked()
+        {
+            cmds.push(Cmd::RefreshAccount);
+        }
+    });
 }
 
 fn compact_auth_source(raw: &str) -> &str {
@@ -1017,7 +1085,9 @@ fn user_detail_popup(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
     };
     let display = profile.badge_label(&vm.user);
     let two_line_name = !chinese.is_empty() && !account.is_empty() && chinese != account;
-    let card_w = d.px(236.0);
+    let card_w = d
+        .px(276.0)
+        .min((ui.ctx().content_rect().width() - 32.).max(d.px(164.)));
     let header_h = if two_line_name {
         d.px(34.0)
     } else {
@@ -1083,7 +1153,11 @@ fn user_detail_popup(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (status_text, status_kind) = if profile.authenticated {
+                let (status_text, status_kind) = if vm.account_loading {
+                    ("查询中", Status::Info)
+                } else if vm.account_failed {
+                    ("待确认", Status::Warn)
+                } else if profile.authenticated {
                     ("已登录", Status::Success)
                 } else {
                     ("未登录", Status::Neutral)
@@ -1135,7 +1209,7 @@ fn user_detail_popup(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
                     user_detail_row(ui, t, d, "项目", &project_line, true, false);
                 }
                 ui.label(
-                    RichText::new("通过 /forward?token=... 自动登录")
+                    RichText::new("请从项目平台进入工作台完成登录，随后刷新登录状态。")
                         .font(Font::micro(d))
                         .color(t.text_muted),
                 );
@@ -1268,81 +1342,223 @@ fn panel_glyph(ui: &Ui, btn: Rect, side: DockSide, color: Color32, d: Density) {
     painter.rect_filled(dock, CornerRadius::ZERO, color);
 }
 
-fn notification_bell(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
-    use crate::task_queue::Phase;
+fn notification_bell(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    vm: &WorkbenchVm,
+    queue: &crate::task_queue::Vm,
+    retries: &mut crate::task_queue::State,
+    cmds: &mut Vec<Cmd>,
+) {
     let bell = ui
         .add(widgets::tool_btn(t, d, ph::BELL, false))
         .on_hover_text("任务通知");
-    let q = &vm.queue;
-    egui::Popup::menu(&bell).show(|ui| {
-        ui.set_width(d.px(290.).min(ui.ctx().content_rect().width() - 24.));
-        ui.label(
-            RichText::new("任务通知")
-                .font(Font::strong(d))
-                .color(t.text_primary),
-        );
-        let note = if !vm.data_source_ok {
-            Some("数据源未连接")
-        } else if !vm.background_monitoring {
-            Some("后台监控未开启，可在任务队列中查看记录")
-        } else if q.unavailable {
-            Some("队列更新失败，请打开任务队列重试")
-        } else if !q.known {
-            Some("正在获取任务记录…")
-        } else {
-            None
-        };
-        if let Some(msg) = note {
-            ui.label(RichText::new(msg).color(t.text_muted));
-        } else {
-            ui.label(format!(
-                "{}  ·  {} 项待处理或执行中",
-                if q.paused { "已暂停" } else { "队列" },
-                q.active
-            ));
-            if q.recent_tasks.is_empty() {
-                ui.label("当前项目暂无已结束的任务");
-            }
-            for (db, id, phase) in &q.recent_tasks {
-                let label = match phase {
-                    Phase::Succeeded => "已完成",
-                    Phase::Failed => "失败",
-                    Phase::Partial => "部分完成",
-                    _ => continue,
-                };
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).color(phase.tone(t)));
-                    if ui
-                        .button(format!("db{db} · 查看任务"))
-                        .on_hover_text(id)
-                        .clicked()
-                    {
-                        cmds.push(Cmd::RevealTask(id.clone()));
-                        ui.close();
-                    }
-                    if ui.button("日志").clicked() {
-                        super::logs::filter_task(ui.ctx(), id);
-                        cmds.push(Cmd::FocusPane(super::Pane::Logs));
+    egui::Popup::menu(&bell)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let screen = ui.ctx().content_rect().size();
+            ui.set_width(d.px(354.).min((screen.x - 28.).max(180.)));
+            ui.spacing_mut().item_spacing.y = d.px(5.);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("任务通知")
+                        .font(Font::strong(d))
+                        .color(t.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("打开任务队列").clicked() {
+                        cmds.push(Cmd::FocusPane(super::Pane::TaskQueue));
                         ui.close();
                     }
                 });
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(id.as_str())
-                            .font(Font::micro(d))
-                            .color(t.text_muted),
-                    )
-                    .truncate(),
+            });
+            let q = &vm.queue;
+            let project = if vm.project.trim().is_empty() {
+                "未选择项目"
+            } else {
+                &vm.project
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(project)
+                        .font(Font::meta_strong(d))
+                        .color(t.text_secondary),
+                )
+                .truncate(),
+            )
+            .on_hover_text(project);
+            let current = !vm.project.trim().is_empty()
+                && q.project == vm.project
+                && queue.project == vm.project;
+            let note = if !vm.data_source_ok {
+                Some("数据源未连接")
+            } else if !vm.background_monitoring || queue.monitoring_off {
+                Some("后台监控未开启，可在任务队列中查看记录")
+            } else if !current {
+                Some("正在同步当前项目的任务…")
+            } else if q.unavailable {
+                Some("队列更新失败，可重新获取任务记录")
+            } else if !q.known {
+                Some("正在获取任务记录…")
+            } else {
+                None
+            };
+            if let Some(note) = note {
+                ui.label(
+                    RichText::new(note)
+                        .font(Font::body(d))
+                        .color(if q.unavailable { t.warn } else { t.text_muted }),
                 );
+                if vm.background_monitoring
+                    && current
+                    && vm.data_source_ok
+                    && q.unavailable
+                    && ui.button("重新获取").clicked()
+                {
+                    cmds.push(Cmd::ReconnectQueueFeed);
+                }
+                return;
             }
-        }
-        ui.separator();
-        if ui.button("打开任务队列").clicked() {
-            cmds.push(Cmd::FocusPane(super::Pane::TaskQueue));
-            ui.close();
-        }
-    });
+            retries.settle_retries(&queue.pending);
+            let filter_id = bell.id.with(("issues", &vm.project, &vm.access_point.mdb));
+            let mut issues = ui.data(|m| m.get_temp::<bool>(filter_id).unwrap_or_default());
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut issues, false, "最近任务");
+                ui.selectable_value(&mut issues, true, "失败及部分完成");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(widgets::tool_btn(t, d, ph::ARROW_CLOCKWISE, false))
+                        .on_hover_text("刷新队列并重连任务流")
+                        .clicked()
+                    {
+                        cmds.push(Cmd::ReconnectQueueFeed);
+                    }
+                });
+            });
+            ui.data_mut(|m| m.insert_temp(filter_id, issues));
+            ui.label(
+                RichText::new(format!(
+                    "{}  ·  {} 项待处理或执行中  ·  最近 {} 项",
+                    if q.paused { "已暂停" } else { "队列" },
+                    q.active,
+                    q.recent_tasks.len()
+                ))
+                .font(Font::micro(d))
+                .color(t.text_secondary),
+            );
+            let height = (screen.y - bell.rect.bottom() - d.px(168.))
+                .max(d.px(60.))
+                .min(d.px(392.));
+            egui::ScrollArea::vertical()
+                .id_salt((filter_id, issues))
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let mut empty = true;
+                    for n in q.recent_tasks.iter().filter(|n| !issues || n.issue()) {
+                        empty = false;
+                        ui.push_id(&n.task_id, |ui| {
+                            use crate::task_queue::Phase;
+                            let (label, kind) = match n.phase {
+                                Phase::Succeeded => ("已完成", Status::Success),
+                                Phase::Failed => ("失败", Status::Error),
+                                Phase::Partial => ("部分完成", Status::Warn),
+                                _ => return,
+                            };
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(widgets::status_tag(t, d, label, kind));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "db{}  {}",
+                                        n.dbnum,
+                                        n.finished.as_deref().unwrap_or("")
+                                    ))
+                                    .font(Font::meta_strong(d)),
+                                );
+                                if ui.button("查看任务").on_hover_text(&n.task_id).clicked() {
+                                    cmds.push(Cmd::RevealTask(n.task_id.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("日志").clicked() {
+                                    super::logs::filter_task(ui.ctx(), &n.task_id);
+                                    cmds.push(Cmd::FocusPane(super::Pane::Logs));
+                                    ui.close();
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&n.task_id)
+                                        .font(Font::mono_micro(d))
+                                        .color(t.text_muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&n.task_id);
+                            if !n.note.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&n.note).font(Font::body(d)).color(
+                                            if n.issue() {
+                                                t.text_primary
+                                            } else {
+                                                t.text_secondary
+                                            },
+                                        ),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            }
+                            let targets = queue.notification_targets(n);
+                            for unit in targets.iter().take(3) {
+                                ui.horizontal_wrapped(|ui| {
+                                    if retries.is_retrying(&unit.root_refno) {
+                                        ui.label("重试已提交，等待刷新");
+                                    } else if ui
+                                        .add_enabled(
+                                            queue.can_execute(),
+                                            widgets::button(t, d, "重试")
+                                                .icon(ph::ARROW_COUNTER_CLOCKWISE),
+                                        )
+                                        .on_hover_text("仅重试此交付单元，清零重试次数")
+                                        .on_disabled_hover_text(
+                                            queue
+                                                .execution_blocked_reason()
+                                                .unwrap_or("当前项目或服务身份不匹配"),
+                                        )
+                                        .clicked()
+                                        && let Some(cmd) =
+                                            retries.retry_notice(queue, n, &unit.root_refno)
+                                    {
+                                        cmds.push(cmd);
+                                    }
+                                    ui.label(
+                                        RichText::new(&unit.root_refno)
+                                            .font(Font::mono_meta(d))
+                                            .color(t.text_secondary),
+                                    );
+                                });
+                            }
+                            if targets.len() > 3 {
+                                ui.weak(format!(
+                                    "另有 {} 项，可在任务详情中重试",
+                                    targets.len() - 3
+                                ));
+                            }
+                        });
+                    }
+                    if empty {
+                        ui.label(if issues {
+                            "最近任务中没有失败或部分完成的记录"
+                        } else {
+                            "当前项目暂无已结束的任务"
+                        });
+                    }
+                });
+        });
 }
 
 fn command_menu_button(d: Density, label: &str, has_popup: bool) -> egui::Button<'static> {
@@ -1441,7 +1657,7 @@ mod tests {
             pane: Some(Pane::Properties),
         };
         assert_eq!(
-            nav_hint(NavStep::Back, Some(&entry)),
+            nav_hint(NavStep::Back, Some(&entry), &Default::default()),
             "后退到 PANE /1RS03TT9204P · 属性 (Alt+←)"
         );
         let no_pane = NavEntryVm {
@@ -1449,11 +1665,17 @@ mod tests {
             ..entry
         };
         assert_eq!(
-            nav_hint(NavStep::Forward, Some(&no_pane)),
+            nav_hint(NavStep::Forward, Some(&no_pane), &Default::default()),
             "前进到 PANE /1RS03TT9204P (Alt+→)"
         );
-        assert_eq!(nav_hint(NavStep::Back, None), "没有可后退的位置");
-        assert_eq!(nav_hint(NavStep::Forward, None), "没有可前进的位置");
+        assert_eq!(
+            nav_hint(NavStep::Back, None, &Default::default()),
+            "没有可后退的位置"
+        );
+        assert_eq!(
+            nav_hint(NavStep::Forward, None, &Default::default()),
+            "没有可前进的位置"
+        );
     }
 
     /// 右键列表围着游标取一段：短栈全列；长栈里游标居中，靠边时向另一侧补齐到
@@ -1619,6 +1841,8 @@ mod tests {
                                     Default::default(),
                                     false,
                                     &mut search,
+                                    &Default::default(),
+                                    &mut Default::default(),
                                     &mut Vec::new(),
                                 );
                             });
@@ -1681,7 +1905,18 @@ mod tests {
         let mut search = crate::workbench::search::State::default();
         let rendered = crate::workbench::painted_text(|ui| {
             let mut cmds = Vec::new();
-            super::title_bar(ui, &t, d, &vm, vis, false, &mut search, &mut cmds);
+            super::title_bar(
+                ui,
+                &t,
+                d,
+                &vm,
+                vis,
+                false,
+                &mut search,
+                &Default::default(),
+                &mut Default::default(),
+                &mut cmds,
+            );
             super::command_bar(ui, &t, d, &vm, &mut Default::default(), &mut cmds);
         });
         assert!(rendered.contains("三维布置平台"), "{rendered}");

@@ -151,6 +151,8 @@ pub struct SelectionSummary {
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkbenchVm {
+    pub shortcuts: crate::settings::shortcuts::Bindings,
+    pub shortcuts_blocked: bool,
     /// 项目名（标题栏芯片 + 状态栏）。
     pub project: String,
     /// 项目代号（标题栏 + 状态栏），等宽渲染。
@@ -159,6 +161,11 @@ pub struct WorkbenchVm {
     pub user: String,
     /// 当前用户的详细信息（标题栏右侧 user 徽章 hover 展示）。
     pub user_profile: UserProfileVm,
+    pub account_loading: bool,
+    pub account_failed: bool,
+    pub account_epoch: u64,
+    pub hole_import_error: Option<String>,
+    pub hole_picking: bool,
     /// 数据源是否就绪（状态栏指示点）。
     pub data_source_ok: bool,
     /// 数据树、属性与三维都越过同一个增量刷新屏障后递增。自动化用它确认自己
@@ -200,6 +207,7 @@ pub struct WorkbenchVm {
     pub tree: TreeVm,
     /// Empty unless the user is filtering the already downloaded tree.
     pub tree_filter: String,
+    pub tree_scope: crate::workbench::tree::TreeScope,
     pub tree_matches: Vec<RefU64>,
     pub isolated: bool,
     /// One frame of ordered, visible, distinct ray intersections. Some(empty)
@@ -209,6 +217,9 @@ pub struct WorkbenchVm {
     pub pick_revision: u64,
     pub measuring: bool,
     /// Column-major world-to-clip transform of the current 3D texture.
+    pub camera_pose: Option<crate::CameraPose>,
+    pub hide_selection_toolbar: bool,
+    pub selection_bounds_mm: Option<(RefU64, [[f32; 3]; 2])>,
     pub measurement_projection: Option<[[f32; 4]; 4]>,
     pub selection_summary: Vec<SelectionSummary>,
     /// 属性视图（M1-3）。
@@ -390,7 +401,8 @@ impl ModelLoadVm {
 pub struct QueueStatusVm {
     /// Last finished batch and newest incident from this project's filtered snapshot.
     pub latest: Option<(u32, crate::task_queue::Phase)>,
-    pub recent_tasks: Vec<(u32, String, crate::task_queue::Phase)>,
+    pub project: String,
+    pub recent_tasks: Vec<crate::task_queue::TaskNotice>,
     pub incident: Option<(u32, String)>,
     pub unavailable: bool,
     /// 还没干完的行数：运行中 + 排队中。
@@ -819,6 +831,10 @@ impl RowVisibility {
 /// 绘制层逐帧只读——万行级列表每帧重建才是卡顿的来源。
 #[derive(Debug, Clone)]
 pub struct TreeRowVm {
+    /// Full path identity, including repeated GPSET occurrences.
+    pub path_id: u64,
+    pub load_failed: bool,
+    pub visibility_unknown: bool,
     pub refno: RefU64,
     /// 层级深度（SITE 为 0）。
     pub depth: u16,
@@ -959,6 +975,33 @@ pub struct PropRowVm {
     pub kind: PropKind,
     /// unset / 空值以弱化色渲染。
     pub muted: bool,
+}
+
+impl PropRowVm {
+    pub fn restricted(&self) -> bool {
+        let attr = self.attr.trim_start_matches(':').to_ascii_uppercase();
+        [
+            "PASSWORD",
+            "PASSWD",
+            "SECRET",
+            "TOKEN",
+            "CREDENTIAL",
+            "API_KEY",
+            "PRIVATE_KEY",
+            "密码",
+            "密钥",
+        ]
+        .iter()
+        .any(|key| attr.contains(key) || self.key.to_ascii_uppercase().contains(key))
+            || matches!(
+                self.value.trim(),
+                "无权限" | "无权查看" | "受限" | "权限不足" | "access denied" | "Access denied"
+            )
+    }
+
+    pub fn can_edit(&self) -> bool {
+        self.kind.editable() && !self.restricted()
+    }
 }
 
 /// 值的可编辑形态（对应数据层的 `AttrKind`）。
