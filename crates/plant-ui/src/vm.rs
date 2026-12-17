@@ -151,6 +151,8 @@ pub struct SelectionSummary {
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkbenchVm {
+    pub shortcuts: crate::settings::shortcuts::Bindings,
+    pub shortcuts_blocked: bool,
     /// 项目名（标题栏芯片 + 状态栏）。
     pub project: String,
     /// 项目代号（标题栏 + 状态栏），等宽渲染。

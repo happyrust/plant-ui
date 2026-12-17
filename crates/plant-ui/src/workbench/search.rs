@@ -158,6 +158,8 @@ pub fn search_box(
     // before the dock can interpret it as "clear tree filter".
     if ui.is_enabled()
         && ui.memory(|m| m.top_modal_layer().is_none())
+        && !crate::settings::shortcuts::composing(ui.ctx())
+        && !vm.shortcuts_blocked
         && (focused || state.open || ui.memory(|m| m.had_focus_last_frame(id)))
     {
         ui.input_mut(|i| {
@@ -172,7 +174,15 @@ pub fn search_box(
             }
         });
     }
-    let text_rect = frame_and_text_rect(ui, t, d, rect, focused, state.input.is_empty());
+    let text_rect = frame_and_text_rect(
+        ui,
+        t,
+        d,
+        rect,
+        focused,
+        state.input.is_empty(),
+        &vm.shortcuts,
+    );
     let hint = if text_rect.width() >= d.px(104.0) {
         "搜索名称或参考号"
     } else {
@@ -284,6 +294,7 @@ fn frame_and_text_rect(
     rect: Rect,
     focused: bool,
     empty: bool,
+    keys: &crate::settings::shortcuts::Bindings,
 ) -> Rect {
     let cr = CornerRadius::same(radius::MD);
     let painter = ui.painter();
@@ -311,7 +322,11 @@ fn frame_and_text_rect(
     );
     let mut right = rect.right() - pad;
     if empty && !focused && rect.width() >= d.px(196.0) {
-        let key = painter.layout_no_wrap("Ctrl K".to_owned(), Font::mono_micro(d), t.text_muted);
+        let key = painter.layout_no_wrap(
+            keys.label(crate::settings::shortcuts::Action::Search),
+            Font::mono_micro(d),
+            t.text_muted,
+        );
         let size = key.size();
         painter.galley(
             pos2(right - size.x, rect.center().y - size.y / 2.0),

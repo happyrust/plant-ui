@@ -283,6 +283,8 @@ pub fn browser_look() -> Option<plant_ui::ViewportLook> {
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct BrowserPreferences {
+    #[serde(default)]
+    shortcuts: plant_ui::settings::shortcuts::Bindings,
     theme: plant_ui::settings::Theme,
     #[serde(default)]
     e3d_background: bool,
@@ -302,6 +304,7 @@ struct BrowserPreferences {
 impl From<&Settings> for BrowserPreferences {
     fn from(s: &Settings) -> Self {
         Self {
+            shortcuts: s.shortcuts.clone(),
             theme: s.theme,
             e3d_background: s.e3d_background,
             selection_appearance: s.selection_appearance,
@@ -328,6 +331,7 @@ pub fn restore_browser_preferences(s: &mut Settings) {
         && let Ok(Some(text)) = store.get_item(APPEARANCE)
         && let Ok(prefs) = serde_json::from_str::<BrowserPreferences>(&text)
     {
+        s.shortcuts = prefs.shortcuts;
         s.theme = prefs.theme;
         s.e3d_background = prefs.e3d_background;
         s.selection_appearance = prefs.selection_appearance;
@@ -406,6 +410,7 @@ mod tests {
         );
         let map = payload.as_object_mut().unwrap();
         map.remove("selection_appearance");
+        map.remove("shortcuts");
         map.remove("selection_toolbar");
         map.remove("follow_selection");
         let previous: super::BrowserPreferences = serde_json::from_value(payload).unwrap();
@@ -438,6 +443,7 @@ mod tests {
             read_face: ReadFaceKind::Store,
             tree_source: TreeSourceKind::Db,
             mesh_dir: "D:/models/meshes".into(),
+            shortcuts: Default::default(),
             selection_toolbar: false,
             follow_selection: true,
             tree_full_names: true,

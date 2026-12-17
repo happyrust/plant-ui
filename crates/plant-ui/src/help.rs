@@ -202,7 +202,15 @@ pub fn show(
         && ctx.memory(|m| m.focused().is_none());
 
     if state.help_open {
-        show_help_window(ctx, t, d, state, esc_close && !state.about_open, &mut cmds);
+        show_help_window(
+            ctx,
+            t,
+            d,
+            &vm.shortcuts,
+            state,
+            esc_close && !state.about_open,
+            &mut cmds,
+        );
     }
     if state.about_open {
         show_about_window(ctx, t, d, vm, state, esc_close, &mut cmds);
@@ -214,10 +222,12 @@ fn show_help_window(
     ctx: &egui::Context,
     t: &Tokens,
     d: Density,
+    keys: &crate::settings::shortcuts::Bindings,
     state: &mut State,
     esc_close: bool,
     cmds: &mut Vec<Cmd>,
 ) {
+    use crate::settings::shortcuts::Action;
     let mut open = state.help_open;
     let mut close_clicked = esc_close;
     let (default_pos, default_size, min_size, max_size) =
@@ -262,23 +272,23 @@ fn show_help_window(
                             d,
                             "导航与全局快捷键",
                             &[
-                                ("Alt + ← / Alt + →", "按浏览历史后退或前进选中项与相机位姿"),
-                                ("Ctrl + F", "筛选已加载的模型树，Esc 恢复原来的展开状态"),
+                                (&format!("{} / {}",keys.label(Action::Back),keys.label(Action::Forward)), "按浏览历史后退或前进选中项与相机位姿"),
+                                (&keys.label(Action::Filter), "筛选已加载的模型树，Esc 恢复原来的展开状态"),
                                 (
-                                    "Ctrl + K",
+                                    &keys.label(Action::Search),
                                     "从模型树筛选框带词查找，也可直接搜索名称或参考号",
                                 ),
-                                ("S", "收藏和最近命令，右键工具可自定义"),
-                                ("Ctrl + F1", "折叠或展开功能区，也可以双击页签"),
-                                ("F8", "专注视图收起底栏和功能区，窄屏同时隐藏侧栏，再按恢复"),
-                                ("设置中按 Ctrl + F", "跨分类搜索设置，按 Esc 清除搜索"),
+                                (&keys.label(Action::Commands), "收藏和最近命令，右键工具可自定义"),
+                                (&keys.label(Action::Fold), "折叠或展开功能区，也可以双击页签"),
+                                (&keys.label(Action::FocusMode), "专注视图收起底栏和功能区，窄屏同时隐藏侧栏，再按恢复"),
+                                (&format!("设置中按 {}",keys.label(Action::FindSetting)), "跨分类搜索设置，按 Esc 清除搜索"),
                                 (
                                     "设置 → 选择高亮",
                                     "切换蓝色、仅描边或经典样式，调整轮廓线宽",
                                 ),
                                 (
-                                    "V / H / F",
-                                    "在视口显示、隐藏、定位所选对象，Shift+S 显示全部",
+                                    &format!("{} / {} / {}",keys.label(Action::Show),keys.label(Action::Hide),keys.label(Action::Focus)),
+                                    &format!("在视口显示、隐藏、定位所选对象，{} 显示全部，{} 隐藏全部，{} 适应视图",keys.label(Action::ShowAll),keys.label(Action::HideAll),keys.label(Action::Fit)),
                                 ),
                                 ("长按 0.5 秒", "从指针下的对象中选择，Ctrl 或 Shift 追加"),
                                 ("隔离", "通过视口的退出隔离按钮恢复，Esc 只取消临时操作"),

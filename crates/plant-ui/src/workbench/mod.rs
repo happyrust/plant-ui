@@ -677,13 +677,16 @@ pub fn show(
 ) -> Vec<Cmd> {
     let mut cmds = Vec::new();
     state.restore_workspace(ui, vm);
-    let shortcuts = ui.is_enabled() && ui.memory(|m| m.top_modal_layer().is_none());
+    use crate::settings::shortcuts::{Action, composing};
+    let keys = &vm.shortcuts;
+    let shortcuts = ui.is_enabled()
+        && !vm.shortcuts_blocked
+        && !composing(ui.ctx())
+        && ui.memory(|m| m.top_modal_layer().is_none())
+        && !egui::Popup::is_any_open(ui.ctx());
     if shortcuts {
-        state.ribbon.shortcuts(ui);
-        if !ui.ctx().text_edit_focused()
-            && !egui::Popup::is_any_open(ui.ctx())
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F8))
-        {
+        state.ribbon.shortcuts(ui, keys);
+        if !ui.ctx().text_edit_focused() && keys.consume(ui.ctx(), Action::FocusMode) {
             state.toggle_focus();
         }
     }
@@ -712,17 +715,17 @@ pub fn show(
     state
         .queue
         .set_dock(state.split_command, state.expanded_queue);
+    let editing = ui.ctx().text_edit_focused();
+    let from_tree = state.tree_filter.project_query(ui);
     if shortcuts
         && (state.tree_filter.search_project
-            || ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)))
+            || (!editing || from_tree.is_some() && keys.key(Action::Search).modifiers.command)
+                && keys.consume(ui.ctx(), Action::Search))
     {
-        state.search.summon(state.tree_filter.project_query(ui));
+        state.search.summon(from_tree);
         state.tree_filter.search_project = false;
     }
-    if shortcuts
-        && !egui::Popup::is_any_open(ui.ctx())
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
-    {
+    if shortcuts && !editing && keys.consume(ui.ctx(), Action::Filter) {
         state.focus(Pane::ModelTree);
         state.tree_filter.summon();
     }

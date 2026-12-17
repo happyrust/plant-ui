@@ -14,12 +14,13 @@
 //! 鼠标：左键点击拾取、左键 / 中键拖拽平移、右键拖拽旋转、滚轮缩放。
 
 use egui::{
-    Align, Align2, Color32, Id, Key, KeyboardShortcut, Layout, Margin, Mesh, Modifiers, Rect,
-    RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, Color32, Id, Layout, Margin, Mesh, Rect, RichText, ScrollArea, Sense, Shape,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 
 use super::viewcube;
+use crate::settings::shortcuts::Action;
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Tokens, radius};
 use crate::style::widgets;
@@ -74,34 +75,17 @@ impl Tool {
     }
 
     /// hover 文案带上快捷键——按钮上只有一个图标，说不出自己是谁。
-    fn hint(self) -> &'static str {
+    fn binding(self) -> Action {
         match self {
-            Tool::Show => "显示所选 (V)",
-            Tool::Hide => "隐藏所选 (H)",
-            Tool::HideAll => "隐藏全部 (Shift+H)",
-            // 不写「显示所有元素」：它只把已加载的显示回来，不替用户加载没加载过的。
-            Tool::ShowAll => "显示全部 (Shift+S)",
-            // 不写「定位所选」：多选时它只带相机去主选中那一个，见 `ModelAction::Focus`。
-            Tool::Focus => "定位到当前元素 (F)",
-            Tool::Fit => "视图适应 (Home)",
+            Tool::Show => Action::Show,
+            Tool::Hide => Action::Hide,
+            Tool::HideAll => Action::HideAll,
+            Tool::ShowAll => Action::ShowAll,
+            Tool::Focus => Action::Focus,
+            Tool::Fit => Action::Fit,
         }
     }
 
-    fn shortcut(self) -> KeyboardShortcut {
-        match self {
-            Tool::Show => KeyboardShortcut::new(Modifiers::NONE, Key::V),
-            Tool::Hide => KeyboardShortcut::new(Modifiers::NONE, Key::H),
-            Tool::HideAll => KeyboardShortcut::new(Modifiers::SHIFT, Key::H),
-            Tool::ShowAll => KeyboardShortcut::new(Modifiers::SHIFT, Key::S),
-            Tool::Focus => KeyboardShortcut::new(Modifiers::NONE, Key::F),
-            Tool::Fit => KeyboardShortcut::new(Modifiers::NONE, Key::Home),
-        }
-    }
-
-    /// 工具 -> 命令。依赖选中的那三件事在空选择集上无从谈起，返回 `None`；
-    /// 调用点拿它同时决定按钮是否可用，不另写一套启用条件。
-    ///
-    /// 显示 / 隐藏收整批，定位只取主选中——两者的分别写在 `ModelAction` 上。
     fn action(self, selection: &Selection) -> Option<ModelAction> {
         Some(match self {
             Tool::Show => ModelAction::SetVisible {
@@ -242,11 +226,20 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                         .color(t.text_primary),
                 );
                 ui.label(
-                    RichText::new("在模型树选择构件，按 V 显示")
-                        .font(Font::meta(d))
-                        .color(t.text_muted),
+                    RichText::new(format!(
+                        "在模型树选择构件，按 {} 显示",
+                        vm.shortcuts.label(Action::Show)
+                    ))
+                    .font(Font::meta(d))
+                    .color(t.text_muted),
                 );
-                if ui.button("搜索名称或参考号  Ctrl+K").clicked() {
+                if ui
+                    .button(format!(
+                        "搜索名称或参考号  {}",
+                        vm.shortcuts.label(Action::Search)
+                    ))
+                    .clicked()
+                {
                     ui.ctx()
                         .data_mut(|data| data.insert_temp(egui::Id::unique("guide-search"), true));
                     ui.ctx().request_repaint();
@@ -340,13 +333,14 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     }
     pick.store(ui, response.id);
     if !blocked
+        && !vm.shortcuts_blocked
         && !ui.ctx().text_edit_focused()
         && !egui::Popup::is_any_open(ui.ctx())
         && ui.memory(|memory| memory.top_modal_layer().is_none())
     {
         for tool in Tool::BAR {
             if (response.has_focus() || matches!(tool, Tool::Show) && !vm.selection.is_empty())
-                && consume_exact(ui, tool.shortcut())
+                && vm.shortcuts.consume(ui.ctx(), tool.binding())
                 && let Some(action) = tool.action(&vm.selection)
             {
                 cmds.push(super::tree::model_cmd(action));
@@ -583,24 +577,22 @@ fn tool_buttons(
 ) {
     for tool in Tool::BAR {
         let action = tool.action(&vm.selection);
-        let hint = match tool {
-            Tool::Show | Tool::Hide | Tool::Focus if vm.selection.len() > 1 => {
-                let (verb, key) = match tool {
-                    Tool::Show => ("显示", "V"),
-                    Tool::Hide => ("隐藏", "H"),
-                    _ => ("定位", "F"),
-                };
-                format!("{} ({key})", vm.selection.scope_label(verb))
-            }
-            _ => tool.hint().to_owned(),
+        let name = match tool {
+            Tool::Show => vm.selection.scope_label("显示"),
+            Tool::Hide => vm.selection.scope_label("隐藏"),
+            Tool::Focus => vm.selection.scope_label("定位"),
+            Tool::HideAll => "隐藏全部".to_owned(),
+            Tool::ShowAll => "显示全部".to_owned(),
+            Tool::Fit => "视图适应".to_owned(),
         };
+        let hint = format!("{name} ({})", vm.shortcuts.label(tool.binding()));
         let resp = ui
             .add_enabled(
                 action.is_some(),
                 widgets::tool_btn(t, d, tool.icon(), false),
             )
             .on_hover_text(hint)
-            .on_disabled_hover_text(tool.hint());
+            .on_disabled_hover_text("请先选择对象");
         if resp.clicked() {
             // 按过工具栏也算「在视口里操作」，键盘跟着回到视口。
             ui.memory_mut(|m| m.request_focus(viewport));
@@ -759,29 +751,6 @@ fn stat_cell(ui: &mut Ui, rect: Rect) -> Ui {
     )
 }
 
-/// 严格按修饰键匹配的一次性取键。
-///
-/// egui 的 `consume_shortcut` 走 `matches_logically`，多按一个 Shift 也算命中，
-/// `H` 会把 `Shift+H` 一并吃掉——那样两个键位就只能靠调用顺序区分，谁挪一下就串。
-fn consume_exact(ui: &Ui, shortcut: KeyboardShortcut) -> bool {
-    ui.input_mut(|i| {
-        let mut hit = false;
-        i.events.retain(|event| {
-            let is_match = matches!(
-                event,
-                egui::Event::Key { key, modifiers, pressed: true, .. }
-                    if *key == shortcut.logical_key
-                        && modifiers.matches_exact(shortcut.modifiers)
-            );
-            hit |= is_match;
-            !is_match
-        });
-        hit
-    })
-}
-
-/// 渲染目标的下限。不是为了好看：dock 分隔条拖到底时视口会变成零宽，
-/// 零尺寸的纹理开不出来。
 const MIN_TEXTURE_PX: f32 = 16.0;
 
 /// 渲染目标的上限，取 wgpu 默认的 `max_texture_dimension_2d`。
@@ -1413,6 +1382,7 @@ fn note(ui: &mut Ui, t: &Tokens, d: Density, view: Rect) {
 
 #[cfg(test)]
 mod tests {
+    use egui::Modifiers;
     use super::*;
     use crate::vm::View3dVm;
 
@@ -2255,13 +2225,17 @@ mod tests {
     fn every_tool_has_its_own_shortcut() {
         for (i, a) in Tool::BAR.iter().enumerate() {
             for b in &Tool::BAR[i + 1..] {
-                assert_ne!(a.shortcut(), b.shortcut(), "{a:?} 与 {b:?} 撞键了");
+                assert_ne!(
+                    a.binding().default_key(),
+                    b.binding().default_key(),
+                    "{a:?} 与 {b:?} 撞键了"
+                );
             }
         }
-        assert!(Tool::HideAll.shortcut().modifiers.shift);
-        assert!(!Tool::Hide.shortcut().modifiers.shift);
-        assert!(Tool::ShowAll.shortcut().modifiers.shift);
-        assert!(!Tool::Show.shortcut().modifiers.shift);
+        assert!(Tool::HideAll.binding().default_key().modifiers.shift);
+        assert!(!Tool::Hide.binding().default_key().modifiers.shift);
+        assert!(Tool::ShowAll.binding().default_key().modifiers.shift);
+        assert!(!Tool::Show.binding().default_key().modifiers.shift);
     }
 
     /// 工具栏 / 快捷键的「定位」必须和树右键菜单走同一条命令：`FocusTreeScope`

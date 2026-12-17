@@ -13277,8 +13277,10 @@ impl App {
         }
         let t = theme_tokens::current();
         let d = self.settings_state.preview().density;
-        self.vm.hide_selection_toolbar = !self.settings_state.preview().selection_toolbar
-            || self.settings_state.open
+        self.vm
+            .shortcuts
+            .clone_from(&self.settings_state.saved.shortcuts);
+        self.vm.shortcuts_blocked = self.settings_state.open
             || self.project_picker_state.open
             || self.room_browser_state.open
             || self.model_update_state.open
@@ -13287,6 +13289,8 @@ impl App {
             || self.manual_data_publish_state.open
             || self.data_publish_state.open
             || self.data_handover_state.open;
+        self.vm.hide_selection_toolbar =
+            self.vm.shortcuts_blocked || !self.settings_state.preview().selection_toolbar;
         // 首帧与每次换主题，把网格线色送给三维侧（视口底色由绘制层画，不经三维侧）。对着当前生效令牌
         // 比对而不是监听设置变更：主题的写入口不止设置窗一处，这里只认结果。
         if self.sent_viewport_grid != Some(t.viewport_grid) {

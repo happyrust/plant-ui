@@ -5,8 +5,8 @@
 //! 侧，等 M4-4 定下数据边界后再补，宁可少一格。
 
 use egui::{
-    Align, Color32, CornerRadius, Key, KeyboardShortcut, Layout, Margin, Modifiers, PointerButton,
-    Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align, Color32, CornerRadius, Layout, Margin, PointerButton, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -16,6 +16,7 @@ use crate::style::tokens::{Density, Status, Tokens, radius, space};
 use crate::style::widgets;
 use crate::vm::{ModelLoadVm, NavEntryVm, NavHistoryVm, WorkbenchVm};
 use crate::{Cmd, NavStep};
+use crate::settings::shortcuts::{Action, Bindings};
 
 /// 右键列表最多列几条。栈上限 50，全摆出来是一屏菜单；围着游标取最近的十来条，
 /// 再远的多按几次箭头也到得了。
@@ -95,11 +96,11 @@ pub fn title_bar(
                                 },
                                 focused,
                             ))
-                            .on_hover_text(if focused {
-                                "退出专注视图  F8"
-                            } else {
-                                "专注视图  F8"
-                            })
+                            .on_hover_text(format!(
+                                "{}专注视图  {}",
+                                if focused { "退出" } else { "" },
+                                vm.shortcuts.label(Action::FocusMode)
+                            ))
                             .clicked()
                         {
                             cmds.push(Cmd::ToggleFocusView);
@@ -165,8 +166,8 @@ pub(super) fn command_bar(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = space::S1;
-                    nav_shortcuts(ui, &vm.nav, cmds);
-                    nav_buttons(ui, t, d, &vm.nav, cmds);
+                    nav_shortcuts(ui, vm, cmds);
+                    nav_buttons(ui, t, d, &vm.nav, &vm.shortcuts, cmds);
                     divider(ui, t, d);
                     let project = ui.add(command_menu_button(d, "项目", true));
                     let project_popup = egui::Popup::menu(&project);
@@ -205,7 +206,7 @@ pub(super) fn command_bar(
                                 } else {
                                     "专注视图"
                                 },
-                                "F8",
+                                &vm.shortcuts.label(Action::FocusMode),
                             ))
                             .clicked()
                         {
@@ -729,7 +730,14 @@ fn queue_count(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut
     }
 }
 
-fn nav_buttons(ui: &mut Ui, t: &Tokens, d: Density, nav: &NavHistoryVm, cmds: &mut Vec<Cmd>) {
+fn nav_buttons(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    nav: &NavHistoryVm,
+    keys: &Bindings,
+    cmds: &mut Vec<Cmd>,
+) {
     ui.spacing_mut().item_spacing.x = 2.0;
     for (step, icon) in [
         (NavStep::Back, ph::ARROW_LEFT),
@@ -741,21 +749,28 @@ fn nav_buttons(ui: &mut Ui, t: &Tokens, d: Density, nav: &NavHistoryVm, cmds: &m
         };
         let response = ui
             .add_enabled(target.is_some(), widgets::tool_btn(t, d, icon, false))
-            .on_hover_text(nav_hint(step, target))
-            .on_disabled_hover_text(nav_hint(step, None));
+            .on_hover_text(nav_hint(step, target, keys))
+            .on_disabled_hover_text(nav_hint(step, None, keys));
         if response.clicked() {
             cmds.push(Cmd::Navigate(step));
         }
         // 禁用的那枚接不到右键；栈非空时至少有一枚是亮的，列表从它那儿开。
         if !nav.is_empty() {
-            egui::Popup::context_menu(&response).show(|ui| nav_menu(ui, t, d, nav, cmds));
+            egui::Popup::context_menu(&response).show(|ui| nav_menu(ui, t, d, nav, keys, cmds));
         }
     }
     ui.spacing_mut().item_spacing.x = space::S1;
 }
 
 /// 右键弹出的最近位置列表：新的在上，当前项高亮，点一条直接跳。
-fn nav_menu(ui: &mut Ui, t: &Tokens, d: Density, nav: &NavHistoryVm, cmds: &mut Vec<Cmd>) {
+fn nav_menu(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    nav: &NavHistoryVm,
+    keys: &Bindings,
+    cmds: &mut Vec<Cmd>,
+) {
     ui.set_min_width(d.px(260.0));
     ui.label(
         RichText::new("最近位置")
@@ -800,9 +815,13 @@ fn nav_menu(ui: &mut Ui, t: &Tokens, d: Density, nav: &NavHistoryVm, cmds: &mut 
     }
     ui.separator();
     ui.label(
-        RichText::new("Alt+← / Alt+→ · 鼠标侧键")
-            .font(Font::micro(d))
-            .color(t.text_muted),
+        RichText::new(format!(
+            "{} / {} · 鼠标侧键",
+            keys.label(Action::Back),
+            keys.label(Action::Forward)
+        ))
+        .font(Font::micro(d))
+        .color(t.text_muted),
     );
 }
 
@@ -817,18 +836,21 @@ fn nav_menu_range(len: usize, cursor: usize, rows: usize) -> std::ops::Range<usi
 }
 
 /// `Alt+←` / `Alt+→` 与鼠标侧键。文本框有焦点时不吃键——`Alt+←` 在输入框里另有含义。
-fn nav_shortcuts(ui: &mut Ui, nav: &NavHistoryVm, cmds: &mut Vec<Cmd>) {
-    if ui.memory(|m| m.focused().is_some()) {
+fn nav_shortcuts(ui: &mut Ui, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    if !ui.is_enabled()
+        || vm.shortcuts_blocked
+        || ui.ctx().text_edit_focused()
+        || egui::Popup::is_any_open(ui.ctx())
+        || ui.memory(|m| m.top_modal_layer().is_some())
+        || crate::settings::shortcuts::composing(ui.ctx())
+    {
         return;
     }
-    let (back, forward) = ui.input_mut(|i| {
-        (
-            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::ArrowLeft))
-                || i.pointer.button_released(PointerButton::Extra1),
-            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::ArrowRight))
-                || i.pointer.button_released(PointerButton::Extra2),
-        )
-    });
+    let nav = &vm.nav;
+    let back = vm.shortcuts.consume(ui.ctx(), Action::Back)
+        || ui.input(|i| i.pointer.button_released(PointerButton::Extra1));
+    let forward = vm.shortcuts.consume(ui.ctx(), Action::Forward)
+        || ui.input(|i| i.pointer.button_released(PointerButton::Extra2));
     if back && nav.back_target().is_some() {
         cmds.push(Cmd::Navigate(NavStep::Back));
     }
@@ -838,10 +860,10 @@ fn nav_shortcuts(ui: &mut Ui, nav: &NavHistoryVm, cmds: &mut Vec<Cmd>) {
 }
 
 /// 箭头的 hover 文案：写出目标与快捷键；没有目标就说没有，不留一枚沉默的灰按钮。
-fn nav_hint(step: NavStep, target: Option<&NavEntryVm>) -> String {
+fn nav_hint(step: NavStep, target: Option<&NavEntryVm>, keys: &Bindings) -> String {
     let (verb, key) = match step {
-        NavStep::Back => ("后退", "Alt+←"),
-        _ => ("前进", "Alt+→"),
+        NavStep::Back => ("后退", keys.label(Action::Back)),
+        _ => ("前进", keys.label(Action::Forward)),
     };
     match target {
         Some(entry) => match pane_name(entry.pane) {
@@ -1441,7 +1463,7 @@ mod tests {
             pane: Some(Pane::Properties),
         };
         assert_eq!(
-            nav_hint(NavStep::Back, Some(&entry)),
+            nav_hint(NavStep::Back, Some(&entry), &Default::default()),
             "后退到 PANE /1RS03TT9204P · 属性 (Alt+←)"
         );
         let no_pane = NavEntryVm {
@@ -1449,11 +1471,17 @@ mod tests {
             ..entry
         };
         assert_eq!(
-            nav_hint(NavStep::Forward, Some(&no_pane)),
+            nav_hint(NavStep::Forward, Some(&no_pane), &Default::default()),
             "前进到 PANE /1RS03TT9204P (Alt+→)"
         );
-        assert_eq!(nav_hint(NavStep::Back, None), "没有可后退的位置");
-        assert_eq!(nav_hint(NavStep::Forward, None), "没有可前进的位置");
+        assert_eq!(
+            nav_hint(NavStep::Back, None, &Default::default()),
+            "没有可后退的位置"
+        );
+        assert_eq!(
+            nav_hint(NavStep::Forward, None, &Default::default()),
+            "没有可前进的位置"
+        );
     }
 
     /// 右键列表围着游标取一段：短栈全列；长栈里游标居中，靠边时向另一侧补齐到

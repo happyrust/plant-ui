@@ -21,8 +21,11 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
         d.px(608.).min(available.y - 36.).max(210.),
     );
     let popup = egui::Popup::is_any_open(ctx);
+    let recording = !popup && state.recorder.capture(ctx, &mut state.draft.shortcuts);
+    let keys_available = !popup && !recording && !shortcuts::composing(ctx);
     let mut action = SettingsAction::None;
-    if !popup && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if keys_available && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         if state.query.is_empty() {
             action = SettingsAction::Cancel;
         } else {
@@ -89,6 +92,10 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
                 t.text_secondary,
             );
             let edit = search.shrink2(vec2(d.px(27.), d.px(3.)));
+            let filter_hint = format!(
+                "搜索设置    {}",
+                state.saved.shortcuts.label(shortcuts::Action::FindSetting)
+            );
             let response = ui.put(
                 edit,
                 TextEdit::singleline(&mut state.query)
@@ -96,13 +103,18 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
                     .hint_text(if narrow {
                         "搜索设置"
                     } else {
-                        "搜索设置    Ctrl+F"
+                        filter_hint.as_str()
                     })
                     .font(Font::label(d))
                     .frame(egui::Frame::NONE)
                     .desired_width(edit.width()),
             );
-            if !popup && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            if keys_available
+                && state
+                    .saved
+                    .shortcuts
+                    .consume(ctx, shortcuts::Action::FindSetting)
+            {
                 response.request_focus();
             }
             p.rect_stroke(
@@ -161,6 +173,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
                                 .selectable_label(state.page == page, page.title())
                                 .clicked()
                             {
+                                state.recorder = Default::default();
                                 state.page = page;
                                 state.query.clear();
                                 ui.close();
@@ -230,6 +243,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
                                 color,
                             );
                             if resp.clicked() {
+                                state.recorder = Default::default();
                                 state.page = page;
                                 state.query.clear();
                             }
@@ -328,6 +342,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
             p.hline(rect.x_range(), head.bottom(), Stroke::new(1., t.border));
             p.hline(rect.x_range(), footer.top(), Stroke::new(1., t.border));
             let dirty = state.draft != state.saved;
+            let valid = state.draft.shortcuts.valid();
             let mut buttons = section_ui(
                 ui,
                 "footer",
@@ -335,7 +350,8 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
                 Layout::right_to_left(Align::Center),
             );
             if buttons
-                .add(widgets::button(t, d, "确定").primary())
+                .add_enabled(valid, widgets::button(t, d, "确定").primary())
+                .on_disabled_hover_text("请先处理快捷键冲突")
                 .clicked()
             {
                 action = SettingsAction::Ok;
@@ -344,13 +360,23 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
                 action = SettingsAction::Cancel;
             }
             if buttons
-                .add_enabled(dirty, widgets::button(t, d, "应用"))
+                .add_enabled(dirty && valid, widgets::button(t, d, "应用"))
+                .on_disabled_hover_text(if valid {
+                    "没有更改"
+                } else {
+                    "请先处理快捷键冲突"
+                })
                 .on_hover_text("保存更改并继续编辑")
                 .clicked()
             {
                 action = SettingsAction::Apply;
             }
-            if state.query.trim().is_empty() {
+            if !valid && state.page != Page::Shortcuts {
+                if buttons.button("解决冲突").clicked() {
+                    state.page = Page::Shortcuts;
+                    state.query.clear();
+                }
+            } else if state.query.trim().is_empty() {
                 buttons.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let label = if ui.available_width() >= d.px(132.) {
                         "恢复本页默认值"
@@ -628,6 +654,7 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
     let local = !cfg!(target_arch = "wasm32");
     let mut note = None;
     let detail = match field {
+        F::Shortcuts => return shortcuts::editor(ui, t, d, state),
         F::Theme => "工具栏、面板与三维背景一起切换。",
         F::Density => "调整文字、按钮和列表行高。",
         F::Background => "关闭后，视口背景跟随界面主题。",
@@ -682,6 +709,7 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
     let controls = |ui: &mut Ui| {
         let look = &mut draft.look;
         match field {
+            F::Shortcuts => unreachable!(),
             F::Theme => theme_preview(ui, t, d, &mut draft.theme),
             F::Density => {
                 widgets::segmented(

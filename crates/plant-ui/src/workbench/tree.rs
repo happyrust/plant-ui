@@ -117,6 +117,8 @@ impl Filter {
     }
 
     fn bar(&mut self, ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+        use crate::settings::shortcuts::Action;
+        let filter_key = vm.shortcuts.label(Action::Filter);
         let id = Id::unique("workbench-tree-filter");
         let mut close = ui.is_enabled()
             && self.open
@@ -144,14 +146,14 @@ impl Filter {
                                 )
                                 .frame(false),
                             )
-                            .on_hover_text("筛选已加载的节点  Ctrl+F")
+                            .on_hover_text(format!("筛选已加载的节点  {filter_key}"))
                             .clicked()
                         {
                             self.summon();
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                egui::RichText::new("Ctrl+F")
+                                egui::RichText::new(&filter_key)
                                     .font(Font::micro(d))
                                     .color(t.text_muted),
                             );
@@ -207,7 +209,10 @@ impl Filter {
                                 egui::Button::new(egui::RichText::new(&label).color(t.accent))
                                     .truncate(),
                             )
-                            .on_hover_text(format!("{label}  Ctrl+K"))
+                            .on_hover_text(format!(
+                                "{label}  {}",
+                                vm.shortcuts.label(Action::Search)
+                            ))
                             .clicked()
                         {
                             self.search_project = true;
@@ -811,12 +816,7 @@ pub(super) fn element_menu(
         });
         use super::ribbon::Tool;
         let selection = Selection::from_ordered(targets);
-        for (tool, key) in [
-            (Tool::Show, "V"),
-            (Tool::Hide, "H"),
-            (Tool::Focus, "F"),
-            (Tool::Isolate, ""),
-        ] {
+        for tool in [Tool::Show, Tool::Hide, Tool::Focus, Tool::Isolate] {
             let label = if tool == Tool::Focus && targets.len() > 1 {
                 "定位当前对象".into()
             } else if selection.len() != vm.selection.len() {
@@ -826,8 +826,11 @@ pub(super) fn element_menu(
             };
             let command = tool.for_target(vm, Some(refno), &selection);
             let mut button = egui::Button::new(format!("{}  {label}", tool.label(vm).0));
-            if !key.is_empty() && !(tool == Tool::Focus && targets.len() > 1) {
-                button = button.shortcut_text(key);
+            if let Some(action) = tool.binding()
+                && vm.selection == selection
+                && (tool != Tool::Focus || vm.selection.primary() == Some(refno))
+            {
+                button = button.shortcut_text(vm.shortcuts.label(action));
             }
             let response = ui.add_enabled(command.is_ok(), button);
             match command {

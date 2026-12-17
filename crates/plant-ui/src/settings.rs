@@ -1,6 +1,7 @@
 //! 工作台偏好、当前编辑的草稿和设置分类。
 
 mod window;
+pub mod shortcuts;
 
 pub use window::show;
 
@@ -179,6 +180,7 @@ pub struct SelectionAppearance {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub shortcuts: shortcuts::Bindings,
     pub selection_toolbar: bool,
     pub follow_selection: bool,
     pub theme: Theme,
@@ -226,6 +228,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            shortcuts: Default::default(),
             selection_toolbar: true,
             follow_selection: false,
             theme: Theme::Light,
@@ -263,6 +266,7 @@ pub struct State {
     /// （WebGL2 缺 `EXT_color_buffer_float`）：两格灰掉、悬停说这一句；设置里的值照存照发，换台机器就生效。宿主填。
     pub post_effects_lock: Option<String>,
     draft: Settings,
+    recorder: shortcuts::Recorder,
     page: Page,
     query: String,
     last_query: String,
@@ -287,6 +291,7 @@ impl State {
     }
 
     pub fn open(&mut self) {
+        self.recorder = Default::default();
         self.draft = self.saved.clone();
         self.query.clear();
         self.last_query.clear();
@@ -295,7 +300,8 @@ impl State {
 
     /// 用宿主解析出来的值顶掉出厂默认。环境变量这类来源只有宿主认得，
     /// 绘制层不去读它。
-    pub fn adopt(&mut self, settings: Settings) {
+    pub fn adopt(&mut self, mut settings: Settings) {
+        settings.shortcuts.repair();
         self.draft = settings.clone();
         self.saved = settings;
     }
@@ -350,15 +356,17 @@ enum Page {
     Graphics,
     Model,
     Services,
+    Shortcuts,
 }
 
 impl Page {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Selection,
         Self::Graphics,
         Self::Model,
         Self::Services,
+        Self::Shortcuts,
     ];
 
     fn title(self) -> &'static str {
@@ -368,6 +376,7 @@ impl Page {
             Self::Graphics => "渲染外观",
             Self::Model => "模型与资产",
             Self::Services => "服务与数据",
+            Self::Shortcuts => "快捷键",
         }
     }
 
@@ -378,6 +387,7 @@ impl Page {
             Self::Graphics => ph::CUBE,
             Self::Model => ph::FOLDERS,
             Self::Services => ph::DATABASE,
+            Self::Shortcuts => ph::TERMINAL_WINDOW,
         }
     }
 }
@@ -408,10 +418,11 @@ enum Field {
     DataUrl,
     ReadFace,
     TreeSource,
+    Shortcuts,
 }
 
 impl Field {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::Theme,
         Self::Density,
         Self::Background,
@@ -435,10 +446,12 @@ impl Field {
         Self::DataUrl,
         Self::ReadFace,
         Self::TreeSource,
+        Self::Shortcuts,
     ];
 
     fn page(self) -> Page {
         match self {
+            Self::Shortcuts => Page::Shortcuts,
             Self::Theme | Self::Density | Self::Background | Self::SelectionToolbar => {
                 Page::Appearance
             }
@@ -458,6 +471,7 @@ impl Field {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Shortcuts => "自定义快捷键",
             Self::Theme => "界面主题",
             Self::Density => "界面密度",
             Self::Background => "使用 E3D 灰色背景",
@@ -486,6 +500,7 @@ impl Field {
 
     fn keywords(self) -> &'static str {
         match self {
+            Self::Shortcuts => "键盘 按键 冲突 键位 命令 快捷键 shortcut keyboard",
             Self::Theme => "深色 亮色 暗色 浅色 颜色 theme light dark",
             Self::Density => "行高 字号 紧凑 标准 宽松 缩放 density",
             Self::Background => "灰色 跟随 视口 background",
@@ -531,6 +546,10 @@ impl State {
         let defaults = Settings::default();
         let value = &mut self.draft;
         match self.page {
+            Page::Shortcuts => {
+                value.shortcuts = defaults.shortcuts;
+                self.recorder = Default::default();
+            }
             Page::Appearance => {
                 value.theme = defaults.theme;
                 value.density = defaults.density;
@@ -564,6 +583,11 @@ impl State {
     }
 
     fn finish(&mut self, action: SettingsAction) -> Option<Settings> {
+        if matches!(action, SettingsAction::Apply | SettingsAction::Ok)
+            && !self.draft.shortcuts.valid()
+        {
+            return None;
+        }
         match action {
             SettingsAction::None => return None,
             SettingsAction::Cancel => {

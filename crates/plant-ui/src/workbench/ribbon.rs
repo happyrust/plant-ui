@@ -16,6 +16,7 @@ use egui::{
 };
 use egui_phosphor::regular as ph;
 use layout::{Mode, Plan};
+use crate::settings::shortcuts::{Action, Bindings};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -226,14 +227,26 @@ impl Tool {
             _ => t.accent,
         }
     }
+    pub(super) fn binding(self) -> Option<Action> {
+        match self {
+            Self::Show => Some(Action::Show),
+            Self::Hide => Some(Action::Hide),
+            Self::Focus => Some(Action::Focus),
+            Self::All => Some(Action::ShowAll),
+            Self::HideAll => Some(Action::HideAll),
+            Self::Fit => Some(Action::Fit),
+            _ => None,
+        }
+    }
+
     fn hint(self) -> &'static str {
         use Tool::*;
         match self {
-            Browse => "切换到模型树，按 Ctrl+F 筛选",
+            Browse => "切换到模型树，可筛选已加载节点",
             RoomTree => "按房间浏览构件与空间",
             Pbs => "按 PBS 层级浏览",
             Spool => "按管段浏览",
-            Show => "显示选中对象的模型  V",
+            Show => "显示选中对象的模型",
             Hide => "隐藏所有选中的构件",
             Focus => "在模型树中定位主选对象",
             Properties => "查看选中对象的属性",
@@ -666,13 +679,14 @@ impl State {
     fn input_id() -> egui::Id {
         egui::Id::unique("workbench-command-filter")
     }
-    pub(super) fn shortcuts(&mut self, ui: &Ui) {
+    pub(super) fn shortcuts(&mut self, ui: &Ui, keys: &Bindings) {
         // Route navigation before drawing any text fields. A fast Esc, Ctrl+F can
         // arrive in the same frame as a palette edit, especially with WebGL.
         if self.open {
-            let cancel=ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)
-                || i.events.iter().any(|event| matches!(event,
-                    egui::Event::Key {key:Key::F | Key::K, pressed:true, modifiers,..} if modifiers.command)));
+            let cancel = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                || [Action::Filter, Action::Search]
+                    .into_iter()
+                    .any(|a| keys.key(a).modifiers.command && keys.pressed(ui, a));
             if cancel {
                 self.open = false;
                 self.focus = false;
@@ -687,24 +701,11 @@ impl State {
         {
             return;
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F1)) {
+        if keys.consume(ui.ctx(), Action::Fold) {
             self.toggle_fold();
             return;
         }
-        if ui.input_mut(|i| {
-            if !i.modifiers.any() && i.consume_key(Modifiers::NONE, Key::S) {
-                if let Some(index) = i
-                    .events
-                    .iter()
-                    .position(|e| matches!(e,egui::Event::Text(s) if s.eq_ignore_ascii_case("s")))
-                {
-                    i.events.remove(index);
-                }
-                true
-            } else {
-                false
-            }
-        }) {
+        if keys.consume(ui.ctx(), Action::Commands) {
             self.summon(
                 ui.ctx()
                     .pointer_hover_pos()
@@ -888,22 +889,23 @@ impl State {
             let folded = self.mode() == Mode::Tabs;
             if ui
                 .add(Button::new(if folded { ph::CARET_DOWN } else { ph::CARET_UP }).frame(false))
-                .on_hover_text(if folded {
-                    "展开功能区  Ctrl+F1"
-                } else {
-                    "折叠功能区  Ctrl+F1"
-                })
+                .on_hover_text(format!(
+                    "{}功能区  {}",
+                    if folded { "展开" } else { "折叠" },
+                    vm.shortcuts.label(Action::Fold)
+                ))
                 .clicked()
             {
                 self.toggle_fold();
             }
+            let hint = vm.shortcuts.label(Action::Commands);
             let r = ui
-                .button(if ui.available_width() > d.px(100.) {
-                    "命令   S"
+                .button(if ui.available_width() > d.px(110.) && hint.len() < 5 {
+                    format!("命令   {hint}")
                 } else {
-                    "S"
+                    "命令".to_owned()
                 })
-                .on_hover_text("收藏与最近命令  S");
+                .on_hover_text(format!("收藏与最近命令  {hint}"));
             if r.clicked() {
                 self.summon(r.rect.left_bottom());
             }
@@ -1210,7 +1212,11 @@ impl State {
                         });
                     }
                     resp.on_hover_ui(|ui| {
-                        ui.label(RichText::new(name).font(Font::strong(d)));
+                        let title = tool.binding().map_or_else(
+                            || name.clone(),
+                            |a| format!("{}   {}", name, vm.shortcuts.label(a)),
+                        );
+                        ui.label(RichText::new(title).font(Font::strong(d)));
                         ui.label(
                             RichText::new(cmd.err().unwrap_or_else(|| tool.hint()))
                                 .font(Font::body(d))
