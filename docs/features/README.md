@@ -12,6 +12,7 @@
 |---|---|---|---|
 | 主工作台外壳（窗格布局、页签、状态栏） | [workbench-shell.md](./workbench-shell.md) | 已实现 | `workbench/chrome.rs`、`panes.rs` |
 | 模型树（树定位、右键菜单） | [model-tree.md](./model-tree.md) | 已实现 | `workbench/tree.rs` |
+| 空间查询（范围、周边物项、净距） | [spatial-query.md](./spatial-query.md) | 已实现 | `workbench/room_range.rs`、`spatial_api.rs`、`spatial_actions.rs` |
 | 行内可见性眼睛 | [visibility-eye.md](./visibility-eye.md) | 已实现 | `workbench/tree.rs` + `vm.rs`（RowVisibility） |
 | 属性面板 | [props-panel.md](./props-panel.md) | 已实现 | `workbench/props.rs` |
 | 命令行 | [command-line.md](./command-line.md) | 已实现 | `workbench/command_line.rs` |

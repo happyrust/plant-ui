@@ -38,6 +38,7 @@ mod sim;
 mod source_versions;
 mod update_notice;
 mod spatial_api;
+mod spatial_actions;
 mod startup;
 mod virtual_hole;
 mod virtual_hole_pick;
@@ -960,11 +961,8 @@ fn show_app(
     for (stale, models) in app.pending_refreshes.drain(..) {
         view3d.refresh(stale, models);
     }
-    match app.pending_dimensions.take() {
-        Some(DimensionLayerUpdate::Set(batch)) => view3d.set_dimensions(batch),
-        Some(DimensionLayerUpdate::Clear) => view3d.clear_dimensions(),
-        None => {}
-    }
+    app.sync_spatial_loads();
+    app.sync_spatial_dimensions(&mut view3d);
     // 房间体图层按序交：换房间是「先撤旧的、再挂新的」两条，顺序不能乱。
     for update in app.room_view.drain() {
         match update {
@@ -1691,6 +1689,7 @@ struct App {
     /// 「房间树」面板（plant3d-web「房间」页签移植）的状态机：根清单、各房取回的树、展开 / 在途 /
     /// 失败、树内选中。不做 IO：取数走 `data::Req::Spatial*`，回包喂进来；行的 eye 读模型树那份
     /// 实际可见性账（`tree.visibility` / `model_scopes`），不另记勾选表（计划 D4）。
+    spatial: spatial_actions::State,
     room_tree: RoomTreeModel,
     room_tree_actions: room_tree_actions::Actions,
     /// 「加载模型」超过阈值时开着的确认框。
@@ -3005,6 +3004,7 @@ impl App {
             model_update_state: ModelUpdateState::default(),
             rooms_overview: RoomBrowserVm::default(),
             room_browser_state: RoomBrowserState::default(),
+            spatial: spatial_actions::State::default(),
             room_tree: RoomTreeModel::default(),
             room_tree_actions: room_tree_actions::Actions::default(),
             room_tree_confirm: None,
@@ -3270,6 +3270,7 @@ impl App {
                             self.get_work();
                         }
                     }
+                    self.spatial_ready();
                     if let Some(room) = self.url_initial_room.take() {
                         self.url_initial_tab_room_tree = false;
                         self.reveal_room_in_tree(room);
@@ -3561,6 +3562,7 @@ impl App {
                                     plant_ui::room_tree::panel_room_registry(&response);
                                 self.apply_panel_room_registry(rooms, panels);
                             }
+                            self.vm.room_range.catalog.clone_from(&response.rooms);
                             self.room_tree.set_roots(response);
                         }
                         // 老服务端没有这条路由：与服务端自己说 `unsupported` 是同一句注释，不当故障。
@@ -3598,8 +3600,9 @@ impl App {
                         self.rebuild_room_tree();
                     }
                 }
+                data::Evt::SpatialMeasure { epoch, result } => self.accept_measurement(epoch, result),
                 data::Evt::SpatialRange { serial, result } => {
-                    self.vm.room_range.receive(serial, result)
+                    self.vm.room_range.receive(serial, result);
                 }
                 data::Evt::SpatialRoomTree {
                     epoch,
@@ -3797,12 +3800,17 @@ impl App {
                             self.regenerate_previous_scopes.clear();
                             self.tree.visibility_unavailable.clear();
                             self.loaded_models.clear();
+                            self.spatial.branches.clear();
+                            self.spatial.mask_dirty = true;
                             self.model_owner.clear();
                             for model in &models {
                                 let refno = model.refno.refno();
                                 self.loaded_models.insert(refno);
                                 cache_model_scope(&mut self.model_scopes, refno, refno);
                                 remember_model_owner(&mut self.model_owner, model);
+                                if model.generic.eq_ignore_ascii_case("TUBI") || is_bran_noun(&model.generic) {
+                                    self.spatial.branches.insert(refno);
+                                }
                             }
                             // 清场重装：旧的实际状态全作废，新的等 View3d 装完
                             // 网格再回执上来。这中间 eye 停在未加载而不是抢先
@@ -3914,6 +3922,8 @@ impl App {
                 }
                 data::Evt::ModelScope(epoch, target, result) if epoch == self.model_scope_epoch => {
                     self.model_scope_pending.remove(&target);
+                    let spatial_read = self.spatial.readonly.remove(&target);
+                    self.spatial.mask_dirty = true;
                     // 装载计时（T0）：一个目标的记录回包到了；全部目标都回了 = 记录末页到。
                     if let Some(timing) = self.load_timing.as_mut() {
                         let (requests, bytes, records) =
@@ -3988,7 +3998,7 @@ impl App {
                             // 发不出去 / 已经试过的照旧收「未加载」，见 `mark_model_scope_unavailable`）。
                             let wants_show =
                                 self.tree.pending_direction.get(&target).copied() == Some(true);
-                            let readonly_show = self.pbs.readonly_targets.remove(&target);
+                            let readonly_show = self.pbs.readonly_targets.remove(&target) || spatial_read;
                             let auto = wants_show
                                 && !readonly_show
                                 && !self.auto_generate_attempted.contains(&target)
@@ -4088,6 +4098,9 @@ impl App {
                                 }
                                 cache_model_scope(&mut self.model_scopes, refno, refno);
                                 remember_model_owner(&mut self.model_owner, model);
+                                if model.generic.eq_ignore_ascii_case("TUBI") || is_bran_noun(&model.generic) {
+                                    self.spatial.branches.insert(refno);
+                                }
                             }
                             // 右键重新生成之后的显示（ADR-0030 D2 第 3 步）：这批记录是重算过的
                             // 产物，场景里同名的旧几何要换掉。先从已装账上摘下来，下面才会把它们
@@ -4329,7 +4342,8 @@ impl App {
                                 .iter()
                                 .copied()
                                 .filter(|target| {
-                                    self.tree.dbnum_of(*target) == Some(dbnum)
+                                    !self.spatial.readonly.contains(target)
+                                        && self.tree.dbnum_of(*target) == Some(dbnum)
                                         && self.tree.pending_direction.get(target).copied()
                                             == Some(true)
                                 })
@@ -5371,6 +5385,7 @@ impl App {
                 },
             );
         }
+        self.sync_spatial_scene();
         self.rebuild_tree();
         // 三维回执改了 eye，也改了主选中在视口右键菜单上该出「查看」还是「隐藏」。
         self.sync_selection_branch();
@@ -5393,6 +5408,7 @@ impl App {
             }
             self.tube_visibility.insert(state.bran, segments);
         }
+        self.sync_spatial_scene();
         self.rebuild_room_tree();
     }
 
@@ -6113,6 +6129,7 @@ impl App {
                         let _ = self.bridge.req.send(data::Req::RoomsOverview);
                     }
                 }
+                Cmd::Spatial(action) => self.spatial_action(action),
                 Cmd::RoomTree(action) => self.room_tree_action(action),
                 Cmd::PbsTree(action) => self.pbs_tree_action(action),
                 // 定位要走 `LocateElement` 与 `Model(Focus)` 两条既有入口，它们都要 ctx，
@@ -8009,6 +8026,9 @@ impl App {
     }
 
     fn begin_room_xray(&mut self, panel: RefU64, room: RefU64) {
+        if self.spatial.mask_active() {
+            return;
+        }
         self.xray_room_pending = Some((panel, room));
         if let Some(panels) = self.room_panel_cache.get(&room).cloned() {
             self.finish_room_xray(panel, room, panels);
@@ -8287,6 +8307,10 @@ impl App {
             let mut query = Vec::with_capacity(plan.query.len());
             let mut regen_now = Vec::new();
             for target in plan.query {
+                if self.spatial.readonly.contains(&target) {
+                    query.push(target);
+                    continue;
+                }
                 let known = self
                     .tree
                     .dbnum_of(target)
@@ -9177,7 +9201,12 @@ impl App {
     /// 库供数下不发请求，整面板一句注释（计划 D2：树是服务端聚合的，库供数没有第二条路）。
     fn room_tree_load(&mut self, force: bool) {
         if force {
-            self.reset_room_tree();
+            self.room_tree_actions.reset(&mut self.room_tree);
+            self.room_tree_confirm = None;
+            self.room_tree_reveal = None;
+            self.room_tree_reveal_room = None;
+            self.room_tree_frame = None;
+            self.vm.room_tree = RoomTreeVm::Idle;
         } else if matches!(
             self.room_tree.status,
             RootsStatus::Loading | RootsStatus::Ready { .. }
@@ -9205,30 +9234,6 @@ impl App {
 
     fn room_tree_action(&mut self, action: RoomTreeAction) {
         match action {
-            RoomTreeAction::RangeSelect(r) => self.set_selection(Selection::single(r)),
-            RoomTreeAction::Range(query, only) => {
-                let state = &mut self.vm.room_range;
-                if only.is_none() {
-                    state.reset();
-                    state.query = Some(query.clone());
-                } else if state.loading || state.query.as_ref() != Some(&query) {
-                    return;
-                }
-                state.serial = state.serial.wrapping_add(1);
-                state.error = None;
-                if self.read_face == settings::ReadFaceKind::Store {
-                    state.error = Some("范围查询需要切换到模型服务供数".into());
-                } else {
-                    state.loading = self.bridge.req.send(data::Req::SpatialRange {
-                        serial: state.serial,
-                        query,
-                        only,
-                    }).is_ok();
-                    if !state.loading {
-                        state.error = Some("数据查询线程已停止".into());
-                    }
-                }
-            }
             RoomTreeAction::Load => self.room_tree_load(false),
             RoomTreeAction::Refresh => self.room_tree_load(true),
             RoomTreeAction::SetFilter(text) => self.room_tree.set_filter(text),
@@ -9589,6 +9594,7 @@ impl App {
     ///
     /// 进入房间、加载模型和挂接图层仍然继续，只取消取景。
     fn supersede_camera_intents(&mut self) {
+        self.cancel_spatial_focus();
         self.focus_bounds_request.cancel();
         self.hole_focus_pending = None;
         self.pending_room_frame = None;
@@ -13702,6 +13708,11 @@ impl App {
         self.settle_tree_reveal();
         self.settle_room_tree_reveal();
         self.settle_pbs_tree_reveal();
+        if self.vm.room_range.picking.is_some()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.vm.room_range.picking = None;
+        }
         self.handle_cmds(ui.ctx(), cmds);
         // 这一帧的命令可能刚把那一格空出来（取消确认框 / 关掉失败框）：排着队的接着发，并催
         // 下一帧把进度框画出来。

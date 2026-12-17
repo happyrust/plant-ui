@@ -26,7 +26,7 @@ impl Tool {
             Browse | RoomTree | Pbs | Spool => "浏览器",
             Show | Hide => "可见性",
             Focus | Properties => "所选对象",
-            Fit | Projection | Isolate => "视口",
+            Fit | Projection | SpatialQuery | Isolate => "视口",
             All | HideAll => "全局显示",
             Stats => "性能",
             Distance | Dimensions | ClearDimensions => "测量与标注",

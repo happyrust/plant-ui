@@ -570,10 +570,11 @@ mod tests {
 
     #[test]
     fn settings_file_override_is_absolute_and_isolated() {
-        let fallback = PathBuf::from("D:/release/config/settings.ron");
+        let fallback = std::env::temp_dir().join("release/config/settings.ron");
+        let isolated = std::env::temp_dir().join("l3/run/settings.ron");
         assert_eq!(
-            resolve_path(Some("D:/l3/run/settings.ron".into()), fallback.clone()).unwrap(),
-            PathBuf::from("D:/l3/run/settings.ron")
+            resolve_path(Some(isolated.clone().into_os_string()), fallback.clone()).unwrap(),
+            isolated
         );
         assert_eq!(resolve_path(None, fallback.clone()).unwrap(), fallback);
         assert!(resolve_path(Some("run/settings.ron".into()), PathBuf::new()).is_err());

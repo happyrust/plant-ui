@@ -321,6 +321,7 @@ pub(super) struct State {
     choices: Option<Choices>,
     revision: u64,
     measuring: bool,
+    spatial_pick: Option<bool>,
     view_rect: Option<Rect>,
     preview: Option<RefU64>,
     anchor: Option<(Pos2, Rect, [f32; 3])>,
@@ -437,7 +438,9 @@ impl State {
     // Preserve completed points when the camera moves. Their old depth stacks,
     // unanswered rays and hover previews are only valid in the original view.
     pub(super) fn sync_view(&mut self, vm: &WorkbenchVm, rect: Rect, cmds: &mut Vec<Cmd>) {
-        let new_session = self.project != vm.project || self.measuring != vm.measuring;
+        let new_session = self.project != vm.project
+            || self.measuring != vm.measuring
+            || self.spatial_pick != vm.room_range.picking;
         if new_session || self.selected_point.as_ref().map(|p| p.0) != vm.selection.primary() {
             self.selected_point = None;
         }
@@ -452,6 +455,7 @@ impl State {
             self.cycle = None;
             if new_session {
                 self.project.clone_from(&vm.project);
+                self.spatial_pick = vm.room_range.picking;
                 self.measuring = vm.measuring;
                 self.measure = Measurement::default();
                 self.anchor = None;
@@ -722,6 +726,15 @@ impl State {
         vm: &WorkbenchVm,
         cmds: &mut Vec<Cmd>,
     ) {
+        if vm.room_range.picking.is_some() {
+            if let Some(hit) = hits.first() {
+                cmds.push(Cmd::Spatial(crate::room_range::Action::Picked(
+                    hit.refno,
+                    hit.point_mm,
+                )));
+            }
+            return;
+        }
         if req.other {
             self.choices = Some(Choices {
                 request: req,
@@ -1313,6 +1326,24 @@ mod tests {
         req.other = false;
         state.receive(req, &[], Rect::EVERYTHING, &vm, &mut out);
         assert_eq!(out.last(), Some(&Cmd::SetSelection(Selection::default())));
+    }
+    #[test]
+    fn spatial_pick_uses_front_hit_and_does_not_change_selection() {
+        let mut vm = WorkbenchVm::default();
+        let mut state = State::default();
+        let mut out = Vec::new();
+        let req = Pending { id: 1, at: Pos2::ZERO, other: false, append: false };
+        for object in [false, true] {
+            vm.room_range.picking = Some(object);
+            let mut front = hit(2);
+            front.point_mm = [1., -3., 4.];
+            state.receive(req.clone(), &[], Rect::EVERYTHING, &vm, &mut out);
+            state.receive(req.clone(), &[front, hit(3)], Rect::EVERYTHING, &vm, &mut out);
+            assert_eq!(out, vec![Cmd::Spatial(crate::room_range::Action::Picked(
+                RefU64(2), [1., -3., 4.],
+            ))]);
+            out.clear();
+        }
     }
     #[test]
     fn measuring_is_in_millimetres_and_does_not_select() {

@@ -2243,6 +2243,9 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             epoch,
             result: Ok(spatial_rooms_fixture()),
         },
+        Req::SpatialMeasure { epoch, .. } => Evt::SpatialMeasure {
+            epoch, result: Err("演示数据不支持净距精算，请连接模型服务".into()),
+        },
         Req::SpatialRange { serial, .. } => Evt::SpatialRange {
             serial,
             result: Err("演示数据不支持空间查询，请连接模型服务".into()),

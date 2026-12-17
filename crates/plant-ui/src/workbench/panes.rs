@@ -24,6 +24,7 @@ pub enum Pane {
     /// 房间树（plant3d-web「房间」页签移植）：与模型树同一侧、同一组页签。单立一个 dock 页签而不是
     /// 模型树里自画子页签：plant-ui 的面板本身就是页签，再套一层是两套页签样式（计划 D1）。
     RoomTree,
+    SpatialQuery,
     /// PBS 树（plant3d-web「PBS」页签移植，ADR-0037）：与模型树、房间树同一侧、同一组页签，理由同房间树（计划 D1）。
     PbsTree,
     /// Spooling（卷管 / 管段）：`SPLDRG` / `SPOOL` / `PSPOOL` / `HSPOOL` / `FIELD` / `PPIECE`
@@ -45,6 +46,7 @@ impl Pane {
         match self {
             Pane::ModelTree => (ph::TREE_STRUCTURE, "模型树"),
             Pane::RoomTree => (ph::TREE_VIEW, "房间树"),
+            Pane::SpatialQuery => (ph::BOUNDING_BOX, "空间查询"),
             Pane::PbsTree => (ph::TREE, "PBS 树"),
             Pane::Spooling => (ph::PACKAGE, "管段"),
             Pane::View3d => (ph::CUBE, "三维视图"),
@@ -118,6 +120,7 @@ pub struct Viewer<'a> {
     pub vm: &'a WorkbenchVm,
     pub queue: &'a crate::task_queue::Vm,
     pub command: &'a mut super::command_line::State,
+    pub(super) spatial: &'a mut super::room_range::Form,
     pub room_tree: &'a mut super::room_tree::State,
     pub pbs_tree: &'a mut super::pbs_tree::State,
     pub(super) tree_filter: &'a mut super::tree::Filter,
@@ -212,10 +215,10 @@ impl TabViewer for Viewer<'_> {
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         let (icon, label) = tab.title();
-        // 四个专业浏览器共用窄栏，优先让页签名称同时可见。
+        // 各专业浏览器共用窄栏，优先让页签名称同时可见。
         if matches!(
             tab,
-            Pane::ModelTree | Pane::RoomTree | Pane::PbsTree | Pane::Spooling
+            Pane::ModelTree | Pane::SpatialQuery | Pane::RoomTree | Pane::PbsTree | Pane::Spooling
         ) {
             return label.into();
         }
@@ -237,6 +240,7 @@ impl TabViewer for Viewer<'_> {
             Pane::ModelTree => {
                 super::tree::show_filtered(ui, self.t, self.d, self.vm, self.tree_filter, self.cmds)
             }
+            Pane::SpatialQuery => self.spatial.show(ui, self.t, self.vm, self.cmds),
             Pane::RoomTree => {
                 super::room_tree::show(ui, self.t, self.d, self.vm, self.room_tree, self.cmds)
             }

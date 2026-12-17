@@ -1093,8 +1093,6 @@ pub struct SelectModifiers {
 /// 「房间树」面板发出的动作，宿主取数、缓存、再转成既有的 [`crate::ModelAction`]。
 #[derive(Debug, Clone, PartialEq)]
 pub enum RoomTreeAction {
-    Range(crate::room_range::Query, Option<LeafSelector>),
-    RangeSelect(RefU64),
     /// 拉在册房间清单：面板第一次画出来（`RoomTreeVm::Idle`）或失败态上的「重试」。
     Load,
     /// 刷新钮：丢掉全部缓存（根清单与各房的树）重拉。

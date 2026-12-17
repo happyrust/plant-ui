@@ -73,7 +73,7 @@ impl DockVisibility {
 /// 常驻视图归在哪一侧 dock；三维视图在中央，不归任何一侧。
 fn dock_side_of(pane: Pane) -> Option<DockSide> {
     match pane {
-        Pane::ModelTree | Pane::RoomTree | Pane::PbsTree | Pane::Spooling => Some(DockSide::Left),
+        Pane::ModelTree | Pane::SpatialQuery | Pane::RoomTree | Pane::PbsTree | Pane::Spooling => Some(DockSide::Left),
         // 虚拟孔洞与属性 / 房间同一格页签：都是「选中一条记录看详情」的右侧面板。
         Pane::Properties | Pane::Room | Pane::VirtualHoles => Some(DockSide::Right),
         Pane::CommandLine | Pane::Logs | Pane::TaskQueue | Pane::Jobs | Pane::IncrementRecords => {
@@ -168,6 +168,7 @@ pub struct WorkbenchState {
     dock_size: egui::Vec2,
     command: command_line::State,
     room_tree: room_tree::State,
+    spatial: room_range::Form,
     pbs_tree: pbs_tree::State,
     queue: crate::task_queue::State,
     records: crate::increment_records::State,
@@ -197,6 +198,7 @@ impl Default for WorkbenchState {
             vis,
             command: command_line::State::default(),
             room_tree: room_tree::State::default(),
+            spatial: room_range::Form::default(),
             pbs_tree: pbs_tree::State::default(),
             queue: crate::task_queue::State::new(crate::task_queue::Filter::All),
             records: crate::increment_records::State::default(),
@@ -259,6 +261,7 @@ fn build_dock(
             vec![
                 Pane::ModelTree,
                 Pane::RoomTree,
+                Pane::SpatialQuery,
                 Pane::PbsTree,
                 Pane::Spooling,
             ],
@@ -881,6 +884,7 @@ pub fn show(
                 manual_splits,
                 command,
                 room_tree: room_tree_state,
+                spatial,
                 tree_filter,
                 pbs_tree: pbs_tree_state,
                 queue: queue_state,
@@ -894,6 +898,7 @@ pub fn show(
                 queue,
                 command,
                 room_tree: room_tree_state,
+                spatial,
                 tree_filter,
                 pbs_tree: pbs_tree_state,
                 queue_state,
@@ -935,6 +940,7 @@ pub fn show(
     state.tree_filter.other_editor =
         ui.ctx().text_edit_focused() && state.tree_filter.project_query(ui).is_none();
     room_tree::confirm_dialog(ui.ctx(), t, d, vm, &mut cmds);
+    room_range::confirm(ui.ctx(),vm,&mut cmds);
     pbs_tree::confirm_dialog(ui.ctx(), t, d, vm, &mut cmds);
 
     cmds

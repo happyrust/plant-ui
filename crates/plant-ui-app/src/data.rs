@@ -495,8 +495,12 @@ pub enum Req {
     /// 范围查询及其按需明细，查询快照独立于在册房间树。
     SpatialRange {
         serial: u64,
-        query: plant_ui::room_range::Query,
-        only: Option<plant_ui::room_tree::LeafSelector>,
+        job: Box<plant_ui::room_range::Search>,
+    },
+    SpatialMeasure {
+        epoch: u64,
+        source: RefU64,
+        target: RefU64,
     },
     /// 一间房的层级树，或按 `only` 补一组叶子（`GET /api/v1/spatial/rooms/{a_b}/tree?tubes=1[&unit=|&other_noun=]`）。
     SpatialRoomTree {
@@ -788,7 +792,11 @@ pub enum Evt {
     /// 范围查询回包，通过序号丢弃切换项目后晚到的结果。
     SpatialRange {
         serial: u64,
-        result: Result<plant_ui::room_tree::TreeResponse, String>,
+        result: Result<plant_ui::room_range::Response, String>,
+    },
+    SpatialMeasure {
+        epoch: u64,
+        result: Result<plant_ui::room_range::Measurement, String>,
     },
     /// 一间房的树 / 一组叶子回包。`room` / `only` 原样带回：宿主按它们找到是哪个节点在等。
     SpatialRoomTree {
@@ -1808,17 +1816,39 @@ async fn handle_read(
                 let _ = evt_tx.send(Evt::SpatialRoomCounts { epoch, response });
             }
         }
-        Req::SpatialRange { serial, query, only } => {
+        Req::SpatialMeasure { epoch, source, target } => {
+            let identity = crate::spatial_api::Identity {
+                project: scope.project,
+                mdb: scope.mdb,
+                namespace: scope.ns,
+            };
+            let result = crate::spatial_api::clearance(
+                &crate::model_update_api::base_url(),
+                &identity,
+                source,
+                target,
+            ).await;
+            let _ = evt_tx.send(Evt::SpatialMeasure { epoch, result });
+        }
+        Req::SpatialRange { serial, mut job } => {
+            use plant_ui::room_range::Origin;
+            // 选中项没有可用子树盒时保留编号，交给空间索引解析中心。
+            if let Origin::Selected(r) = job.query.origin
+                && let Ok(bounds) = face.subtree_bounds(r, &scope).await
+            {
+                job.query.origin = Origin::Point(std::array::from_fn(|i| {
+                    (f64::from(bounds.min_mm[i]) + f64::from(bounds.max_mm[i])) * 0.5
+                }));
+            }
             let identity = crate::spatial_api::Identity {
                 project: scope.project.clone(),
                 mdb: scope.mdb.clone(),
                 namespace: scope.ns.clone(),
             };
-            let result = crate::spatial_api::nearby(
+            let result = crate::spatial_api::search(
                 &crate::model_update_api::base_url(),
                 &identity,
-                &query,
-                only.as_ref(),
+                &job,
             )
             .await;
             let _ = evt_tx.send(Evt::SpatialRange { serial, result });
@@ -2876,7 +2906,7 @@ mod tests {
             .split_once("Req::PipeDimensions { epoch, refno } =>")
             .expect("尺寸标注那一臂")
             .1
-            .split_once("Req::Reconnect")
+            .split_once("Req::SpatialRooms { epoch } =>")
             .expect("下一臂")
             .0;
         assert!(arm.contains("crate::mbd_api::pipe_dimensions("));

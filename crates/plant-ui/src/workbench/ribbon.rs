@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 pub(super) enum Tool {
     Browse,
     RoomTree,
+    SpatialQuery,
     Pbs,
     Spool,
     Show,
@@ -64,7 +65,7 @@ const GROUPS: [&[Tool]; 6] = {
     use Tool::*;
     [
         &[Browse, RoomTree, Pbs, Spool, Show, Hide, Focus, Properties],
-        &[Fit, Projection, Isolate, All, HideAll, Stats],
+        &[Fit, Projection, SpatialQuery, Isolate, All, HideAll, Stats],
         &[Distance, Dimensions, ClearDimensions, Rooms],
         &[Refresh, Update, Tasks, Jobs, Records, Holes, Import],
         &[Publish, Check, Manual],
@@ -78,6 +79,7 @@ impl Tool {
         let aliases = match self {
             Browse => "tree browser 浏览器",
             RoomTree => "room 房间",
+            SpatialQuery => "spatial nearby 空间查询 范围 周边物项 相交房间 净距",
             Pbs => "pbs",
             Spool => "spool",
             Show => "show 显示",
@@ -134,6 +136,7 @@ impl Tool {
         match self {
             Browse => (ph::TREE_STRUCTURE, "模型树"),
             RoomTree => (ph::TREE_VIEW, "房间树"),
+            SpatialQuery => (ph::BOUNDING_BOX, "空间查询"),
             Pbs => (ph::TREE, "PBS 树"),
             Spool => (ph::PACKAGE, "管段"),
             Show => (ph::EYE, "显示所选"),
@@ -244,6 +247,7 @@ impl Tool {
         match self {
             Browse => "切换到模型树，可筛选已加载节点",
             RoomTree => "按房间浏览构件与空间",
+            SpatialQuery => "按坐标、构件或管道中心线查询周边物项",
             Pbs => "按 PBS 层级浏览",
             Spool => "按管段浏览",
             Show => "显示选中对象的模型",
@@ -316,6 +320,7 @@ impl Tool {
         Ok(match self {
             Browse => Cmd::FocusPane(Pane::ModelTree),
             RoomTree => Cmd::FocusPane(Pane::RoomTree),
+            SpatialQuery => Cmd::FocusPane(Pane::SpatialQuery),
             Pbs => Cmd::FocusPane(Pane::PbsTree),
             Spool => Cmd::FocusPane(Pane::Spooling),
             Show | Hide => Cmd::Model(ModelAction::SetVisible {
