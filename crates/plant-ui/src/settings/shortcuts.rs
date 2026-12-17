@@ -252,17 +252,31 @@ impl Bindings {
             return false;
         }
         let chord = self.key(action);
-        ctx.input_mut(|i|{
-            let mut hit=false;
-            i.events.retain(|e|{
-                let matched=matches!(e,Event::Key{key,modifiers,pressed:true,repeat:false,..} if canonical(*modifiers,*key)==chord);
-                hit|=matched;
-                !matched
+        ctx.input_mut(|i| {
+            let mut hit = false;
+            let mut drop_text = false;
+            i.events.retain(|event| {
+                match event {
+                    Event::Key {
+                        key,
+                        modifiers,
+                        pressed,
+                        repeat,
+                        ..
+                    } => {
+                        let matched = *pressed && !repeat && canonical(*modifiers, *key) == chord;
+                        hit |= matched;
+                        // Web 首次聚焦也可能在 Ctrl+K 后附上文本 k。仅吞掉同一按键的
+                        // 文本，不能吞掉紧随其后的正常键入、粘贴或输入法提交。
+                        drop_text = matched && key.name().len() == 1;
+                        !matched
+                    }
+                    Event::Text(text) if std::mem::take(&mut drop_text) => {
+                        !text.eq_ignore_ascii_case(chord.logical_key.name())
+                    }
+                    _ => true,
+                }
             });
-            if hit && !chord.modifiers.command && !chord.modifiers.alt
-                && let Some(at)=i.events.iter().position(|e|matches!(e,Event::Text(s) if s.eq_ignore_ascii_case(chord.logical_key.name()))) {
-                i.events.remove(at);
-            }
             hit
         })
     }
@@ -456,6 +470,35 @@ mod tests {
             assert_eq!(parse(&label(a.default_key())), Some(a.default_key()));
         }
     }
+    #[test]
+    fn search_shortcut_only_suppresses_its_own_text_event() {
+        let key = |modifiers| Event::Key {
+            key: Key::K,
+            modifiers,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+        };
+        for leaked in [true, false] {
+            let ctx = Context::default();
+            let mut events = vec![key(Modifiers::CTRL)];
+            if leaked {
+                events.push(Event::Text("k".into()));
+            }
+            events.extend([
+                key(Modifiers::NONE),
+                Event::Text("k".into()),
+                Event::Paste("/1RX-345".into()),
+            ]);
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                assert!(Bindings::default().consume(ui.ctx(), Action::Search));
+                ui.input(|i| {
+                    assert!(matches!(&i.events[..], [Event::Key {..}, Event::Text(k), Event::Paste(text)] if k == "k" && text == "/1RX-345"));
+                });
+            }).textures_delta.clear();
+        }
+    }
+
     #[test]
     fn composition_and_repeats_do_not_leak_into_commands() {
         let ctx = Context::default();
