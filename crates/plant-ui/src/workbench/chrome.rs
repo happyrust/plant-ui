@@ -30,6 +30,8 @@ pub fn title_bar(
     vis: DockVisibility,
     focused: bool,
     search: &mut super::search::State,
+    queue: &crate::task_queue::Vm,
+    retries: &mut crate::task_queue::State,
     cmds: &mut Vec<Cmd>,
 ) {
     // 栏体(Frame)与 hairline 必须严丝合缝：全局 item_spacing.y=6 会把
@@ -106,8 +108,10 @@ pub fn title_bar(
                             cmds.push(Cmd::ToggleFocusView);
                         }
                     }
+                    if !compact || ui.available_width() > d.px(148.) {
+                        notification_bell(ui, t, d, vm, queue, retries, cmds);
+                    }
                     if !compact {
-                        notification_bell(ui, t, d, vm, cmds);
                         divider(ui, t, d);
                         user_badge(ui, t, d, vm);
                     }
@@ -1290,81 +1294,223 @@ fn panel_glyph(ui: &Ui, btn: Rect, side: DockSide, color: Color32, d: Density) {
     painter.rect_filled(dock, CornerRadius::ZERO, color);
 }
 
-fn notification_bell(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
-    use crate::task_queue::Phase;
+fn notification_bell(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    vm: &WorkbenchVm,
+    queue: &crate::task_queue::Vm,
+    retries: &mut crate::task_queue::State,
+    cmds: &mut Vec<Cmd>,
+) {
     let bell = ui
         .add(widgets::tool_btn(t, d, ph::BELL, false))
         .on_hover_text("任务通知");
-    let q = &vm.queue;
-    egui::Popup::menu(&bell).show(|ui| {
-        ui.set_width(d.px(290.).min(ui.ctx().content_rect().width() - 24.));
-        ui.label(
-            RichText::new("任务通知")
-                .font(Font::strong(d))
-                .color(t.text_primary),
-        );
-        let note = if !vm.data_source_ok {
-            Some("数据源未连接")
-        } else if !vm.background_monitoring {
-            Some("后台监控未开启，可在任务队列中查看记录")
-        } else if q.unavailable {
-            Some("队列更新失败，请打开任务队列重试")
-        } else if !q.known {
-            Some("正在获取任务记录…")
-        } else {
-            None
-        };
-        if let Some(msg) = note {
-            ui.label(RichText::new(msg).color(t.text_muted));
-        } else {
-            ui.label(format!(
-                "{}  ·  {} 项待处理或执行中",
-                if q.paused { "已暂停" } else { "队列" },
-                q.active
-            ));
-            if q.recent_tasks.is_empty() {
-                ui.label("当前项目暂无已结束的任务");
-            }
-            for (db, id, phase) in &q.recent_tasks {
-                let label = match phase {
-                    Phase::Succeeded => "已完成",
-                    Phase::Failed => "失败",
-                    Phase::Partial => "部分完成",
-                    _ => continue,
-                };
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).color(phase.tone(t)));
-                    if ui
-                        .button(format!("db{db} · 查看任务"))
-                        .on_hover_text(id)
-                        .clicked()
-                    {
-                        cmds.push(Cmd::RevealTask(id.clone()));
-                        ui.close();
-                    }
-                    if ui.button("日志").clicked() {
-                        super::logs::filter_task(ui.ctx(), id);
-                        cmds.push(Cmd::FocusPane(super::Pane::Logs));
+    egui::Popup::menu(&bell)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let screen = ui.ctx().content_rect().size();
+            ui.set_width(d.px(354.).min((screen.x - 28.).max(180.)));
+            ui.spacing_mut().item_spacing.y = d.px(5.);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("任务通知")
+                        .font(Font::strong(d))
+                        .color(t.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("打开任务队列").clicked() {
+                        cmds.push(Cmd::FocusPane(super::Pane::TaskQueue));
                         ui.close();
                     }
                 });
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(id.as_str())
-                            .font(Font::micro(d))
-                            .color(t.text_muted),
-                    )
-                    .truncate(),
+            });
+            let q = &vm.queue;
+            let project = if vm.project.trim().is_empty() {
+                "未选择项目"
+            } else {
+                &vm.project
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(project)
+                        .font(Font::meta_strong(d))
+                        .color(t.text_secondary),
+                )
+                .truncate(),
+            )
+            .on_hover_text(project);
+            let current = !vm.project.trim().is_empty()
+                && q.project == vm.project
+                && queue.project == vm.project;
+            let note = if !vm.data_source_ok {
+                Some("数据源未连接")
+            } else if !vm.background_monitoring || queue.monitoring_off {
+                Some("后台监控未开启，可在任务队列中查看记录")
+            } else if !current {
+                Some("正在同步当前项目的任务…")
+            } else if q.unavailable {
+                Some("队列更新失败，可重新获取任务记录")
+            } else if !q.known {
+                Some("正在获取任务记录…")
+            } else {
+                None
+            };
+            if let Some(note) = note {
+                ui.label(
+                    RichText::new(note)
+                        .font(Font::body(d))
+                        .color(if q.unavailable { t.warn } else { t.text_muted }),
                 );
+                if vm.background_monitoring
+                    && current
+                    && vm.data_source_ok
+                    && q.unavailable
+                    && ui.button("重新获取").clicked()
+                {
+                    cmds.push(Cmd::ReconnectQueueFeed);
+                }
+                return;
             }
-        }
-        ui.separator();
-        if ui.button("打开任务队列").clicked() {
-            cmds.push(Cmd::FocusPane(super::Pane::TaskQueue));
-            ui.close();
-        }
-    });
+            retries.settle_retries(&queue.pending);
+            let filter_id = bell.id.with(("issues", &vm.project, &vm.access_point.mdb));
+            let mut issues = ui.data(|m| m.get_temp::<bool>(filter_id).unwrap_or_default());
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut issues, false, "最近任务");
+                ui.selectable_value(&mut issues, true, "失败及部分完成");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(widgets::tool_btn(t, d, ph::ARROW_CLOCKWISE, false))
+                        .on_hover_text("刷新队列并重连任务流")
+                        .clicked()
+                    {
+                        cmds.push(Cmd::ReconnectQueueFeed);
+                    }
+                });
+            });
+            ui.data_mut(|m| m.insert_temp(filter_id, issues));
+            ui.label(
+                RichText::new(format!(
+                    "{}  ·  {} 项待处理或执行中  ·  最近 {} 项",
+                    if q.paused { "已暂停" } else { "队列" },
+                    q.active,
+                    q.recent_tasks.len()
+                ))
+                .font(Font::micro(d))
+                .color(t.text_secondary),
+            );
+            let height = (screen.y - bell.rect.bottom() - d.px(168.))
+                .max(d.px(60.))
+                .min(d.px(392.));
+            egui::ScrollArea::vertical()
+                .id_salt((filter_id, issues))
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let mut empty = true;
+                    for n in q.recent_tasks.iter().filter(|n| !issues || n.issue()) {
+                        empty = false;
+                        ui.push_id(&n.task_id, |ui| {
+                            use crate::task_queue::Phase;
+                            let (label, kind) = match n.phase {
+                                Phase::Succeeded => ("已完成", Status::Success),
+                                Phase::Failed => ("失败", Status::Error),
+                                Phase::Partial => ("部分完成", Status::Warn),
+                                _ => return,
+                            };
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(widgets::status_tag(t, d, label, kind));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "db{}  {}",
+                                        n.dbnum,
+                                        n.finished.as_deref().unwrap_or("")
+                                    ))
+                                    .font(Font::meta_strong(d)),
+                                );
+                                if ui.button("查看任务").on_hover_text(&n.task_id).clicked() {
+                                    cmds.push(Cmd::RevealTask(n.task_id.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("日志").clicked() {
+                                    super::logs::filter_task(ui.ctx(), &n.task_id);
+                                    cmds.push(Cmd::FocusPane(super::Pane::Logs));
+                                    ui.close();
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&n.task_id)
+                                        .font(Font::mono_micro(d))
+                                        .color(t.text_muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&n.task_id);
+                            if !n.note.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&n.note).font(Font::body(d)).color(
+                                            if n.issue() {
+                                                t.text_primary
+                                            } else {
+                                                t.text_secondary
+                                            },
+                                        ),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            }
+                            let targets = queue.notification_targets(n);
+                            for unit in targets.iter().take(3) {
+                                ui.horizontal_wrapped(|ui| {
+                                    if retries.is_retrying(&unit.root_refno) {
+                                        ui.label("重试已提交，等待刷新");
+                                    } else if ui
+                                        .add_enabled(
+                                            queue.can_execute(),
+                                            widgets::button(t, d, "重试")
+                                                .icon(ph::ARROW_COUNTER_CLOCKWISE),
+                                        )
+                                        .on_hover_text("仅重试此交付单元，清零重试次数")
+                                        .on_disabled_hover_text(
+                                            queue
+                                                .execution_blocked_reason()
+                                                .unwrap_or("当前项目或服务身份不匹配"),
+                                        )
+                                        .clicked()
+                                        && let Some(cmd) =
+                                            retries.retry_notice(queue, n, &unit.root_refno)
+                                    {
+                                        cmds.push(cmd);
+                                    }
+                                    ui.label(
+                                        RichText::new(&unit.root_refno)
+                                            .font(Font::mono_meta(d))
+                                            .color(t.text_secondary),
+                                    );
+                                });
+                            }
+                            if targets.len() > 3 {
+                                ui.weak(format!(
+                                    "另有 {} 项，可在任务详情中重试",
+                                    targets.len() - 3
+                                ));
+                            }
+                        });
+                    }
+                    if empty {
+                        ui.label(if issues {
+                            "最近任务中没有失败或部分完成的记录"
+                        } else {
+                            "当前项目暂无已结束的任务"
+                        });
+                    }
+                });
+        });
 }
 
 fn command_menu_button(d: Density, label: &str, has_popup: bool) -> egui::Button<'static> {
@@ -1647,6 +1793,8 @@ mod tests {
                                     Default::default(),
                                     false,
                                     &mut search,
+                                    &Default::default(),
+                                    &mut Default::default(),
                                     &mut Vec::new(),
                                 );
                             });
@@ -1709,7 +1857,18 @@ mod tests {
         let mut search = crate::workbench::search::State::default();
         let rendered = crate::workbench::painted_text(|ui| {
             let mut cmds = Vec::new();
-            super::title_bar(ui, &t, d, &vm, vis, false, &mut search, &mut cmds);
+            super::title_bar(
+                ui,
+                &t,
+                d,
+                &vm,
+                vis,
+                false,
+                &mut search,
+                &Default::default(),
+                &mut Default::default(),
+                &mut cmds,
+            );
             super::command_bar(ui, &t, d, &vm, &mut Default::default(), &mut cmds);
         });
         assert!(rendered.contains("三维布置平台"), "{rendered}");

@@ -396,7 +396,8 @@ impl ModelLoadVm {
 pub struct QueueStatusVm {
     /// Last finished batch and newest incident from this project's filtered snapshot.
     pub latest: Option<(u32, crate::task_queue::Phase)>,
-    pub recent_tasks: Vec<(u32, String, crate::task_queue::Phase)>,
+    pub project: String,
+    pub recent_tasks: Vec<crate::task_queue::TaskNotice>,
     pub incident: Option<(u32, String)>,
     pub unavailable: bool,
     /// 还没干完的行数：运行中 + 排队中。

@@ -750,6 +750,8 @@ pub fn show(
                 vis,
                 state.ribbon.focused(),
                 &mut state.search,
+                queue,
+                &mut state.queue,
                 &mut cmds,
             )
         });

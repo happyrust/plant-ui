@@ -5942,24 +5942,45 @@ impl App {
                 // 一行——变化要等下一拍轮询，界面上那句「已提交 · 等下一拍」说的
                 // 就是这件事。
                 Cmd::RetryPendingUnit { dbnum, root_refno } => {
-                    if !self.model_service_executable() {
+                    if self.queue.project != self.vm.project
+                        || !self.vm.background_monitoring
+                        || !self.queue.retry_current(dbnum, &root_refno)
+                        || !self.model_service_executable()
+                    {
+                        self.state.queue_retry_failed(&root_refno);
                         continue;
                     }
-                    self.logs.info(
-                        &mut self.vm.logs,
-                        format!(
-                            "已提交复活 db{dbnum} 的 {root_refno}：重试次数清零，等调度器下一轮取它"
-                        ),
-                    );
-                    let _ = self.bridge.req.send(data::Req::RetryPendingUnit {
-                        base: self.model_api_url.clone(),
-                        project: self.vm.project.clone(),
-                        mdb: self.mdb.clone(),
-                        namespace: self.namespace.clone(),
-                        root_refno,
-                    });
+                    if self
+                        .bridge
+                        .req
+                        .send(data::Req::RetryPendingUnit {
+                            base: self.model_api_url.clone(),
+                            project: self.vm.project.clone(),
+                            mdb: self.mdb.clone(),
+                            namespace: self.namespace.clone(),
+                            root_refno: root_refno.clone(),
+                        })
+                        .is_err()
+                    {
+                        self.state.queue_retry_failed(&root_refno);
+                        self.logs.error(
+                            &mut self.vm.logs,
+                            "重试未发送，后台连接已关闭",
+                            &anyhow::anyhow!("队列请求通道已关闭"),
+                            None,
+                        );
+                    } else {
+                        self.logs.info(
+                            &mut self.vm.logs,
+                            format!("已提交重试 db{dbnum} · {root_refno}，等待调度器处理"),
+                        );
+                    }
                 }
-                Cmd::ReconnectQueueFeed => self.reopen_queue_feed(ctx),
+                Cmd::ReconnectQueueFeed => {
+                    self.reopen_queue_feed(ctx);
+                    self.poll_queue_now();
+                    ctx.request_repaint();
+                }
                 Cmd::PreviewRoom(room) => self.request_room(room, RoomTarget::Pane),
                 Cmd::FocusRoom(room) => dirty |= self.focus_room(room),
                 Cmd::ShowRoomModel(room) => {
