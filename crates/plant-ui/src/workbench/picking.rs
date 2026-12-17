@@ -422,7 +422,7 @@ impl State {
         };
         let bounds = vm
             .selection_bounds_mm
-            .filter(|(id, _)| *id == primary)
+            .filter(|(id, _)| *id == primary || vm.selection.contains(*id))
             .map(|(_, b)| b);
         let point = self
             .selected_point
@@ -1126,4 +1126,24 @@ mod tests {
         let after = Rect::from_min_size(Pos2::ZERO, vec2(800., 500.));
         assert!((anchor_shift(egui::pos2(600., 200.), before, after) + 0.3).abs() < 1e-6);
     }
+}
+
+#[test]
+fn missing_primary_keeps_the_visible_member_clear_without_changing_the_selection() {
+    let mut vm = WorkbenchVm::default();
+    vm.measurement_projection = Some(glam::Mat4::IDENTITY.to_cols_array_2d());
+    vm.selection = crate::vm::Selection::from_ordered(&[crate::RefU64(1), crate::RefU64(2)]);
+    let bounds = [[-0.25, -0.25, 0.1], [0.25, 0.25, 0.9]];
+    vm.selection_bounds_mm = Some((crate::RefU64(1), bounds));
+    let state = State::default();
+    let rect = Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(800., 600.));
+    let anchor = state.selection_anchor(
+        &vm,
+        rect,
+        Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+    );
+    assert!(anchor.bounds.unwrap().contains(rect.center()));
+    assert_eq!(vm.selection.primary(), Some(crate::RefU64(2)));
+    vm.selection_bounds_mm = Some((crate::RefU64(3), bounds));
+    assert!(state.selection_anchor(&vm, rect, rect).point.is_none());
 }

@@ -187,10 +187,11 @@ impl Filter {
                             }
                         }
                         ui.label(
-                            egui::RichText::new("仅已加载节点")
+                            egui::RichText::new("仅已加载")
                                 .font(Font::micro(d))
                                 .color(t.text_muted),
-                        );
+                        )
+                        .on_hover_text("筛选范围仅限模型树中已经加载的节点");
                     });
                 }
                 if self.open && (!self.text.trim().is_empty() || vm.tree_scope != TreeScope::All) {

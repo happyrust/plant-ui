@@ -94,8 +94,9 @@ fn place(
             ];
             let ys = [
                 view.top(),
+                view.top() + size.y + gap,
                 view.bottom() - size.y,
-                view.center().y - size.y / 2.,
+                view.bottom() - 2. * size.y - gap,
             ];
             for y in ys {
                 for x in xs {

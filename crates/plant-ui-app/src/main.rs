@@ -463,7 +463,7 @@ fn run_gallery(scene: &str) -> eframe::Result {
             let (defs, _warnings) = fonts::definitions();
             cc.egui_ctx.set_fonts(defs);
             set_weight_families_ready(true);
-            theme_tokens::apply(&cc.egui_ctx, &Tokens::of(dark), Density::Standard);
+            theme_tokens::apply(&cc.egui_ctx, &Tokens::of(dark), app.density);
             Ok(Box::new(app))
         }),
     )
@@ -873,11 +873,12 @@ fn show_app(
     });
     // 导航历史抄的相机：这一帧的位姿，与下面 `camera_rot` 同拍。
     app.vm.isolated = view3d.is_isolated();
-    app.vm.selection_bounds_mm = app
-        .vm
-        .selection
-        .primary()
-        .and_then(|r| view3d.model_bounds_mm(r).map(|bounds| (r, bounds)));
+    // 主项可能仍在等待加载。只读已选构件的缓存，避免在大选择集上逐帧全量查找。
+    app.vm.selection_bounds_mm = app.vm.selection.primary().and_then(|primary| {
+        std::iter::once(primary)
+            .chain(app.vm.selection.iter().filter(|r| *r != primary).take(32))
+            .find_map(|r| view3d.model_bounds_mm(r).map(|bounds| (r, bounds)))
+    });
     app.vm.measurement_projection = (app.vm.measuring || !app.vm.selection.is_empty()).then(|| {
         (view3d.clip_from_world
             * bevy::prelude::Mat4::from_scale(bevy::prelude::Vec3::splat(
