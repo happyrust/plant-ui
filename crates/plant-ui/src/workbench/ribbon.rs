@@ -519,6 +519,7 @@ pub(super) struct State {
     pub(super) prefs: Preferences,
     view_name: String,
     delete_view: Option<String>,
+    views_shown: bool,
     // F8 changes only the live presentation, even when other preferences are saved.
     focus_mode: Option<Mode>,
     open: bool,
@@ -582,31 +583,51 @@ impl State {
         }
     }
     fn named_views(&mut self, ui: &mut Ui, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
-        ui.set_min_width(248_f32.min(ui.ctx().content_rect().width() * 0.75));
-        ui.label(egui::RichText::new(format!("{} · 命名视图", vm.project)).strong());
+        // A menu can offer the whole viewport during its sizing pass. Pin both
+        // the empty and populated states so saving cannot move the input.
+        let width = 248_f32.min(ui.ctx().content_rect().width() * 0.75);
+        ui.set_width(width);
+        ui.add(
+            egui::Label::new(egui::RichText::new(format!("{} · 命名视图", vm.project)).strong())
+                .truncate(),
+        )
+        .on_hover_text(&vm.project);
         let key = super::workspace::project_key(vm);
         let views = self.prefs.views.entry(key).or_default();
+        // 编辑器在两处菜单中复用，重新打开时不沿用上次的删除确认。
+        self.views_shown = true;
         ui.horizontal(|ui| {
-            ui.add(
+            let name_input = ui.add(
                 egui::TextEdit::singleline(&mut self.view_name)
                     .hint_text("视图名称")
                     .char_limit(40)
-                    .desired_width(154.),
+                    .desired_width((width - 94.).clamp(32., 154.)),
             );
             let name = self.view_name.trim();
-            let valid = !name.is_empty()
-                && !views.contains_key(name)
-                && views.len() < 64
-                && vm.camera_pose.is_some();
-            if ui
-                .add_enabled(valid, egui::Button::new("保存"))
-                .on_disabled_hover_text("请输入新名称，每个项目最多 64 个视图")
-                .clicked()
+            let disabled = if name.is_empty() {
+                Some("请输入视图名称")
+            } else if views.contains_key(name) {
+                Some("当前项目已有同名视图")
+            } else if views.len() >= 64 {
+                Some("每个项目最多保存 64 个视图")
+            } else if vm.camera_pose.is_none() {
+                Some("请等待三维视口就绪")
+            } else {
+                None
+            };
+            let save = ui
+                .add_enabled(disabled.is_none(), egui::Button::new("保存"))
+                .on_disabled_hover_text(disabled.unwrap_or_default());
+            let enter = name_input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if disabled.is_none()
+                && (save.clicked() || enter)
                 && let Some(pose) = vm.camera_pose
                 && let Ok(encoded) = serde_json::to_string(&pose)
+                && decode_pose(&encoded).is_some()
             {
                 views.insert(name.to_owned(), encoded);
                 self.view_name.clear();
+                self.delete_view = None;
                 self.changed = true;
             }
         });
@@ -615,17 +636,27 @@ impl State {
         }
         let mut remove = None;
         egui::ScrollArea::vertical()
+            .max_width(width)
             .max_height(220.)
             .show(ui, |ui| {
+                let row_width = ui.available_width().min(width);
                 for (name, encoded) in views.iter() {
                     ui.push_id(name, |ui| {
                         ui.horizontal(|ui| {
                             let pose = decode_pose(encoded);
+                            let confirming = self.delete_view.as_ref() == Some(name);
+                            let reserved = if confirming { 130. } else { 38. };
+                            let width = (row_width - reserved).max(24.);
+                            let height = ui.spacing().interact_size.y;
                             if ui
-                                .add_enabled(
-                                    pose.is_some(),
-                                    egui::Button::new(name).truncate().frame(false),
-                                )
+                                .add_enabled_ui(pose.is_some(), |ui| {
+                                    ui.add_sized(
+                                        [width, height],
+                                        egui::Button::new(name).truncate().frame(false),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(name)
                                 .on_disabled_hover_text("视图记录损坏")
                                 .clicked()
                                 && let Some(camera) = pose
@@ -633,7 +664,7 @@ impl State {
                                 cmds.push(Cmd::RestoreCamera(camera));
                                 ui.close();
                             }
-                            if self.delete_view.as_ref() == Some(name) {
+                            if confirming {
                                 if ui.small_button("确认删除").clicked() {
                                     remove = Some(name.clone());
                                 }
@@ -774,6 +805,9 @@ impl State {
         vm: &WorkbenchVm,
         _cmds: &mut Vec<Cmd>,
     ) {
+        if !std::mem::take(&mut self.views_shown) {
+            self.delete_view = None;
+        }
         let contextual = ContextTab::available(vm).filter(|tab| !tab.tools(vm).is_empty());
         if self.context_tab != contextual {
             self.context_tab = None;
@@ -800,7 +834,12 @@ impl State {
                     }
                 }
                 ui.separator();
-                ui.menu_button("命名视图", |ui| self.named_views(ui, vm, _cmds));
+                egui::containers::menu::SubMenuButton::new("命名视图")
+                    .config(
+                        egui::containers::menu::MenuConfig::new()
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                    )
+                    .ui(ui, |ui| self.named_views(ui, vm, _cmds));
                 if ui.button("恢复当前空间布局").clicked() {
                     _cmds.push(Cmd::ResetWorkbenchLayout);
                     ui.close();
@@ -1339,7 +1378,9 @@ impl State {
                 vec2(d.px(104.), d.px(30.)),
             );
             let button = ui.put(r, Button::new("命名视图"));
-            egui::Popup::menu(&button).show(|ui| self.named_views(ui, vm, cmds));
+            egui::Popup::menu(&button)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| self.named_views(ui, vm, cmds));
         } else if group != 3 && customize.left() - left > d.px(145.) {
             let update = Rect::from_center_size(
                 customize.left_center() - vec2(d.px(68.), 0.),
@@ -1565,6 +1606,55 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn named_views_keep_the_same_width_after_saving_and_confirming_delete() {
+        let ctx = egui::Context::default();
+        let vm = WorkbenchVm {
+            project: "long-project-".repeat(12),
+            ..Default::default()
+        };
+        let key = super::super::workspace::project_key(&vm);
+        let name = "long-view-".repeat(4);
+        let mut state = State::default();
+        let mut commands = Vec::new();
+        for count in [0, 1, 2, 64] {
+            for i in 0..count {
+                let label = if i == 0 {
+                    name.clone()
+                } else {
+                    format!("V{i}")
+                };
+                state
+                    .prefs
+                    .views
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(label, "broken".into());
+            }
+            state.delete_view = (count == 2).then_some(name.clone());
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1366., 768.),
+                )),
+                ..Default::default()
+            });
+            let mut ui = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::unique("named-tests"),
+                egui::UiBuilder::new().max_rect(ctx.content_rect()),
+            );
+            state.named_views(&mut ui, &vm, &mut commands);
+            assert!(
+                (ui.min_rect().width() - 248.).abs() < 1.,
+                "count {count}: {:?}",
+                ui.min_rect()
+            );
+            ctx.end_pass().textures_delta.clear();
+        }
+        assert!(commands.is_empty());
+    }
+
     #[test]
     fn invalid_named_views_do_not_reach_the_camera() {
         let mut pose = crate::CameraPose {
