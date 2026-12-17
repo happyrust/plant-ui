@@ -291,6 +291,7 @@ struct BrowserPreferences {
     #[serde(default)]
     selection_appearance: plant_ui::settings::SelectionAppearance,
     density: plant_ui::style::tokens::Density,
+    #[serde(default)]
     tree_full_names: bool,
     #[serde(default)]
     selection_toolbar: Option<bool>,
@@ -413,11 +414,17 @@ mod tests {
         map.remove("shortcuts");
         map.remove("selection_toolbar");
         map.remove("follow_selection");
+        map.remove("tree_full_names");
+        map.insert("density".into(), serde_json::json!("Compact"));
+        map.insert("theme".into(), serde_json::json!("Dark"));
         let previous: super::BrowserPreferences = serde_json::from_value(payload).unwrap();
         assert_eq!(
             previous.selection_appearance,
             SelectionAppearance::default()
         );
+        assert!(!previous.tree_full_names);
+        assert_eq!(previous.theme, plant_ui::settings::Theme::Dark);
+        assert_eq!(previous.density, plant_ui::style::tokens::Density::Compact);
         assert!(previous.selection_toolbar.unwrap_or(true));
         assert!(!previous.follow_selection);
         let settings = Settings {

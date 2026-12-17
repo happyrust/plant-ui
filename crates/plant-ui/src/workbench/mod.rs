@@ -153,6 +153,8 @@ pub struct WorkbenchState {
     // its split ratios, dragged tabs and floating windows throughout the round trip.
     transient: Option<(DockVisibility, DockState<Pane>, egui::Vec2)>,
     narrow_side: DockSide,
+    short_panel: Option<DockSide>,
+    short_focus: Option<Pane>,
     follow_queue: bool,
     manual_splits: [Option<f32>; 3],
     vis: DockVisibility,
@@ -180,6 +182,8 @@ impl Default for WorkbenchState {
             dock: build_dock(vis, false, false, egui::vec2(1366., 660.)),
             transient: None,
             narrow_side: DockSide::Left,
+            short_panel: None,
+            short_focus: None,
             follow_queue: true,
             manual_splits: [None; 3],
             auto_properties: false,
@@ -401,17 +405,34 @@ impl WorkbenchState {
             .map_or(&self.dock, |(_, dock, _)| dock)
     }
 
+    fn fit_window(&mut self, size: egui::Vec2) {
+        let short = size.y < 390. && size.x < 900.;
+        if self.ribbon.short() != short {
+            self.short_panel = None;
+            self.short_focus = None;
+            self.transient = None;
+            self.ribbon.fit_height(short);
+        }
+    }
+
     fn prepare_layout(&mut self, size: egui::Vec2) {
         let mut visible = self.vis;
         let narrow = size.x < 900.;
-        if narrow && self.ribbon.focused() {
+        if self.ribbon.short() {
+            let panel = self.short_panel.filter(|_| !self.ribbon.focused());
+            visible = DockVisibility {
+                left: panel == Some(DockSide::Left),
+                right: panel == Some(DockSide::Right),
+                bottom: panel == Some(DockSide::Bottom),
+            };
+        } else if narrow && self.ribbon.focused() {
             visible.left = false;
             visible.right = false;
         } else if narrow && visible.left && visible.right {
             visible.left = self.narrow_side == DockSide::Left;
             visible.right = !visible.left;
         }
-        if self.ribbon.focused() || (size.y < 390. && self.follow_queue) {
+        if self.ribbon.focused() || (!self.ribbon.short() && size.y < 390. && self.follow_queue) {
             visible.bottom = false;
         }
         if visible == self.vis && !narrow && size.y >= 390. {
@@ -446,6 +467,11 @@ impl WorkbenchState {
             dock
         };
         sync_tabs(&self.dock, &mut dock);
+        if let Some(pane) = self.short_focus
+            && let Some(path) = dock.find_tab(&pane)
+        {
+            let _ = dock.set_active_tab(path);
+        }
         self.transient = Some((visible, dock, size));
     }
 
@@ -528,6 +554,8 @@ impl WorkbenchState {
         };
         self.auto_properties = self.vis.right;
         self.narrow_side = DockSide::Left;
+        self.short_panel = None;
+        self.short_focus = None;
         self.manual_splits = [None; 3];
         self.split_command = false;
         self.expanded_queue = false;
@@ -577,6 +605,13 @@ impl WorkbenchState {
     /// 去找页签，等于没说清进度在哪看（ADR-0011）。找不到那个视图就什么也不做：
     /// 用户可以把页签拖走，那是他的布局。
     pub fn focus(&mut self, pane: Pane) {
+        if self.ribbon.short() {
+            self.ribbon.set_focused(false);
+            self.short_panel = dock_side_of(pane);
+            self.short_focus = Some(pane);
+            self.transient = None;
+            return;
+        }
         if dock_side_of(pane) == Some(DockSide::Right) {
             self.auto_properties = false;
         }
@@ -636,6 +671,13 @@ impl WorkbenchState {
 
     pub fn toggle_dock(&mut self, side: DockSide) {
         let on = !self.visible().get(side);
+        if self.ribbon.short() {
+            self.ribbon.set_focused(false);
+            self.short_panel = on.then_some(side);
+            self.short_focus = None;
+            self.transient = None;
+            return;
+        }
         if on {
             self.reveal_side(side);
         } else if side == DockSide::Bottom {
@@ -677,6 +719,7 @@ pub fn show(
 ) -> Vec<Cmd> {
     let mut cmds = Vec::new();
     state.restore_workspace(ui, vm);
+    state.fit_window(ui.available_size() / d.scale());
     use crate::settings::shortcuts::{Action, composing};
     let keys = &vm.shortcuts;
     let shortcuts = ui.is_enabled()
@@ -730,7 +773,7 @@ pub fn show(
         state.tree_filter.summon();
     }
     state.prepare_layout(size);
-    if state.tree_filter.open && !tab_active(&state.dock, Pane::ModelTree) {
+    if state.tree_filter.open && !state.is_pane_active(Pane::ModelTree) {
         state.end_tree_filter();
         cmds.push(Cmd::FilterTree(String::new(), tree::TreeScope::All));
     }
@@ -808,7 +851,9 @@ pub fn show(
                 .show_leaf_collapse_buttons(false)
                 .show_inside(ui, &mut viewer);
             if let Some((_, shown, _)) = transient {
-                sync_tabs(shown, dock);
+                if !state.ribbon.short() {
+                    sync_tabs(shown, dock);
+                }
             } else {
                 normal_splits(dock, vis, |i, fraction| {
                     if (before[i] - *fraction).abs() > f32::EPSILON {
@@ -851,6 +896,50 @@ fn picking_a_new_element_keeps_the_narrow_split_while_the_inspector_is_open() {
         panic!()
     };
     assert_eq!(split.fraction, 0.32);
+}
+
+#[test]
+fn short_windows_show_one_requested_panel_and_restore_the_full_canvas_layout() {
+    let mut state = WorkbenchState::default();
+    let wide = egui::vec2(1366., 580.);
+    state.resize_dock(wide);
+    state.sync_properties(Some(1_u64.into()));
+    let saved = state.vis;
+    let small = egui::vec2(536., 328.);
+    state.fit_window(small);
+    state.prepare_layout(small);
+    assert!(!state.visible().left && !state.visible().right && !state.visible().bottom);
+    for (side, pane) in [
+        (DockSide::Right, Pane::Properties),
+        (DockSide::Bottom, Pane::TaskQueue),
+        (DockSide::Left, Pane::ModelTree),
+    ] {
+        state.toggle_dock(side);
+        state.prepare_layout(small);
+        let v = state.visible();
+        assert_eq!(
+            [v.left, v.right, v.bottom]
+                .into_iter()
+                .filter(|v| *v)
+                .count(),
+            1
+        );
+        assert!(state.is_pane_active(pane));
+    }
+    state.toggle_dock(DockSide::Left);
+    state.prepare_layout(small);
+    assert!(!state.visible().left);
+    state.focus(Pane::ModelTree);
+    state.prepare_layout(small);
+    assert!(state.visible().left);
+    state.focus(Pane::Logs);
+    state.prepare_layout(small);
+    assert!(state.is_pane_active(Pane::Logs));
+    state.fit_window(wide);
+    state.prepare_layout(wide);
+    assert_eq!(state.visible(), saved);
+    assert!(!state.is_pane_active(Pane::Logs));
+    assert!(state.transient.is_none());
 }
 
 #[test]

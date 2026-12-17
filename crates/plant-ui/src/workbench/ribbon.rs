@@ -522,6 +522,8 @@ pub(super) struct State {
     views_shown: bool,
     // F8 changes only the live presentation, even when other preferences are saved.
     focus_mode: Option<Mode>,
+    // Temporary overrides never replace the saved desktop Ribbon mode.
+    short_mode: Option<Mode>,
     open: bool,
     selection_at_open: Option<crate::vm::Selection>,
     anchor: egui::Pos2,
@@ -756,13 +758,29 @@ impl State {
         self.focus_mode = on.then_some(Mode::Tabs);
     }
 
+    pub(super) fn short(&self) -> bool {
+        self.short_mode.is_some()
+    }
+
+    pub(super) fn fit_height(&mut self, short: bool) {
+        if short != self.short() {
+            self.short_mode = short.then_some(Mode::Tabs);
+        }
+    }
+
     fn mode(&self) -> Mode {
-        self.focus_mode.unwrap_or(self.prefs.mode)
+        self.focus_mode
+            .or(self.short_mode)
+            .unwrap_or(self.prefs.mode)
     }
 
     fn set_mode(&mut self, mode: Mode) {
         if self.focused() {
             self.focus_mode = Some(mode);
+            return;
+        }
+        if self.short() {
+            self.short_mode = Some(mode);
             return;
         }
         if self.prefs.mode != mode {
@@ -774,7 +792,9 @@ impl State {
         }
     }
     fn toggle_fold(&mut self) {
-        self.set_mode(if self.mode() == Mode::Tabs {
+        self.set_mode(if self.mode() == Mode::Tabs && self.short() {
+            Mode::Compact
+        } else if self.mode() == Mode::Tabs {
             self.prefs.expanded_mode
         } else {
             Mode::Tabs
@@ -1682,6 +1702,22 @@ mod tests {
         state.summon(egui::Pos2::ZERO);
         assert!(!state.selection_changed(&single(2)));
         assert!(state.selection_changed(&Default::default()));
+    }
+
+    #[test]
+    fn short_windows_allow_reopening_tools_without_affecting_the_normal_layout() {
+        let mut state = State::default();
+        state.fit_height(true);
+        assert_eq!(state.mode(), Mode::Tabs);
+        state.switch_tab(1);
+        state.fit_height(true);
+        assert_eq!(state.mode(), Mode::Compact);
+        state.set_focused(true);
+        assert_eq!(state.mode(), Mode::Tabs);
+        state.set_focused(false);
+        assert_eq!(state.mode(), Mode::Compact);
+        state.fit_height(false);
+        assert_eq!(state.mode(), Mode::Expanded);
     }
 
     #[test]

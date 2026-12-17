@@ -171,8 +171,11 @@ pub(super) fn command_bar(
                 |ui| {
                     ui.spacing_mut().item_spacing.x = space::S1;
                     nav_shortcuts(ui, vm, cmds);
-                    nav_buttons(ui, t, d, &vm.nav, &vm.shortcuts, cmds);
-                    divider(ui, t, d);
+                    let tight = ui.available_width() < d.px(548.);
+                    if !tight {
+                        nav_buttons(ui, t, d, &vm.nav, &vm.shortcuts, cmds);
+                        divider(ui, t, d);
+                    }
                     let project = ui.add(command_menu_button(d, "项目", true));
                     let project_popup = egui::Popup::menu(&project);
                     open_menu_marker(ui, t, d, &project, project_popup.is_open());
@@ -196,6 +199,13 @@ pub(super) fn command_bar(
                         //
                         // 重新生成 / 清理跑着的时候也灰。那一趟正在逐个删掉（并重做）库里的产物，
                         // 中间插一次清场重装，重装的是一份删了一半的模型。
+                        if tight {
+                            ui.horizontal(|ui| {
+                                nav_buttons(ui, t, d, &vm.nav, &vm.shortcuts, cmds);
+                                ui.label("视图历史");
+                            });
+                            ui.separator();
+                        }
                         let focused = ribbon.focused();
                         if ui
                             .add(command_menu_action(
@@ -323,7 +333,9 @@ pub(super) fn command_bar(
                             ui.close();
                         }
                     });
-                    update_notice_chip(ui, t, d, vm);
+                    if !tight {
+                        update_notice_chip(ui, t, d, vm);
+                    }
 
                     let create = ui.add(command_menu_button(d, "创建", true));
                     let create_popup = egui::Popup::menu(&create);
