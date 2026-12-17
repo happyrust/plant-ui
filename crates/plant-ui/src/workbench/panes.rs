@@ -126,6 +126,83 @@ pub struct Viewer<'a> {
     pub cmds: &'a mut Vec<Cmd>,
 }
 
+impl Viewer<'_> {
+    // 页签与面板共享同一种拖放。用当前可见区域命中，子控件（如输入框）也能接收。
+    fn site_drop(&mut self, painter: &egui::Painter, rect: egui::Rect, tab: bool) {
+        let ctx = painter.ctx();
+        let Some(site) = egui::DragAndDrop::payload::<super::tree::SiteDrag>(ctx) else {
+            return;
+        };
+        let rect = rect.intersect(painter.clip_rect());
+        if !rect.is_positive() || ctx.memory(|m| m.top_modal_layer().is_some()) {
+            return;
+        }
+        let over = ctx.rect_contains_pointer(painter.layer_id(), rect);
+        let color = if over {
+            self.t.accent_strong
+        } else {
+            self.t.accent
+        };
+        let painter = painter.with_clip_rect(rect);
+        if !tab {
+            let banner = egui::Rect::from_center_size(
+                rect.center(),
+                egui::vec2(rect.width().min(self.d.px(364.)), self.d.px(40.)),
+            );
+            painter.rect_filled(
+                banner,
+                5.,
+                if over {
+                    self.t.accent_strong
+                } else {
+                    self.t.accent_bg
+                },
+            );
+            let action = if over {
+                "松开填入"
+            } else {
+                "拖至此处填入"
+            };
+            painter.text(
+                banner.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{action} SITE {} · 增量筛选", site.0.to_slash_string()),
+                crate::style::theme_tokens::Font::strong(self.d),
+                if over {
+                    self.t.accent_ink
+                } else {
+                    self.t.accent_strong
+                },
+            );
+        }
+        painter.rect_stroke(
+            rect,
+            4.,
+            (if over { 2. } else { 1. }, color),
+            egui::StrokeKind::Inside,
+        );
+        if over {
+            ctx.set_cursor_icon(egui::CursorIcon::Copy);
+            if ctx.input(|i| i.pointer.primary_released())
+                && let Some(dropped) = egui::DragAndDrop::take_payload::<super::tree::SiteDrag>(ctx)
+            {
+                self.cmds.push(Cmd::ViewSiteChanges(dropped.0));
+            }
+        }
+    }
+
+    pub(super) fn hidden_records_target(&mut self, ui: &Ui) {
+        let area = ui.max_rect();
+        let size = egui::vec2(area.width().min(self.d.px(364.)), self.d.px(40.));
+        let center = area.center_bottom() - egui::vec2(0., size.y / 2. + self.d.px(10.));
+        self.site_drop(
+            ui.painter(),
+            egui::Rect::from_center_size(center, size),
+            false,
+        );
+    }
+}
+
 impl TabViewer for Viewer<'_> {
     type Tab = Pane;
 
@@ -143,6 +220,16 @@ impl TabViewer for Viewer<'_> {
             return label.into();
         }
         format!("{icon}  {label}").into()
+    }
+
+    fn on_tab_button(&mut self, tab: &mut Self::Tab, response: &egui::Response) {
+        if *tab == Pane::IncrementRecords && response.enabled() {
+            self.site_drop(
+                &response.ctx.layer_painter(response.layer_id),
+                response.interact_rect,
+                true,
+            );
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Self::Tab) {
@@ -177,14 +264,20 @@ impl TabViewer for Viewer<'_> {
                 self.vm.regen_busy,
                 self.cmds,
             ),
-            Pane::IncrementRecords => crate::increment_records::show(
-                ui,
-                self.t,
-                self.d,
-                self.queue,
-                self.records_state,
-                self.cmds,
-            ),
+            Pane::IncrementRecords => {
+                let rect = ui.available_rect_before_wrap();
+                crate::increment_records::show(
+                    ui,
+                    self.t,
+                    self.d,
+                    self.queue,
+                    self.records_state,
+                    self.cmds,
+                );
+                if ui.is_enabled() {
+                    self.site_drop(ui.painter(), rect, false);
+                }
+            }
         }
     }
 

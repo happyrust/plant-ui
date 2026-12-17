@@ -1438,6 +1438,12 @@ impl TreeModel {
             .collect()
     }
 
+    fn increment_site(&self, refno: RefU64) -> Option<&EleTreeNode> {
+        self.root_nodes()
+            .chain(self.children.values().flatten())
+            .find(|node| node.refno.refno() == refno && node.noun.eq_ignore_ascii_case("SITE"))
+    }
+
     /// 这个 refno 属于哪个库。节点自己的 `dbnum` 是直接答案；还没物化出来的行
     /// 沿 `parent` 链往上走，任一跳落表就算数。都说不出回 `None`。
     fn dbnum_of(&self, refno: RefU64) -> Option<u32> {
@@ -3129,6 +3135,7 @@ impl App {
                         || self.namespace != info.ns
                     {
                         self.vm.jobs = Default::default();
+                        self.state.reset_increment_records();
                         self.clear_publish_receipts();
                     }
                     self.vm.project = info.project;
@@ -5910,6 +5917,18 @@ impl App {
                 Cmd::SetTubeTruncation(on) => self.set_tube_truncation(on),
                 Cmd::SetRoomViewOnlyRoom(on) => self.set_room_view_only_room(on),
                 Cmd::SetViewportStats(on) => self.set_viewport_stats(on),
+                Cmd::ViewSiteChanges(refno) => {
+                    // 右键落点可能不是多选集里的主选中，按命令携带的参考号解析。
+                    if let Some(site) = self.tree.increment_site(refno) {
+                        self.state
+                            .view_site_changes(refno, &site.name, self.tree.dbnum_of(refno));
+                    } else {
+                        self.logs.warn(
+                            &mut self.vm.logs,
+                            "该 SITE 已不在当前模型树中，请重新选择",
+                        );
+                    }
+                }
                 Cmd::FocusPane(pane) => self.state.focus(pane),
                 Cmd::ToggleDock(side) => self.state.toggle_dock(side),
                 Cmd::ToggleFocusView => self.state.toggle_focus(),
@@ -8426,6 +8445,7 @@ impl App {
     }
 
     fn reset_for_reconnect(&mut self) {
+        self.state.reset_increment_records();
         self.clear_publish_receipts();
         self.drop_stale_handover_check();
         self.clear_room_xray();
@@ -10304,6 +10324,26 @@ mod tests {
             &generate_reply(model_update_api::GenerateStatus::Unknown),
         );
         assert!(line.contains("不认识的状态"), "{line}");
+    }
+
+    #[test]
+    fn increment_site_uses_clicked_reference_even_when_names_collide() {
+        let a = RefU64::from_two_nums(24384, 100);
+        let b = RefU64::from_two_nums(24381, 100);
+        let zone = RefU64::from_two_nums(24384, 101);
+        let mut tree = TreeModel::default();
+        for (id, db) in [(a, 8000), (b, 7997)] {
+            let mut root = node(id, "SITE", 1);
+            root.name = "/SAME".into();
+            root.dbnum = Some(db);
+            tree.note_dbnum(&root);
+            tree.roots.push(root);
+        }
+        tree.children.insert(a, vec![node(zone, "ZONE", 0)]);
+        assert_eq!(tree.increment_site(b).unwrap().refno.refno(), b);
+        assert_eq!(tree.dbnum_of(b), Some(7997));
+        assert!(tree.increment_site(zone).is_none());
+        assert!(tree.increment_site(RefU64(99)).is_none());
     }
 
     /// 库号落表与继承：节点自带的 `dbnum` 是直接答案；没注的行沿 `parent` 链往上

@@ -805,6 +805,8 @@ pub enum Cmd {
     /// 增量记录页展开明细里「变化清单」：按需取这一批的元素级清单 `GET /tasks/{id}/changes`
     /// （gen-model 2026-10-24 W3）。回包进 `task_queue::Vm::changes`，取过就留着。
     LoadTaskChanges(String),
+    /// 在增量记录中查看指定 SITE 的历史变化，只读。
+    ViewSiteChanges(RefU64),
     /// 未启用队列监视时，仅在增量筛选页按需检查当前库的入库进度。
     LoadIncrementWindows(increment_view::WindowCheck),
     /// 仅读取历史保存窗口，切换查询时旧响应作废。

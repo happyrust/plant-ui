@@ -126,3 +126,141 @@ fn row_ids_survive_expanding_a_node() {
         found.join("\n")
     );
 }
+
+/// 通过真实工作台按下、移动、松开，覆盖 ScrollArea 与 dock 的命中逻辑。
+#[test]
+fn site_drag_uses_the_source_row_and_only_drops_on_increment_targets() {
+    use egui::{Event, Key, Modifiers, PointerButton};
+    use plant_ui::Cmd;
+    use plant_ui::vm::Selection;
+    use plant_ui::workbench::{self, Pane, WorkbenchState};
+
+    let site = RefU64::from_two_nums(24384, 103641);
+    let other = RefU64::from_two_nums(24381, 22);
+    let zone = RefU64::from_two_nums(24384, 101);
+    let mut vm = vm_with(vec![
+        row(other.0, 0, "/SAME", "SITE", Some(false)),
+        row(site.0, 0, "/SAME", "SITE", Some(true)),
+        row(zone.0, 1, "/ZONE", "ZONE", None),
+    ]);
+    vm.selection = Selection::from_ordered(&[site, other]);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+
+    for target in [None, Some(Pane::Logs), Some(Pane::IncrementRecords)] {
+        let mut state = WorkbenchState::default();
+        if let Some(pane) = target {
+            state.focus(pane);
+        }
+        let ctx = Context::default();
+        let mut frame = |events| {
+            let mut cmds = vec![];
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1400., 900.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    cmds.extend(workbench::show(
+                        ui,
+                        &Tokens::light(),
+                        Density::Standard,
+                        &vm,
+                        &Default::default(),
+                        &mut state,
+                    ));
+                },
+            );
+            out.textures_delta.clear();
+            let labels = out
+                .shapes
+                .into_iter()
+                .filter_map(|item| match item.shape {
+                    Shape::Text(text) => Some((
+                        text.galley.text().to_owned(),
+                        text.galley.rect.translate(text.pos.to_vec2()).center(),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (cmds, labels)
+        };
+        frame(vec![]);
+        let (_, labels) = frame(vec![]);
+        let source = labels
+            .iter()
+            .filter(|(s, _)| s == "/SAME")
+            .nth(1)
+            .expect("第二个同名 SITE")
+            .1;
+        let zone = labels.iter().find(|(s, _)| s == "/ZONE").unwrap().1;
+        let outside = pos2(720., 360.);
+        let mut drag = |from, cancel| {
+            let (mut sent, _) = frame(vec![Event::PointerMoved(from), button(from, true)]);
+            let (cmds, labels) = frame(vec![Event::PointerMoved(outside)]);
+            sent.extend(cmds);
+            let to = match target {
+                None => {
+                    labels
+                        .iter()
+                        .find(|(s, _)| s.contains("拖至此处填入"))
+                        .expect("临时放置区")
+                        .1
+                }
+                Some(Pane::Logs) => {
+                    labels
+                        .iter()
+                        .find(|(s, _)| s.ends_with("增量记录"))
+                        .expect("增量记录页签")
+                        .1
+                }
+                _ => {
+                    labels
+                        .iter()
+                        .find(|(s, _)| s == "增量筛选")
+                        .expect("面板")
+                        .1
+                }
+            };
+            sent.extend(frame(vec![Event::PointerMoved(to)]).0);
+            if cancel {
+                sent.extend(
+                    frame(vec![Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }])
+                    .0,
+                );
+            }
+            sent.extend(frame(vec![button(to, false)]).0);
+            sent.extend(frame(vec![]).0);
+            sent
+        };
+        assert_eq!(
+            drag(source, false),
+            [Cmd::ViewSiteChanges(site)],
+            "{target:?}"
+        );
+        assert!(drag(source, true).is_empty());
+        if target.is_some() {
+            assert!(drag(zone, false).is_empty());
+            assert!(drag(pos2(17., source.y), false).is_empty());
+        }
+        frame(vec![Event::PointerMoved(source), button(source, true)]);
+        frame(vec![Event::PointerMoved(outside)]);
+        assert!(frame(vec![button(outside, false)]).0.is_empty());
+        frame(vec![Event::PointerMoved(source), button(source, true)]);
+        assert_eq!(
+            frame(vec![button(source, false)]).0,
+            [Cmd::SetSelection(Selection::single(site))]
+        );
+    }
+}

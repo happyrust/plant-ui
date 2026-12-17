@@ -158,6 +158,8 @@ pub struct WorkbenchState {
     last_selection: Option<aios_core::RefU64>,
     split_command: bool,
     expanded_queue: bool,
+    // 仅增量筛选临时放大，离开该页签时恢复原始底栏。
+    auto_expanded_records: bool,
     // Window size at the time of the last deliberate layout change.
     dock_size: egui::Vec2,
     command: command_line::State,
@@ -183,6 +185,7 @@ impl Default for WorkbenchState {
             last_selection: None,
             split_command: false,
             expanded_queue: false,
+            auto_expanded_records: false,
             dock_size: egui::Vec2::ZERO,
             vis,
             command: command_line::State::default(),
@@ -376,6 +379,21 @@ fn normal_splits(
     }
 }
 
+impl WorkbenchVm {
+    fn selected_site(&self) -> Option<aios_core::RefU64> {
+        if self.selection.len() == 1
+            && self
+                .selection_noun
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case("SITE"))
+        {
+            self.selection.primary()
+        } else {
+            None
+        }
+    }
+}
+
 impl WorkbenchState {
     pub fn with_tools(prefs: ribbon::Preferences) -> Self {
         Self {
@@ -527,6 +545,7 @@ impl WorkbenchState {
         self.manual_splits = [None; 3];
         self.split_command = false;
         self.expanded_queue = false;
+        self.auto_expanded_records = false;
         self.follow_queue = true;
         self.ribbon.set_focused(false);
         self.transient = None;
@@ -542,6 +561,16 @@ impl WorkbenchState {
         self.tree_filter = tree::Filter::default();
     }
 
+    /// 显式打开筛选才切换底栏。普通点选不抢走当前页签。
+    pub fn view_site_changes(&mut self, refno: aios_core::RefU64, name: &str, dbnum: Option<u32>) {
+        self.focus(Pane::IncrementRecords);
+        self.records.open_site(refno, name, dbnum);
+    }
+
+    pub fn reset_increment_records(&mut self) {
+        self.records = Default::default();
+    }
+
     pub fn reveal_task(&mut self, task_id: String) {
         self.focus(Pane::TaskQueue);
         self.queue.reveal(task_id);
@@ -555,11 +584,39 @@ impl WorkbenchState {
         self.focus(Pane::TaskQueue);
     }
 
+    // 只调整标准位置的底栏。保留手动分隔条、浮动记录窗口和任务队列的展开选择。
+    fn fit_record_list(&mut self, has_rows: bool) {
+        if self.manual_splits[2].is_some() {
+            self.auto_expanded_records = false;
+            return;
+        }
+        let bottom = NodeIndex::root().right();
+        let records_node = if self.split_command {
+            bottom.right()
+        } else {
+            bottom
+        };
+        let fit = has_rows
+            && self.vis.bottom
+            && tab_active(&self.dock, Pane::IncrementRecords)
+            && matches!(self.dock.find_main_surface_tab(&Pane::IncrementRecords), Some((node, _)) if node == records_node);
+        if fit == self.expanded_queue || (self.expanded_queue && !self.auto_expanded_records) {
+            return;
+        }
+        self.set_queue_height(fit);
+        self.auto_expanded_records = fit;
+    }
+
     pub fn toggle_queue_height(&mut self) {
+        self.auto_expanded_records = false;
+        self.set_queue_height(!self.expanded_queue);
+    }
+
+    fn set_queue_height(&mut self, expanded: bool) {
         self.transient = None;
         self.manual_splits[2] = None;
         self.follow_queue = false;
-        self.expanded_queue = !self.expanded_queue;
+        self.expanded_queue = expanded;
         if let egui_dock::Node::Vertical(split) =
             &mut self.dock.main_surface_mut()[NodeIndex::root()]
         {
@@ -704,9 +761,13 @@ pub fn show(
     let size = (area / d.scale()).max(egui::vec2(1., 1.));
     state.resize_dock(size.max(egui::vec2(900., 390.)));
     state.sync_properties(vm.selection.primary());
+    state.fit_record_list(state.records.wants_list_space(queue));
     state
         .queue
         .set_dock(state.split_command, state.expanded_queue);
+    state
+        .records
+        .set_dock(vm.selected_site(), state.expanded_queue);
     if shortcuts
         && (state.tree_filter.search_project
             || ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)))
@@ -797,6 +858,9 @@ pub fn show(
                 .show_leaf_close_all_buttons(false)
                 .show_leaf_collapse_buttons(false)
                 .show_inside(ui, &mut viewer);
+            if !vis.bottom && ui.is_enabled() {
+                viewer.hidden_records_target(ui);
+            }
             if let Some((_, shown, _)) = transient {
                 sync_tabs(shown, dock);
             } else {
@@ -840,6 +904,65 @@ fn picking_a_new_element_keeps_the_narrow_split_while_the_inspector_is_open() {
         panic!()
     };
     assert_eq!(split.fraction, 0.32);
+}
+
+#[test]
+fn opening_site_changes_reveals_records_in_a_collapsed_dock() {
+    let mut state = WorkbenchState::default();
+    let size = egui::vec2(820., 410.);
+    state.resize_dock(egui::vec2(900., 410.));
+    state.set_dock_visible(DockSide::Bottom, false);
+    state.toggle_focus();
+    state.prepare_layout(size);
+    state.view_site_changes(
+        aios_core::RefU64::from_two_nums(24384, 103641),
+        "/A",
+        Some(8000),
+    );
+    state.prepare_layout(size);
+    assert!(state.is_pane_active(Pane::IncrementRecords));
+    assert!(state.visible().bottom && !state.ribbon.focused() && !state.follow_queue);
+    for expanded in [true, false] {
+        state.toggle_queue_height();
+        state.prepare_layout(size);
+        assert_eq!(state.expanded_queue, expanded);
+        assert!(state.is_pane_active(Pane::IncrementRecords));
+        let egui_dock::Node::Vertical(split) =
+            &state.displayed_dock().main_surface()[NodeIndex::root()]
+        else {
+            panic!("缺少增量记录底栏");
+        };
+        assert_eq!(split.fraction, queue_fraction(size.y, expanded));
+    }
+}
+
+#[test]
+fn fitting_changes_is_scoped_to_the_records_tab_and_respects_dragged_heights() {
+    let mut state = WorkbenchState::default();
+    state.resize_dock(egui::vec2(1366., 660.));
+    state.focus(Pane::IncrementRecords);
+    state.fit_record_list(false);
+    assert!(!state.expanded_queue);
+    for split in [false, true] {
+        if split {
+            state.toggle_command_split();
+            state.focus(Pane::IncrementRecords);
+        }
+        state.fit_record_list(true);
+        assert!(state.expanded_queue && state.auto_expanded_records);
+        state.focus(Pane::TaskQueue);
+        state.fit_record_list(true);
+        assert!(!state.expanded_queue && !state.auto_expanded_records);
+        state.focus(Pane::IncrementRecords);
+    }
+    state.manual_splits[2] = Some(0.65);
+    state.rebuild();
+    state.fit_record_list(true);
+    assert_eq!(state.manual_splits[2], Some(0.65));
+    assert!(!state.expanded_queue);
+    state.toggle_queue_height();
+    state.fit_record_list(false);
+    assert!(state.expanded_queue && !state.auto_expanded_records);
 }
 
 #[test]

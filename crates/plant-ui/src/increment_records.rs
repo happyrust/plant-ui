@@ -49,6 +49,9 @@ pub struct State {
     query: String,
     only_changed: bool,
     filtering: bool,
+    selected_site: Option<RefU64>,
+    expanded: bool,
+    compact: bool,
     view: crate::increment_view::State,
 }
 
@@ -133,6 +136,22 @@ struct Chains {
     inferred: HashSet<String>,
 }
 
+impl State {
+    pub(crate) fn set_dock(&mut self, selected_site: Option<RefU64>, expanded: bool) {
+        self.selected_site = selected_site;
+        self.expanded = expanded;
+    }
+
+    pub(crate) fn wants_list_space(&self, vm: &Vm) -> bool {
+        self.filtering && !self.compact && self.view.wants_list_space(vm, self.expanded)
+    }
+
+    pub(crate) fn open_site(&mut self, refno: RefU64, name: &str, dbnum: Option<u32>) {
+        self.filtering = true;
+        self.view.open_site(refno, name, dbnum);
+    }
+}
+
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, state: &mut State, cmds: &mut Vec<Cmd>) {
     egui::Frame::new().fill(t.bg_panel).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
@@ -157,9 +176,58 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, state: &mut State, cmd
             ui.add_space(d.px(space::S3));
             ui.selectable_value(&mut state.filtering, false, "批次记录");
             ui.selectable_value(&mut state.filtering, true, "增量筛选");
+            if state.filtering
+                && ui
+                    .button(if state.expanded {
+                        "还原高度"
+                    } else {
+                        "展开列表"
+                    })
+                    .clicked()
+            {
+                state.compact = state.expanded;
+                cmds.push(Cmd::ToggleQueueHeight);
+            }
+            if let Some(site) = state.selected_site
+                && (!state.filtering || !state.view.is_tree_site(site))
+                && ui
+                    .button("查看所选 SITE")
+                    .on_hover_text(format!("查看 {} 的增量变化", site.to_e3d_id()))
+                    .clicked()
+            {
+                cmds.push(Cmd::ViewSiteChanges(site));
+            }
+            if state.filtering
+                && let Some(label) = state.view.site_caption()
+            {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&label)
+                            .font(Font::title(d))
+                            .color(t.accent_strong),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(label);
+            }
+            if ui.available_width() >= d.px(164.) {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("可从模型树拖入 SITE")
+                            .font(Font::body(d))
+                            .color(t.text_secondary),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text("拖到本面板任意位置，自动带入 SITE 和 DB 号");
+            }
         });
         if state.filtering {
-            state.view.show(ui, t, d, vm, &mine, state.dbnum, cmds);
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(d.px(space::S3) as i8, 0))
+                .show(ui, |ui| {
+                    state.view.show(ui, t, d, vm, &mine, state.dbnum, cmds);
+                });
             return;
         }
         if !vm.loaded {
@@ -1963,8 +2031,8 @@ mod tests {
         vm.design_dbnums = vec![8000];
         let mut state = State::default();
         let mut commands = Vec::new();
-        let panel = Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(584.0, 235.0));
-        let paint = |state: &mut State, vm: &Vm, commands: &mut Vec<Cmd>| {
+        let paint = |state: &mut State, vm: &Vm, commands: &mut Vec<Cmd>, size| {
+            let panel = Rect::from_min_size(egui::Pos2::ZERO, size);
             let mut visible = Vec::new();
             for _ in 0..3 {
                 ctx.begin_pass(egui::RawInput {
@@ -2000,25 +2068,69 @@ mod tests {
             }
             visible.join(" ")
         };
-        let initial = paint(&mut state, &vm, &mut commands);
+        let narrow = vec2(584.0, 235.0);
+        let default_dock = vec2(1600.0, 158.0);
+        let initial = paint(&mut state, &vm, &mut commands, narrow);
         assert!(
             initial.contains("增量筛选") && !initial.contains("还没连上"),
             "{initial}"
         );
-        state.filtering = true;
-        let form = paint(&mut state, &vm, &mut commands);
-        for text in ["DB 号", "SITE 节点", "按名称", "按最小交付单元查看", "查询"]
-        {
+        state.open_site(RefU64::from_two_nums(24384, 103641), "/SITE-A", Some(8000));
+        let form = paint(&mut state, &vm, &mut commands, narrow);
+        for text in [
+            "DB 号",
+            "SITE 节点",
+            "展开列表",
+            "SITE /SITE-A · 24384/103641",
+            "开始时间（含）",
+            "结束时间（不含）",
+            "按名称增量更新",
+            "按最小交付单元查看",
+            "查询",
+        ] {
             assert!(form.contains(text), "{text} in {form}");
+        }
+        let other = RefU64::from_two_nums(24384, 2);
+        state.set_dock(Some(other), false);
+        state.open_site(
+            RefU64::from_two_nums(24384, 103641),
+            &"/LONG-SITE".repeat(100),
+            Some(8000),
+        );
+        let compact = paint(&mut state, &vm, &mut commands, default_dock);
+        for text in ["查看所选 SITE", "展开列表", "按名称增量更新", "查询"] {
+            assert!(compact.contains(text), "{text} in {compact}");
         }
         assert!(commands.is_empty());
         state.view.test_loaded_page(&mut vm);
-        let page = paint(&mut state, &vm, &mut commands);
+        assert!(state.wants_list_space(&vm));
+        state.compact = true;
+        assert!(!state.wants_list_space(&vm));
+        state.compact = false;
+        let compact = paint(&mut state, &vm, &mut commands, default_dock);
         for text in [
+            "本页筛选",
+            "新增 1",
+            "交付单元名称",
+            "类型",
+            "参考号",
+            "变化摘要",
+            "明细",
+            "/FIRST-EQUI",
+        ] {
+            assert!(compact.contains(text), "{text} in {compact}");
+        }
+        assert!(!compact.contains("新增 526"), "{compact}");
+        state.set_dock(None, true);
+        let page = paint(&mut state, &vm, &mut commands, narrow);
+        for text in [
+            "还原高度",
             "修改筛选",
             "下一页",
             "526 个交付单元",
             "会话 4 → 1214",
+            "本页筛选",
+            "明细",
             "/FIRST-EQUI",
         ] {
             assert!(page.contains(text), "{text} in {page}");
@@ -2270,8 +2382,7 @@ mod tests {
         assert_eq!(room_change(&unit), Some(("—".into(), "R113, R345".into())));
         let tip = room_change_tooltip(&unit);
         assert!(
-            tip.contains("开工前：无房间归属")
-                && tip.contains("R113 · 面板 24381_1204 · 2 个构件"),
+            tip.contains("开工前：无房间归属") && tip.contains("R113 · 面板 24381_1204 · 2 个构件"),
             "{tip}"
         );
 

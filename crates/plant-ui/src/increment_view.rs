@@ -1,18 +1,22 @@
 //! 增量记录里的只读净变化。筛选、配对、交付单元归属和分页均由模型服务计算。
 use std::{
     collections::BTreeSet,
-    str::FromStr,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
-use egui::{ComboBox, ScrollArea, TextEdit, Ui};
+use egui::{ComboBox, RichText, TextEdit, Ui};
 use serde::Deserialize;
+
+mod results;
 
 use crate::{
     Cmd, RefU64,
     model_update::BatchStatus,
-    style::tokens::{Density, Tokens},
+    style::{
+        theme_tokens::Font,
+        tokens::{Density, Tokens, space},
+    },
     task_queue::{KIND_DATA_BATCH, TaskEntry, Vm},
 };
 
@@ -219,6 +223,13 @@ impl WindowList {
     }
 }
 
+/// 本地自然日，含今天，截止到明天零点（不含）。不按固定的 24 小时换算。
+fn recent_days(today: NaiveDate, days: u32) -> (String, String) {
+    let start = today - chrono::Days::new(u64::from(days - 1));
+    let end = today + chrono::Days::new(1);
+    (start.to_string(), end.to_string())
+}
+
 fn parse_time(value: &str) -> Result<Option<DateTime<Local>>, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -300,11 +311,19 @@ fn local_stamp(value: Option<&str>) -> String {
         .unwrap_or_else(|| "保存时间未知".into())
 }
 
+#[derive(Debug)]
+struct TreeSite {
+    refno: RefU64,
+    name: String,
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct State {
+    tree_site: Option<TreeSite>,
+    run_site_query: bool,
     initialized: bool,
     editing: bool,
-    warnings_open: bool,
+    results: results::Results,
     db: String,
     site: String,
     since: String,
@@ -324,6 +343,71 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn open_site(&mut self, refno: RefU64, name: &str, dbnum: Option<u32>) {
+        let dbnum = dbnum.filter(|n| *n > 0);
+        // 时间与查看方式可跨 SITE 复用。批次、游标和在途回执属于旧范围。
+        let has_time = !self.since.trim().is_empty() || !self.until.trim().is_empty();
+        *self = Self {
+            initialized: true,
+            tree_site: Some(TreeSite {
+                refno,
+                name: name.trim().to_owned(),
+            }),
+            site: refno.to_slash_string(),
+            db: dbnum.map(|db| db.to_string()).unwrap_or_default(),
+            since: std::mem::take(&mut self.since),
+            until: std::mem::take(&mut self.until),
+            by_name: self.by_name,
+            units_by_ref: self.units_by_ref,
+            ignore_roundoff: self.ignore_roundoff,
+            explicit_window: true,
+            run_site_query: dbnum.is_some() && has_time,
+            ..Default::default()
+        };
+    }
+
+    pub(crate) fn is_tree_site(&self, refno: RefU64) -> bool {
+        self.tree_site
+            .as_ref()
+            .is_some_and(|site| site.refno == refno)
+    }
+
+    pub(crate) fn wants_list_space(&self, vm: &Vm, expanded: bool) -> bool {
+        // 换页、重新配对或切换查看方式时，沿用当前高度直到拿到最终结果。
+        let Some(q) = &self.request else {
+            return self.run_site_query && expanded;
+        };
+        if q.id != vm.increment.id || vm.increment.result.is_none() {
+            return expanded;
+        }
+        match &vm.increment.result {
+            Some(Ok(r)) if q.by_name && q.site == self.site && self.paired_name(r).is_some() => {
+                expanded
+            }
+            Some(Ok(r)) => !r.items.is_empty(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn site_caption(&self) -> Option<String> {
+        let site = self.tree_site.as_ref()?;
+        if site.name.is_empty() {
+            Some(format!("SITE {}", self.site))
+        } else {
+            Some(format!("SITE {} · {}", site.name, self.site))
+        }
+    }
+
+    // 同一 SITE 被删后同名重建时，精确参考号只覆盖一端。只有服务端在
+    // 同一会话对明确给出唯一配对时，才把树选中的新根扩展到历史旧根。
+    fn paired_name<'a>(&self, report: &'a Report) -> Option<&'a str> {
+        self.tree_site.as_ref()?;
+        let site = report.sites.iter().find(|s| s.refno == self.site)?;
+        site.paired_refno.as_ref()?;
+        (!site.name.is_empty() && site.name != self.site && site.previous_name.is_none())
+            .then_some(site.name.as_str())
+    }
+
     fn show_units(&self) -> bool {
         self.by_name || self.units_by_ref
     }
@@ -430,12 +514,22 @@ impl State {
     }
 
     fn submit(&mut self, vm: &Vm, pin: Option<(u32, u32)>, cursor: usize, cmds: &mut Vec<Cmd>) {
+        let paired = self
+            .request
+            .as_ref()
+            .filter(|q| self.by_name && pin.is_some() && q.id == vm.increment.id)
+            .and_then(|_| vm.increment.result.as_ref()?.as_ref().ok())
+            .filter(|report| report.a.zip(report.b) == pin)
+            .and_then(|report| self.paired_name(report));
         self.error = None;
         self.request = None;
         self.editing = false;
-        self.warnings_open = false;
+        self.results = results::Results::default();
         match self.query(vm, pin, cursor) {
-            Ok(q) => {
+            Ok(mut q) => {
+                if let Some(name) = paired {
+                    q.site = name.to_owned();
+                }
                 cmds.push(Cmd::LoadIncrementView(q.clone()));
                 self.previous_response = Some(vm.increment.id);
                 self.request = Some(q);
@@ -469,6 +563,50 @@ impl State {
                 Window::Pinned(a, b) => Some((a, b)),
                 _ => None,
             })
+    }
+
+    fn show_range(&self, ui: &mut Ui, t: &Tokens, d: Density, r: &Report) {
+        let first = local_stamp(r.first_save.as_deref());
+        let last = local_stamp(r.last_save.as_deref());
+        let range = match (self.since.trim(), self.until.trim()) {
+            ("", "") if r.a.is_none() => "最近一次保存".to_owned(),
+            ("", "") if first == last => format!("实际保存 {first}"),
+            ("", "") => format!(
+                "实际保存 {} – {}",
+                first.get(..16).unwrap_or(&first),
+                last.get(..16).unwrap_or(&last)
+            ),
+            (since, "") => format!("从 {since} 起"),
+            ("", until) => format!("{until} 之前"),
+            (since, until) => format!("{since} 至 {until}（不含）"),
+        };
+        ui.label(
+            RichText::new(range)
+                .font(Font::body(d))
+                .color(t.text_secondary),
+        )
+        .on_hover_text(format!("实际保存时间 {first} – {last}"));
+        if let Some((a, b)) = r.a.zip(r.b) {
+            ui.label(
+                RichText::new(format!("会话 {a} → {b}"))
+                    .font(Font::body(d))
+                    .color(t.text_secondary),
+            );
+        }
+        if self.tree_site.is_none() {
+            let site = if self.site.trim().is_empty() {
+                "全部 SITE"
+            } else {
+                self.site.trim()
+            };
+            ui.add(egui::Label::new(RichText::new(site).color(t.accent_strong)).truncate());
+        } else if self.request.as_ref().is_some_and(|q| q.site != self.site) {
+            ui.label(
+                RichText::new("同名 SITE 两端")
+                    .font(Font::body(d))
+                    .color(t.accent_strong),
+            );
+        }
     }
 
     fn db_options(vm: &Vm, entries: &[&TaskEntry]) -> BTreeSet<u32> {
@@ -517,12 +655,12 @@ impl State {
         let report = result.and_then(|r| r.as_ref().ok());
         let pin = self.pin(report);
         let mut edited = false;
-        let mut submit = false;
+        let mut submit = std::mem::take(&mut self.run_site_query);
         let mut toggle = false;
         let mut roundoff_changed = false;
-        ui.spacing_mut().item_spacing.y = d.px(6.0);
-        ui.add_space(d.px(6.0));
-        // 默认停靠区约 235 点高，查到结果后让出空间。换页和切换口径不展开表单。
+        ui.spacing_mut().item_spacing.y = d.px(space::S1);
+        ui.add_space(d.px(space::S1));
+        // 底栏扣除页签后约 160 点高，查到结果后让出空间。换页和切换口径不展开表单。
         let collapsed =
             !self.editing && (report.is_some() || (self.request.is_some() && result.is_none()));
         if !collapsed {
@@ -549,21 +687,28 @@ impl State {
                 if self.db != before {
                     self.initialized = true;
                     edited = true;
-                    self.site.clear();
+                    if self.tree_site.is_none() {
+                        self.site.clear();
+                    }
                     self.batch = None;
-                    self.explicit_window = false;
+                    self.explicit_window = self.tree_site.is_some();
                 }
                 ui.label("SITE 节点");
-                edited |= ui
+                if ui
                     .add(
                         TextEdit::singleline(&mut self.site)
                             .hint_text("全部 · 名称或参考号")
-                            .desired_width(d.px(165.0)),
+                            .desired_width(d.px(142.0)),
                     )
-                    .changed();
+                    .changed()
+                {
+                    self.tree_site = None;
+                    edited = true;
+                }
                 if let Some(r) =
                     report.filter(|r| Some(r.dbnum) == self.db.parse().ok() && !r.sites.is_empty())
                 {
+                    let before = self.site.clone();
                     ComboBox::from_id_salt("view-sites")
                         .height(d.px(320.0))
                         .selected_text("选择 SITE")
@@ -606,6 +751,9 @@ impl State {
                                 }
                             }
                         });
+                    if self.site != before {
+                        self.tree_site = None;
+                    }
                 }
                 let mut picked = false;
                 let mut auto = false;
@@ -693,7 +841,29 @@ impl State {
                         .changed()
                     {
                         self.batch = None;
-                        self.explicit_window = false;
+                        self.explicit_window = self.tree_site.is_some();
+                        edited = true;
+                    }
+                }
+                if ui.max_rect().width() >= d.px(910.0) {
+                    ui.add_space(d.px(space::S2));
+                    for (text, days) in [("今天", 1), ("近 7 天", 7), ("近 30 天", 30)] {
+                        if ui
+                            .button(text)
+                            .on_hover_text("按本地自然日填写，包含今天")
+                            .clicked()
+                        {
+                            (self.since, self.until) = recent_days(Local::now().date_naive(), days);
+                            self.batch = None;
+                            self.explicit_window = true;
+                            edited = true;
+                        }
+                    }
+                    if ui.button("清空时间").clicked() {
+                        self.since.clear();
+                        self.until.clear();
+                        self.batch = None;
+                        self.explicit_window = self.tree_site.is_some();
                         edited = true;
                     }
                 }
@@ -703,53 +873,55 @@ impl State {
             if collapsed && ui.button("修改筛选").clicked() {
                 self.editing = true;
             }
-            toggle |= ui.checkbox(&mut self.by_name, "按名称").changed();
-            let mut by_unit = self.show_units();
-            if ui
-                .add_enabled(
-                    !self.by_name,
-                    egui::Checkbox::new(&mut by_unit, "按最小交付单元查看"),
-                )
-                .on_disabled_hover_text("按名称时只显示发生变化的最小交付单元")
-                .changed()
-            {
-                self.units_by_ref = by_unit;
-                toggle = true;
-            }
+            toggle |= ui
+                .checkbox(&mut self.by_name, "按名称增量更新")
+                .on_hover_text("只读筛选，按名称配对并去掉纯换号，只显示变化的最小交付单元")
+                .changed();
             if self.by_name {
+                ui.label(
+                    RichText::new("仅看最小交付单元")
+                        .font(Font::body(d))
+                        .color(t.accent_strong),
+                )
+                .on_hover_text("按名称配对，自动忽略只有参考号变化的记录");
                 roundoff_changed = ui
                     .checkbox(&mut self.ignore_roundoff, "忽略坐标尾差")
                     .on_hover_text("仅隐藏全部变化都在坐标浮点末位的记录，保留尺寸和方向变化")
                     .changed();
             } else {
                 self.ignore_roundoff = false;
+                toggle |= ui
+                    .checkbox(&mut self.units_by_ref, "按最小交付单元查看")
+                    .changed();
             }
-            submit |= ui.button("查询").clicked();
-            if collapsed && let Some(r) = report.filter(|r| r.a.is_some()) {
-                let first = local_stamp(r.first_save.as_deref());
-                let last = local_stamp(r.last_save.as_deref());
-                // 小停靠区只留一行，悬停可核对精确到秒的首尾保存。
-                let range = if first == last {
-                    first.clone()
-                } else {
-                    format!(
-                        "{} – {}",
-                        first.get(..16).unwrap_or(&first),
-                        last.get(..16).unwrap_or(&last)
+            if !collapsed {
+                submit |= ui
+                    .add(
+                        egui::Button::new(RichText::new("查询").color(t.accent_ink))
+                            .fill(t.accent_strong),
                     )
-                };
-                ui.add(
-                    egui::Label::new(egui::RichText::new(range).small().color(t.text_secondary))
-                        .truncate(),
-                )
-                .on_hover_text(format!("实际保存时间 {first} – {last}"));
+                    .clicked();
+                if report.is_some() && ui.button("收起筛选").clicked() {
+                    self.editing = false;
+                }
+            } else if let Some(r) = report {
+                self.show_range(ui, t, d, r);
             }
         });
-        if !collapsed {
-            ui.colored_label(
-                t.text_secondary,
-                "按名称只显示变化的最小交付单元，隐藏纯换号。未指定范围时优先看最近已入库批次。",
-            );
+        if !collapsed && self.error.is_none() && !matches!(result, Some(Err(_))) {
+            if self.tree_site.is_some() && self.db.trim().is_empty() {
+                ui.colored_label(t.warn, "当前 SITE 缺少库号，请选择或输入所属 DB 号。");
+            } else if self.tree_site.is_some() {
+                ui.colored_label(
+                    t.text_secondary,
+                    "按本地保存时间查询。按名称仅显示变化的最小交付单元。",
+                );
+            } else {
+                ui.colored_label(
+                    t.text_secondary,
+                    "按名称只显示变化的最小交付单元，隐藏纯换号。未指定范围时优先看最近已入库批次。",
+                );
+            }
         }
         // 单独切换尾差时先复查同一会话对。后续仍按原有节奏跟随新的入库批次。
         if roundoff_changed && !edited && !submit && !toggle && pin.is_some() {
@@ -806,7 +978,17 @@ impl State {
         let Some(q) = &self.request else {
             return;
         };
-        let cursor = q.cursor;
+        // 直接勾选按名称时可能还没取过两端的 SITE 表。先据精确节点确认
+        // 配对，再按同一会话对补查，期间不显示仅覆盖新根的中间结果。
+        if q.by_name
+            && q.site == self.site
+            && pin.is_some()
+            && report.and_then(|r| self.paired_name(r)).is_some()
+        {
+            self.submit(vm, pin, 0, cmds);
+            return;
+        }
+        let (query_id, cursor) = (q.id, q.cursor);
         if vm.monitoring_off && self.follows_latest() && !self.editing && report.is_some() {
             self.check_window(vm, now, false, cmds);
             ui.ctx()
@@ -825,173 +1007,20 @@ impl State {
             Some(Err(e)) => {
                 ui.colored_label(t.danger, e);
             }
+            // 紧凑底栏编辑条件时只显示表单，避免旧结果的工具栏被截在底边。
+            Some(Ok(_)) if self.editing && ui.available_height() < d.px(95.) => {}
             Some(Ok(r)) => {
-                let page = draw_report(
-                    ui,
-                    t,
-                    r,
-                    self.site.trim(),
-                    cursor,
-                    &mut self.warnings_open,
-                    cmds,
-                );
+                let page = ui
+                    .push_id(("increment-query", query_id), |ui| {
+                        self.results.show(ui, t, d, r, cursor, cmds)
+                    })
+                    .inner;
                 if let Some(cursor) = page {
                     self.submit(vm, pin, cursor, cmds);
                 }
             }
         }
     }
-}
-
-fn draw_report(
-    ui: &mut Ui,
-    t: &Tokens,
-    r: &Report,
-    site: &str,
-    cursor: usize,
-    warnings_open: &mut bool,
-    cmds: &mut Vec<Cmd>,
-) -> Option<usize> {
-    let mut page = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.strong(format!(
-            "DB {} · {} 个{}",
-            r.dbnum,
-            r.total,
-            if r.by_unit { "交付单元" } else { "构件" }
-        ));
-        ui.colored_label(t.success, format!("新增 {}", r.added));
-        ui.colored_label(t.accent, format!("修改 {}", r.modified));
-        ui.colored_label(t.danger, format!("删除 {}", r.deleted));
-        if r.hidden_renumbered > 0 {
-            ui.label(format!("已隐藏纯换号 {} 条", r.hidden_renumbered));
-        }
-        if let Some(n) = r.hidden_coordinate_roundoff {
-            ui.label(format!("已隐藏坐标尾差 {n} 条"));
-        }
-        if r.unassigned > 0 {
-            ui.label(format!("未归属单元 {} 条", r.unassigned));
-        }
-        if !r.warnings.is_empty()
-            && ui
-                .selectable_label(
-                    *warnings_open,
-                    egui::RichText::new(format!("{} 条提示", r.warnings.len())).color(t.warn),
-                )
-                .on_hover_text(r.warnings.join("\n"))
-                .clicked()
-        {
-            *warnings_open = !*warnings_open;
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        if r.total > PAGE_SIZE {
-            if ui
-                .add_enabled(cursor > 0, egui::Button::new("上一页"))
-                .clicked()
-            {
-                page = Some(cursor.saturating_sub(PAGE_SIZE));
-            }
-            ui.label(format!(
-                "{} – {} / {}",
-                cursor + 1,
-                cursor + r.items.len(),
-                r.total
-            ));
-            if ui
-                .add_enabled(r.next_cursor.is_some(), egui::Button::new("下一页"))
-                .clicked()
-            {
-                page = r.next_cursor;
-            }
-        }
-        if let Some((a, b)) = r.a.zip(r.b) {
-            let scope = if site.is_empty() { "全部 SITE" } else { site };
-            ui.add(egui::Label::new(format!("{scope} · 会话 {a} → {b}")).truncate())
-                .on_hover_text(format!(
-                    "{scope} · 保存时间 {} – {}",
-                    local_stamp(r.first_save.as_deref()),
-                    local_stamp(r.last_save.as_deref())
-                ));
-        }
-    });
-    ScrollArea::vertical()
-        .id_salt((
-            "increment-view",
-            r.dbnum,
-            r.a,
-            r.b,
-            site,
-            r.by_name,
-            r.by_unit,
-            r.roundoff_applied(),
-            cursor,
-        ))
-        .show(ui, |ui| {
-            if *warnings_open {
-                for warning in &r.warnings {
-                    ui.colored_label(t.warn, warning);
-                }
-            }
-            if r.total == 0 {
-                ui.label(if r.a.is_none() {
-                    "所选范围没有可比较的保存记录"
-                } else if r.hidden_coordinate_roundoff.is_some_and(|n| n > 0) {
-                    "仅有坐标尾差，取消勾选可查看"
-                } else {
-                    "当前条件下没有净变化"
-                });
-            }
-            for row in &r.items {
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    let (label, color) = match row.category.as_str() {
-                        "added" => ("新增", t.success),
-                        "deleted" => ("删除", t.danger),
-                        "modified" => ("修改", t.accent),
-                        _ => ("未知", t.text_secondary),
-                    };
-                    ui.colored_label(color, label);
-                    ui.strong(if row.name.is_empty() {
-                        "未命名"
-                    } else {
-                        &row.name
-                    });
-                    ui.label(&row.noun);
-                    if let Some(old) = &row.old_refno
-                        && row.old_refno != row.new_refno
-                    {
-                        ui.label(old);
-                        if row.new_refno.is_some() {
-                            ui.label("→");
-                        }
-                    }
-                    if let Some(new) = &row.new_refno {
-                        if let Ok(key) = RefU64::from_str(new)
-                            && key.is_valid()
-                        {
-                            if ui.link(new).on_hover_text("在三维视图中定位").clicked() {
-                                cmds.push(Cmd::LocateElement(key));
-                            }
-                        } else {
-                            ui.label(new);
-                        }
-                    }
-                    let reasons = if row.reasons.is_empty() {
-                        match row.category.as_str() {
-                            "added" => "目标会话新增",
-                            "deleted" => "目标会话已删除",
-                            _ => "未提供变化明细",
-                        }
-                        .to_owned()
-                    } else {
-                        row.reasons.join(" · ")
-                    };
-                    ui.colored_label(t.text_secondary, reasons);
-                });
-            }
-        });
-    page
 }
 
 #[cfg(test)]
@@ -1002,6 +1031,7 @@ mod tests {
         pub(crate) fn test_loaded_page(&mut self, vm: &mut Vm) {
             self.by_name = true;
             self.explicit_window = true;
+            self.tree_site = None;
             self.site = "/SITE-A".into();
             self.submit(vm, Some((4, 1214)), 0, &mut vec![]);
             let query = self.request.as_ref().unwrap();
@@ -1042,6 +1072,119 @@ mod tests {
             };
             vm.increment.complete(query.id, Ok(report));
         }
+    }
+
+    #[test]
+    fn tree_site_does_not_guess_a_missing_db_or_reuse_the_other_sites_batch() {
+        let site = RefU64::from_two_nums(24384, 103641);
+        let mut vm = Vm::default();
+        vm.monitoring_off = true;
+        vm.design_dbnums = vec![7333, 8000];
+        let mut state = State {
+            db: "7333".into(),
+            batch: Some((5, 17)),
+            by_name: true,
+            ..Default::default()
+        };
+        state.submit(&vm, None, 100, &mut vec![]);
+        let stale = state.request.as_ref().unwrap().id;
+        vm.increment.start(stale);
+        state.open_site(site, "/SAME", None);
+        assert!(state.initialized && state.db.is_empty() && state.request.is_none());
+        assert!(state.query(&vm, None, 0).is_err());
+        assert!(!state.run_site_query && !state.follows_latest());
+        assert_eq!(
+            state.site_caption().as_deref(),
+            Some("SITE /SAME · 24384/103641")
+        );
+        vm.increment.complete(stale, Err("上一库结果".into()));
+        assert!(state.response(&vm).is_none());
+        state.db = "8000".into();
+        let q = state.query(&vm, None, 0).unwrap();
+        assert_eq!(q.site, "24384/103641");
+        assert_eq!(q.dbnum, 8000);
+        assert!(matches!(
+            q.window,
+            Window::Time {
+                since: None,
+                until: None
+            }
+        ));
+        assert!(q.by_unit && q.by_name && q.cursor == 0);
+    }
+
+    #[test]
+    fn tree_site_switch_keeps_time_and_comparison_and_drops_old_pagination() {
+        let mut vm = Vm::default();
+        vm.project = "P".into();
+        vm.mdb = "/ALL".into();
+        vm.namespace = "1516".into();
+        let mut state = State {
+            db: "8000".into(),
+            by_name: true,
+            ignore_roundoff: true,
+            since: "2026-10-28T18:34:00+08:00".into(),
+            until: "2026-11-04T16:25:00+08:00".into(),
+            ..Default::default()
+        };
+        let window = state.query(&vm, None, 0).unwrap().window;
+        state.submit(&vm, Some((999, 1945)), 100, &mut vec![]);
+        let old_id = state.request.as_ref().unwrap().id;
+        vm.increment.start(old_id);
+        state.open_site(RefU64::from_two_nums(24381, 2), "/B", Some(7997));
+        assert!(state.run_site_query && !state.follows_latest());
+        assert_eq!(state.pin(None), None);
+        state.submit(&vm, None, 0, &mut vec![]);
+        let q = state.request.as_ref().unwrap();
+        assert_eq!(q.dbnum, 7997);
+        assert_eq!(q.site, "24381/2");
+        assert_eq!(q.window, window);
+        assert!(q.by_name && q.by_unit && q.ignore_coordinate_roundoff && q.cursor == 0);
+        assert_eq!(
+            (&q.project, &q.mdb, &q.namespace),
+            (&vm.project, &vm.mdb, &vm.namespace)
+        );
+        vm.increment.start(q.id);
+        vm.increment.complete(old_id, Err("上一 SITE".into()));
+        assert!(state.response(&vm).is_none());
+    }
+
+    #[test]
+    fn tree_site_pairs_only_confirmed_rebuilds_for_the_same_window() {
+        let mut vm = Vm::default();
+        let mut state = State {
+            db: "8000".to_owned(),
+            ..Default::default()
+        };
+        state.test_loaded_page(&mut vm);
+        let mut report = vm.increment.result.take().unwrap().unwrap();
+        report.sites[0].paired_refno = Some("24384/9".into());
+        state.open_site(RefU64::from_two_nums(24384, 10), "/SITE-A", Some(8000));
+        state.submit(&vm, None, 0, &mut vec![]);
+        let first = state.request.as_ref().unwrap();
+        assert_eq!(first.site, "24384/10");
+        vm.increment.start(first.id);
+        vm.increment.complete(first.id, Ok(report.clone()));
+        state.submit(&vm, Some((4, 1214)), 0, &mut vec![]);
+        let paired = state.request.as_ref().unwrap();
+        assert_eq!(paired.site, "/SITE-A");
+        assert!(paired.by_name && paired.by_unit);
+        vm.increment.start(paired.id);
+        vm.increment.complete(paired.id, Ok(report.clone()));
+        state.submit(&vm, Some((4, 1214)), 100, &mut vec![]);
+        let next = state.request.as_ref().unwrap();
+        assert_eq!(next.site, "/SITE-A");
+        assert_eq!(next.cursor, 100);
+        state.by_name = false;
+        assert_eq!(
+            state.query(&vm, Some((4, 1214)), 0).unwrap().site,
+            "24384/10"
+        );
+        report.sites[0].paired_refno = None;
+        assert!(state.paired_name(&report).is_none());
+        report.sites[0].paired_refno = Some("24384/9".into());
+        state.tree_site = None;
+        assert!(state.paired_name(&report).is_none());
     }
 
     #[test]
@@ -1311,6 +1454,24 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_use_whole_local_days_across_years_and_leap_days() {
+        let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        assert_eq!(
+            recent_days(today, 7),
+            ("2025-12-26".into(), "2026-01-02".into())
+        );
+        let leap = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        assert_eq!(
+            recent_days(leap, 1),
+            ("2024-02-29".into(), "2024-03-01".into())
+        );
+        assert_eq!(
+            recent_days(leap, 30),
+            ("2024-01-31".into(), "2024-03-01".into())
+        );
+    }
+
+    #[test]
     fn window_dates_and_modes() {
         let vm = Vm::default();
         let mut s = State {
@@ -1386,6 +1547,27 @@ mod tests {
         vm.namespace = "other".into();
         assert!(s.response(&vm).is_none());
         assert!(s.request.is_none());
+    }
+
+    #[test]
+    fn loading_keeps_list_height_and_empty_results_restore_it() {
+        let mut vm = Vm::default();
+        let mut state = State {
+            db: "8000".into(),
+            ..Default::default()
+        };
+        state.test_loaded_page(&mut vm);
+        assert!(state.wants_list_space(&vm, false));
+        state.submit(&vm, Some((4, 1214)), PAGE_SIZE, &mut vec![]);
+        assert!(state.wants_list_space(&vm, true));
+        assert!(!state.wants_list_space(&vm, false));
+        let mut report = vm.increment.result.take().unwrap().unwrap();
+        vm.increment.start(state.request.as_ref().unwrap().id);
+        assert!(state.wants_list_space(&vm, true));
+        report.items.clear();
+        report.total = 0;
+        vm.increment.complete(vm.increment.id, Ok(report));
+        assert!(!state.wants_list_space(&vm, true));
     }
 
     #[test]
