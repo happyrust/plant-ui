@@ -1593,6 +1593,7 @@ mod tests {
                 ..Default::default()
             });
             egui::Area::new(egui::Id::unique("mbd-spatial-viewport"))
+                .fade_in(false)
                 .fixed_pos(rect.min)
                 .show(&ctx, |ui| {
                     ui.set_min_size(rect.size());
