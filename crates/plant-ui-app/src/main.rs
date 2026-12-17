@@ -3058,6 +3058,7 @@ impl App {
                     self.namespace = info.ns.clone();
                     self.queue_poll.observe_tree(Some(info.observed_at));
                     self.refresh_anchors.clear();
+                    self.queue.design_dbnums.clone_from(&self.desi_dbs);
                     self.queue.project = self.vm.project.clone();
                     self.queue.mdb = self.mdb.clone();
                     self.queue.namespace = self.namespace.clone();
@@ -4657,6 +4658,16 @@ impl App {
                     }
                     self.vm.queue = task_queue::status(&self.queue);
                 }
+                data::Evt::IncrementWindows(id, result) => {
+                    self.queue
+                        .increment_windows
+                        .complete(id, result.map_err(|e| logs::error_chain(&e)));
+                }
+                data::Evt::IncrementView(id, result) => {
+                    self.queue
+                        .increment
+                        .complete(id, result.map_err(|e| logs::error_chain(&e)));
+                }
                 data::Evt::TaskChanges(task_id, result) => {
                     let state = match result {
                         Ok(changes) => task_queue::ChangesState::Loaded(changes),
@@ -4711,6 +4722,12 @@ impl App {
                     }
                 },
                 data::Evt::DataPublish(request, result) => {
+                    if result
+                        .as_ref()
+                        .is_err_and(|e| e.is::<data_publish_api::PreviewStale>())
+                    {
+                        self.data_publish_state.mark_preview_stale(&request);
+                    }
                     self.data_publish_state.submitting = false;
                     self.data_publish_state.delete_confirmation_open = false;
                     self.data_publish_state.pending_request = None;
@@ -4732,7 +4749,10 @@ impl App {
                     self.data_publish_state.submitting = false;
                     match result {
                         Ok(candidates) => {
-                            self.data_publish_state.deletion_candidates = candidates;
+                            if self.data_publish_state.pending_request.is_none() {
+                                continue;
+                            }
+                            self.data_publish_state.set_candidates(candidates);
                             self.data_publish_state.delete_confirmation_open = true;
                         }
                         Err(error) => {
@@ -4744,21 +4764,9 @@ impl App {
                         }
                     }
                 }
-                data::Evt::DataPublishPreview(result) => match result {
-                    Ok(preview) => {
-                        let first_selected =
-                            (!preview.datacenter.instances.is_empty()).then_some(0);
-                        self.data_publish_state.preview_layer =
-                            data_publish::PreviewLayerChoice::Datacenter;
-                        self.data_publish_state.preview_selected_instance = first_selected;
-                        self.data_publish_state.preview_status =
-                            data_publish::PreviewStatus::Ready(preview);
-                    }
-                    Err(error) => {
-                        self.data_publish_state.preview_status =
-                            data_publish::PreviewStatus::Failed(logs::error_chain(&error));
-                    }
-                },
+                data::Evt::DataPublishPreview(epoch, result) => self
+                    .data_publish_state
+                    .adopt_preview(epoch, result.map_err(|e| logs::error_chain(&e))),
                 data::Evt::DataHandover(evt) => self.settle_data_handover(ctx, evt),
                 data::Evt::RoomCodePublish(result) => {
                     self.manual_data_publish_state.submitting = false;
@@ -5404,6 +5412,7 @@ impl App {
                         .bridge
                         .req
                         .send(data::Req::PreviewDataPublish {
+                            epoch: self.data_publish_state.preview_epoch,
                             base: self.data_api_url.clone(),
                             request,
                         })
@@ -5576,6 +5585,40 @@ impl App {
                         base: self.model_api_url.clone(),
                         paused,
                     });
+                }
+                Cmd::LoadIncrementWindows(check) => {
+                    let id = check.id;
+                    self.queue.increment_windows.start(id);
+                    if self
+                        .bridge
+                        .req
+                        .send(data::Req::IncrementWindows {
+                            base: self.model_api_url.clone(),
+                            check,
+                        })
+                        .is_err()
+                    {
+                        self.queue
+                            .increment_windows
+                            .complete(id, Err("模型服务连接已关闭".into()));
+                    }
+                }
+                Cmd::LoadIncrementView(query) => {
+                    let id = query.id;
+                    self.queue.increment.start(id);
+                    if self
+                        .bridge
+                        .req
+                        .send(data::Req::IncrementView {
+                            base: self.model_api_url.clone(),
+                            query,
+                        })
+                        .is_err()
+                    {
+                        self.queue
+                            .increment
+                            .complete(id, Err("模型服务连接已关闭".into()));
+                    }
                 }
                 // 增量记录页「变化清单」：只读、按需；在飞或已取到就不重发（失败的许重试）。
                 Cmd::LoadTaskChanges(task_id) => {
@@ -8097,6 +8140,7 @@ impl App {
 
     fn reset_for_reconnect(&mut self) {
         self.data_handover_state.endpoint_changed();
+        self.data_publish_state.endpoint_changed();
         self.drop_stale_handover_check();
         self.clear_room_xray();
         self.room_panel_cache.clear();
@@ -12831,6 +12875,7 @@ impl App {
             }
             if moved || data_moved {
                 self.data_handover_state.endpoint_changed();
+                self.data_publish_state.endpoint_changed();
                 self.drop_stale_handover_check();
                 self.request_service_versions();
             }

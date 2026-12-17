@@ -1281,6 +1281,10 @@ pub struct Vm {
     pub archive_loading: bool,
     /// 按需取回的元素级变化清单，按 task_id（`Cmd::LoadTaskChanges`）。
     pub changes: HashMap<String, ChangesState>,
+    /// 项目接入时取得的设计库。手动取回时没有队列轮询，仍可按库查询增量。
+    pub design_dbnums: Vec<u32>,
+    pub increment: crate::increment_view::Response,
+    pub increment_windows: crate::increment_view::WindowList,
     pub health: Option<Health>,
     pub pending: Vec<PendingModelUnit>,
     /// 服务端没有欠账端点（`Poll::pending_unsupported`）。为真时 `pending` 恒空、

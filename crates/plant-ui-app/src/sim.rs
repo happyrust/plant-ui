@@ -2140,6 +2140,14 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
         Req::QueuePoll { id, .. } => Evt::QueuePoll(id, Ok(engine.poll())),
         // 剧本没有历史可翻：空页、没有更早的。
         Req::OlderTasks { .. } => Evt::OlderTasks(Ok(plant_ui::task_queue::TaskList::default())),
+        Req::IncrementWindows { check, .. } => Evt::IncrementWindows(
+            check.id,
+            Err(anyhow::anyhow!("模拟模式没有可比较的增量批次")),
+        ),
+        Req::IncrementView { query, .. } => Evt::IncrementView(
+            query.id,
+            Err(anyhow::anyhow!("模拟模式没有可比较的历史保存数据")),
+        ),
         // 剧本没有元素级清单：空表。
         Req::TaskChanges { task_id, .. } => {
             Evt::TaskChanges(task_id, Ok(plant_ui::task_queue::TaskChanges::default()))
@@ -2160,9 +2168,10 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             }),
         ),
         Req::LookupDataPublishDeletions { .. } => Evt::DataPublishDeletions(Ok(Vec::new())),
-        Req::PreviewDataPublish { .. } => {
-            Evt::DataPublishPreview(Ok(plant_ui::data_publish::PublishPreviewData::default()))
-        }
+        Req::PreviewDataPublish { epoch, .. } => Evt::DataPublishPreview(
+            epoch,
+            Ok(plant_ui::data_publish::PublishPreviewData::default()),
+        ),
         Req::RoomCodePublish { .. } => {
             Evt::RoomCodePublish(Ok(crate::data_publish_api::SubmitResult {
                 message: "模拟模式：已受理（未真正提交）".into(),

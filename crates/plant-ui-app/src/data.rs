@@ -428,6 +428,8 @@ pub enum Req {
     OlderTasks { base: String, before: String },
     /// 增量记录页「变化清单」：`GET /tasks/{id}/changes`。
     TaskChanges { base: String, task_id: String },
+    IncrementWindows { base: String, check: plant_ui::increment_view::WindowCheck },
+    IncrementView { base: String, query: plant_ui::increment_view::Query },
     /// 暂停 / 恢复出队。
     QueueSetPaused { base: String, paused: bool },
     /// 复活一行死信。它不排新的数据批次，结果一律等下一拍轮询。
@@ -443,6 +445,7 @@ pub enum Req {
         request: PublishRequest,
     },
     PreviewDataPublish {
+        epoch: u64,
         base: String,
         request: PublishRequest,
     },
@@ -713,6 +716,8 @@ pub enum Evt {
     OlderTasks(anyhow::Result<plant_ui::task_queue::TaskList>),
     /// 一条任务的元素级变化清单（带 task_id，失败也要知道是谁的）。
     TaskChanges(String, anyhow::Result<plant_ui::task_queue::TaskChanges>),
+    IncrementWindows(u64, anyhow::Result<plant_ui::increment_view::WindowUpdate>),
+    IncrementView(u64, anyhow::Result<plant_ui::increment_view::Report>),
     /// 暂停 / 恢复的回执。真值仍以下一次轮询的快照为准，这里只负责把失败说出来。
     QueueSetPaused(bool, anyhow::Result<()>),
     /// 复活死信的回执，带上是哪一个根。真值同样等下一拍快照。
@@ -721,7 +726,10 @@ pub enum Evt {
         PublishRequest,
         anyhow::Result<crate::data_publish_api::SubmitResult>,
     ),
-    DataPublishPreview(anyhow::Result<plant_ui::data_publish::PublishPreviewData>),
+    DataPublishPreview(
+        u64,
+        anyhow::Result<plant_ui::data_publish::PublishPreviewData>,
+    ),
     DataPublishDeletions(anyhow::Result<Vec<plant_ui::data_publish::DeletionCandidate>>),
     RoomCodePublish(anyhow::Result<crate::data_publish_api::SubmitResult>),
     /// 新入口「三维数据提资」的回包，见 `data_handover`。
@@ -1612,6 +1620,14 @@ async fn handle_read(
             let result = crate::model_update_api::tasks_before(&base, &before).await;
             let _ = evt_tx.send(Evt::OlderTasks(result));
         }
+        Req::IncrementWindows { base, check } => {
+            let result = crate::model_update_api::increment_windows(&base, &check).await;
+            let _ = evt_tx.send(Evt::IncrementWindows(check.id, result));
+        }
+        Req::IncrementView { base, query } => {
+            let result = crate::model_update_api::increment_view(&base, &query).await;
+            let _ = evt_tx.send(Evt::IncrementView(query.id, result));
+        }
         Req::TaskChanges { base, task_id } => {
             let result = crate::model_update_api::task_changes(&base, &task_id).await;
             let _ = evt_tx.send(Evt::TaskChanges(task_id, result));
@@ -1649,9 +1665,13 @@ async fn handle_read(
             let result = crate::data_publish_api::submit(&base, &request).await;
             let _ = evt_tx.send(Evt::DataPublish(request, result));
         }
-        Req::PreviewDataPublish { base, request } => {
+        Req::PreviewDataPublish {
+            epoch,
+            base,
+            request,
+        } => {
             let result = crate::data_publish_api::preview(&base, &request).await;
-            let _ = evt_tx.send(Evt::DataPublishPreview(result));
+            let _ = evt_tx.send(Evt::DataPublishPreview(epoch, result));
         }
         Req::DataHandover(req) => {
             // 检查是一批批问的，问到一半的进度从这里回；被窗口作废的那一次不回包。

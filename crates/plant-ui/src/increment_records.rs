@@ -4,7 +4,7 @@
 //! 什么」；本页签按时间轴看「每一轮增量到底改了什么」——保存窗口、增删改三数、
 //! 逐单元发布方式（整根重算 / 刚体前移）、阶段耗时、房间轮的面板 / 成员计数。
 //!
-//! 数据是队列轮询那份快照（`QueuePoll` 一直在打，状态栏计数靠它），`vm.tasks` 逐条画出来就是账本；
+//! 「增量筛选」直接查询模型服务，无需启用后台监控。「批次记录」使用队列快照，逐条显示 `vm.tasks`。
 //! 更早的只在人按「加载更早」时按需翻（`/tasks?before=`，进 `vm.archived`），元素级清单在展开明细里按需取
 //! （`/tasks/{id}/changes`，进 `vm.changes`）——服务端没给的就说不到，不猜。
 //!
@@ -48,6 +48,8 @@ pub struct State {
     dbnum: Option<u32>,
     query: String,
     only_changed: bool,
+    filtering: bool,
+    view: crate::increment_view::State,
 }
 
 /// 类型筛：队列页里的任务不止数据批次一种，房间轮与整库重建同样是「一轮增量」
@@ -136,30 +138,6 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, state: &mut State, cmd
         ui.set_min_size(ui.available_size());
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        if !vm.loaded {
-            widgets::pane_note(
-                ui,
-                t,
-                d,
-                PaneNote {
-                    state: PaneState::Uninit,
-                    icon: ph::GIT_COMMIT,
-                    text: "还没连上模型服务：增量账本跟队列轮询同一路，连上后这里就有内容",
-                    detail: None,
-                    retry: false,
-                },
-            );
-            return;
-        }
-        if let Some(error) = vm.tasks_error.as_deref() {
-            degraded_banner(
-                ui,
-                t,
-                d,
-                &format!("任务表暂时读不到，下面是上一次取到的快照：{error}"),
-            );
-        }
-
         // 与队列页同一口径（task_queue::mine）：项目字段缺席按显示处理——
         // 一个 gen-model 进程只服务一个项目，藏掉一条说不清出身的行更糟。
         // 「加载更早」翻回来的终态行接在轮询页后面；同 id 的以轮询页为准（那份更新）。
@@ -175,6 +153,43 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, state: &mut State, cmd
                 entry.project.is_empty() || vm.project.is_empty() || entry.project == vm.project
             })
             .collect();
+        ui.horizontal(|ui| {
+            ui.add_space(d.px(space::S3));
+            ui.selectable_value(&mut state.filtering, false, "批次记录");
+            ui.selectable_value(&mut state.filtering, true, "增量筛选");
+        });
+        if state.filtering {
+            state.view.show(ui, t, d, vm, &mine, state.dbnum, cmds);
+            return;
+        }
+        if !vm.loaded {
+            widgets::pane_note(
+                ui,
+                t,
+                d,
+                PaneNote {
+                    state: PaneState::Uninit,
+                    icon: ph::GIT_COMMIT,
+                    text: if vm.monitoring_off {
+                        "手动取回模式不加载批次记录。可直接使用「增量筛选」按保存时间查询。"
+                    } else {
+                        "尚未取到批次记录。可直接使用「增量筛选」按保存时间查询。"
+                    },
+                    detail: None,
+                    retry: false,
+                },
+            );
+            return;
+        }
+        if let Some(error) = vm.tasks_error.as_deref() {
+            degraded_banner(
+                ui,
+                t,
+                d,
+                &format!("任务表暂时读不到，下面是上一次取到的快照：{error}"),
+            );
+        }
+
         let dbnums: BTreeSet<u32> = mine.iter().filter_map(|entry| entry.dbnum).collect();
         let chains = chains(&mine);
         let query = state.query.trim().to_lowercase();
@@ -1939,6 +1954,78 @@ mod tests {
     use super::*;
     use crate::model_update::{BatchResult, Outcome, RunStatus};
     use crate::task_queue::TaskList;
+
+    #[test]
+    fn manual_mode_can_filter_without_a_queue_snapshot_and_show_rows_in_the_default_dock() {
+        let ctx = egui::Context::default();
+        let mut vm = Vm::default();
+        vm.monitoring_off = true;
+        vm.design_dbnums = vec![8000];
+        let mut state = State::default();
+        let mut commands = Vec::new();
+        let panel = Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(584.0, 235.0));
+        let paint = |state: &mut State, vm: &Vm, commands: &mut Vec<Cmd>| {
+            let mut visible = Vec::new();
+            for _ in 0..3 {
+                ctx.begin_pass(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0))),
+                    ..Default::default()
+                });
+                egui::Area::new(egui::Id::unique("increment-window-test"))
+                    .fixed_pos(panel.min)
+                    .show(&ctx, |ui| {
+                        ui.set_min_size(panel.size());
+                        ui.set_max_size(panel.size());
+                        ui.set_clip_rect(panel);
+                        show(
+                            ui,
+                            &crate::style::theme_tokens::current(),
+                            Density::Standard,
+                            vm,
+                            state,
+                            commands,
+                        );
+                    });
+                let mut frame = ctx.end_pass();
+                frame.textures_delta.clear();
+                visible.clear();
+                for item in frame.shapes {
+                    if let egui::Shape::Text(text) = item.shape {
+                        let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                        if item.clip_rect.intersect(panel).contains_rect(bounds) {
+                            visible.push(text.galley.text().to_owned());
+                        }
+                    }
+                }
+            }
+            visible.join(" ")
+        };
+        let initial = paint(&mut state, &vm, &mut commands);
+        assert!(
+            initial.contains("增量筛选") && !initial.contains("还没连上"),
+            "{initial}"
+        );
+        state.filtering = true;
+        let form = paint(&mut state, &vm, &mut commands);
+        for text in ["DB 号", "SITE 节点", "按名称", "按最小交付单元查看", "查询"]
+        {
+            assert!(form.contains(text), "{text} in {form}");
+        }
+        assert!(commands.is_empty());
+        state.view.test_loaded_page(&mut vm);
+        let page = paint(&mut state, &vm, &mut commands);
+        for text in [
+            "修改筛选",
+            "下一页",
+            "526 个交付单元",
+            "会话 4 → 1214",
+            "/FIRST-EQUI",
+        ] {
+            assert!(page.contains(text), "{text} in {page}");
+        }
+        assert!(page.contains("2022-") && page.contains("2026-"), "{page}");
+        assert!(commands.is_empty() && !vm.loaded && vm.monitoring_off);
+    }
 
     /// `kind` 筛的口径钉死：数据批次 / 房间轮 / 整库重建各归各桶，别的串不进
     /// 任何一个窄筛——「全部」是唯一兑底桶。
