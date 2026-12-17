@@ -254,29 +254,26 @@ impl Bindings {
         let chord = self.key(action);
         ctx.input_mut(|i| {
             let mut hit = false;
-            let mut drop_text = false;
-            i.events.retain(|event| {
-                match event {
-                    Event::Key {
-                        key,
-                        modifiers,
-                        pressed,
-                        repeat,
-                        ..
-                    } => {
-                        let matched = *pressed && !repeat && canonical(*modifiers, *key) == chord;
-                        hit |= matched;
-                        // Web 首次聚焦也可能在 Ctrl+K 后附上文本 k。仅吞掉同一按键的
-                        // 文本，不能吞掉紧随其后的正常键入、粘贴或输入法提交。
-                        drop_text = matched && key.name().len() == 1;
-                        !matched
-                    }
-                    Event::Text(text) if std::mem::take(&mut drop_text) => {
-                        !text.eq_ignore_ascii_case(chord.logical_key.name())
-                    }
-                    _ => true,
+            // Bevy 先发送字符再发送按键，其他后端的顺序相反。只处理相邻的同键文本，
+            // 不能吞掉紧随其后的正常键入、粘贴或输入法提交。
+            let mut at = 0;
+            while at < i.events.len() {
+                if !matches!(i.events[at], Event::Key { key, modifiers, pressed: true, repeat: false, .. } if canonical(modifiers, key) == chord) {
+                    at += 1;
+                    continue;
                 }
-            });
+                hit = true;
+                i.events.remove(at);
+                let same_text = |e: &Event| matches!(e, Event::Text(text) if text.eq_ignore_ascii_case(chord.logical_key.name()));
+                if chord.logical_key.name().len() == 1 {
+                    if at > 0 && same_text(&i.events[at - 1]) {
+                        at -= 1;
+                        i.events.remove(at);
+                    } else if i.events.get(at).is_some_and(same_text) {
+                        i.events.remove(at);
+                    }
+                }
+            }
             hit
         })
     }
@@ -479,11 +476,11 @@ mod tests {
             pressed: true,
             repeat: false,
         };
-        for leaked in [true, false] {
+        for order in [0, 1, 2] {
             let ctx = Context::default();
             let mut events = vec![key(Modifiers::CTRL)];
-            if leaked {
-                events.push(Event::Text("k".into()));
+            if order < 2 {
+                events.insert(order, Event::Text("k".into()));
             }
             events.extend([
                 key(Modifiers::NONE),
