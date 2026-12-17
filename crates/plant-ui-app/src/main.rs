@@ -3228,6 +3228,10 @@ impl App {
                     self.vm.room_refnos.clear();
                     self.panel_rooms.clear();
                     let _ = self.bridge.req.send(data::Req::PanelRooms);
+                    if self.room_browser_state.open {
+                        self.rooms_overview.begin_query();
+                        let _ = self.bridge.req.send(data::Req::RoomsOverview);
+                    }
                     // 换面之后的重装（ADR-0026 热切，计划 §5.3）：清场前的快照到这儿才
                     // 移进取回工作那一格，随后走取回工作那条现成路——`clear_scene_for_reload`
                     // 见已有快照就不重拍（此刻场景是空的，重拍只会拍到空白），
@@ -3262,6 +3266,11 @@ impl App {
                     dirty = true;
                 }
                 data::Evt::Ready(Err(e)) => {
+                    self.vm.data_source_ok = false;
+                    if self.room_browser_state.open {
+                        self.rooms_overview =
+                            RoomBrowserVm::Failed("数据源连接失败，请重新连接".into());
+                    }
                     self.vm.tree =
                         TreeVm::Failed(format!("数据源连接失败：{}", logs::error_chain(&e)));
                     self.logs.error(
@@ -3601,6 +3610,7 @@ impl App {
                     result,
                 } => self.pbs_tree_on_refnos(epoch, node, result),
                 data::Evt::PbsRebuild { epoch, result } => self.pbs_tree_on_rebuild(epoch, result),
+                data::Evt::RoomsOverview(_) if !self.vm.data_source_ok => {}
                 data::Evt::RoomsOverview(result) => {
                     self.rooms_overview = match result {
                         Ok(rows) => {
@@ -4318,6 +4328,7 @@ impl App {
                     }
                     dirty = true;
                 }
+                data::Evt::ResolvedName(..) if !self.vm.data_source_ok => {}
                 data::Evt::ResolvedName(name, result) => match result {
                     // `/名称` 与 `=参考号` 之后走的是同一条定位路径，只有回执文案不同。
                     Ok(Some(refno)) => {
@@ -5374,6 +5385,16 @@ impl App {
         let mut dirty = false;
         for cmd in cmds {
             match cmd {
+                Cmd::SelectElement(_)
+                | Cmd::ChooseViewport { .. }
+                | Cmd::InspectReference(_)
+                | Cmd::LocateElement(_)
+                | Cmd::RevealTree(_)
+                | Cmd::SearchElements { .. }
+                    if !self.vm.data_source_ok =>
+                {
+                    continue;
+                }
                 Cmd::SelectElement(refno) => self.select(refno),
                 Cmd::SetSelection(selection) => self.set_selection(selection),
                 Cmd::ChooseViewport { refno, append } => {
@@ -6056,7 +6077,11 @@ impl App {
                 Cmd::OpenRoomBrowser => {
                     self.room_browser_state.open = true;
                     // 全表在途时只开窗不重发：这查询几十秒级，叠一份是纯浪费。
-                    if !self.rooms_overview.loading() {
+                    if !self.vm.data_source_ok {
+                        if matches!(self.vm.tree, TreeVm::Failed(_)) {
+                            self.reconnect();
+                        }
+                    } else if !self.rooms_overview.loading() {
                         self.rooms_overview.begin_query();
                         let _ = self.bridge.req.send(data::Req::RoomsOverview);
                     }
@@ -6251,6 +6276,15 @@ impl App {
             return false;
         }
         self.push_command_line(CommandLineKind::Input, input);
+        if !self.vm.data_source_ok
+            && matches!(
+                parsed,
+                ParsedCommand::LocateName(_) | ParsedCommand::LocateRef(_)
+            )
+        {
+            self.command_error("数据源尚未连接，请在模型树中重试");
+            return false;
+        }
 
         match parsed {
             ParsedCommand::Empty => false,
@@ -8152,6 +8186,9 @@ impl App {
     /// `Cmd::Model(SetVisible)` 与 [`Self::show_room_model`] 共用它——房间模型
     /// 与树上点眼睛是同一件事，加载与进度反馈那一整套没有第二份的道理。
     fn set_model_visible(&mut self, refnos: Vec<RefU64>, visible: bool) {
+        if !self.vm.data_source_ok && visible {
+            return;
+        }
         // 再点一次「显示」，顺带把早先没取到、再试可能就成的网格重取一遍（连接断过、服务报过错的
         // 那些）；隐藏方向不发。没有这样的网格时视口什么也不做，日志里也不添东西。
         self.view3d_commands
@@ -8588,6 +8625,11 @@ impl App {
 
     fn reconnect(&mut self) {
         self.reset_for_reconnect();
+        self.search_epoch = self.search_epoch.wrapping_add(1);
+        self.vm.search = SearchVm {
+            coverage: self.read_face,
+            ..SearchVm::default()
+        };
         self.logs.info(&mut self.vm.logs, "正在重连数据源…");
         let _ = self.bridge.req.send(data::Req::Reconnect);
     }
@@ -8745,12 +8787,10 @@ impl App {
         self.reset_room_tree();
         // PBS 树同理：旧接入点的整份丢掉。
         self.pbs_tree_reset();
-        // 换库了，旧库的房间总览不作数。窗口开着就顺手重拉，关着就等下次打开。
+        // 立即清空旧库的房间总览。窗口开着时由 Ready 发起查询。
+        self.rooms_overview = RoomBrowserVm::Idle;
         if self.room_browser_state.open {
             self.rooms_overview.begin_query();
-            let _ = self.bridge.req.send(data::Req::RoomsOverview);
-        } else {
-            self.rooms_overview = RoomBrowserVm::Idle;
         }
     }
 
@@ -8875,6 +8915,9 @@ impl App {
     }
 
     fn rebuild_tree(&mut self) {
+        if !self.vm.data_source_ok {
+            return;
+        }
         // 方向落地与展平放在一处：eye 与「下一次点击往哪边翻」是同一份数据算出来的
         // 两个字段，分开更新迟早会出现图标已经变了、方向还停在上一次的那一帧。
         settle_pending_directions(

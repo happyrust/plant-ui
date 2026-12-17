@@ -556,6 +556,18 @@ pub struct ReadyInfo {
     pub site_dbs: Vec<(u32, String)>,
 }
 
+impl From<&ReadyInfo> for Scope {
+    fn from(info: &ReadyInfo) -> Self {
+        Self {
+            project: info.project.clone(),
+            ns: info.ns.clone(),
+            mdb: info.mdb.clone(),
+            dbnums: info.db_nums.clone(),
+            cache_versions: info.cache_versions.clone(),
+        }
+    }
+}
+
 pub enum Evt {
     SubtreeBounds {
         epoch: u64,
@@ -959,6 +971,30 @@ async fn get_work(
     })
 }
 
+/// 新连接必须使用独立的索引句柄。即使新库为空、离线或建索引失败，也不能命中旧库。
+async fn publish_connection(
+    face: &ReadFace,
+    result: anyhow::Result<ReadyInfo>,
+    evt_tx: &mpsc::Sender<Evt>,
+    ctx: &egui::Context,
+) -> (Scope, SearchIndex) {
+    let scope = result.as_ref().map(Scope::from).unwrap_or_default();
+    let index = SearchIndex::default();
+    let _ = evt_tx.send(Evt::Ready(result));
+    ctx.request_repaint();
+    if !scope.project.is_empty() {
+        face.refresh_search_index(
+            index.clone(),
+            scope.clone(),
+            false,
+            evt_tx.clone(),
+            ctx.clone(),
+        )
+        .await;
+    }
+    (scope, index)
+}
+
 /// 启动序列只依赖当前供数模式的读面（工程标识 + SITE 根层并发取）；镜像离线不阻断
 /// 树、属性与三维。
 async fn ready(face: &ReadFace) -> anyhow::Result<ReadyInfo> {
@@ -968,6 +1004,10 @@ async fn ready(face: &ReadFace) -> anyhow::Result<ReadyInfo> {
         face.group_roots(),
     );
     let (identity, sites, site_dbs) = core?;
+    anyhow::ensure!(
+        !identity.project.trim().is_empty(),
+        "数据源未返回项目名称，请重新连接"
+    );
     let observed_at = chrono::Utc::now();
     Ok(ReadyInfo {
         project: identity.project,
@@ -2232,39 +2272,16 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
         // sim 模式：整个数据线程改由进程内引擎供数——假身份直接 Ready，
         // 后续请求全部路由到剧本状态机，WS 同形明细由 pump 推送。
         let mut sim_engine = crate::sim::Engine::from_env();
-        // 子串索引的把手与它的取材范围。范围跟着 `Ready` 走——重连之后当前 MDB
-        // 可能就不是原来那个了，索引也得跟着换目录。
-        let index = SearchIndex::default();
-        let mut scope = Scope::default();
         let started = match sim_engine.as_ref() {
             Some(engine) => Ok(engine.ready_info()),
             None => ready(&face).await,
         };
-        if let Ok(info) = started.as_ref() {
-            scope = Scope {
-                project: info.project.clone(),
-                ns: info.ns.clone(),
-                mdb: info.mdb.clone(),
-                dbnums: info.db_nums.clone(),
-                cache_versions: info.cache_versions.clone(),
-            };
-        }
-        let _ = evt_tx.send(Evt::Ready(started));
-        ctx.request_repaint();
+        let (mut scope, mut index) = publish_connection(&face, started, &evt_tx, &ctx).await;
 
         // 在途的交互读。FuturesUnordered 让它们在同一个任务里**并发**推进：
         // 不需要按请求 spawn（wasm 上也没有 tokio::spawn 可用），一条慢查询
         // 也不再把整条桥堵成串行（模型加载在此之前就已单独分道）。
         let mut inflight: FuturesUnordered<InflightQuery> = FuturesUnordered::new();
-        // 子串索引的启动态由读面决定：服务供数没有本地索引可开，报 Off。
-        face.refresh_search_index(
-            index.clone(),
-            scope.clone(),
-            false,
-            evt_tx.clone(),
-            ctx.clone(),
-        )
-        .await;
         loop {
             while let Ok(req) = req_rx.try_recv() {
                 // 模型实例冷加载在大库上可达 88 秒，且 Replace / Scopes 之间有
@@ -2314,17 +2331,8 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
                         plant_ui_data::invalidate_all().await;
                         face.invalidate().await;
                         let reconnected = ready(&face).await;
-                        if let Ok(info) = reconnected.as_ref() {
-                            scope = Scope {
-                                project: info.project.clone(),
-                                ns: info.ns.clone(),
-                                mdb: info.mdb.clone(),
-                                dbnums: info.db_nums.clone(),
-                                cache_versions: info.cache_versions.clone(),
-                            };
-                        }
-                        let _ = evt_tx.send(Evt::Ready(reconnected));
-                        ctx.request_repaint();
+                        (scope, index) =
+                            publish_connection(&face, reconnected, &evt_tx, &ctx).await;
                     }
                     // 热切（ADR-0026）：与重连同一副骨架，多两步——换掉手上的面、
                     // 叫模型通道同拍换。排干在途的理由同上：旧面上晚到的回包不该落在
@@ -2338,26 +2346,7 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
                         // 模型通道停了就没有三维可言，那条路上的失败由后续装载自己报。
                         let _ = model_tx.send(ModelLoad::Switch(kind));
                         let switched = ready(&face).await;
-                        if let Ok(info) = switched.as_ref() {
-                            scope = Scope {
-                                project: info.project.clone(),
-                                ns: info.ns.clone(),
-                                mdb: info.mdb.clone(),
-                                dbnums: info.db_nums.clone(),
-                                cache_versions: info.cache_versions.clone(),
-                            };
-                        }
-                        let _ = evt_tx.send(Evt::Ready(switched));
-                        ctx.request_repaint();
-                        // 子串索引的状态跟着面走：库供数要开 / 建，服务供数报 Off。
-                        face.refresh_search_index(
-                            index.clone(),
-                            scope.clone(),
-                            false,
-                            evt_tx.clone(),
-                            ctx.clone(),
-                        )
-                        .await;
+                        (scope, index) = publish_connection(&face, switched, &evt_tx, &ctx).await;
                     }
                     Req::GetWork {
                         branches,

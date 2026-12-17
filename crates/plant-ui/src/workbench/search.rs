@@ -21,7 +21,7 @@ use egui_phosphor::regular as ph;
 use crate::settings::ReadFaceKind;
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Tokens, radius};
-use crate::vm::{SearchHitVm, SubIndexVm, WorkbenchVm};
+use crate::vm::{SearchHitVm, SubIndexVm, TreeVm, WorkbenchVm};
 use crate::{Cmd, RefU64};
 
 /// 搜索框的绘制状态：输入串与下拉的高亮行。不进 Vm——它们是界面自己的事，
@@ -213,7 +213,11 @@ pub fn search_box(
 
     // 输入一变就发一次查询，两路一起。
     let query = classify(&state.input);
+    // A name lookup can work even when project discovery has failed. Never expose
+    // those hits (or a direct reference) until the project is ready for attributes.
+    let failed = !vm.data_source_ok && matches!(vm.tree, TreeVm::Failed(_));
     match &query {
+        _ if !vm.data_source_ok => state.sent.clear(),
         Query::Name(name) if state.sent != *name => {
             state.sent.clone_from(name);
             cmds.push(Cmd::SearchElements {
@@ -227,11 +231,17 @@ pub fn search_box(
         _ => {}
     }
 
-    let (rows, prefix_rows) = rows_of(vm, &query);
+    let (rows, prefix_rows) = if vm.data_source_ok {
+        rows_of(vm, &query)
+    } else {
+        (Vec::new(), 0)
+    };
     state.cursor = state.cursor.min(rows.len().saturating_sub(1));
 
     let mut picked = None;
+    let mut reconnect = false;
     match hotkey {
+        Some(Hotkey::Submit) if failed && state.open => reconnect = true,
         Some(Hotkey::Move(step)) if !rows.is_empty() => {
             state.cursor = moved(state.cursor, step, rows.len());
             state.open = true;
@@ -268,12 +278,34 @@ pub fn search_box(
                     .inner_margin(egui::Margin::symmetric(0, d.px(4.0) as i8))
                     .shadow(ui.style().visuals.popup_shadow),
             )
-            .show(|ui| dropdown(ui, t, d, vm, &query, &rows, prefix_rows, cursor))
+            .show(|ui| {
+                if vm.data_source_ok {
+                    return dropdown(ui, t, d, vm, &query, &rows, prefix_rows, cursor);
+                }
+                ui.set_min_width(d.px(DROPDOWN_WIDTH));
+                if failed {
+                    note(ui, d, "数据源连接失败，按回车重试", t.danger);
+                    ui.horizontal(|ui| {
+                        ui.add_space(d.px(8.));
+                        reconnect |= ui
+                            .add(crate::style::widgets::button(t, d, "重新连接"))
+                            .clicked();
+                    });
+                } else {
+                    note(ui, d, "正在连接数据源，连接后继续搜索…", t.text_secondary);
+                }
+                None
+            })
             .and_then(|inner| inner.inner);
         state.open = open;
         picked = picked.or(clicked);
     }
 
+    if reconnect {
+        cmds.push(Cmd::Reconnect);
+        state.open = true;
+        ui.memory_mut(|memory| memory.request_focus(id));
+    }
     if let Some(refno) = picked {
         // 定位走命令行 `/名称` 那条既有链路：选中、展开祖先、把行滚进视野。
         cmds.push(Cmd::LocateElement(refno));
@@ -640,7 +672,10 @@ mod tests {
         use super::{Cmd, Id, Key, Modifiers, State, search_box};
         let ctx = egui::Context::default();
         let mut state = State::default();
-        let vm = WorkbenchVm::default();
+        let vm = WorkbenchVm {
+            data_source_ok: true,
+            ..Default::default()
+        };
         let run = |state: &mut State, events: Vec<egui::Event>| {
             let mut cmds = Vec::new();
             ctx.begin_pass(egui::RawInput {
@@ -682,6 +717,62 @@ mod tests {
         assert!(!state.open);
         state.summon(None);
         assert!(state.input.is_empty());
+    }
+
+    #[test]
+    fn offline_search_preserves_input_and_retries_before_looking_up_names_or_references() {
+        use super::{Cmd, Id, Key, Modifiers, State, TreeVm, search_box};
+        for input in ["/1RX-345", "=24384/23225"] {
+            let ctx = egui::Context::default();
+            let mut state = State::default();
+            let mut vm = vm_with(input, &[input], &[]);
+            vm.data_source_ok = false;
+            vm.tree = TreeVm::Failed("offline".into());
+            let run = |state: &mut State, vm: &WorkbenchVm, enter| {
+                let mut cmds = Vec::new();
+                let events = if enter {
+                    vec![egui::Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                ctx.begin_pass(egui::RawInput {
+                    events,
+                    ..Default::default()
+                });
+                egui::Area::new(Id::unique("offline-search")).show(&ctx, |ui| {
+                    ui.set_width(500.);
+                    search_box(ui, &Tokens::dark(), Density::Standard, vm, state, &mut cmds);
+                });
+                ctx.end_pass().textures_delta.clear();
+                cmds
+            };
+            run(&mut state, &vm, false);
+            state.summon(Some(input));
+            assert!(run(&mut state, &vm, false).is_empty());
+            assert!(matches!(&run(&mut state, &vm, true)[..], [Cmd::Reconnect]));
+            vm.tree = TreeVm::Loading;
+            assert!(run(&mut state, &vm, false).is_empty());
+            assert_eq!(state.input, input);
+            assert!(state.open);
+            vm.data_source_ok = true;
+            let cmds = run(&mut state, &vm, false);
+            if input.starts_with('/') {
+                assert!(matches!(&cmds[..], [Cmd::SearchElements { query }] if query == input));
+            } else {
+                assert!(cmds.is_empty());
+            }
+            assert!(run(&mut state, &vm, false).is_empty());
+            assert!(matches!(
+                run(&mut state, &vm, true).first(),
+                Some(Cmd::LocateElement(_))
+            ));
+        }
     }
 
     #[test]
