@@ -886,6 +886,7 @@ fn show_app(
         .to_cols_array_2d()
     });
     app.camera_pose = Some(view3d.camera_pose);
+    app.vm.camera_pose = app.camera_pose;
     // 渲染统计量不量跟着设置里那一格走（HUD 上的「统计」拨的就是它）；值没变时视口那边什么都不做。
     view3d.set_stats_enabled(app.settings_state.saved.viewport_stats);
     app.vm.view3d = Some(View3dVm {
@@ -979,6 +980,7 @@ fn show_app(
             Cmd::AnchorViewport { world_mm, shift } => view3d.anchor_viewport(world_mm, shift),
             Cmd::HoverViewport(uv) => view3d.hover(uv),
             Cmd::Camera(gesture) => view3d.camera(gesture),
+            Cmd::ToggleProjection => view3d.toggle_projection(),
             Cmd::Model(action) => view3d.model(action),
             // 视口不可能比窗口大：比窗口还大的请求来自 egui 还没拿到真窗口尺寸的头几帧（浏览器里按缺省的
             // 10000×10000 布局），按它建图会要一张六七千像素见方的渲染目标（超采样再翻倍），WebGL2 分不出来还丢上下文。
@@ -1823,6 +1825,7 @@ struct App {
     nav: nav_history::NavHistory,
     /// 视口这一帧发布的相机位姿。入栈 / 走一步时抄给历史；独立壳没有相机时为 `None`。
     camera_pose: Option<CameraPose>,
+    camera_move: Option<(CameraPose, Option<Instant>)>,
     /// 尺寸标注取数的帧号（`Req::PipeDimensions`，计划 B1）。每次右键「查看尺寸标注」
     /// 或清层都进一帧：大 BRAN 的求解要跑几秒，那期间人早就右键了别的 BRAN 或点了隐藏，
     /// 晚到的旧结果靠它认出来丢掉——与搜索 / 清点同一套取消口径。
@@ -3047,6 +3050,7 @@ impl App {
             pending_room_frame: None,
             nav: nav_history::NavHistory::default(),
             camera_pose: None,
+            camera_move: None,
             dimensions_epoch: 0,
             pending_dimensions: None,
             room_view: room_view::RoomView::default(),
@@ -6099,16 +6103,55 @@ impl App {
                     self.supersede_camera_intents_for_fit();
                     self.view3d_commands.push(command);
                 }
+                Cmd::Camera(gesture) => {
+                    use plant_ui::CameraGesture;
+                    match gesture {
+                        CameraGesture::Begin { .. } => {
+                            self.finish_camera_move();
+                            self.camera_move = self.camera_pose.map(|pose| (pose, None));
+                        }
+                        CameraGesture::End => {
+                            if let Some((_, end)) = &mut self.camera_move {
+                                *end = Some(Instant::now() + Duration::from_millis(40));
+                                ctx.request_repaint_after(Duration::from_millis(55));
+                            }
+                        }
+                        CameraGesture::Zoom { .. } => {
+                            if let Some(pose) = self.camera_pose {
+                                self.camera_move.get_or_insert((pose, None)).1 =
+                                    Some(Instant::now() + Duration::from_millis(220));
+                                ctx.request_repaint_after(Duration::from_millis(235));
+                            }
+                        }
+                        CameraGesture::Drag(_) => {}
+                    }
+                    self.view3d_commands.push(Cmd::Camera(gesture));
+                }
+                Cmd::ToggleProjection => {
+                    self.finish_camera_move();
+                    self.camera_move = self
+                        .camera_pose
+                        .map(|pose| (pose, Some(Instant::now() + Duration::from_millis(60))));
+                    self.view3d_commands.push(Cmd::ToggleProjection);
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Cmd::RestoreCamera(pose) => {
+                    self.finish_camera_move();
+                    self.supersede_camera_intents();
+                    self.camera_move = self
+                        .camera_pose
+                        .map(|start| (start, Some(Instant::now() + Duration::from_millis(450))));
+                    self.view3d_commands.push(Cmd::RestoreCamera(pose));
+                    ctx.request_repaint_after(Duration::from_millis(470));
+                }
                 command @ (Cmd::PickViewport(_)
                 | Cmd::HoverViewport(_)
                 | Cmd::PreviewViewport(_)
                 | Cmd::AnchorViewport { .. }
-                | Cmd::Camera(_)
                 | Cmd::ResizeViewport(_)
                 | Cmd::SetViewportGrid(_)
                 | Cmd::SetViewportLook(_)
                 | Cmd::SnapView { fit: false, .. }
-                | Cmd::RestoreCamera(_)
                 | Cmd::RetryFailedMeshes
                 | Cmd::RetryRecoverableMeshes) => self.view3d_commands.push(command),
                 Cmd::Navigate(step) => {
@@ -7419,6 +7462,7 @@ impl App {
         if self.vm.selection == selection {
             return;
         }
+        self.finish_camera_move();
         let before = self.vm.selection.primary();
         self.reference_jump = None;
         self.vm.selection = selection;
@@ -7905,6 +7949,18 @@ impl App {
 
     /// 把此刻当成一个「地方」记进导航历史：选择集 + 有焦点的页签 + 房间聚焦 + 相机。
     /// 回放期间（`nav.navigating`）由栈自己挡掉，不在调用点判。
+    fn finish_camera_move(&mut self) {
+        if let Some((start, _)) = self.camera_move.take() {
+            let entry = nav_history::NavEntry {
+                selection: self.vm.selection.clone(),
+                pane: self.state.active_pane(),
+                room: self.room_view.nav_room(),
+                camera: self.camera_pose,
+            };
+            self.nav.camera_move(entry, start);
+            self.sync_nav_vm();
+        }
+    }
     fn record_nav(&mut self) {
         let entry = nav_history::NavEntry {
             selection: self.vm.selection.clone(),
@@ -7922,16 +7978,22 @@ impl App {
     /// `RestoreCamera` 的 0.3s 插值；房间只还详情不重做隔离 / 取景——那一下会把刚
     /// 还回去的相机顶掉，而且隔离改的是整个场景的可见性，不该由「后退」悄悄做。
     fn navigate(&mut self, step: NavStep) {
+        self.finish_camera_move();
         let Some(entry) = self.nav.step(step, self.camera_pose) else {
             return;
         };
         self.nav.navigating = true;
-        if let Some(primary) = entry.selection.primary() {
+        if entry.selection == self.vm.selection {
+            // Camera-only history should never refetch properties or move the tree.
+        } else if let Some(primary) = entry.selection.primary() {
             // `locate` 先把主选中落成单选并把树带过去；多选再整体换回来。
             self.locate(primary, false);
             if entry.selection.len() > 1 {
                 self.set_selection(entry.selection.clone());
             }
+        }
+        if entry.selection.is_empty() {
+            self.set_selection(Selection::default());
         }
         if let Some(pane) = entry.pane {
             self.state.focus(pane);
@@ -8594,6 +8656,7 @@ impl App {
         self.room_view.reset(&mut self.vm);
         // 历史栈上的 refno 属于旧接入点：同一个号未必还是同一个元素，整栈作废。
         self.nav.clear();
+        self.camera_move = None;
         self.sync_nav_vm();
         // 尺寸标注层挂的是旧库的 BRAN：清掉，在途的取数回来也不再上屏。
         self.clear_pipe_dimensions();
@@ -13152,6 +13215,12 @@ impl App {
 
 impl App {
     fn ui(&mut self, ui: &mut egui::Ui) {
+        if self
+            .camera_move
+            .is_some_and(|(_, deadline)| deadline.is_some_and(|t| Instant::now() >= t))
+        {
+            self.finish_camera_move();
+        }
         self.pump_events(ui.ctx());
         if !self.settings_state.saved.follow_selection {
             self.follow_target = None;

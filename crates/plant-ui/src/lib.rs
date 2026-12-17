@@ -186,8 +186,11 @@ pub enum CameraGesture {
 ///
 /// 导航历史记的就是它——「回到上一次操作的地方」里的「地方」有一半是相机。
 /// 三个量缺一不可：只记姿态回不到原位，只记位置转起来会绕错心。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CameraPose {
+    /// Vertical span in world units. None selects a perspective camera.
+    #[serde(default)]
+    pub ortho_height: Option<f32>,
     pub position: [f32; 3],
     /// 四元数 `(x, y, z, w)`。
     pub rotation: [f32; 4],
@@ -595,6 +598,7 @@ pub enum Cmd {
     /// 与 `SnapView` 走同一条 0.3s 插值动画，中途任何手势立即让位。绘制层不会发它
     /// ——它和 `ResizeViewport` / `SetViewportGrid` 一样，只是借这条队列过路。
     RestoreCamera(CameraPose),
+    ToggleProjection,
     /// 模型树上的选择集变更（Ctrl 加减 / Shift 区间）。
     ///
     /// 绘制层算好**结果**整体交出，而不是发「加了谁减了谁」：区间要按可见行序算，

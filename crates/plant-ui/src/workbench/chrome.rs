@@ -414,7 +414,7 @@ pub(super) fn command_bar(
                     });
 
                     divider(ui, t, d);
-                    ribbon.tabs(ui, t, d, cmds);
+                    ribbon.tabs(ui, t, d, vm, cmds);
                 },
             );
             let tools_h = bar_height - d.px(30.);

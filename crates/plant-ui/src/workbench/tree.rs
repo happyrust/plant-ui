@@ -514,6 +514,7 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                                     row,
                                     vm.tree_filter.trim().is_empty()
                                         && vm.tree_scope == TreeScope::All,
+                                    vm,
                                     &vm.selection,
                                     &vm.rooms,
                                     &vm.room_refnos,
@@ -597,6 +598,7 @@ fn row_menu(
     d: Density,
     row: &TreeRowVm,
     allow_expand: bool,
+    vm: &WorkbenchVm,
     selection: &Selection,
     rooms: &RoomVm,
     room_refnos: &std::collections::HashSet<aios_core::RefU64>,
@@ -638,6 +640,7 @@ fn row_menu(
     }
     element_menu(
         ui,
+        vm,
         t,
         d,
         row.refno,
@@ -778,6 +781,7 @@ pub fn row_tags<'a>(row: &TreeRowVm, unresolved: &'a str) -> Vec<RowTag<'a>> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn element_menu(
     ui: &mut Ui,
+    vm: &WorkbenchVm,
     t: &Tokens,
     d: Density,
     refno: aios_core::RefU64,
@@ -805,40 +809,36 @@ pub(super) fn element_menu(
         } else {
             format!("当前对象 · {}", refno.to_e3d_id())
         });
-        for (icon, label, key, action) in [
-            (
-                ph::EYE,
-                format!("显示模型{suffix}"), "V",
-                ModelAction::SetVisible {
-                    refnos: targets.to_vec(),
-                    visible: true,
-                },
-            ),
-            (
-                ph::EYE_SLASH,
-                format!("隐藏模型{suffix}"), "H",
-                ModelAction::SetVisible {
-                    refnos: targets.to_vec(),
-                    visible: false,
-                },
-            ),
-            // 定位不带计数：它只把相机带到右键的这一行跟前。作用对象仍是
-            // `ModelAction::Focus(refno)`，落成哪条命令由 `model_cmd` 决定。
-            (
-                ph::CROSSHAIR_SIMPLE,
-                "定位模型".to_owned(), "F",
-                ModelAction::Focus(refno),
-            ),
+        use super::ribbon::Tool;
+        let selection = Selection::from_ordered(targets);
+        for (tool, key) in [
+            (Tool::Show, "V"),
+            (Tool::Hide, "H"),
+            (Tool::Focus, "F"),
+            (Tool::Isolate, ""),
         ] {
-            let button = egui::Button::new(format!("{icon}  {label}"));
-            let button = if targets.len() > 1 && key == "F" {
-                button
+            let label = if tool == Tool::Focus && targets.len() > 1 {
+                "定位当前对象".into()
+            } else if selection.len() != vm.selection.len() {
+                tool.label(vm).1.to_owned()
             } else {
-                button.shortcut_text(key)
+                tool.display_name(vm)
             };
-            if ui.add(button).clicked() {
-                cmds.push(model_cmd(action));
-                ui.close();
+            let command = tool.for_target(vm, Some(refno), &selection);
+            let mut button = egui::Button::new(format!("{}  {label}", tool.label(vm).0));
+            if !key.is_empty() && !(tool == Tool::Focus && targets.len() > 1) {
+                button = button.shortcut_text(key);
+            }
+            let response = ui.add_enabled(command.is_ok(), button);
+            match command {
+                Ok(cmd) if response.clicked() => {
+                    cmds.push(cmd);
+                    ui.close();
+                }
+                Err(reason) => {
+                    response.on_disabled_hover_text(reason);
+                }
+                _ => {}
             }
         }
         grouped = true;

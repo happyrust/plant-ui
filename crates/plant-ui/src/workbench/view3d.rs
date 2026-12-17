@@ -316,6 +316,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                 ui.separator();
                 super::tree::element_menu(
                     ui,
+                    vm,
                     t,
                     d,
                     primary,

@@ -18,7 +18,7 @@ use crate::Cmd;
 use crate::style::tokens::{Density, Tokens};
 use crate::vm::WorkbenchVm;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Pane {
     ModelTree,
     /// 房间树（plant3d-web「房间」页签移植）：与模型树同一侧、同一组页签。单立一个 dock 页签而不是

@@ -20,6 +20,7 @@ pub mod spooling;
 pub mod tree;
 pub mod view3d;
 pub mod viewcube;
+mod workspace;
 pub mod virtual_holes;
 
 pub use panes::Pane;
@@ -33,7 +34,7 @@ pub enum DockSide {
 }
 
 /// 三侧 dock 的收 / 展状态。属于界面本身而非数据，所以不进 Vm。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DockVisibility {
     pub left: bool,
     pub bottom: bool,
@@ -168,6 +169,7 @@ pub struct WorkbenchState {
     search: search::State,
     tree_filter: tree::Filter,
     ribbon: ribbon::State,
+    profile: workspace::Profile,
 }
 
 impl Default for WorkbenchState {
@@ -193,6 +195,7 @@ impl Default for WorkbenchState {
             search: search::State::default(),
             tree_filter: tree::Filter::default(),
             ribbon: Default::default(),
+            profile: Default::default(),
         }
     }
 }
@@ -672,6 +675,7 @@ pub fn show(
     state: &mut WorkbenchState,
 ) -> Vec<Cmd> {
     let mut cmds = Vec::new();
+    state.restore_workspace(ui, vm);
     let shortcuts = ui.is_enabled() && ui.memory(|m| m.top_modal_layer().is_none());
     if shortcuts {
         state.ribbon.shortcuts(ui);
@@ -811,6 +815,7 @@ pub fn show(
             }
         });
     // 房间树「加载模型」超过阈值的确认框是窗口级的：页签切走了它也得在，不能跟着面板画。
+    state.save_workspace(ui, vm);
     state.ribbon.palette(ui, t, d, vm, &mut cmds);
     state.tree_filter.other_editor =
         ui.ctx().text_edit_focused() && state.tree_filter.project_query(ui).is_none();

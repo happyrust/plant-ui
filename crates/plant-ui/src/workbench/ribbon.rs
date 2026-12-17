@@ -30,6 +30,7 @@ pub(super) enum Tool {
     Properties,
     Isolate,
     Fit,
+    Projection,
     All,
     HideAll,
     Stats,
@@ -62,7 +63,7 @@ const GROUPS: [&[Tool]; 6] = {
     use Tool::*;
     [
         &[Browse, RoomTree, Pbs, Spool, Show, Hide, Focus, Properties],
-        &[Fit, Isolate, All, HideAll, Stats],
+        &[Fit, Projection, Isolate, All, HideAll, Stats],
         &[Distance, Dimensions, ClearDimensions, Rooms],
         &[Refresh, Update, Tasks, Jobs, Records, Holes, Import],
         &[Publish, Check, Manual],
@@ -83,6 +84,7 @@ impl Tool {
             Focus => "focus zoom 定位主项",
             Properties => "props properties 属性",
             Fit => "fit 全景 缩放",
+            Projection => "投影 透视 正交 perspective orthographic",
             Isolate => "isolate 单独显示",
             All => "show all 全部显示 恢复",
             HideAll => "hide all 全部隐藏",
@@ -146,6 +148,14 @@ impl Tool {
                 },
             ),
             Fit => (ph::CORNERS_OUT, "适应窗口"),
+            Projection => (
+                ph::CUBE,
+                if vm.camera_pose.is_some_and(|p| p.ortho_height.is_some()) {
+                    "转为透视"
+                } else {
+                    "转为正交"
+                },
+            ),
             All => (ph::EYES, "显示全部"),
             HideAll => (ph::EYE_CLOSED, "隐藏全部"),
             Stats => (ph::CHART_BAR, "渲染统计"),
@@ -229,6 +239,7 @@ impl Tool {
             Properties => "查看选中对象的属性",
             Isolate => "切换隔离状态，Esc 不会退出隔离",
             Fit => "调整相机以容纳当前模型",
+            Projection => "切换正交与透视投影，保留当前观察方向",
             All => "显示所有已加载构件",
             HideAll => "隐藏所有已加载构件",
             Stats => "切换视口渲染统计",
@@ -256,12 +267,29 @@ impl Tool {
         }
     }
     pub(super) fn command(self, vm: &WorkbenchVm) -> Result<Cmd, &'static str> {
+        self.for_target(vm, vm.selection.primary(), &vm.selection)
+    }
+
+    pub(super) fn for_target(
+        self,
+        vm: &WorkbenchVm,
+        target: Option<crate::RefU64>,
+        selection: &crate::vm::Selection,
+    ) -> Result<Cmd, &'static str> {
         use Tool::*;
-        let selection = &vm.selection;
         let live = vm.view3d.as_ref().is_some_and(|v| v.live);
         if matches!(
             self,
-            Show | Hide | Focus | Fit | All | HideAll | Isolate | Stats | Distance | Dimensions
+            Show | Hide
+                | Focus
+                | Fit
+                | Projection
+                | All
+                | HideAll
+                | Isolate
+                | Stats
+                | Distance
+                | Dimensions
         ) && !live
         {
             return Err("需要可用的三维视口");
@@ -281,7 +309,7 @@ impl Tool {
                 refnos: selection.to_vec(),
                 visible: self == Show,
             }),
-            Focus => Cmd::FocusTreeScope(selection.primary().ok_or("请先选择对象")?),
+            Focus => Cmd::FocusTreeScope(target.ok_or("请先选择对象")?),
             Properties => Cmd::FocusPane(Pane::Properties),
             Isolate if vm.isolated => Cmd::Model(ModelAction::ExitIsolate),
             Isolate if selection.is_empty() => return Err("请先选择要隔离的对象"),
@@ -290,6 +318,7 @@ impl Tool {
                 matching: IsolateMatching::RefnoOrOwner,
             }),
             Fit => Cmd::Model(ModelAction::FitAll),
+            Projection => Cmd::ToggleProjection,
             All => Cmd::Model(ModelAction::ShowAll),
             HideAll => Cmd::Model(ModelAction::HideAll),
             Stats => Cmd::SetViewportStats(!vm.view3d.as_ref().is_some_and(|v| v.stats.is_some())),
@@ -352,11 +381,15 @@ impl Tab {
 pub struct Preferences {
     mode: Mode,
     expanded_mode: Mode,
-    workspace: usize,
+    pub(super) workspace: usize,
     tabs: [usize; 3],
     groups: [[Tab; 6]; 3],
     favorites: Vec<Tool>,
     recent: Vec<Tool>,
+    // Versioned payloads are decoded individually, preserving unknown workspace versions.
+    pub(super) layouts: std::collections::BTreeMap<String, String>,
+    pub(super) inspectors: std::collections::BTreeMap<String, String>,
+    views: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -374,6 +407,9 @@ impl Default for Preferences {
                 Tool::Check,
             ],
             recent: Vec::new(),
+            layouts: Default::default(),
+            inspectors: Default::default(),
+            views: Default::default(),
         }
     }
 }
@@ -392,9 +428,84 @@ impl Preferences {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextTab {
+    Pipe,
+    Equipment,
+    Room,
+    Measuring,
+    Multiple,
+}
+
+impl ContextTab {
+    fn available(vm: &WorkbenchVm) -> Option<Self> {
+        if !vm.view3d.as_ref().is_some_and(|v| v.live) {
+            return None;
+        }
+        if vm.measuring {
+            return Some(Self::Measuring);
+        }
+        if vm.selection.len() > 1 {
+            return Some(Self::Multiple);
+        }
+        if vm.room_view.is_some() {
+            return Some(Self::Room);
+        }
+        let r = vm.selection.primary()?;
+        if vm.room_refnos.contains(&r) {
+            return Some(Self::Room);
+        }
+        if vm.selection_branch.is_some() {
+            return Some(Self::Pipe);
+        }
+        match vm.selection_noun.as_deref() {
+            Some("PIPE" | "BRAN" | "TUBI") => Some(Self::Pipe),
+            Some("EQUI" | "SUBE" | "NOZZ") => Some(Self::Equipment),
+            _ => None,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Pipe => "管道",
+            Self::Equipment => "设备",
+            Self::Room => "房间",
+            Self::Measuring => "测距",
+            Self::Multiple => "多选",
+        }
+    }
+
+    fn tools(self, vm: &WorkbenchVm) -> Vec<Tool> {
+        use Tool::*;
+        let candidates: &[Tool] = match self {
+            Self::Pipe => &[
+                Show,
+                Hide,
+                Focus,
+                Properties,
+                Isolate,
+                Distance,
+                Dimensions,
+                ClearDimensions,
+            ],
+            Self::Multiple | Self::Equipment => &[Show, Hide, Focus, Properties, Isolate, Distance],
+            Self::Room => &[Rooms, RoomTree, Focus, Properties, Isolate, Fit],
+            Self::Measuring => &[Distance, ClearDimensions, Fit, Stats],
+        };
+        candidates
+            .iter()
+            .copied()
+            .filter(|t| t.command(vm).is_ok())
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
-    prefs: Preferences,
+    context_tab: Option<ContextTab>,
+    pub(super) prefs: Preferences,
+    view_name: String,
+    delete_view: Option<String>,
     // F8 changes only the live presentation, even when other preferences are saved.
     focus_mode: Option<Mode>,
     open: bool,
@@ -404,8 +515,23 @@ pub(super) struct State {
     cursor: usize,
     filter: String,
     focus: bool,
-    changed: bool,
+    pub(super) changed: bool,
 }
+fn decode_pose(json: &str) -> Option<crate::CameraPose> {
+    let pose: crate::CameraPose = serde_json::from_str(json).ok()?;
+    let norm = pose.rotation.iter().map(|v| v * v).sum::<f32>();
+    (pose
+        .position
+        .iter()
+        .chain(&pose.focus)
+        .all(|v| v.is_finite() && v.abs() < 1e10)
+        && (0.99..=1.01).contains(&norm)
+        && pose
+            .ortho_height
+            .is_none_or(|h| (0.001..=1_000_000.).contains(&h)))
+    .then_some(pose)
+}
+
 fn panel_width_fits(p: &egui::Painter, label: &str, width: f32, d: Density) -> bool {
     p.layout_no_wrap(label.to_owned(), Font::body(d), egui::Color32::WHITE)
         .size()
@@ -442,6 +568,88 @@ impl State {
             ..Default::default()
         }
     }
+    fn named_views(&mut self, ui: &mut Ui, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+        ui.set_min_width(248_f32.min(ui.ctx().content_rect().width() * 0.75));
+        ui.label(egui::RichText::new(format!("{} · 命名视图", vm.project)).strong());
+        let key = super::workspace::project_key(vm);
+        let views = self.prefs.views.entry(key).or_default();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.view_name)
+                    .hint_text("视图名称")
+                    .char_limit(40)
+                    .desired_width(154.),
+            );
+            let name = self.view_name.trim();
+            let valid = !name.is_empty()
+                && !views.contains_key(name)
+                && views.len() < 64
+                && vm.camera_pose.is_some();
+            if ui
+                .add_enabled(valid, egui::Button::new("保存"))
+                .on_disabled_hover_text("请输入新名称，每个项目最多 64 个视图")
+                .clicked()
+                && let Some(pose) = vm.camera_pose
+                && let Ok(encoded) = serde_json::to_string(&pose)
+            {
+                views.insert(name.to_owned(), encoded);
+                self.view_name.clear();
+                self.changed = true;
+            }
+        });
+        if views.is_empty() {
+            ui.weak("当前项目还没有命名视图");
+        }
+        let mut remove = None;
+        egui::ScrollArea::vertical()
+            .max_height(220.)
+            .show(ui, |ui| {
+                for (name, encoded) in views.iter() {
+                    ui.push_id(name, |ui| {
+                        ui.horizontal(|ui| {
+                            let pose = decode_pose(encoded);
+                            if ui
+                                .add_enabled(
+                                    pose.is_some(),
+                                    egui::Button::new(name).truncate().frame(false),
+                                )
+                                .on_disabled_hover_text("视图记录损坏")
+                                .clicked()
+                                && let Some(camera) = pose
+                            {
+                                cmds.push(Cmd::RestoreCamera(camera));
+                                ui.close();
+                            }
+                            if self.delete_view.as_ref() == Some(name) {
+                                if ui.small_button("确认删除").clicked() {
+                                    remove = Some(name.clone());
+                                }
+                                if ui.small_button("取消").clicked() {
+                                    self.delete_view = None;
+                                }
+                            } else if ui.small_button(ph::X).on_hover_text("删除此视图").clicked()
+                            {
+                                self.delete_view = Some(name.to_owned());
+                            }
+                        })
+                    });
+                }
+            });
+        if let Some(key) = remove {
+            views.remove(&key);
+            self.changed = true;
+            self.delete_view = None;
+        }
+    }
+
+    pub(super) fn user_changed(&mut self) {
+        self.view_name.clear();
+        self.delete_view = None;
+        self.context_tab = None;
+        self.open = false;
+        self.preview = None;
+    }
+
     fn active(&self) -> usize {
         self.preview
             .map(Tool::group)
@@ -541,7 +749,15 @@ impl State {
         });
     }
 
+    fn toggle_context(&mut self, tab: ContextTab) {
+        self.context_tab = (self.context_tab != Some(tab)).then_some(tab);
+        if self.mode() == Mode::Tabs {
+            self.toggle_fold();
+        }
+    }
+
     fn switch_tab(&mut self, tab: usize) {
+        self.context_tab = None;
         self.prefs.tabs[self.prefs.workspace] = tab;
         if self.mode() == Mode::Tabs {
             self.toggle_fold();
@@ -549,7 +765,18 @@ impl State {
         self.changed = true;
     }
 
-    pub(super) fn tabs(&mut self, ui: &mut Ui, t: &Tokens, d: Density, _cmds: &mut Vec<Cmd>) {
+    pub(super) fn tabs(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        d: Density,
+        vm: &WorkbenchVm,
+        _cmds: &mut Vec<Cmd>,
+    ) {
+        let contextual = ContextTab::available(vm).filter(|tab| !tab.tools(vm).is_empty());
+        if self.context_tab != contextual {
+            self.context_tab = None;
+        }
         let space = self.prefs.workspace;
         let narrow = ui.available_width() < d.px(503.);
         ui.spacing_mut().item_spacing.x = d.px(3.);
@@ -565,19 +792,28 @@ impl State {
             |ui| {
                 for (i, title) in SPACES.iter().enumerate() {
                     if ui.selectable_label(space == i, *title).clicked() {
+                        self.context_tab = None;
                         self.prefs.workspace = i;
                         self.changed = true;
                         ui.close();
                     }
                 }
+                ui.separator();
+                ui.menu_button("命名视图", |ui| self.named_views(ui, vm, _cmds));
+                if ui.button("恢复当前空间布局").clicked() {
+                    _cmds.push(Cmd::ResetWorkbenchLayout);
+                    ui.close();
+                }
             },
         )
         .response
-        .on_hover_text("切换工作空间");
+        .on_hover_text("工作空间、命名视图与布局");
         let tab_w = d.px(if narrow { 39. } else { 56. });
-        if ui.available_width() >= 6. * (tab_w + d.px(3.)) + d.px(87.) {
+        if ui.available_width()
+            >= 6. * (tab_w + d.px(3.)) + d.px(if contextual.is_some() { 160. } else { 87. })
+        {
             for (i, title) in TABS.iter().enumerate() {
-                let on = self.active() == i;
+                let on = self.active() == i && self.context_tab.is_none();
                 let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, d.px(28.)), Sense::click());
                 let painter = ui.painter();
                 if on || resp.hovered() {
@@ -609,14 +845,44 @@ impl State {
                 resp.on_hover_text("单击切换工具，双击折叠或展开功能区");
             }
         } else {
-            ui.menu_button(TABS[self.active()], |ui| {
+            let title = self
+                .context_tab
+                .map_or(TABS[self.active()], ContextTab::title);
+            ui.menu_button(title, |ui| {
+                if let Some(tab) = contextual {
+                    if ui
+                        .selectable_label(self.context_tab == Some(tab), tab.title())
+                        .clicked()
+                    {
+                        self.toggle_context(tab);
+                        ui.close();
+                    }
+                    ui.separator();
+                }
                 for (i, title) in TABS.iter().enumerate() {
-                    if ui.selectable_label(self.active() == i, *title).clicked() {
+                    if ui
+                        .selectable_label(self.context_tab.is_none() && self.active() == i, *title)
+                        .clicked()
+                    {
                         self.switch_tab(i);
                         ui.close();
                     }
                 }
             });
+        }
+        if let Some(tab) = contextual
+            && ui.available_width() > d.px(131.)
+        {
+            let label = RichText::new(tab.title())
+                .font(Font::strong(d))
+                .color(t.accent);
+            if ui
+                .selectable_label(self.context_tab == Some(tab), label)
+                .on_hover_text("显示与当前操作相关的工具")
+                .clicked()
+            {
+                self.toggle_context(tab);
+            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let folded = self.mode() == Mode::Tabs;
@@ -765,7 +1031,8 @@ impl State {
     ) {
         let group = self.active();
         let tab = &self.prefs.groups[self.prefs.workspace][group];
-        let items = tab.items(group).to_vec();
+        let contextual = self.context_tab.filter(|_| self.preview.is_none());
+        let items = contextual.map_or_else(|| tab.items(group).to_vec(), |c| c.tools(vm));
         let large = tab.large;
         let mode = self.mode();
         let compact = mode == Mode::Compact;
@@ -909,21 +1176,39 @@ impl State {
                     if resp.clicked() && cmd.is_ok() {
                         self.invoke(tool, vm, cmds);
                     }
-                    resp.dnd_set_drag_payload(tool);
-                    if resp
-                        .dnd_hover_payload::<Tool>()
-                        .is_some_and(|src| *src != tool && src.group() == group)
-                    {
-                        p.vline(rect.left(), rect.y_range(), Stroke::new(2., t.accent));
+                    if contextual.is_none() {
+                        resp.dnd_set_drag_payload(tool);
+                        if resp
+                            .dnd_hover_payload::<Tool>()
+                            .is_some_and(|src| *src != tool && src.group() == group)
+                        {
+                            p.vline(rect.left(), rect.y_range(), Stroke::new(2., t.accent));
+                        }
+                        if let Some(src) = resp.dnd_release_payload::<Tool>()
+                            && *src != tool
+                            && src.group() == group
+                        {
+                            self.prefs.groups[self.prefs.workspace][group]
+                                .reorder(group, *src, tool);
+                            self.changed = true;
+                        }
+                        resp.context_menu(|ui| self.context(ui, group, tool));
+                    } else {
+                        resp.context_menu(|ui| {
+                            if ui
+                                .button(if self.prefs.favorites.contains(&tool) {
+                                    "从收藏移除"
+                                } else {
+                                    "添加到收藏"
+                                })
+                                .clicked()
+                            {
+                                self.prefs.favorite(tool);
+                                self.changed = true;
+                                ui.close();
+                            }
+                        });
                     }
-                    if let Some(src) = resp.dnd_release_payload::<Tool>()
-                        && *src != tool
-                        && src.group() == group
-                    {
-                        self.prefs.groups[self.prefs.workspace][group].reorder(group, *src, tool);
-                        self.changed = true;
-                    }
-                    resp.context_menu(|ui| self.context(ui, group, tool));
                     resp.on_hover_ui(|ui| {
                         ui.label(RichText::new(name).font(Font::strong(d)));
                         ui.label(
@@ -1017,6 +1302,16 @@ impl State {
             pos2(row.right() - d.px(19.), row.center().y),
             vec2(d.px(34.), d.px(33.)),
         );
+        if contextual.is_some() {
+            if ui
+                .put(customize, Button::new(ph::X).frame(false))
+                .on_hover_text("返回常规功能区")
+                .clicked()
+            {
+                self.context_tab = None;
+            }
+            return;
+        }
         let button = ui
             .put(
                 customize,
@@ -1032,6 +1327,13 @@ impl State {
                 Font::body(d),
                 t.text_secondary,
             );
+        } else if group == 1 && customize.left() - left > d.px(118.) {
+            let r = Rect::from_center_size(
+                customize.left_center() - vec2(d.px(57.), 0.),
+                vec2(d.px(104.), d.px(30.)),
+            );
+            let button = ui.put(r, Button::new("命名视图"));
+            egui::Popup::menu(&button).show(|ui| self.named_views(ui, vm, cmds));
         } else if group != 3 && customize.left() - left > d.px(145.) {
             let update = Rect::from_center_size(
                 customize.left_center() - vec2(d.px(68.), 0.),
@@ -1257,6 +1559,22 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_named_views_do_not_reach_the_camera() {
+        let mut pose = crate::CameraPose {
+            position: [1., 2., 3.],
+            rotation: [0., 0., 0., 1.],
+            focus: [0.; 3],
+            ortho_height: Some(80.),
+        };
+        assert_eq!(
+            decode_pose(&serde_json::to_string(&pose).unwrap()),
+            Some(pose)
+        );
+        pose.rotation = [0.; 4];
+        assert!(decode_pose(&serde_json::to_string(&pose).unwrap()).is_none());
+        assert!(decode_pose("bad").is_none());
+    }
     #[test]
     fn quick_commands_expire_even_when_the_new_selection_has_the_same_length() {
         let mut state = State::default();

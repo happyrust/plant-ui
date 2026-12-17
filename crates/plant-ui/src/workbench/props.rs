@@ -24,45 +24,21 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    let live = vm.view3d.as_ref().is_some_and(|v| v.live);
-                    if ui
-                        .add_enabled(
-                            live,
-                            egui::Button::new(format!(
-                                "{}  {}",
-                                ph::CUBE_FOCUS,
-                                if vm.isolated {
-                                    "退出隔离".to_owned()
-                                } else {
-                                    vm.selection.scope_label("隔离")
-                                },
-                            ))
-                            .selected(vm.isolated),
-                        )
-                        .clicked()
-                    {
-                        cmds.push(Cmd::Model(if vm.isolated {
-                            crate::ModelAction::ExitIsolate
-                        } else {
-                            crate::ModelAction::Isolate {
-                                refnos: vm.selection.to_vec(),
-                                matching: crate::IsolateMatching::RefnoOrOwner,
+                    for tool in [super::ribbon::Tool::Isolate, super::ribbon::Tool::Focus] {
+                        let command = tool.command(vm);
+                        let label = format!("{}  {}", tool.label(vm).0, tool.display_name(vm));
+                        let response = ui.add_enabled(
+                            command.is_ok(),
+                            egui::Button::new(label)
+                                .selected(tool == super::ribbon::Tool::Isolate && vm.isolated),
+                        );
+                        match command {
+                            Ok(cmd) if response.clicked() => cmds.push(cmd),
+                            Err(reason) => {
+                                response.on_disabled_hover_text(reason);
                             }
-                        }));
-                    }
-                    if ui
-                        .add_enabled(
-                            live,
-                            egui::Button::new(format!(
-                                "{}  {}",
-                                ph::CROSSHAIR_SIMPLE,
-                                vm.selection.scope_label("定位")
-                            )),
-                        )
-                        .clicked()
-                        && let Some(r) = vm.selection.primary()
-                    {
-                        cmds.push(Cmd::FocusTreeScope(r));
+                            _ => {}
+                        }
                     }
                     if ui.button(ph::X).on_hover_text("清空选择").clicked() {
                         cmds.push(Cmd::SetSelection(Default::default()));
@@ -365,7 +341,7 @@ fn ready(
         ui.spacing_mut().item_spacing.y = 0.;
         current_element(ui, t, d, data, &vm.rooms, cmds);
         let filter_id = egui::Id::unique("props-filter").with((&vm.project, data.refno));
-        let pins_id = egui::Id::unique("props-pins").with(&vm.project);
+        let pins_id = super::workspace::pins_id(vm);
         let mut pins = ui
             .data(|m| m.get_temp::<Vec<String>>(pins_id))
             .unwrap_or_default();
