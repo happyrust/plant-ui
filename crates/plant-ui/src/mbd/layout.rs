@@ -1,17 +1,12 @@
 //! 在同一份视口快照上布置尺寸、文字和浮动标签。屏幕长度一律用 egui 逻辑点。
 use super::{Drawing, Kind, Line, Options, Presentation, Projection, Record, Running, TagStyle};
+use crate::style::{theme_tokens::Font, tokens::Tokens};
 use egui::epaint::TextShape;
-use egui::{
-    Align2, Color32, FontId, Galley, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, vec2,
-};
+use egui::{Align2, Color32, Galley, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, vec2};
 use glam::{Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const RED: Color32 = Color32::from_rgb(200, 30, 30);
-const INK: Color32 = Color32::from_rgb(17, 24, 39);
-const LEADER: Color32 = Color32::from_rgb(100, 116, 139);
-const SELECTED: Color32 = Color32::from_rgb(0, 101, 210);
 const MIN_HEIGHT: f32 = 13.0;
 const DETAIL_HEIGHT: f32 = 18.0;
 const MAX_HEIGHT: f32 = 28.0;
@@ -204,7 +199,7 @@ impl Output {
         })
     }
 
-    fn caption(&mut self, index: usize, cap: Caption, selected: bool, halo: bool) {
+    fn caption(&mut self, t: &Tokens, index: usize, cap: Caption, selected: bool, halo: bool) {
         let face = cap.face;
         self.targets.push((index, face));
         if selected {
@@ -213,11 +208,11 @@ impl Output {
             let c = face.center;
             self.shapes.push(Shape::convex_polygon(
                 vec![c - x - y, c + x - y, c + x + y, c - x + y],
-                Color32::from_rgb(229, 243, 255),
-                Stroke::new(1.5, SELECTED),
+                t.accent_bg,
+                Stroke::new(1.5, t.accent_strong),
             ));
         }
-        cap.draw(&mut self.shapes, halo);
+        cap.draw(t, &mut self.shapes, halo);
     }
 }
 
@@ -288,8 +283,8 @@ struct Caption {
 
 impl Caption {
     fn new(painter: &Painter, text: &str, size: f32, center: Pos2, axis: Vec2) -> Self {
-        let font = FontId::proportional((size.clamp(11., 96.) * 2.).round() * 0.5);
-        let galley = painter.layout_no_wrap(text.to_owned(), font, INK);
+        let font = Font::annotation((size.clamp(11., 96.) * 2.).round() * 0.5);
+        let galley = painter.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
         let face = Footprint {
             center,
             right: reading(axis),
@@ -329,20 +324,22 @@ impl Caption {
         cap
     }
 
-    fn draw(self, shapes: &mut Vec<Shape>, halo: bool) {
+    fn draw(self, t: &Tokens, shapes: &mut Vec<Shape>, halo: bool) {
         let mid = self.rows.len() as f32 * 0.5;
         for (i, galley) in std::iter::once(self.galley).chain(self.rows).enumerate() {
             let pos = self.face.center + self.step * (i as f32 - mid) - galley.size() * 0.5;
-            let glyph = TextShape::new(pos, galley, INK)
+            let glyph = TextShape::new(pos, galley, t.text_primary)
                 .with_angle_and_anchor(self.face.right.angle(), Align2::CENTER_CENTER);
             if halo {
                 for v in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
-                    let mut edge = glyph.clone().with_override_text_color(Color32::WHITE);
+                    let mut edge = glyph.clone().with_override_text_color(t.bg_elevated);
                     edge.pos += v * 1.4;
                     shapes.push(Shape::Text(edge));
                 }
                 // egui 的旋转字形会被纹理双线性采样，再叠一次墨色以保持细笔画的对比度。
-                shapes.push(Shape::Text(glyph.clone().with_override_text_color(INK)));
+                shapes.push(Shape::Text(
+                    glyph.clone().with_override_text_color(t.text_primary),
+                ));
             }
             shapes.push(Shape::Text(glyph));
         }
@@ -374,7 +371,7 @@ impl Item {
         let wing = direction.rot90() * (size * 0.325);
         self.symbols.push(Shape::convex_polygon(
             vec![tip, base + wing, base - wing],
-            RED,
+            Color32::PLACEHOLDER,
             Stroke::NONE,
         ));
         if outside {
@@ -524,8 +521,11 @@ fn original(p: &Projector, painter: &Painter, record: &Record, options: &Options
             .filter(|v| p.view.expand(6.).contains(*v))
         {
             if record.kind == Kind::Weld {
-                item.symbols
-                    .push(Shape::circle_stroke(center, 5., Stroke::new(1.4, RED)));
+                item.symbols.push(Shape::circle_stroke(
+                    center,
+                    5.,
+                    Stroke::new(1.4, Color32::PLACEHOLDER),
+                ));
             }
             if record.kind == Kind::Point || field {
                 for dir in [Vec2::X, Vec2::Y] {
@@ -849,7 +849,9 @@ impl Obstacles {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_tag(
+    t: &Tokens,
     p: &Projector,
     painter: &Painter,
     (index, record): (usize, &Record),
@@ -971,24 +973,24 @@ fn place_tag(
         geometry.push(Shape::line_segment(
             line,
             if selected {
-                Stroke::new(2., SELECTED)
+                Stroke::new(2., t.accent_strong)
             } else {
-                Stroke::new(1., LEADER)
+                Stroke::new(1., t.text_secondary)
             },
         ));
         if style == TagStyle::Card {
-            geometry.push(Shape::circle_filled(anchor, 2.4, LEADER));
+            geometry.push(Shape::circle_filled(anchor, 2.4, t.text_secondary));
         }
         obstacles.strokes.push(line);
     }
     output
         .shapes
-        .push(Shape::rect_filled(rect, round, Color32::WHITE));
+        .push(Shape::rect_filled(rect, round, t.bg_elevated));
     if style != TagStyle::Pill {
         let border = if style == TagStyle::Frame {
-            INK
+            t.text_primary
         } else {
-            Color32::from_rgb(148, 163, 184)
+            t.text_muted
         };
         output.shapes.push(Shape::rect_stroke(
             rect,
@@ -999,12 +1001,14 @@ fn place_tag(
     }
     cap.face.center = rect.center();
     cap.face.half = half;
-    output.caption(index, cap, selected, false);
+    output.caption(t, index, cap, selected, false);
     obstacles.text.push(Footprint::rect(rect.expand(2.)));
     Visibility::Drawn
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
+    t: &Tokens,
     drawing: &Drawing,
     projection: &Projection,
     painter: &Painter,
@@ -1080,6 +1084,7 @@ pub(super) fn draw(
         if options.spatial && r.kind == Kind::Tag {
             if selected {
                 out.visibility[index] = place_tag(
+                    t,
                     &p,
                     painter,
                     (index, r),
@@ -1185,13 +1190,20 @@ pub(super) fn draw(
             continue;
         }
         let stroke = if selected {
-            Stroke::new(2.4, SELECTED)
+            Stroke::new(2.4, t.accent_strong)
         } else {
-            Stroke::new(1.2, if r.kind == Kind::Leader { LEADER } else { RED })
+            Stroke::new(
+                1.2,
+                if r.kind == Kind::Leader {
+                    t.text_secondary
+                } else {
+                    t.danger
+                },
+            )
         };
         if selected && r.flow_arrow().is_some() {
             for &line in &item.lines {
-                geometry.push(Shape::line_segment(line, Stroke::new(5., Color32::WHITE)));
+                geometry.push(Shape::line_segment(line, Stroke::new(5., t.bg_elevated)));
             }
         }
         let shapes = if selected {
@@ -1203,13 +1215,13 @@ pub(super) fn draw(
             obstacles.strokes.push(line);
             shapes.push(Shape::line_segment(line, stroke));
         }
-        if selected {
-            for symbol in &mut item.symbols {
-                match symbol {
-                    Shape::Path(path) => path.fill = SELECTED,
-                    Shape::Circle(circle) => circle.stroke = stroke,
-                    _ => {}
-                }
+        // 箭头与焊点在几何阶段只生成形状，落笔时再应用当前主题与高亮。
+        for symbol in &mut item.symbols {
+            match symbol {
+                Shape::Path(path) => path.fill = stroke.color,
+                Shape::Circle(circle) if selected => circle.stroke = stroke,
+                Shape::Circle(circle) => circle.stroke.color = stroke.color,
+                _ => {}
             }
         }
         shapes.append(&mut item.symbols);
@@ -1233,6 +1245,7 @@ pub(super) fn draw(
     });
     for r in tags {
         out.visibility[r.0] = place_tag(
+            t,
             &p,
             painter,
             r,
@@ -1247,9 +1260,9 @@ pub(super) fn draw(
     out.shapes = geometry;
     for (index, cap) in labels {
         if options.selected == Some(index) {
-            highlight.caption(index, cap, true, true);
+            highlight.caption(t, index, cap, true, true);
         } else {
-            out.caption(index, cap, false, true);
+            out.caption(t, index, cap, false, true);
         }
     }
     // 优先排版、最后绘制，关闭分级时点击重叠文字仍命中高亮项。
@@ -1263,6 +1276,8 @@ mod tests {
     use super::*;
     use crate::mbd::Label;
     use egui::pos2;
+
+    const THEME: Tokens = Tokens::light();
 
     fn with_context(draw: impl FnMut(&egui::Context)) {
         // 无渲染器的测试要显式消费字形纹理更新。
@@ -1430,6 +1445,7 @@ mod tests {
                     ..Default::default()
                 };
                 let out = draw(
+                    &THEME,
                     &drawing,
                     &projection(),
                     &ctx.debug_painter(),
@@ -1441,7 +1457,9 @@ mod tests {
                 out.shapes
                     .into_iter()
                     .filter_map(|s| match s {
-                        Shape::LineSegment { points, stroke } if stroke.color == SELECTED => {
+                        Shape::LineSegment { points, stroke }
+                            if stroke.color == THEME.accent_strong =>
+                        {
                             Some(points)
                         }
                         _ => None,
@@ -1470,6 +1488,7 @@ mod tests {
             };
             let render = |opts: Options, avoid: &[Rect]| {
                 draw(
+                    &THEME,
                     &drawing,
                     &mm_projection(1.),
                     &ctx.debug_painter(),
@@ -1485,7 +1504,7 @@ mod tests {
             let selected = render(opts.clone(), &[]);
             assert_eq!(selected.counts().drawn, 1);
             assert!(selected.shapes.iter().any(
-                |s| matches!(s, Shape::LineSegment { stroke, .. } if stroke.color == SELECTED)
+                |s| matches!(s, Shape::LineSegment { stroke, .. } if stroke.color == THEME.accent_strong)
             ));
             assert_eq!(selected.hit_at(selected.targets[0].1.center), Some(0));
             let blocked = render(opts.clone(), &[screen()]);
@@ -1527,6 +1546,7 @@ mod tests {
             };
             let panel = Rect::from_min_max(Pos2::ZERO, pos2(800., 120.));
             let out = draw(
+                &THEME,
                 &drawing,
                 &projection(),
                 &ctx.debug_painter(),
@@ -1551,7 +1571,7 @@ mod tests {
                 out.shapes
                     .iter()
                     .any(|s| matches!(s, Shape::LineSegment {points, stroke}
-                if stroke.color == SELECTED && points[0].distance(pos2(620.,123.)) < 0.01))
+                if stroke.color == THEME.accent_strong && points[0].distance(pos2(620.,123.)) < 0.01))
             );
         });
     }
@@ -1580,6 +1600,7 @@ mod tests {
             };
             let render = |obstacles_mm, avoid: &[Rect]| {
                 draw(
+                    &THEME,
                     &drawing,
                     &Projection {
                         obstacles_mm,
@@ -1660,6 +1681,7 @@ mod tests {
             };
             let render = |opts| {
                 draw(
+                    &THEME,
                     &drawing,
                     &mm_projection(0.5),
                     &ctx.debug_painter(),
@@ -1728,6 +1750,7 @@ mod tests {
             };
             let render = |spatial, lod| {
                 draw(
+                    &THEME,
                     &drawing,
                     &mm_projection(1.),
                     &ctx.debug_painter(),
@@ -1817,6 +1840,7 @@ mod tests {
             };
             for selected in [None, Some(0)] {
                 let out = draw(
+                    &THEME,
                     &drawing,
                     &projection(),
                     &ctx.debug_painter(),
@@ -1870,6 +1894,7 @@ mod tests {
             let render = |scale: f32, lod: bool| {
                 let proj = mm_projection(scale);
                 draw(
+                    &THEME,
                     &drawing,
                     &proj,
                     &painter,
@@ -1904,6 +1929,7 @@ mod tests {
             };
             for lod in [false, true] {
                 let result = draw(
+                    &THEME,
                     &drawing,
                     &projection(),
                     &ctx.debug_painter(),
@@ -1927,7 +1953,7 @@ mod tests {
                     assert!(result.shapes.is_empty());
                 } else {
                     assert!(
-                        matches!(result.shapes.as_slice(), [Shape::LineSegment { stroke, .. }] if stroke.color == LEADER)
+                        matches!(result.shapes.as_slice(), [Shape::LineSegment { stroke, .. }] if stroke.color == THEME.text_secondary)
                     );
                 }
             }
@@ -1979,6 +2005,7 @@ mod tests {
             };
             let render = |kinds| {
                 draw(
+                    &THEME,
                     &drawing,
                     &projection(),
                     &ctx.debug_painter(),
@@ -2038,6 +2065,7 @@ mod tests {
                     ..Default::default()
                 };
                 let out = draw(
+                    &THEME,
                     &drawing,
                     &mm_projection(zoom),
                     &ctx.debug_painter(),
@@ -2102,7 +2130,7 @@ mod tests {
             assert_eq!(cap.rows.len(), 2);
             assert!(cap.step.y > 0. && cap.step.x.abs() < 0.01);
             let mut shapes = vec![];
-            cap.draw(&mut shapes, false);
+            cap.draw(&THEME, &mut shapes, false);
             let positions: Vec<_> = shapes
                 .iter()
                 .filter_map(|s| match s {
@@ -2158,6 +2186,7 @@ mod tests {
                     ..Default::default()
                 };
                 let out = draw(
+                    &THEME,
                     &drawing,
                     &projection(),
                     &ctx.debug_painter(),
@@ -2191,6 +2220,7 @@ mod tests {
             }
             for selected in [None, Some(0), Some(1)] {
                 let out = draw(
+                    &THEME,
                     &drawing,
                     &projection(),
                     &ctx.debug_painter(),
@@ -2244,6 +2274,7 @@ mod tests {
                 drawing.records.push(tag);
             }
             let result = draw(
+                &THEME,
                 &drawing,
                 &projection(),
                 &painter,
@@ -2257,13 +2288,14 @@ mod tests {
                 .shapes
                 .iter()
                 .filter_map(|s| match s {
-                    Shape::Rect(r) if r.fill == Color32::WHITE => Some(r.rect),
+                    Shape::Rect(r) if r.fill == THEME.bg_elevated => Some(r.rect),
                     _ => None,
                 })
                 .collect();
             assert_eq!(bodies.len(), 2);
             assert!(!bodies[0].intersects(bodies[1]));
             let filtered = draw(
+                &THEME,
                 &drawing,
                 &projection(),
                 &painter,

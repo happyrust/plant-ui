@@ -14,12 +14,13 @@
 //! 鼠标：左键点击拾取、左键 / 中键拖拽平移、右键拖拽旋转、滚轮缩放。
 
 use egui::{
-    Align, Align2, Color32, Id, Key, KeyboardShortcut, Layout, Margin, Mesh, Modifiers, Rect,
-    RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, Color32, Id, Layout, Margin, Mesh, Rect, RichText, ScrollArea, Sense, Shape,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 
 use super::viewcube;
+use crate::settings::shortcuts::Action;
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Tokens, radius};
 use crate::style::widgets;
@@ -74,34 +75,17 @@ impl Tool {
     }
 
     /// hover 文案带上快捷键——按钮上只有一个图标，说不出自己是谁。
-    fn hint(self) -> &'static str {
+    fn binding(self) -> Action {
         match self {
-            Tool::Show => "显示所选 (V)",
-            Tool::Hide => "隐藏所选 (H)",
-            Tool::HideAll => "隐藏全部 (Shift+H)",
-            // 不写「显示所有元素」：它只把已加载的显示回来，不替用户加载没加载过的。
-            Tool::ShowAll => "显示全部 (Shift+S)",
-            // 不写「定位所选」：多选时它只带相机去主选中那一个，见 `ModelAction::Focus`。
-            Tool::Focus => "定位到当前元素 (F)",
-            Tool::Fit => "视图适应 (Home)",
+            Tool::Show => Action::Show,
+            Tool::Hide => Action::Hide,
+            Tool::HideAll => Action::HideAll,
+            Tool::ShowAll => Action::ShowAll,
+            Tool::Focus => Action::Focus,
+            Tool::Fit => Action::Fit,
         }
     }
 
-    fn shortcut(self) -> KeyboardShortcut {
-        match self {
-            Tool::Show => KeyboardShortcut::new(Modifiers::NONE, Key::V),
-            Tool::Hide => KeyboardShortcut::new(Modifiers::NONE, Key::H),
-            Tool::HideAll => KeyboardShortcut::new(Modifiers::SHIFT, Key::H),
-            Tool::ShowAll => KeyboardShortcut::new(Modifiers::SHIFT, Key::S),
-            Tool::Focus => KeyboardShortcut::new(Modifiers::NONE, Key::F),
-            Tool::Fit => KeyboardShortcut::new(Modifiers::NONE, Key::Home),
-        }
-    }
-
-    /// 工具 -> 命令。依赖选中的那三件事在空选择集上无从谈起，返回 `None`；
-    /// 调用点拿它同时决定按钮是否可用，不另写一套启用条件。
-    ///
-    /// 显示 / 隐藏收整批，定位只取主选中——两者的分别写在 `ModelAction` 上。
     fn action(self, selection: &Selection) -> Option<ModelAction> {
         Some(match self {
             Tool::Show => ModelAction::SetVisible {
@@ -155,13 +139,18 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
         },
     );
     // 给标注留在模型纹理与所有 HUD 之间的绘制槽。控件排完版后再填，避让用同一帧的位置。
-    let mark_slot = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).add(Shape::Noop);
+    let mark_slot = ui
+        .painter()
+        .with_clip_rect(rect.intersect(ui.clip_rect()))
+        .add(Shape::Noop);
     let compact = view.live
         && (rect.width() < d.px(520.)
             || rect.height() < d.px(300.)
             || (vm.measuring && vm.room_view.is_some() && rect.width() < d.px(960.)));
     let cube_visible = !compact || (rect.width() >= d.px(420.) && rect.height() >= d.px(245.));
-    let hud = if compact {
+    let hud = if compact && vm.measuring && vm.room_view.is_none() && rect.height() < d.px(150.) {
+        [Rect::NOTHING; 2]
+    } else if compact {
         [
             compact_hud(ui, t, d, rect, vm, cube_visible, cmds),
             Rect::NOTHING,
@@ -182,10 +171,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     }
 
     let mut pick = super::picking::State::load(ui, response.id);
-    pick.paint_measure(ui, rect, uv, vm, t, d);
+    pick.sync_view(vm, rect, cmds);
     axis_labels(ui, t, d, rect, view);
-    // 虚拟孔洞选中行的标签（ADR-0031）：同一套投影与画字，单独一份名单。
-    dimension_labels(ui, t, d, rect, view, &view.hole_labels);
+    // 净距与虚拟孔洞保留各自的投影锚点；管道文字避开它们。
+    let mut label_bounds = Vec::new();
+    dimension_labels(ui, t, d, rect, view, &view.dimension_labels, &mut label_bounds);
+    dimension_labels(ui, t, d, rect, view, &view.hole_labels, &mut label_bounds);
     // 浮层先画完再判拾取：工具栏、立方体、HUD、底部导航、渲染统计盖住的这几片是控件与读数，不是模型。
     let hud_bottom = if hud[1].is_positive() {
         hud[1].bottom()
@@ -213,78 +204,122 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     let stats = view.stats.as_ref().map_or(Rect::NOTHING, |stats| {
         stats_panel(ui, t, d, rect, stats, cube, [hud[0], hud[1], bar, nav])
     });
-    let (controls, over_label) = crate::mbd::overlay(
-        ui, &response, vm.measuring, mark_slot, rect, uv, view.dimension_projection.as_ref(),
-        &vm.dimensions, [bar, cube, hud[0], hud[1], stats, nav], t, d, cmds,
+    let fixed = [bar, cube, hud[0], hud[1], stats, nav];
+    let panel = crate::mbd::panel(ui, &response, rect, &vm.dimensions, fixed, d);
+    let controls = panel.as_ref().map_or(Rect::NOTHING, |p| p.bounds);
+    let occupied = [bar, cube, hud[0], hud[1], stats, nav, controls];
+    let card = if vm.measuring {
+        let points = pick.paint_measure(ui, rect, uv, vm, t, d, &occupied);
+        pick.measure_card(ui, rect, t, d, &occupied, points)
+    } else {
+        Rect::NOTHING
+    };
+    let mut guide = Rect::NOTHING;
+    if vm.scene_empty
+        && panel.is_none()
+        && vm.selection.is_empty()
+        && !vm.measuring
+        && vm.room_view.is_none()
+        && vm.model_load.is_none()
+        && vm.data_source_ok
+        && !vm.isolated
+    {
+        let bounds = Rect::from_center_size(rect.center(), vec2(d.px(260.), d.px(96.)));
+        if rect.contains_rect(bounds) && !occupied.iter().any(|r| r.intersects(bounds)) {
+            guide = bounds;
+            ui.painter().rect_filled(bounds, 8., t.viewport_bottom);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bounds.shrink(d.px(6.))));
+            child.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("开始浏览模型")
+                        .font(Font::strong(d))
+                        .color(t.text_primary),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "在模型树选择构件，按 {} 显示",
+                        vm.shortcuts.label(Action::Show)
+                    ))
+                    .font(Font::meta(d))
+                    .color(t.text_muted),
+                );
+                if ui
+                    .button(format!(
+                        "搜索名称或参考号  {}",
+                        vm.shortcuts.label(Action::Search)
+                    ))
+                    .clicked()
+                {
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(egui::Id::unique("guide-search"), true));
+                    ui.ctx().request_repaint();
+                }
+            });
+        }
+    }
+    let anchor = pick.selection_anchor(vm, rect, uv);
+    let selection_bar = super::selection_toolbar::show(
+        ui,
+        t,
+        d,
+        rect,
+        vm,
+        &occupied,
+        anchor,
+        &response,
+        pick.choosing(),
+        cmds,
     );
-    let overlays = [bar, cube, hud[0], hud[1], stats, nav, controls];
+    let overlays = [
+        selection_bar.bounds,
+        controls,
+        bar,
+        cube,
+        hud[0],
+        hud[1],
+        stats,
+        nav,
+        if guide.is_positive() { guide } else { card },
+    ];
+    let over_label = panel.is_some_and(|panel| {
+        label_bounds.extend_from_slice(&overlays);
+        crate::mbd::overlay(
+            ui, &response, vm.measuring || selection_bar.captured || pick.choosing(),
+            mark_slot, rect, uv, view.dimension_projection.as_ref(), &vm.dimensions,
+            panel, &label_bounds, t, d, cmds,
+        )
+    });
     let free = |p: egui::Pos2| rect.contains(p) && !overlays.iter().any(|r| r.contains(p));
     let to_uv = |pos: egui::Pos2| pointer_texture_uv(rect.size(), view.size, pos - rect.min);
-    // 文字仅接管点选，缩放和拖动仍由视口处理。测量模式下标注让出拾点。
+    // 标注只接管点选，拖动和滚轮仍由视口处理，测量时允许拾点。
     let pickable = |p| !over_label && free(p);
-    let blocked = pick.interact(ui, &response, rect, vm, t, d, &pickable, &to_uv, cmds);
+    let blocked = selection_bar.captured
+        || pick.interact(ui, &response, rect, vm, t, d, &pickable, &to_uv, cmds);
     if !blocked {
         let zooming = ui.input(|i| i.smooth_scroll_delta.y) != 0.0
             && response.hovered()
             && ui.ctx().pointer_hover_pos().is_some_and(free);
-        hover_pick(ui, &response, rect, view, overlays, zooming || over_label, cmds);
-        camera(ui, rect, view.size, overlays, &response, cmds);
+        hover_pick(ui, &response, rect, view, &overlays, zooming || over_label, cmds);
+        camera(ui, rect, view.size, &overlays, &response, cmds);
         if zooming || response.dragged() {
             pick.reset_cycle();
         }
     }
-    if response.secondary_clicked()
-        && let Some(pointer) = response.interact_pointer_pos().filter(|p| free(*p))
-    {
-        pick.context_point = Some(pointer);
-    }
-    response.context_menu(|ui| {
-        if let Some(p) = pick.context_point.filter(|p| free(*p))
-            && ui.button(format!("{}  选择其他…", ph::STACK)).clicked()
-        {
-            pick.request(
-                p,
-                to_uv(p),
-                true,
-                ui.input(|i| i.modifiers),
-                ui.input(|i| i.time),
-                cmds,
-            );
-            ui.close();
-        }
-        if let Some(primary) = vm.selection.primary() {
-            ui.separator();
-            super::tree::element_menu(
-                ui,
-                t,
-                d,
-                primary,
-                vm.selection_noun.as_deref(),
-                &vm.room_refnos,
-                vm.selection_next_visible,
-                &vm.selection.to_vec(),
-                &vm.rooms,
-                // 主选中能挂尺寸标注的 BRAN 由宿主对着已加载的树算好（计划 B2）。
-                super::tree::ElementDimensions {
-                    branch: vm.selection_branch,
-                    layer: &vm.dimensions,
-                },
-                true,
-                vm.regen_busy,
-                cmds,
-                false,
-            );
-        }
-    });
+    let context_click = (!blocked && response.secondary_clicked())
+        .then(|| response.interact_pointer_pos().filter(|p| free(*p)))
+        .flatten()
+        .map(|p| (p, to_uv(p)));
+    pick.context_menu(ui, &response, context_click, vm, t, d, cmds);
     pick.store(ui, response.id);
     if !blocked
+        && !vm.shortcuts_blocked
         && !ui.ctx().text_edit_focused()
         && !egui::Popup::is_any_open(ui.ctx())
         && ui.memory(|memory| memory.top_modal_layer().is_none())
     {
         for tool in Tool::BAR {
             if (response.has_focus() || matches!(tool, Tool::Show) && !vm.selection.is_empty())
-                && consume_exact(ui, tool.shortcut())
+                && vm.shortcuts.consume(ui.ctx(), tool.binding())
                 && let Some(action) = tool.action(&vm.selection)
             {
                 cmds.push(super::tree::model_cmd(action));
@@ -310,7 +345,7 @@ fn camera(
     ui: &Ui,
     view: Rect,
     texture: Vec2,
-    blocked: [Rect; 7],
+    blocked: &[Rect],
     response: &egui::Response,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -395,7 +430,7 @@ fn axis_labels(ui: &mut Ui, t: &Tokens, d: Density, view: Rect, vm3d: &View3dVm)
     }
 }
 
-/// 虚拟孔洞的选中行标签，单独绘制，保持原有锚点及底色。
+/// 空间净距与虚拟孔洞的投影文字，记录实际绘制的区域，供 MBD 排版避让。
 fn dimension_labels(
     ui: &mut Ui,
     t: &Tokens,
@@ -403,6 +438,7 @@ fn dimension_labels(
     view: Rect,
     vm3d: &View3dVm,
     labels: &[DimensionLabelVm],
+    label_bounds: &mut Vec<Rect>,
 ) {
     if labels.is_empty() {
         return;
@@ -417,6 +453,7 @@ fn dimension_labels(
             ui.painter()
                 .layout_no_wrap(label.text.clone(), Font::mono_micro(d), t.text_primary);
         let text_rect = Align2::CENTER_CENTER.anchor_size(center, galley.size());
+        label_bounds.push(text_rect.expand2(pad));
         ui.painter().rect_filled(
             text_rect.expand2(pad),
             radius::SM,
@@ -516,13 +553,22 @@ fn tool_buttons(
 ) {
     for tool in Tool::BAR {
         let action = tool.action(&vm.selection);
+        let name = match tool {
+            Tool::Show => vm.selection.scope_label("显示"),
+            Tool::Hide => vm.selection.scope_label("隐藏"),
+            Tool::Focus => vm.selection.scope_label("定位"),
+            Tool::HideAll => "隐藏全部".to_owned(),
+            Tool::ShowAll => "显示全部".to_owned(),
+            Tool::Fit => "视图适应".to_owned(),
+        };
+        let hint = format!("{name} ({})", vm.shortcuts.label(tool.binding()));
         let resp = ui
             .add_enabled(
                 action.is_some(),
                 widgets::tool_btn(t, d, tool.icon(), false),
             )
-            .on_hover_text(tool.hint())
-            .on_disabled_hover_text(tool.hint());
+            .on_hover_text(hint)
+            .on_disabled_hover_text("请先选择对象");
         if resp.clicked() {
             // 按过工具栏也算「在视口里操作」，键盘跟着回到视口。
             ui.memory_mut(|m| m.request_focus(viewport));
@@ -681,29 +727,6 @@ fn stat_cell(ui: &mut Ui, rect: Rect) -> Ui {
     )
 }
 
-/// 严格按修饰键匹配的一次性取键。
-///
-/// egui 的 `consume_shortcut` 走 `matches_logically`，多按一个 Shift 也算命中，
-/// `H` 会把 `Shift+H` 一并吃掉——那样两个键位就只能靠调用顺序区分，谁挪一下就串。
-fn consume_exact(ui: &Ui, shortcut: KeyboardShortcut) -> bool {
-    ui.input_mut(|i| {
-        let mut hit = false;
-        i.events.retain(|event| {
-            let is_match = matches!(
-                event,
-                egui::Event::Key { key, modifiers, pressed: true, .. }
-                    if *key == shortcut.logical_key
-                        && modifiers.matches_exact(shortcut.modifiers)
-            );
-            hit |= is_match;
-            !is_match
-        });
-        hit
-    })
-}
-
-/// 渲染目标的下限。不是为了好看：dock 分隔条拖到底时视口会变成零宽，
-/// 零尺寸的纹理开不出来。
 const MIN_TEXTURE_PX: f32 = 16.0;
 
 /// 渲染目标的上限，取 wgpu 默认的 `max_texture_dimension_2d`。
@@ -754,7 +777,7 @@ fn hover_pick(
     response: &egui::Response,
     rect: Rect,
     view: &View3dVm,
-    overlays: [Rect; 7],
+    overlays: &[Rect],
     camera_busy: bool,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -1335,6 +1358,7 @@ fn note(ui: &mut Ui, t: &Tokens, d: Density, view: Rect) {
 
 #[cfg(test)]
 mod tests {
+    use egui::Modifiers;
     use super::*;
     use crate::vm::View3dVm;
 
@@ -1363,6 +1387,7 @@ mod tests {
                 camera_rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 axis_labels: [None; 3],
                 grid_cell_mm: 1_000.0,
+                dimension_labels: Vec::new(),
                 dimension_projection: None,
                 hole_labels: Vec::new(),
                 background: None,
@@ -1501,8 +1526,7 @@ mod tests {
         assert!(zooms(pos2(600.0, 350.0)) > 0, "空处的滚轮该照常缩放");
     }
 
-    #[test]
-    fn mbd_caption_consumes_a_click_except_when_measuring() {
+    fn vm_with_pipe_caption() -> WorkbenchVm {
         use crate::mbd::{Drawing, Kind, Label, Presentation, Projection, Record};
         use crate::vm::{DimensionsDataVm, DimensionsVm};
         let mut vm = live_vm(vec2(1200., 700.));
@@ -1531,12 +1555,73 @@ mod tests {
             drawing: Drawing { records: vec![record], ..Default::default() }.into(),
             ..Default::default()
         });
+        vm
+    }
+
+    #[test]
+    fn mbd_caption_consumes_a_click_except_when_measuring() {
+        let mut vm = vm_with_pipe_caption();
         let at = pos2(600., 350.);
         let normal = viewport_cmds_on(vm.clone(), click_at(at));
         assert!(!normal.iter().any(|c| matches!(c, Cmd::PickViewport(_) | Cmd::HoverViewport(Some(_)))), "{normal:?}");
         vm.measuring = true;
         let measuring = viewport_cmds_on(vm, click_at(at));
         assert!(measuring.iter().any(|c| matches!(c, Cmd::PickViewport(_))), "{measuring:?}");
+    }
+
+    #[test]
+    fn pipe_overlay_tracks_theme_and_keeps_spatial_labels_when_closed() {
+        fn texts(shape: &Shape, out: &mut Vec<(String, Color32)>) {
+            match shape {
+                Shape::Text(text) if text.override_text_color.is_none() => {
+                    out.push((text.galley.text().to_owned(), text.fallback_color));
+                }
+                Shape::Vec(children) => {
+                    for child in children {
+                        texts(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 700.));
+        let paint = |vm: &WorkbenchVm, t: Tokens| {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            });
+            egui::Area::new(egui::Id::unique("mbd-spatial-viewport"))
+                .fixed_pos(rect.min)
+                .show(&ctx, |ui| {
+                    ui.set_min_size(rect.size());
+                    ui.set_max_size(rect.size());
+                    show(ui, &t, Density::Standard, vm, &mut Vec::new());
+                });
+            let mut frame = ctx.end_pass();
+            let mut labels = Vec::new();
+            for clipped in &frame.shapes {
+                texts(&clipped.shape, &mut labels);
+            }
+            frame.textures_delta.clear();
+            labels
+        };
+        let mut vm = vm_with_pipe_caption();
+        vm.view3d.as_mut().unwrap().dimension_labels.push(DimensionLabelVm {
+            uv: [0.75, 0.5],
+            text: "91.24 mm".into(),
+        });
+        paint(&vm, Tokens::light());
+        for t in [Tokens::light(), Tokens::dark()] {
+            let labels = paint(&vm, t);
+            assert!(labels.iter().any(|(text, _)| text == "91.24 mm"), "{labels:?}");
+            assert!(labels.contains(&("1000".into(), t.text_primary)), "{labels:?}");
+        }
+        vm.dimensions = crate::vm::DimensionsVm::Off;
+        let labels = paint(&vm, Tokens::dark());
+        assert!(labels.iter().any(|(text, _)| text == "91.24 mm"));
+        assert!(!labels.iter().any(|(text, _)| text == "1000"));
     }
 
     #[test]
@@ -1679,6 +1764,33 @@ mod tests {
             button(true),
             button(false),
         ]
+    }
+
+    #[test]
+    fn secondary_click_requests_one_ray_without_using_the_previous_primary() {
+        let mut vm = live_vm(vec2(1600., 900.));
+        vm.selection = Selection::single(RefU64(42));
+        let mut frames = click_at(pos2(524., 367.));
+        for e in frames.iter_mut().flatten() {
+            if let egui::Event::PointerButton { button, .. } = e {
+                *button = egui::PointerButton::Secondary;
+            }
+        }
+        frames.push(vec![]);
+        let cmds = viewport_cmds_on(vm, frames);
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| matches!(c, Cmd::PickViewport(_)))
+                .count(),
+            1
+        );
+        assert!(!cmds.iter().any(|c| matches!(
+            c,
+            Cmd::SelectElement(_)
+                | Cmd::SetSelection(_)
+                | Cmd::ChooseViewport { .. }
+                | Cmd::Model(_)
+        )));
     }
 
     /// 悬停预选：指针在视口里移动会发 `HoverViewport(Some(uv))`，离开视口发 `None`。
@@ -1827,7 +1939,7 @@ mod tests {
         let picks: Vec<_> = cmds
             .iter()
             .filter_map(|cmd| match cmd {
-                Cmd::PickViewport(uv) => Some(*uv),
+                Cmd::PickViewport(request) => Some(request.uv),
                 _ => None,
             })
             .collect();
@@ -1894,6 +2006,45 @@ mod tests {
 
     /// 房间视图徽章带着「退出」按钮，HUD 从此是控件不是模型——点在它上面
     /// 不该穿成拾取（与工具栏、立方体同一条规矩）。
+    #[test]
+    fn selection_toolbar_uses_primary_and_consumes_quick_press_drag_and_wheel() {
+        let mut vm = live_vm(vec2(1200., 700.));
+        vm.selection = Selection::from_ordered(&[RefU64(1), RefU64(2)]);
+        vm.measurement_projection = Some(glam::Mat4::IDENTITY.to_cols_array_2d());
+        vm.selection_bounds_mm = Some((RefU64(2), [[0., 0., 0.5]; 2]));
+        let position = pos2(633., 320.);
+        let mut frames = click_at(position);
+        frames.push(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., 120.),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        }]);
+        let cmds = viewport_cmds_on(vm.clone(), frames);
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, Cmd::PickViewport(_) | Cmd::Camera(_))),
+            "{cmds:?}"
+        );
+        let mut frames = click_at(position);
+        frames.insert(2, vec![egui::Event::PointerMoved(pos2(520., 410.))]);
+        let cmds = viewport_cmds_on(vm.clone(), frames);
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, Cmd::PickViewport(_) | Cmd::Camera(_))),
+            "{cmds:?}"
+        );
+        vm.hide_selection_toolbar = true;
+        assert!(
+            viewport_cmds_on(vm, click_at(position))
+                .iter()
+                .any(|c| matches!(c, Cmd::PickViewport(_)))
+        );
+    }
+
     fn room_view(truncate: bool, truncation: TruncationVm) -> RoomViewVm {
         RoomViewVm {
             room: RefU64(7),
@@ -2190,13 +2341,17 @@ mod tests {
     fn every_tool_has_its_own_shortcut() {
         for (i, a) in Tool::BAR.iter().enumerate() {
             for b in &Tool::BAR[i + 1..] {
-                assert_ne!(a.shortcut(), b.shortcut(), "{a:?} 与 {b:?} 撞键了");
+                assert_ne!(
+                    a.binding().default_key(),
+                    b.binding().default_key(),
+                    "{a:?} 与 {b:?} 撞键了"
+                );
             }
         }
-        assert!(Tool::HideAll.shortcut().modifiers.shift);
-        assert!(!Tool::Hide.shortcut().modifiers.shift);
-        assert!(Tool::ShowAll.shortcut().modifiers.shift);
-        assert!(!Tool::Show.shortcut().modifiers.shift);
+        assert!(Tool::HideAll.binding().default_key().modifiers.shift);
+        assert!(!Tool::Hide.binding().default_key().modifiers.shift);
+        assert!(Tool::ShowAll.binding().default_key().modifiers.shift);
+        assert!(!Tool::Show.binding().default_key().modifiers.shift);
     }
 
     /// 工具栏 / 快捷键的「定位」必须和树右键菜单走同一条命令：`FocusTreeScope`

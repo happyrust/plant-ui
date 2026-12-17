@@ -1141,7 +1141,7 @@ impl Active {
                             let target = CutTarget {
                                 body,
                                 model,
-                                pick: *pick,
+                                pick,
                                 parent: child_of.parent(),
                                 mesh: &mut mesh,
                                 transform: &mut transform,
@@ -1195,7 +1195,7 @@ impl Active {
                         CutTarget {
                             body,
                             model,
-                            pick: *pick,
+                            pick,
                             parent: child_of.parent(),
                             mesh: &mut mesh,
                             transform: &mut transform,
@@ -1569,7 +1569,7 @@ fn slice(
                 Mesh3d(piece),
                 body.base,
                 model.clone(),
-                pick,
+                pick.clone(),
                 TubeExtra,
                 ChildOf(parent),
             ));
@@ -1580,7 +1580,7 @@ fn slice(
                 Mesh3d(meshes.add(cap)),
                 MeshMaterial3d(section.clone()),
                 body.base,
-                pick,
+                pick.clone(),
                 TubeExtra,
                 NotShadowCaster,
                 ChildOf(parent),
@@ -1595,7 +1595,7 @@ fn slice(
 struct CutTarget<'a> {
     body: &'a TubeBody,
     model: &'a ModelMesh,
-    pick: ModelPickTarget,
+    pick: &'a ModelPickTarget,
     parent: Entity,
     mesh: &'a mut Mesh3d,
     transform: &'a mut Transform,
@@ -1641,7 +1641,7 @@ fn cut(
                 Mesh3d(piece_mesh.unwrap_or_else(|| prototype.clone())),
                 piece,
                 model.clone(),
-                pick,
+                pick.clone(),
                 TubeExtra,
                 ChildOf(parent),
             ));
@@ -1658,7 +1658,7 @@ fn cut(
                         Mesh3d(prototype.clone()),
                         MeshMaterial3d(section.clone()),
                         cap_transform(&body.base, prism, t, length_mm),
-                        pick,
+                        pick.clone(),
                         TubeExtra,
                         NotShadowCaster,
                         ChildOf(parent),
@@ -2239,7 +2239,7 @@ mod tests {
                     line,
                     room_shell: false,
                 },
-                ModelPickTarget { refno },
+                ModelPickTarget { refno, noun: Default::default() },
                 body,
                 ChildOf(parent),
             ))
@@ -2851,7 +2851,7 @@ mod tests {
                     line: false,
                     room_shell: false,
                 },
-                ModelPickTarget { refno: bran },
+                ModelPickTarget { refno: bran, noun: "BRAN".into() },
                 TubeBody::solid(Transform::IDENTITY, root),
                 ChildOf(parent),
             ))
@@ -2933,7 +2933,7 @@ mod tests {
                     line: false,
                     room_shell: false,
                 },
-                ModelPickTarget { refno },
+                ModelPickTarget { refno, noun: Default::default() },
                 ChildOf(parent),
             ))
             .id()

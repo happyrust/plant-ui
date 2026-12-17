@@ -121,10 +121,24 @@ impl ServiceVersionsVm {
 /// 两仓库的数据边界后再补。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickHit {
+    pub noun: String,
     pub refno: RefU64,
     pub point_mm: [f32; 3],
     pub distance_mm: f32,
     pub name: String,
+}
+
+/// The same id travels through the render queue and back to the requesting viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickRequest {
+    pub id: u64,
+    pub uv: [f32; 2],
+}
+
+#[derive(Debug, Clone)]
+pub struct PickResult {
+    pub id: u64,
+    pub hits: Vec<PickHit>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +151,8 @@ pub struct SelectionSummary {
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkbenchVm {
+    pub shortcuts: crate::settings::shortcuts::Bindings,
+    pub shortcuts_blocked: bool,
     /// 项目名（标题栏芯片 + 状态栏）。
     pub project: String,
     /// 项目代号（标题栏 + 状态栏），等宽渲染。
@@ -145,6 +161,11 @@ pub struct WorkbenchVm {
     pub user: String,
     /// 当前用户的详细信息（标题栏右侧 user 徽章 hover 展示）。
     pub user_profile: UserProfileVm,
+    pub account_loading: bool,
+    pub account_failed: bool,
+    pub account_epoch: u64,
+    pub hole_import_error: Option<String>,
+    pub hole_picking: bool,
     /// 数据源是否就绪（状态栏指示点）。
     pub data_source_ok: bool,
     /// 数据树、属性与三维都越过同一个增量刷新屏障后递增。自动化用它确认自己
@@ -172,6 +193,7 @@ pub struct WorkbenchVm {
     pub watermark_lag: Option<crate::task_queue::WatermarkLag>,
     /// 已加载元素计数（状态栏右侧）。
     pub element_count: usize,
+    pub scene_empty: bool,
     /// 当前选择集（状态栏 + 属性视图跟随其 `primary`）。
     pub selection: Selection,
     /// 「把这个元素滚进模型树视野」的待办（M1-6 命令行定位、日志行回指）。
@@ -185,13 +207,19 @@ pub struct WorkbenchVm {
     pub tree: TreeVm,
     /// Empty unless the user is filtering the already downloaded tree.
     pub tree_filter: String,
+    pub tree_scope: crate::workbench::tree::TreeScope,
     pub tree_matches: Vec<RefU64>,
     pub isolated: bool,
     /// One frame of ordered, visible, distinct ray intersections. Some(empty)
     /// is a genuine background click, distinct from not receiving a reply.
-    pub pick_result: Option<Vec<PickHit>>,
+    pub pick_result: Option<PickResult>,
+    /// Changes when the camera, geometry or visibility invalidates a ray's ordered hits.
+    pub pick_revision: u64,
     pub measuring: bool,
     /// Column-major world-to-clip transform of the current 3D texture.
+    pub camera_pose: Option<crate::CameraPose>,
+    pub hide_selection_toolbar: bool,
+    pub selection_bounds_mm: Option<(RefU64, [[f32; 3]; 2])>,
     pub measurement_projection: Option<[[f32; 4]; 4]>,
     pub selection_summary: Vec<SelectionSummary>,
     /// 属性视图（M1-3）。
@@ -204,6 +232,7 @@ pub struct WorkbenchVm {
     /// 「房间树」面板（plant3d-web「房间」页签移植）：在册房间平铺一层，展开一间房是服务端聚合的
     /// 房间 → 专业 → 最小交付单元类型 → 单元 → 构件。行由宿主按展开状态展平，绘制层逐帧只读。
     pub room_tree: RoomTreeVm,
+    pub room_range: crate::room_range::Results,
     /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0037）：gen-model 服务端建好的 PBS 树，逐层懒加载。
     /// 行由宿主按展开状态展平，绘制层逐帧只读。
     pub pbs_tree: PbsTreeVm,
@@ -372,6 +401,8 @@ impl ModelLoadVm {
 pub struct QueueStatusVm {
     /// Last finished batch and newest incident from this project's filtered snapshot.
     pub latest: Option<(u32, crate::task_queue::Phase)>,
+    pub project: String,
+    pub recent_tasks: Vec<crate::task_queue::TaskNotice>,
     pub incident: Option<(u32, String)>,
     pub unavailable: bool,
     /// 还没干完的行数：运行中 + 排队中。
@@ -487,10 +518,21 @@ impl Selection {
         self.items.contains(&refno)
     }
 
-    /// 属性面板跟随的那一个 = 最后一次点中的元素。
-    ///
-    /// 多选时属性面板仍然显示它，面板头另给一枚「已选 N 项」说明属性只对应其中
-    /// 一个。比多选时整块空掉有用，也比合并显示公共属性诚实——求交集是另一件事。
+    /// 查看集合中的成员时，保留原始顺序与 Shift 区间的锚点。
+    pub fn set_primary(&mut self, refno: RefU64) {
+        if self.contains(refno) {
+            self.cursor = Some(refno);
+        }
+    }
+
+    pub(crate) fn scope_label(&self, verb: &str) -> String {
+        match (verb, self.len()) {
+            ("定位", n) if n > 1 => "定位主项".into(),
+            (_, n) if n > 1 => format!("{verb} {n} 项"),
+            _ => verb.into(),
+        }
+    }
+
     pub fn primary(&self) -> Option<RefU64> {
         self.cursor.or_else(|| self.items.last().copied())
     }
@@ -536,6 +578,8 @@ pub struct View3dVm {
     /// 宿主的网格换档就按这个数落档，HUD 把它原样念出来——两边同源，读数才不会
     /// 与眼睛看见的格子对不上。独立壳没有网格，给 0 表示「无读数」。
     pub grid_cell_mm: f32,
+    /// 空间查询的净距与包围盒标签，锚点已投影到纹理 UV。
+    pub dimension_labels: Vec<DimensionLabelVm>,
     /// 当前纹理对应的源空间投影及标注附近的可见构件。
     pub dimension_projection: Option<crate::mbd::Projection>,
     /// 虚拟孔洞层的文字（ADR-0031 阶段二）：选中孔洞的编号 + 尺寸 + 深度，同一套
@@ -787,6 +831,10 @@ impl RowVisibility {
 /// 绘制层逐帧只读——万行级列表每帧重建才是卡顿的来源。
 #[derive(Debug, Clone)]
 pub struct TreeRowVm {
+    /// Full path identity, including repeated GPSET occurrences.
+    pub path_id: u64,
+    pub load_failed: bool,
+    pub visibility_unknown: bool,
     pub refno: RefU64,
     /// 层级深度（SITE 为 0）。
     pub depth: u16,
@@ -927,6 +975,33 @@ pub struct PropRowVm {
     pub kind: PropKind,
     /// unset / 空值以弱化色渲染。
     pub muted: bool,
+}
+
+impl PropRowVm {
+    pub fn restricted(&self) -> bool {
+        let attr = self.attr.trim_start_matches(':').to_ascii_uppercase();
+        [
+            "PASSWORD",
+            "PASSWD",
+            "SECRET",
+            "TOKEN",
+            "CREDENTIAL",
+            "API_KEY",
+            "PRIVATE_KEY",
+            "密码",
+            "密钥",
+        ]
+        .iter()
+        .any(|key| attr.contains(key) || self.key.to_ascii_uppercase().contains(key))
+            || matches!(
+                self.value.trim(),
+                "无权限" | "无权查看" | "受限" | "权限不足" | "access denied" | "Access denied"
+            )
+    }
+
+    pub fn can_edit(&self) -> bool {
+        self.kind.editable() && !self.restricted()
+    }
 }
 
 /// 值的可编辑形态（对应数据层的 `AttrKind`）。
@@ -1794,4 +1869,22 @@ mod tests {
         assert_eq!(bran.visibility, RowVisibility::Shown);
         assert!(!bran.next_visible);
     }
+}
+
+#[test]
+fn inspecting_a_member_preserves_order_and_shift_anchor() {
+    let ids = [RefU64(11), RefU64(22), RefU64(33), RefU64(44)];
+    let mut s = Selection::from_ordered(&ids[..3]);
+    s.set_primary(ids[1]);
+    assert_eq!(s.to_vec(), &ids[..3]);
+    assert_eq!(s.primary(), Some(ids[1]));
+    s.set_primary(ids[3]);
+    assert_eq!(s.primary(), Some(ids[1]));
+    assert_eq!(s.scope_label("定位"), "定位主项");
+    assert_eq!(s.scope_label("隔离"), "隔离 3 项");
+    s.range(&ids, ids[3]);
+    assert_eq!(s.to_vec(), ids);
+    s.set_primary(ids[1]);
+    s.toggle(ids[1]);
+    assert_eq!(s.primary(), Some(ids[3]));
 }

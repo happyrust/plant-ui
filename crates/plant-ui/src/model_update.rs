@@ -1905,33 +1905,32 @@ pub fn show(
     state.sync(vm);
 
     let mut cmds = Vec::new();
+    let bounds = widgets::panel_bounds(ctx, d);
+    if state.open && crate::style::widgets::close_on_escape(ctx) {
+        state.open = false;
+        return cmds;
+    }
     egui::Window::new("模型增量更新")
         .id(egui::Id::unique("model-update-window"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
-        .default_size([d.px(1040.0), d.px(720.0)])
-        .min_size([d.px(760.0), d.px(520.0)])
-        .frame(
-            egui::Frame::new()
-                .fill(t.bg_panel)
-                .corner_radius(CornerRadius::same(radius::LG))
-                .stroke(Stroke::new(1.0_f32, t.border_strong)),
-        )
+        .default_size(vec2(d.px(1040.),d.px(720.)).min(bounds))
+        .min_size(vec2(d.px(760.),d.px(520.)).min(bounds))
+        .max_size(bounds).constrain(true).frame(widgets::panel_frame(t))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             header(ui, t, d, scope_mdb, sync_live, dbnums, vm, state);
             tabs(ui, t, d, state);
-            if state.tab == Tab::Update {
+            if state.tab == Tab::Update && ui.available_height()>d.px(300.) && ui.available_width()>d.px(360.) {
                 steps(ui, t, d, state.step);
             }
 
             let footer_h = d.px(56.0);
-            let body_h = (ui.available_height() - footer_h).max(d.px(200.0));
+            let body_h = (ui.available_height() - footer_h).max(1.);
             let width = ui.available_width();
-            ui.allocate_ui(vec2(width, body_h), |ui| {
-                ui.set_min_size(vec2(width, body_h));
+            let mut body = |ui: &mut Ui| {
                 if state.tab == Tab::Dbnums {
                     // 读透形态两处都说得出：`/health` 的数据面，或这份预览自报的。
                     // 老服务端两处都不给 → 摄入形态解读，与此前逐字相同。
@@ -1966,8 +1965,19 @@ pub fn show(
                         _ => preview_body(ui, t, d, applying, preview, state),
                     },
                 }
+            };
+            ui.allocate_ui(vec2(width,body_h),|ui|{
+                ui.set_min_size(vec2(width,body_h));
+                let minimum=vec2(d.px(732.),d.px(310.));
+                if width<minimum.x || body_h<minimum.y {
+                    egui::ScrollArea::both().id_salt("update-compact-body")
+                        .auto_shrink([false,false]).max_width(width).max_height(body_h).show(ui,|ui|{
+                            ui.set_width(width.max(minimum.x));
+                            ui.set_height(body_h.max(minimum.y));
+                            body(ui);
+                        });
+                } else {body(ui);}
             });
-
             footer(
                 ui,
                 t,
@@ -1999,26 +2009,15 @@ fn header(
     let mut ui = child(ui, rect.shrink2(vec2(d.px(16.0), 0.0)), Align::Center);
     ui.spacing_mut().item_spacing.x = d.px(12.0);
 
-    let (fg, bg) = t.status(tone);
-    let (chip, _) = ui.allocate_exact_size(vec2(d.px(28.0), d.px(28.0)), Sense::hover());
-    fill(&ui, chip, radius::MD, bg, None);
-    glyph(&ui, chip.center(), icon, d.px(15.0), fg);
-
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(
-            RichText::new(title)
-                .font(Font::title(d))
-                .color(t.text_primary),
-        );
-        ui.label(RichText::new(sub).font(Font::meta(d)).color(t.text_muted));
-    });
-
+    widgets::panel_title(&mut ui, t, d, icon, &title, &sub, 54., tone);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if ui.add(widgets::tool_btn(t, d, ph::X, false)).clicked() {
             state.open = false;
         }
         // 「已用」只在预览扫描在途时摆；其余相位摆一句用不着计时的提示。
+        if ui.available_width() < d.px(204.) {
+            return;
+        }
         match (state.tab, vm) {
             // 「库状态」页不跟着向导走：计时与「关闭窗口不会中断任务」都答非所问，
             // 摆这张表自己的两个数——表里共几个库、其中几个在本期执行范围里。
@@ -2231,6 +2230,28 @@ fn footer(
     ui.spacing_mut().item_spacing.x = d.px(8.0);
 
     let (icon, hint, tone) = footer_hint(vm, state, api_url, execution_blocked);
+    if ui.available_width() < d.px(750.) {
+        let w = ui.available_width();
+        egui::ScrollArea::horizontal()
+            .id_salt("update-compact-footer")
+            .max_width(w)
+            .auto_shrink([false, false])
+            .show(&mut ui, |ui| {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    footer_actions(ui, t, d, execution_blocked, vm, state, cmds);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&hint)
+                                .font(Font::meta(d))
+                                .color(t.text_secondary),
+                        )
+                        .extend(),
+                    )
+                    .on_hover_text(&hint);
+                });
+            });
+        return;
+    }
     let (fg, _) = t.status(tone);
     let (mark, _) = ui.allocate_exact_size(vec2(d.px(14.0), d.px(14.0)), Sense::hover());
     glyph(&ui, mark.center(), icon, d.px(13.0), fg);
@@ -4801,18 +4822,6 @@ fn glyph(ui: &Ui, center: egui::Pos2, text: &str, size: f32, color: Color32) {
 fn mono_at(ui: &Ui, center: egui::Pos2, text: &str, d: Density, color: Color32) {
     let g = layout(ui, text, Font::mono_meta(d));
     ui.painter().galley(center - g.size() / 2.0, g, color);
-}
-
-fn fill(ui: &Ui, rect: Rect, r: u8, bg: Color32, stroke: Option<Color32>) {
-    ui.painter().rect_filled(rect, CornerRadius::same(r), bg);
-    if let Some(s) = stroke {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(r),
-            Stroke::new(1.0_f32, s),
-            StrokeKind::Inside,
-        );
-    }
 }
 
 // ---------------------------------------------------------------- 数与时间

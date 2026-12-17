@@ -6,7 +6,7 @@ use std::sync::Arc;
 mod controls;
 mod inspector;
 mod layout;
-pub(crate) use controls::overlay;
+pub(crate) use controls::{overlay, panel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {

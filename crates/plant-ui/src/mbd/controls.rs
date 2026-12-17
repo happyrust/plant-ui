@@ -3,6 +3,7 @@ use super::{
     inspector::{Inspector, View},
     layout,
 };
+use crate::style::theme_tokens::Font;
 use crate::{
     Cmd,
     style::tokens::{Density, Tokens},
@@ -16,8 +17,9 @@ struct Cache {
     projection: Projection,
     view: Rect,
     uv: Rect,
-    avoid: [Rect; 7],
+    avoid: Vec<Rect>,
     dpi: f32,
+    theme: Tokens,
     options: Options,
     result: layout::Output,
     counts: layout::Counts,
@@ -117,30 +119,30 @@ fn switches(ui: &mut Ui, options: &mut Options) {
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn overlay(
+pub(crate) struct Panel {
+    pub bounds: Rect,
+    state: State,
+    id: egui::Id,
+}
+
+/// 先为管道面板占位，选中工具条和测量卡确定位置后，再给标注文字排版。
+pub(crate) fn panel(
     ui: &mut Ui,
     response: &egui::Response,
-    measuring: bool,
-    slot: egui::layers::ShapeIdx,
     view: Rect,
-    uv: Rect,
-    projection: Option<&Projection>,
     data: &DimensionsVm,
     fixed: [Rect; 6],
-    t: &Tokens,
     d: Density,
-    cmds: &mut Vec<Cmd>,
-) -> (Rect, bool) {
+) -> Option<Panel> {
     let id = response.id.with("pipe-dimensions");
     let cache_id = id.with("layout");
-    let Some(bran) = data.refno() else {
+    if data.refno().is_none() {
         ui.data_mut(|m| {
             m.remove::<Arc<Cache>>(cache_id);
             m.remove::<State>(id);
         });
-        return (Rect::NOTHING, false);
-    };
+        return None;
+    }
     let mut state = ui.data(|m| m.get_temp::<State>(id)).unwrap_or_default();
     // 视口缩小时只自动收起一次，允许用户重新展开浏览明细。
     let small = view.width() < d.px(570.)
@@ -149,22 +151,50 @@ pub(crate) fn overlay(
             .expand(d.px(24.))
             .contains(view.center());
     state.sync(data, small);
-    let old_options = state.options.clone();
-    let expanded = state.expanded;
-    let list = state.inspector.list;
-    let mut over_label = false;
     // 取数和失败时只为状态信息留出空间，避免挡住模型。
     let content_height = match data {
         DimensionsVm::Loading(_) => 64.,
         DimensionsVm::Failed { .. } => 126.,
         DimensionsVm::Ready(r) if r.drawing.records.is_empty() => 104.,
-        _ if list => 380.,
+        _ if state.inspector.list => 380.,
         _ => 304.,
     };
-    let panel = panel_rect(view, fixed, d, state.expanded, content_height);
-    let mut avoid = [Rect::NOTHING; 7];
-    avoid[..6].copy_from_slice(&fixed);
-    avoid[6] = panel;
+    Some(Panel {
+        bounds: panel_rect(view, fixed, d, state.expanded, content_height),
+        state,
+        id,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn overlay(
+    ui: &mut Ui,
+    response: &egui::Response,
+    pointer_reserved: bool,
+    slot: egui::layers::ShapeIdx,
+    view: Rect,
+    uv: Rect,
+    projection: Option<&Projection>,
+    data: &DimensionsVm,
+    panel: Panel,
+    avoid: &[Rect],
+    t: &Tokens,
+    d: Density,
+    cmds: &mut Vec<Cmd>,
+) -> bool {
+    let Some(bran) = data.refno() else {
+        return false;
+    };
+    let Panel {
+        bounds: panel,
+        mut state,
+        id,
+    } = panel;
+    let cache_id = id.with("layout");
+    let old_options = state.options.clone();
+    let expanded = state.expanded;
+    let list = state.inspector.list;
+    let mut over_label = false;
     let mut layout_cache = None;
     let mut summary = String::new();
     let mut detail = String::new();
@@ -186,15 +216,17 @@ pub(crate) fn overlay(
                             && c.uv == uv
                             && c.avoid == avoid
                             && c.dpi == dpi
+                            && c.theme == *t
                     })
                     .unwrap_or_else(|| {
                         let result = layout::draw(
+                            t,
                             &data.drawing,
                             projection,
                             ui.painter(),
                             view,
                             uv,
-                            &avoid,
+                            avoid,
                             state.options.clone(),
                         );
                         let cache = Arc::new(Cache {
@@ -202,8 +234,9 @@ pub(crate) fn overlay(
                             projection: projection.clone(),
                             view,
                             uv,
-                            avoid,
+                            avoid: avoid.to_vec(),
                             dpi,
+                            theme: *t,
                             options: state.options.clone(),
                             counts: result.counts(),
                             result,
@@ -216,7 +249,7 @@ pub(crate) fn overlay(
                     .with_clip_rect(view.intersect(ui.clip_rect()))
                     .set(slot, Shape::Vec(result.shapes.clone()));
                 // 模型悬停按本帧指针位置判定。egui 首次移入 Area 时 hovered 可能晚一帧。
-                if !measuring
+                if !pointer_reserved
                     && panel.is_positive()
                     && !egui::Popup::is_any_open(ui.ctx())
                     && let Some(at) = ui.ctx().pointer_hover_pos()
@@ -271,7 +304,7 @@ pub(crate) fn overlay(
         DimensionsVm::Off => unreachable!(),
     }
     if !panel.is_positive() {
-        return (Rect::NOTHING, false);
+        return false;
     }
     let mut child = ui.new_child(
         UiBuilder::new()
@@ -317,7 +350,8 @@ pub(crate) fn overlay(
                 return;
             }
             ui.add(
-                egui::Label::new(RichText::new(&summary).color(color).size(d.px(11.))).truncate(),
+                egui::Label::new(RichText::new(&summary).color(color).font(Font::meta(d)))
+                    .truncate(),
             )
             .on_hover_text(&detail);
         });
@@ -351,7 +385,7 @@ pub(crate) fn overlay(
                     cmds,
                 );
             });
-            if small
+            if state.small
                 && cmds[before..]
                     .iter()
                     .any(|cmd| matches!(cmd, Cmd::Model(crate::ModelAction::FocusBounds { .. })))
@@ -373,7 +407,7 @@ pub(crate) fn overlay(
                         ui.label(
                             RichText::new(format!("BRAN {bran}"))
                                 .color(t.text_secondary)
-                                .size(d.px(12.)),
+                                .font(Font::body(d)),
                         );
                         if matches!(data, DimensionsVm::Ready(_))
                             && ui.small_button("刷新").clicked()
@@ -387,8 +421,10 @@ pub(crate) fn overlay(
                     }
                     if !detail.is_empty() {
                         ui.add(
-                            egui::Label::new(RichText::new(&detail).size(d.px(11.)).color(color))
-                                .wrap(),
+                            egui::Label::new(
+                                RichText::new(&detail).font(Font::meta(d)).color(color),
+                            )
+                            .wrap(),
                         );
                     }
                 });
@@ -398,7 +434,7 @@ pub(crate) fn overlay(
         ui.ctx().request_repaint();
     }
     ui.data_mut(|m| m.insert_temp(id, state));
-    (panel, over_label)
+    over_label
 }
 
 #[cfg(test)]

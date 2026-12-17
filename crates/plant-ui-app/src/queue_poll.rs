@@ -64,6 +64,7 @@ impl QueuePoll {
             empty.project = std::mem::take(&mut queue.project);
             empty.mdb = std::mem::take(&mut queue.mdb);
             empty.namespace = std::mem::take(&mut queue.namespace);
+            empty.design_dbnums = std::mem::take(&mut queue.design_dbnums);
         }
         *queue = empty;
     }
@@ -446,10 +447,15 @@ mod tests {
         vm.project = "Local".into();
         vm.mdb = "Local MDB".into();
         vm.namespace = "local-ns".into();
+        vm.design_dbnums = vec![8000];
         state.reset_endpoint(&mut vm);
         assert_eq!(vm.project, "Local");
         assert_eq!(vm.mdb, "Local MDB");
         assert_eq!(vm.namespace, "local-ns");
+        assert_eq!(vm.design_dbnums, [8000]);
+        state.observe_tree(None);
+        state.reset_endpoint(&mut vm);
+        assert!(vm.design_dbnums.is_empty());
     }
 
     #[test]

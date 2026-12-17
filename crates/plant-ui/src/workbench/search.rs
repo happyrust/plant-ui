@@ -21,7 +21,7 @@ use egui_phosphor::regular as ph;
 use crate::settings::ReadFaceKind;
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Tokens, radius};
-use crate::vm::{SearchHitVm, SubIndexVm, WorkbenchVm};
+use crate::vm::{SearchHitVm, SubIndexVm, TreeVm, WorkbenchVm};
 use crate::{Cmd, RefU64};
 
 /// 搜索框的绘制状态：输入串与下拉的高亮行。不进 Vm——它们是界面自己的事，
@@ -133,6 +133,14 @@ pub fn search_box(
     }
     let (rect, _) = ui.allocate_exact_size(vec2(width, d.px(26.0)), Sense::hover());
     let id = Id::unique("chrome-search-input");
+    if ui.is_enabled()
+        && ui
+            .ctx()
+            .data_mut(|data| data.remove_temp::<bool>(Id::unique("guide-search")))
+            .unwrap_or_default()
+    {
+        state.summon(None);
+    }
     let summoned = ui.is_enabled() && std::mem::take(&mut state.summon);
     if summoned {
         ui.memory_mut(|m| m.request_focus(id));
@@ -146,10 +154,13 @@ pub fn search_box(
     // 键盘要抢在 TextEdit 前面处理：单行输入自己会吃掉上下键（移光标）与回车
     // （失焦提交），等它处理完再问就什么都不剩了。
     let mut hotkey = None;
+    let composing = crate::settings::shortcuts::composing(ui.ctx());
     // egui surrenders focus at the start of the Esc frame. Consume it here
     // before the dock can interpret it as "clear tree filter".
     if ui.is_enabled()
         && ui.memory(|m| m.top_modal_layer().is_none())
+        && !composing
+        && !vm.shortcuts_blocked
         && (focused || state.open || ui.memory(|m| m.had_focus_last_frame(id)))
     {
         ui.input_mut(|i| {
@@ -164,7 +175,15 @@ pub fn search_box(
             }
         });
     }
-    let text_rect = frame_and_text_rect(ui, t, d, rect, focused, state.input.is_empty());
+    let text_rect = frame_and_text_rect(
+        ui,
+        t,
+        d,
+        rect,
+        focused,
+        state.input.is_empty(),
+        &vm.shortcuts,
+    );
     let hint = if text_rect.width() >= d.px(104.0) {
         "搜索名称或参考号"
     } else {
@@ -193,9 +212,22 @@ pub fn search_box(
         state.open = !state.input.trim().is_empty();
     }
 
+    // TextEdit 会暂时把输入法的预编辑串写入 input。候选词和参考号都要等
+    // 组合结束再解析。提交或取消所在帧仍归输入法，下一帧按最终内容去重。
+    if composing {
+        if response.changed() {
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+
     // 输入一变就发一次查询，两路一起。
     let query = classify(&state.input);
+    // A name lookup can work even when project discovery has failed. Never expose
+    // those hits (or a direct reference) until the project is ready for attributes.
+    let failed = !vm.data_source_ok && matches!(vm.tree, TreeVm::Failed(_));
     match &query {
+        _ if !vm.data_source_ok => state.sent.clear(),
         Query::Name(name) if state.sent != *name => {
             state.sent.clone_from(name);
             cmds.push(Cmd::SearchElements {
@@ -209,11 +241,17 @@ pub fn search_box(
         _ => {}
     }
 
-    let (rows, prefix_rows) = rows_of(vm, &query);
+    let (rows, prefix_rows) = if vm.data_source_ok {
+        rows_of(vm, &query)
+    } else {
+        (Vec::new(), 0)
+    };
     state.cursor = state.cursor.min(rows.len().saturating_sub(1));
 
     let mut picked = None;
+    let mut reconnect = false;
     match hotkey {
+        Some(Hotkey::Submit) if failed && state.open => reconnect = true,
         Some(Hotkey::Move(step)) if !rows.is_empty() => {
             state.cursor = moved(state.cursor, step, rows.len());
             state.open = true;
@@ -250,12 +288,34 @@ pub fn search_box(
                     .inner_margin(egui::Margin::symmetric(0, d.px(4.0) as i8))
                     .shadow(ui.style().visuals.popup_shadow),
             )
-            .show(|ui| dropdown(ui, t, d, vm, &query, &rows, prefix_rows, cursor))
+            .show(|ui| {
+                if vm.data_source_ok {
+                    return dropdown(ui, t, d, vm, &query, &rows, prefix_rows, cursor);
+                }
+                ui.set_min_width(d.px(DROPDOWN_WIDTH));
+                if failed {
+                    note(ui, d, "数据源连接失败，按回车重试", t.danger);
+                    ui.horizontal(|ui| {
+                        ui.add_space(d.px(8.));
+                        reconnect |= ui
+                            .add(crate::style::widgets::button(t, d, "重新连接"))
+                            .clicked();
+                    });
+                } else {
+                    note(ui, d, "正在连接数据源，连接后继续搜索…", t.text_secondary);
+                }
+                None
+            })
             .and_then(|inner| inner.inner);
         state.open = open;
         picked = picked.or(clicked);
     }
 
+    if reconnect {
+        cmds.push(Cmd::Reconnect);
+        state.open = true;
+        ui.memory_mut(|memory| memory.request_focus(id));
+    }
     if let Some(refno) = picked {
         // 定位走命令行 `/名称` 那条既有链路：选中、展开祖先、把行滚进视野。
         cmds.push(Cmd::LocateElement(refno));
@@ -276,6 +336,7 @@ fn frame_and_text_rect(
     rect: Rect,
     focused: bool,
     empty: bool,
+    keys: &crate::settings::shortcuts::Bindings,
 ) -> Rect {
     let cr = CornerRadius::same(radius::MD);
     let painter = ui.painter();
@@ -303,7 +364,11 @@ fn frame_and_text_rect(
     );
     let mut right = rect.right() - pad;
     if empty && !focused && rect.width() >= d.px(196.0) {
-        let key = painter.layout_no_wrap("Ctrl K".to_owned(), Font::mono_micro(d), t.text_muted);
+        let key = painter.layout_no_wrap(
+            keys.label(crate::settings::shortcuts::Action::Search),
+            Font::mono_micro(d),
+            t.text_muted,
+        );
         let size = key.size();
         painter.galley(
             pos2(right - size.x, rect.center().y - size.y / 2.0),
@@ -610,34 +675,104 @@ mod tests {
         vm
     }
 
-    /// 两段拼成一串，前缀在前、子串在后，分界报得准——段界只用来插标注，
-    /// 键盘要能一路穿过去。
+    fn draw_search(
+        ctx: &egui::Context,
+        state: &mut super::State,
+        vm: &WorkbenchVm,
+        events: Vec<egui::Event>,
+    ) -> Vec<crate::Cmd> {
+        draw_with_canvas_focus(ctx, state, vm, events, true)
+    }
+
+    fn draw_with_canvas_focus(
+        ctx: &egui::Context,
+        state: &mut super::State,
+        vm: &WorkbenchVm,
+        events: Vec<egui::Event>,
+        focused: bool,
+    ) -> Vec<crate::Cmd> {
+        use super::{Id, search_box};
+        let mut cmds = Vec::new();
+        ctx.begin_pass(egui::RawInput {
+            events,
+            focused,
+            ..Default::default()
+        });
+        egui::Area::new(Id::unique("search-test")).show(ctx, |ui| {
+            ui.set_width(500.);
+            search_box(
+                ui,
+                &Tokens::light(),
+                Density::Standard,
+                vm,
+                state,
+                &mut cmds,
+            );
+        });
+        ctx.end_pass().textures_delta.clear();
+        cmds
+    }
+
     #[test]
-    fn tree_search_prefills_and_selects_text_then_esc_dismisses_only_search() {
-        use super::{Cmd, Id, Key, Modifiers, State, search_box};
+    fn search_waits_for_ime_commit_and_discards_cancelled_preedit() {
+        for focused in [true, false] {
+            check_composition(focused);
+        }
+    }
+
+    fn check_composition(focused: bool) {
+        use egui::{Event, ImeEvent};
+        use super::{Cmd, State};
         let ctx = egui::Context::default();
         let mut state = State::default();
-        let vm = WorkbenchVm::default();
-        let run = |state: &mut State, events: Vec<egui::Event>| {
-            let mut cmds = Vec::new();
-            ctx.begin_pass(egui::RawInput {
-                events,
-                ..Default::default()
-            });
-            egui::Area::new(Id::unique("search-test")).show(&ctx, |ui| {
-                ui.set_width(500.);
-                search_box(
-                    ui,
-                    &Tokens::light(),
-                    Density::Standard,
-                    &vm,
-                    state,
-                    &mut cmds,
-                );
-            });
-            ctx.end_pass().textures_delta.clear();
-            cmds
+        let vm = WorkbenchVm {
+            data_source_ok: true,
+            ..Default::default()
         };
+        // Web 上焦点会从画布转到隐藏的 input，但同一个 egui 输入框仍在编辑。
+        let run =
+            |state: &mut State, events| draw_with_canvas_focus(&ctx, state, &vm, events, focused);
+        let preedit = |text: &str| {
+            Event::Ime(ImeEvent::Preedit {
+                text: text.into(),
+                active_range_chars: None,
+            })
+        };
+        run(&mut state, vec![]);
+        state.summon(None);
+        run(&mut state, vec![]);
+        for events in [
+            vec![preedit("zhong")],
+            vec![],
+            vec![preedit("中")],
+            vec![],
+            vec![preedit("")],
+            vec![],
+        ] {
+            assert!(run(&mut state, events).is_empty());
+        }
+        assert!(state.input.is_empty());
+        assert!(run(&mut state, vec![preedit("管道")]).is_empty());
+        let mut cmds = run(
+            &mut state,
+            vec![Event::Ime(ImeEvent::Commit("管道".into()))],
+        );
+        cmds.extend(run(&mut state, vec![]));
+        assert!(matches!(&cmds[..], [Cmd::SearchElements { query }] if query == "管道"));
+        assert_eq!(state.input, "管道");
+        assert!(state.open);
+    }
+
+    #[test]
+    fn tree_search_prefills_and_selects_text_then_esc_dismisses_only_search() {
+        use super::{Cmd, Key, Modifiers, State};
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let vm = WorkbenchVm {
+            data_source_ok: true,
+            ..Default::default()
+        };
+        let run = |state: &mut State, events| draw_search(&ctx, state, &vm, events);
         run(&mut state, vec![]); // Area's sizing pass disables input.
         state.summon(Some(" FTUB "));
         let cmds = run(&mut state, vec![]);
@@ -659,6 +794,62 @@ mod tests {
         assert!(!state.open);
         state.summon(None);
         assert!(state.input.is_empty());
+    }
+
+    #[test]
+    fn offline_search_preserves_input_and_retries_before_looking_up_names_or_references() {
+        use super::{Cmd, Id, Key, Modifiers, State, TreeVm, search_box};
+        for input in ["/1RX-345", "=24384/23225"] {
+            let ctx = egui::Context::default();
+            let mut state = State::default();
+            let mut vm = vm_with(input, &[input], &[]);
+            vm.data_source_ok = false;
+            vm.tree = TreeVm::Failed("offline".into());
+            let run = |state: &mut State, vm: &WorkbenchVm, enter| {
+                let mut cmds = Vec::new();
+                let events = if enter {
+                    vec![egui::Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                ctx.begin_pass(egui::RawInput {
+                    events,
+                    ..Default::default()
+                });
+                egui::Area::new(Id::unique("offline-search")).show(&ctx, |ui| {
+                    ui.set_width(500.);
+                    search_box(ui, &Tokens::dark(), Density::Standard, vm, state, &mut cmds);
+                });
+                ctx.end_pass().textures_delta.clear();
+                cmds
+            };
+            run(&mut state, &vm, false);
+            state.summon(Some(input));
+            assert!(run(&mut state, &vm, false).is_empty());
+            assert!(matches!(&run(&mut state, &vm, true)[..], [Cmd::Reconnect]));
+            vm.tree = TreeVm::Loading;
+            assert!(run(&mut state, &vm, false).is_empty());
+            assert_eq!(state.input, input);
+            assert!(state.open);
+            vm.data_source_ok = true;
+            let cmds = run(&mut state, &vm, false);
+            if input.starts_with('/') {
+                assert!(matches!(&cmds[..], [Cmd::SearchElements { query }] if query == input));
+            } else {
+                assert!(cmds.is_empty());
+            }
+            assert!(run(&mut state, &vm, false).is_empty());
+            assert!(matches!(
+                run(&mut state, &vm, true).first(),
+                Some(Cmd::LocateElement(_))
+            ));
+        }
     }
 
     #[test]

@@ -11,6 +11,10 @@ use crate::style::widgets;
 use crate::vm::{PropsVm, TreeVm, WorkbenchVm};
 use crate::{Cmd, RefU64};
 
+mod increment;
+use increment::PreviewGuard;
+pub use increment::{IncrementPreview, TargetSession};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PublishCategory {
     #[default]
@@ -269,6 +273,8 @@ pub struct PublishRequest {
     pub design_phase: DesignPhase,
     pub elements: Vec<PublishElement>,
     pub delete_refnos: Vec<String>,
+    pub reviewed_delete_refnos: Vec<String>,
+    pub preview_targets: Option<Vec<TargetSession>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -325,6 +331,7 @@ pub struct PreviewPayloadLayer {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublishPreviewData {
+    pub increment: Option<IncrementPreview>,
     pub datacenter_layer: String,
     pub elapsed_ms: Option<u64>,
     pub datacenter: PreviewPayloadLayer,
@@ -339,6 +346,7 @@ pub enum PreviewTab {
     Instances,
     Relations,
     Skipped,
+    Increment,
     InputElements,
 }
 
@@ -397,7 +405,7 @@ pub enum PreviewStatus {
     #[default]
     Idle,
     Loading,
-    Ready(PublishPreviewData),
+    Ready(std::sync::Arc<PublishPreviewData>),
     Failed(String),
     Unsupported(String),
 }
@@ -409,6 +417,8 @@ pub struct State {
     pub preview_open: bool,
     pub preview_status: PreviewStatus,
     pub preview_request: Option<PublishRequest>,
+    pub preview_epoch: u64,
+    preview_guard: Option<PreviewGuard>,
     pub preview_tab: PreviewTab,
     pub preview_layer: PreviewLayerChoice,
     pub preview_filter: String,
@@ -474,6 +484,16 @@ impl State {
     }
 
     pub fn start_preview(&mut self) -> Option<Cmd> {
+        if self.pending_request.is_some() || self.submitting {
+            return None;
+        }
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
+        if let Some(guard) = &mut self.preview_guard
+            && guard.matches(&self.request)
+        {
+            // 重新提取失败或被取消时，不能回到未预览的提交路径。
+            guard.stale = true;
+        }
         self.preview_open = true;
         self.preview_selected_instance = None;
         self.preview_instance_sort = None;
@@ -518,10 +538,20 @@ impl State {
     /// 两个入口共用同一份勾选快照，是否等待复查由各自入口决定。
     pub(crate) fn confirmed_request(&self) -> Option<PublishRequest> {
         let mut request = self.pending_request.clone()?;
+        let guard = self.preview_guard.as_ref().filter(|g| g.matches(&request));
+        if self.preview_blocked(&request).is_some() {
+            return None;
+        }
+        request.preview_targets = guard.map(|g| g.targets.clone());
+        request.reviewed_delete_refnos = self
+            .deletion_candidates
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
         request.delete_refnos = self
             .deletion_candidates
             .iter()
-            .filter(|candidate| candidate.selected)
+            .filter(|c| c.selected && !guard.is_some_and(|g| g.suppresses(&c.id)))
             .map(|candidate| candidate.id.clone())
             .collect();
         Some(request)
@@ -591,41 +621,43 @@ pub(crate) fn close_draft(
         return CloseDraft::Keep;
     }
     let mut choice = None;
-    let modal = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - d.px(56.)).clamp(d.px(120.), d.px(366.)));
-        ui.spacing_mut().item_spacing.y = d.px(10.);
-        ui.label(
-            RichText::new(format!("关闭{name}？"))
-                .font(Font::title(d))
-                .color(t.text_primary),
-        );
-        ui.label(
-            RichText::new("还有未提交的内容。保留草稿后，可在本次会话中重新打开继续编辑。")
-                .font(Font::body(d))
-                .color(t.text_secondary),
-        );
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(widgets::button(t, d, "保留草稿").primary())
-                .clicked()
-            {
-                choice = Some(CloseDraft::Keep);
-            }
-            if ui.add(widgets::button(t, d, "继续编辑")).clicked() {
-                choice = Some(CloseDraft::Edit);
-            }
-            if ui.add(widgets::button(t, d, "放弃修改")).clicked() {
-                choice = Some(CloseDraft::Discard);
-            }
+    let modal = egui::Modal::new(id)
+        .frame(widgets::form_frame(t, d))
+        .show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - d.px(56.)).clamp(d.px(120.), d.px(366.)));
+            ui.spacing_mut().item_spacing.y = d.px(10.);
+            ui.label(
+                RichText::new(format!("关闭{name}？"))
+                    .font(Font::title(d))
+                    .color(t.text_primary),
+            );
+            ui.label(
+                RichText::new("还有未提交的内容。保留草稿后，可在本次会话中重新打开继续编辑。")
+                    .font(Font::body(d))
+                    .color(t.text_secondary),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(widgets::button(t, d, "保留草稿").primary())
+                    .clicked()
+                {
+                    choice = Some(CloseDraft::Keep);
+                }
+                if ui.add(widgets::button(t, d, "继续编辑")).clicked() {
+                    choice = Some(CloseDraft::Edit);
+                }
+                if ui.add(widgets::button(t, d, "放弃修改")).clicked() {
+                    choice = Some(CloseDraft::Discard);
+                }
+            });
         });
-    });
     let pending = choice.is_none() && !modal.should_close();
     ctx.data_mut(|m| m.insert_temp(id, pending));
     choice.unwrap_or(CloseDraft::Edit)
 }
 
 pub(crate) fn dialog_size(ctx: &egui::Context, d: Density, width: f32, height: f32) -> egui::Vec2 {
-    let bounds = ctx.content_rect().size() - egui::vec2(d.px(42.), d.px(82.));
+    let bounds = widgets::panel_bounds(ctx, d) - egui::vec2(d.px(18.), d.px(58.));
     egui::vec2(d.px(width), d.px(height)).min(bounds.max(egui::vec2(1., 1.)))
 }
 
@@ -659,15 +691,25 @@ pub(crate) fn project_line(ui: &mut egui::Ui, t: &Tokens, d: Density, project: &
         project
     };
     let summary = format!("{project}  ·  {scope}");
-    ui.add(
-        egui::Label::new(
-            RichText::new(&summary)
-                .font(Font::meta(d))
-                .color(t.text_secondary),
-        )
-        .truncate(),
-    )
-    .on_hover_text(&summary);
+    egui::Frame::new()
+        .fill(t.bg_header)
+        .corner_radius(crate::style::tokens::radius::MD)
+        .inner_margin(egui::Margin::symmetric(
+            d.px(space::S2) as i8,
+            d.px(space::S1) as i8,
+        ))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&summary)
+                        .font(Font::meta_strong(d))
+                        .color(t.text_secondary),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&summary);
+        });
 }
 
 pub fn show(
@@ -688,6 +730,7 @@ pub fn show(
     let mut window_open = state.open;
     let mut cancel = std::mem::take(&mut state.cancel_requested);
     egui::Window::new("普通提资")
+        .frame(widgets::form_frame(tokens, density))
         .id(egui::Id::unique("data-publish-window"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut window_open)
@@ -875,7 +918,8 @@ pub fn show(
                 Layout::right_to_left(Align::Center).with_main_wrap(true),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = space::S2;
-                    let can_submit = !state.submitting
+                    let blocked = state.preview_blocked(&state.request);
+                    let can_submit = blocked.is_none() && !state.submitting
                         && !state.delete_confirmation_open
                         && !state.request.elements.is_empty();
                     let submit = ui.add_enabled(
@@ -887,7 +931,7 @@ pub fn show(
                     if !can_submit {
                         submit
                             .clone()
-                            .on_disabled_hover_text(if state.delete_confirmation_open {
+                            .on_disabled_hover_text(if let Some(why) = blocked { why } else if state.delete_confirmation_open {
                                 "请先关闭确认删除提资窗口"
                             } else if state.submitting {
                                 "正在提交，请稍候"
@@ -902,7 +946,7 @@ pub fn show(
                         }
                         commands.push(state.start_lookup());
                     }
-                    if ui.add(widgets::button(tokens, density, "预览")).clicked()
+                    if ui.add_enabled(state.pending_request.is_none() && !state.submitting, widgets::button(tokens, density, state.preview_label())).clicked()
                         && let Some(cmd) = state.start_preview()
                     {
                         commands.push(cmd);
@@ -997,6 +1041,7 @@ pub(crate) fn show_delete_confirmation(
     let mut close_requested = false;
     let mut confirmed = false;
     egui::Window::new("确认删除提资")
+        .frame(widgets::form_frame(tokens, density))
         .id(egui::Id::unique("data-publish-delete-confirmation"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut open)
@@ -1014,9 +1059,19 @@ pub(crate) fn show_delete_confirmation(
                     visuals.corner_radius = CornerRadius::ZERO;
                 }
 
-                let any_selected = state.deletion_candidates.iter().any(|item| item.selected);
-                let mut all_selected = !state.deletion_candidates.is_empty()
-                    && state.deletion_candidates.iter().all(|item| item.selected);
+                let guard = state.preview_guard.as_ref().filter(|g| {
+                    state
+                        .pending_request
+                        .as_ref()
+                        .is_some_and(|request| g.matches(request))
+                });
+                let suppressed = |id: &str| guard.is_some_and(|g| g.suppresses(id));
+                let mut selectable = state
+                    .deletion_candidates
+                    .iter()
+                    .filter(|c| !suppressed(&c.id));
+                let any_selected = selectable.clone().any(|item| item.selected);
+                let mut all_selected = any_selected && selectable.all(|item| item.selected);
                 let partially_selected = any_selected && !all_selected;
                 if ui
                     .add(
@@ -1026,7 +1081,7 @@ pub(crate) fn show_delete_confirmation(
                     .changed()
                 {
                     for candidate in &mut state.deletion_candidates {
-                        candidate.selected = all_selected;
+                        candidate.selected = all_selected && !suppressed(&candidate.id);
                     }
                 }
 
@@ -1036,11 +1091,13 @@ pub(crate) fn show_delete_confirmation(
                     .corner_radius(CornerRadius::same(radius::MD))
                     .inner_margin(Margin::same(space::S2 as i8))
                     .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(ui.available_width().max(1.), density.px(160.)));
+                        let list_h = (ui.available_height() - density.btn_h() - density.px(24.))
+                            .clamp(density.px(34.), density.px(160.));
+                        ui.set_min_size(egui::vec2(ui.available_width().max(1.), list_h));
                         ScrollArea::vertical()
                             .id_salt("data-publish-delete-candidates")
                             .auto_shrink([false, false])
-                            .max_height(density.px(160.0))
+                            .max_height(list_h)
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 if state.deletion_candidates.is_empty() {
@@ -1048,9 +1105,16 @@ pub(crate) fn show_delete_confirmation(
                                 }
                                 for candidate in &mut state.deletion_candidates {
                                     ui.horizontal_top(|ui| {
-                                        ui.add(egui::Checkbox::without_text(
+                                        let locked = suppressed(&candidate.id);
+                                        ui.add_enabled(!locked, egui::Checkbox::without_text(
                                             &mut candidate.selected,
                                         ));
+                                        if locked {
+                                            ui.colored_label(
+                                                tokens.text_muted,
+                                                "已被接替 · 不删除",
+                                            );
+                                        }
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(&candidate.name)
@@ -1076,10 +1140,17 @@ pub(crate) fn show_delete_confirmation(
                 if confirm.clicked() {
                     confirmed = true;
                 }
-                if ui
-                    .add_enabled(!state.submitting, widgets::button(tokens, density, "取消"))
-                    .clicked()
-                {
+                let cancel =
+                    ui.add_enabled(!state.submitting, widgets::button(tokens, density, "取消"));
+                let was_open = ui
+                    .data_mut(|m| m.get_temp::<u64>(cancel.id))
+                    .unwrap_or_default();
+                let frame = ui.ctx().cumulative_frame_nr();
+                if frame > was_open + 1 && !state.submitting {
+                    cancel.request_focus();
+                }
+                ui.data_mut(|m| m.insert_temp(cancel.id, frame));
+                if cancel.clicked() {
                     close_requested = true;
                 }
             });
@@ -1173,6 +1244,7 @@ pub(crate) fn show_preview(
     }
 
     egui::Window::new("预览提取数据")
+        .frame(widgets::form_frame(tokens, density))
         .id(egui::Id::unique("data-publish-preview-window"))
         .open(&mut open)
         .movable(true)
@@ -1264,6 +1336,7 @@ pub(crate) fn show_preview(
                     (PreviewTab::Instances, format!("提取实例 ({inst_count})")),
                     (PreviewTab::Relations, format!("关联关系 ({rel_count})")),
                     (PreviewTab::Skipped, format!("跳过节点 ({skip_count})")),
+                    (PreviewTab::Increment, "增量变化".to_owned()),
                     (
                         PreviewTab::InputElements,
                         format!("待提资元素 ({})", request.elements.len()),
@@ -1286,7 +1359,7 @@ pub(crate) fn show_preview(
                     let refresh_label = if is_loading { "提取中…" } else { "重新提取" };
                     if ui
                         .add_enabled(
-                            !is_loading,
+                            !is_loading && state.pending_request.is_none() && !state.submitting,
                             widgets::button(tokens, density, refresh_label).loading(is_loading),
                         )
                         .clicked()
@@ -1486,9 +1559,14 @@ pub(crate) fn show_preview(
                     );
                 }
                 PreviewStatus::Ready(data) => {
+                    if state.preview_tab == PreviewTab::Increment {
+                        increment::show(ui, tokens, density, data.increment.as_ref());
+                        return;
+                    }
                     let data = data.clone();
                     let layer = preview_active_layer(&data, state.preview_layer);
                     match state.preview_tab {
+                        PreviewTab::Increment => unreachable!(),
                         PreviewTab::Instances => {
                             preview_instances_tab(ui, tokens, density, layer, state);
                         }
@@ -3043,6 +3121,11 @@ mod tests {
         };
         assert_eq!(request.title, "原始标题");
         assert_eq!(request.delete_refnos, vec!["24383/66458"]);
+        assert_eq!(
+            request.reviewed_delete_refnos,
+            ["24383/66458", "24383/66457"]
+        );
+        assert!(request.preview_targets.is_none());
         assert!(state.submitting);
         assert!(state.pending_request.is_some());
         assert!(state.confirm_publish().is_none());

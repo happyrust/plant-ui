@@ -720,6 +720,7 @@ mod tests {
                 camera_rot: Default::default(),
                 axis_labels: Default::default(),
                 grid_cell_mm: 0.,
+                dimension_labels: Vec::new(),
                 dimension_projection: None,
                 hole_labels: Vec::new(),
                 background: None,
@@ -796,6 +797,7 @@ mod tests {
     fn room_visits_restore_the_first_camera_and_forget_it_on_exit() {
         scene_test(|scene, rx| {
             let pose = |z| CameraPose {
+                ortho_height: None,
                 position: [1., 2., z],
                 rotation: [0., 0., 0., 1.],
                 focus: [0.; 3],

@@ -176,7 +176,7 @@ pub enum Req {
     /// 懒加载某节点的直接子层。
     Children(RefU64),
     /// 选中元素的 UI 属性表。
-    Props(RefU64),
+    Props(RefU64, u64),
     /// 选中元素的房间归属（右键「查看所属房间」子菜单与「房间」页签共用），
     /// 与 `Props` 同拍预取。经读面（ADR-0035）；`seq` 由宿主递增，原样带回 `Evt::ElementRooms`。
     /// `noun` 是模型树上已知的类型，库供数靠它拒层级容器（平表化库里 `pe` 常缺这一行）。
@@ -428,6 +428,8 @@ pub enum Req {
     OlderTasks { base: String, before: String },
     /// 增量记录页「变化清单」：`GET /tasks/{id}/changes`。
     TaskChanges { base: String, task_id: String },
+    IncrementWindows { base: String, check: plant_ui::increment_view::WindowCheck },
+    IncrementView { base: String, query: plant_ui::increment_view::Query },
     /// 暂停 / 恢复出队。
     QueueSetPaused { base: String, paused: bool },
     /// 复活一行死信。它不排新的数据批次，结果一律等下一拍轮询。
@@ -443,11 +445,13 @@ pub enum Req {
         request: PublishRequest,
     },
     PreviewDataPublish {
+        epoch: u64,
         base: String,
         request: PublishRequest,
     },
     /// 向数据中心（rs-server）查询当前已登录用户（`/get_user`）。
     FetchCurrentUser {
+        epoch: u64,
         base: String,
     },
     /// 并发查询模型后端 (`/api/v1/health`) 与数据服务 (`/api/metadata/meta`) 的版本号。
@@ -486,6 +490,16 @@ pub enum Req {
     /// 不走读面：树是 gen-model 服务端聚合的（ADR 0068：单元根派生、跨房去重、直段补全），库供数没有
     /// 第二条路（计划 D2）——库供数下宿主不发这条，面板显一句注释。`epoch` 认帧：刷新 / 重连之后晚到的旧清单丢。
     SpatialRooms { epoch: u64 },
+    /// 范围查询及其按需明细，查询快照独立于在册房间树。
+    SpatialRange {
+        serial: u64,
+        job: Box<plant_ui::room_range::Search>,
+    },
+    SpatialMeasure {
+        epoch: u64,
+        source: RefU64,
+        target: RefU64,
+    },
     /// 一间房的层级树，或按 `only` 补一组叶子（`GET /api/v1/spatial/rooms/{a_b}/tree?tubes=1[&unit=|&other_noun=]`）。
     SpatialRoomTree {
         epoch: u64,
@@ -544,6 +558,18 @@ pub struct ReadyInfo {
     pub site_dbs: Vec<(u32, String)>,
 }
 
+impl From<&ReadyInfo> for Scope {
+    fn from(info: &ReadyInfo) -> Self {
+        Self {
+            project: info.project.clone(),
+            ns: info.ns.clone(),
+            mdb: info.mdb.clone(),
+            dbnums: info.db_nums.clone(),
+            cache_versions: info.cache_versions.clone(),
+        }
+    }
+}
+
 pub enum Evt {
     SubtreeBounds {
         epoch: u64,
@@ -552,7 +578,7 @@ pub enum Evt {
     },
     Ready(anyhow::Result<ReadyInfo>),
     Children(RefU64, anyhow::Result<TreeLevel>),
-    Props(RefU64, anyhow::Result<Vec<plant_ui_data::Attr>>),
+    Props(RefU64, u64, anyhow::Result<Vec<plant_ui_data::Attr>>),
     /// 构件的房间归属，已分型。`refno` / `seq` 原样带回：宿主只采纳「仍是主选中、且是最后一次问的」
     /// 那一份，重试前发出的旧问题晚到也盖不掉新答案。
     ElementRooms {
@@ -601,7 +627,12 @@ pub enum Evt {
         done: usize,
         total: usize,
     },
-    /// 眼睛那一臂查 records 的进度（库供数每根一步；服务供数只有收尾那一拍）。
+    /// 一个窗口的结果一起交付，避免原生端在发送过程中只拿一部分目标取景。
+    ModelScopeBatch(
+        u64,
+        Vec<(RefU64, anyhow::Result<crate::model_update_api::ModelRecords>)>,
+    ),
+    /// 范围查询进度。多目标服务查询按协议批次汇报，组装完毕再交付模型。
     ModelScopeProgress {
         epoch: u64,
         target: RefU64,
@@ -711,6 +742,8 @@ pub enum Evt {
     OlderTasks(anyhow::Result<plant_ui::task_queue::TaskList>),
     /// 一条任务的元素级变化清单（带 task_id，失败也要知道是谁的）。
     TaskChanges(String, anyhow::Result<plant_ui::task_queue::TaskChanges>),
+    IncrementWindows(u64, anyhow::Result<plant_ui::increment_view::WindowUpdate>),
+    IncrementView(u64, anyhow::Result<plant_ui::increment_view::Report>),
     /// 暂停 / 恢复的回执。真值仍以下一次轮询的快照为准，这里只负责把失败说出来。
     QueueSetPaused(bool, anyhow::Result<()>),
     /// 复活死信的回执，带上是哪一个根。真值同样等下一拍快照。
@@ -719,12 +752,15 @@ pub enum Evt {
         PublishRequest,
         anyhow::Result<crate::data_publish_api::SubmitResult>,
     ),
-    DataPublishPreview(anyhow::Result<plant_ui::data_publish::PublishPreviewData>),
+    DataPublishPreview(
+        u64,
+        anyhow::Result<plant_ui::data_publish::PublishPreviewData>,
+    ),
     DataPublishDeletions(anyhow::Result<Vec<plant_ui::data_publish::DeletionCandidate>>),
     RoomCodePublish(anyhow::Result<crate::data_publish_api::SubmitResult>),
     /// 新入口「三维数据提资」的回包，见 `data_handover`。
     DataHandover(crate::data_handover::Evt),
-    CurrentUser(anyhow::Result<Option<crate::startup::AuthUser>>),
+    CurrentUser(u64, anyhow::Result<Option<crate::startup::AuthUser>>),
     ServiceVersions {
         backend_health: Result<plant_ui::task_queue::Health, String>,
         data_service: Result<crate::data_publish_api::DataServiceMeta, String>,
@@ -750,6 +786,15 @@ pub enum Evt {
     SpatialRoomCounts {
         epoch: u64,
         response: plant_ui::room_tree::RoomsResponse,
+    },
+    /// 范围查询回包，通过序号丢弃切换项目后晚到的结果。
+    SpatialRange {
+        serial: u64,
+        result: Result<plant_ui::room_range::Response, String>,
+    },
+    SpatialMeasure {
+        epoch: u64,
+        result: Result<plant_ui::room_range::Measurement, String>,
     },
     /// 一间房的树 / 一组叶子回包。`room` / `only` 原样带回：宿主按它们找到是哪个节点在等。
     SpatialRoomTree {
@@ -932,6 +977,30 @@ async fn get_work(
     })
 }
 
+/// 新连接必须使用独立的索引句柄。即使新库为空、离线或建索引失败，也不能命中旧库。
+async fn publish_connection(
+    face: &ReadFace,
+    result: anyhow::Result<ReadyInfo>,
+    evt_tx: &mpsc::Sender<Evt>,
+    ctx: &egui::Context,
+) -> (Scope, SearchIndex) {
+    let scope = result.as_ref().map(Scope::from).unwrap_or_default();
+    let index = SearchIndex::default();
+    let _ = evt_tx.send(Evt::Ready(result));
+    ctx.request_repaint();
+    if !scope.project.is_empty() {
+        face.refresh_search_index(
+            index.clone(),
+            scope.clone(),
+            false,
+            evt_tx.clone(),
+            ctx.clone(),
+        )
+        .await;
+    }
+    (scope, index)
+}
+
 /// 启动序列只依赖当前供数模式的读面（工程标识 + SITE 根层并发取）；镜像离线不阻断
 /// 树、属性与三维。
 async fn ready(face: &ReadFace) -> anyhow::Result<ReadyInfo> {
@@ -941,6 +1010,10 @@ async fn ready(face: &ReadFace) -> anyhow::Result<ReadyInfo> {
         face.group_roots(),
     );
     let (identity, sites, site_dbs) = core?;
+    anyhow::ensure!(
+        !identity.project.trim().is_empty(),
+        "数据源未返回项目名称，请重新连接"
+    );
     let observed_at = chrono::Utc::now();
     Ok(ReadyInfo {
         project: identity.project,
@@ -1202,9 +1275,9 @@ async fn handle_read(
             let r = face.children_resolved(refno).await;
             let _ = evt_tx.send(Evt::Children(refno, r));
         }
-        Req::Props(refno) => {
+        Req::Props(refno, sequence) => {
             let r = face.props(refno, &scope).await;
-            let _ = evt_tx.send(Evt::Props(refno, r));
+            let _ = evt_tx.send(Evt::Props(refno, sequence, r));
         }
         Req::ElementRooms { refno, noun, seq } => {
             let outcome = face.element_rooms(refno, noun.as_deref(), &scope).await;
@@ -1615,6 +1688,14 @@ async fn handle_read(
             let result = crate::model_update_api::tasks_before(&base, &before).await;
             let _ = evt_tx.send(Evt::OlderTasks(result));
         }
+        Req::IncrementWindows { base, check } => {
+            let result = crate::model_update_api::increment_windows(&base, &check).await;
+            let _ = evt_tx.send(Evt::IncrementWindows(check.id, result));
+        }
+        Req::IncrementView { base, query } => {
+            let result = crate::model_update_api::increment_view(&base, &query).await;
+            let _ = evt_tx.send(Evt::IncrementView(query.id, result));
+        }
         Req::TaskChanges { base, task_id } => {
             let result = crate::model_update_api::task_changes(&base, &task_id).await;
             let _ = evt_tx.send(Evt::TaskChanges(task_id, result));
@@ -1652,9 +1733,13 @@ async fn handle_read(
             let result = crate::data_publish_api::submit(&base, &request).await;
             let _ = evt_tx.send(Evt::DataPublish(request, result));
         }
-        Req::PreviewDataPublish { base, request } => {
+        Req::PreviewDataPublish {
+            epoch,
+            base,
+            request,
+        } => {
             let result = crate::data_publish_api::preview(&base, &request).await;
-            let _ = evt_tx.send(Evt::DataPublishPreview(result));
+            let _ = evt_tx.send(Evt::DataPublishPreview(epoch, result));
         }
         Req::DataHandover(req) => {
             // 检查是一批批问的，问到一半的进度从这里回；被窗口作废的那一次不回包。
@@ -1666,9 +1751,9 @@ async fn handle_read(
                 let _ = evt_tx.send(Evt::DataHandover(evt));
             }
         }
-        Req::FetchCurrentUser { base } => {
+        Req::FetchCurrentUser { base, epoch } => {
             let result = crate::data_publish_api::fetch_current_user(&base).await;
-            let _ = evt_tx.send(Evt::CurrentUser(result));
+            let _ = evt_tx.send(Evt::CurrentUser(epoch, result));
         }
         Req::FetchServiceVersions {
             model_base,
@@ -1728,6 +1813,43 @@ async fn handle_read(
             {
                 let _ = evt_tx.send(Evt::SpatialRoomCounts { epoch, response });
             }
+        }
+        Req::SpatialMeasure { epoch, source, target } => {
+            let identity = crate::spatial_api::Identity {
+                project: scope.project,
+                mdb: scope.mdb,
+                namespace: scope.ns,
+            };
+            let result = crate::spatial_api::clearance(
+                &crate::model_update_api::base_url(),
+                &identity,
+                source,
+                target,
+            ).await;
+            let _ = evt_tx.send(Evt::SpatialMeasure { epoch, result });
+        }
+        Req::SpatialRange { serial, mut job } => {
+            use plant_ui::room_range::Origin;
+            // 选中项没有可用子树盒时保留编号，交给空间索引解析中心。
+            if let Origin::Selected(r) = job.query.origin
+                && let Ok(bounds) = face.subtree_bounds(r, &scope).await
+            {
+                job.query.origin = Origin::Point(std::array::from_fn(|i| {
+                    (f64::from(bounds.min_mm[i]) + f64::from(bounds.max_mm[i])) * 0.5
+                }));
+            }
+            let identity = crate::spatial_api::Identity {
+                project: scope.project.clone(),
+                mdb: scope.mdb.clone(),
+                namespace: scope.ns.clone(),
+            };
+            let result = crate::spatial_api::search(
+                &crate::model_update_api::base_url(),
+                &identity,
+                &job,
+            )
+            .await;
+            let _ = evt_tx.send(Evt::SpatialRange { serial, result });
         }
         Req::SpatialRoomTree { epoch, room, only } => {
             let identity = crate::spatial_api::Identity {
@@ -2069,6 +2191,43 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
                         mdb,
                         namespace,
                     } => {
+                        // 普通房间一次交付完整包围盒。超大房间分窗，限制同时保留的范围结果。
+                        if targets.len() > 1
+                            && split_sites.is_empty()
+                            && !crate::sim::enabled()
+                            && let ReadFace::Service(service) = model_face.as_ref()
+                        {
+                            let identity = ServiceIdentity {
+                                base: &base,
+                                project: &project,
+                                mdb: &mdb,
+                                namespace: &namespace,
+                            };
+                            const WINDOW: usize = 1024;
+                            for (index, chunk) in targets.chunks(WINDOW).enumerate() {
+                                let mut progress = |done: usize, total: usize| {
+                                    if done > 0
+                                        && done < total
+                                        && done.is_multiple_of(crate::model_update_api::MAX_MODEL_RECORDS_ROOTS)
+                                    {
+                                        let _ = model_evt_tx.send(Evt::ModelScopeProgress {
+                                            epoch,
+                                            target: chunk[0],
+                                            done: index * WINDOW + done,
+                                            total: targets.len(),
+                                        });
+                                        model_ctx.request_repaint();
+                                    }
+                                };
+                                let results = service.model_scopes(chunk, identity, &mut progress).await;
+                                let batch = chunk.iter().copied().zip(results).collect();
+                                if model_evt_tx.send(Evt::ModelScopeBatch(epoch, batch)).is_err() {
+                                    return;
+                                }
+                                model_ctx.request_repaint();
+                            }
+                            continue;
+                        }
                         for target in targets {
                             // 顶层 SITE 拆成 ZONE 取（计划 T1）：只对宿主点名的那几个；其余目标
                             // 仍是一个祖先一发。
@@ -2141,39 +2300,16 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
         // sim 模式：整个数据线程改由进程内引擎供数——假身份直接 Ready，
         // 后续请求全部路由到剧本状态机，WS 同形明细由 pump 推送。
         let mut sim_engine = crate::sim::Engine::from_env();
-        // 子串索引的把手与它的取材范围。范围跟着 `Ready` 走——重连之后当前 MDB
-        // 可能就不是原来那个了，索引也得跟着换目录。
-        let index = SearchIndex::default();
-        let mut scope = Scope::default();
         let started = match sim_engine.as_ref() {
             Some(engine) => Ok(engine.ready_info()),
             None => ready(&face).await,
         };
-        if let Ok(info) = started.as_ref() {
-            scope = Scope {
-                project: info.project.clone(),
-                ns: info.ns.clone(),
-                mdb: info.mdb.clone(),
-                dbnums: info.db_nums.clone(),
-                cache_versions: info.cache_versions.clone(),
-            };
-        }
-        let _ = evt_tx.send(Evt::Ready(started));
-        ctx.request_repaint();
+        let (mut scope, mut index) = publish_connection(&face, started, &evt_tx, &ctx).await;
 
         // 在途的交互读。FuturesUnordered 让它们在同一个任务里**并发**推进：
         // 不需要按请求 spawn（wasm 上也没有 tokio::spawn 可用），一条慢查询
         // 也不再把整条桥堵成串行（模型加载在此之前就已单独分道）。
         let mut inflight: FuturesUnordered<InflightQuery> = FuturesUnordered::new();
-        // 子串索引的启动态由读面决定：服务供数没有本地索引可开，报 Off。
-        face.refresh_search_index(
-            index.clone(),
-            scope.clone(),
-            false,
-            evt_tx.clone(),
-            ctx.clone(),
-        )
-        .await;
         loop {
             while let Ok(req) = req_rx.try_recv() {
                 // 模型实例冷加载在大库上可达 88 秒，且 Replace / Scopes 之间有
@@ -2223,17 +2359,8 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
                         plant_ui_data::invalidate_all().await;
                         face.invalidate().await;
                         let reconnected = ready(&face).await;
-                        if let Ok(info) = reconnected.as_ref() {
-                            scope = Scope {
-                                project: info.project.clone(),
-                                ns: info.ns.clone(),
-                                mdb: info.mdb.clone(),
-                                dbnums: info.db_nums.clone(),
-                                cache_versions: info.cache_versions.clone(),
-                            };
-                        }
-                        let _ = evt_tx.send(Evt::Ready(reconnected));
-                        ctx.request_repaint();
+                        (scope, index) =
+                            publish_connection(&face, reconnected, &evt_tx, &ctx).await;
                     }
                     // 热切（ADR-0026）：与重连同一副骨架，多两步——换掉手上的面、
                     // 叫模型通道同拍换。排干在途的理由同上：旧面上晚到的回包不该落在
@@ -2247,26 +2374,7 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
                         // 模型通道停了就没有三维可言，那条路上的失败由后续装载自己报。
                         let _ = model_tx.send(ModelLoad::Switch(kind));
                         let switched = ready(&face).await;
-                        if let Ok(info) = switched.as_ref() {
-                            scope = Scope {
-                                project: info.project.clone(),
-                                ns: info.ns.clone(),
-                                mdb: info.mdb.clone(),
-                                dbnums: info.db_nums.clone(),
-                                cache_versions: info.cache_versions.clone(),
-                            };
-                        }
-                        let _ = evt_tx.send(Evt::Ready(switched));
-                        ctx.request_repaint();
-                        // 子串索引的状态跟着面走：库供数要开 / 建，服务供数报 Off。
-                        face.refresh_search_index(
-                            index.clone(),
-                            scope.clone(),
-                            false,
-                            evt_tx.clone(),
-                            ctx.clone(),
-                        )
-                        .await;
+                        (scope, index) = publish_connection(&face, switched, &evt_tx, &ctx).await;
                     }
                     Req::GetWork {
                         branches,
@@ -2474,7 +2582,7 @@ mod tests {
     #[test]
     fn property_requests_go_through_the_read_face() {
         let branch = body()
-            .split_once("Req::Props(refno) =>")
+            .split_once("Req::Props(refno, sequence) =>")
             .expect("property request branch")
             .1
             .split_once("Req::ElementRooms")
@@ -2796,7 +2904,7 @@ mod tests {
             .split_once("Req::PipeDimensions { epoch, refno } =>")
             .expect("尺寸标注那一臂")
             .1
-            .split_once("Req::Reconnect")
+            .split_once("Req::SpatialRooms { epoch } =>")
             .expect("下一臂")
             .0;
         assert!(arm.contains("crate::mbd_api::pipe_dimensions("));
@@ -3071,8 +3179,8 @@ mod tests {
                     && namespace == "plant"
         ));
         assert!(matches!(
-            route_model_load(Req::Props(RefU64::default()), &model_tx),
-            Ok(Some(Req::Props(_)))
+            route_model_load(Req::Props(RefU64::default(), 1), &model_tx),
+            Ok(Some(Req::Props(..)))
         ));
         assert!(matches!(
             route_model_load(Req::Children(RefU64::default()), &model_tx),

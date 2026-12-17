@@ -25,9 +25,9 @@ pub enum HolePickPoll {
     /// 还在等（对话框弹着 / 文件读着）——宿主该安排下一帧再问。
     Waiting,
     /// 这趟结束、没拿到文件（取消 / 线程断了）——宿主撤掉选择器。
-    // 浏览器端没有「取消」事件，这个变体只在原生端构造。
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Finished,
+    #[cfg(target_arch = "wasm32")]
+    Failed,
 }
 
 /// 文件选择器的运行态（原生端）。对话框开在独立线程上。
@@ -88,9 +88,10 @@ struct HoleFilePickInner {
     input: web_sys::HtmlInputElement,
     /// change 回调里读完的文件落在这里，宿主每帧取走。读盘是异步的，
     /// 回调和轮询两头都要摸它，套一层 `Rc<RefCell<_>>`。
-    pending: std::rc::Rc<std::cell::RefCell<Option<(String, Vec<u8>)>>>,
+    pending: std::rc::Rc<std::cell::RefCell<Option<HolePickPoll>>>,
     /// 监听器的闭包必须活着事件才会来，留一格自己拿着。
     _on_change: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+    _on_cancel: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -118,6 +119,7 @@ impl HoleFilePick {
             wasm_bindgen::closure::Closure::wrap(Box::new(move |_: web_sys::Event| {
                 // 同一个文件再选一次要再触发 change：读完把 value 清掉。
                 let Some(file) = input.files().and_then(|files| files.get(0)) else {
+                    *pending.borrow_mut() = Some(HolePickPoll::Finished);
                     return;
                 };
                 let name = file.name();
@@ -128,9 +130,11 @@ impl HoleFilePick {
                     match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
                         Ok(buffer) => {
                             let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-                            *pending.borrow_mut() = Some((name, bytes));
+                            *pending.borrow_mut() =
+                                Some(HolePickPoll::Picked(PickedHoleFile::Bytes { name, bytes }));
                         }
                         Err(error) => {
+                            *pending.borrow_mut() = Some(HolePickPoll::Failed);
                             web_sys::console::error_1(
                                 &format!("读取虚拟孔洞表失败：{error:?}").into(),
                             );
@@ -143,12 +147,22 @@ impl HoleFilePick {
         input
             .add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref())
             .ok()?;
+        let on_cancel = {
+            let pending = pending.clone();
+            wasm_bindgen::closure::Closure::wrap(Box::new(move |_: web_sys::Event| {
+                *pending.borrow_mut() = Some(HolePickPoll::Finished);
+            }) as Box<dyn FnMut(web_sys::Event)>)
+        };
+        input
+            .add_event_listener_with_callback("cancel", on_cancel.as_ref().unchecked_ref())
+            .ok()?;
         input.click();
         Some(Self {
             inner: SendSync(HoleFilePickInner {
                 input,
                 pending,
                 _on_change: on_change,
+                _on_cancel: on_cancel,
             }),
         })
     }
@@ -156,8 +170,8 @@ impl HoleFilePick {
     /// 取走 change 回调里读完的文件。没读完时催下一帧再来——
     /// `spawn_local` 的 future 落地不叫醒 egui，不催就睡死过去。
     pub fn poll(&mut self, ctx: &egui::Context) -> HolePickPoll {
-        if let Some((name, bytes)) = self.inner.0.pending.borrow_mut().take() {
-            return HolePickPoll::Picked(PickedHoleFile::Bytes { name, bytes });
+        if let Some(event) = self.inner.0.pending.borrow_mut().take() {
+            return event;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
         HolePickPoll::Waiting

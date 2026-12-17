@@ -244,6 +244,7 @@ fn fail(tree: &mut RoomTreeModel, id: RoomNodeId, reason: &str) -> String {
 
 impl App {
     pub(super) fn reset_room_tree(&mut self) {
+        self.reset_spatial();
         self.room_tree_actions.reset(&mut self.room_tree);
         self.room_tree_confirm = None;
         self.room_tree_reveal = None;

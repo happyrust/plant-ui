@@ -17,7 +17,7 @@ use egui_phosphor::regular as ph;
 use crate::Cmd;
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Status, Tokens, radius, space};
-use crate::style::widgets::{button, status_tag, tool_btn};
+use crate::style::widgets::{self, button, status_tag, tool_btn};
 use crate::virtual_hole::VirtualHoleStatus;
 use crate::vm::{VirtualHoleRowVm, VirtualHoleTargetVm, WorkbenchVm};
 
@@ -27,20 +27,64 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
         ui.set_min_size(ui.available_size());
         ui.spacing_mut().item_spacing.y = 0.0;
         if vh.holes.is_empty() && vh.row_errors.is_empty() {
-            egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = d.px(8.);
-                ui.label(RichText::new("导入虚拟孔洞表").font(Font::strong(d)).color(t.text_primary));
-                ui.label(RichText::new("选择 AMS 提资表（xlsx / csv）。按 RelyItemREF 匹配实体后可预览开孔效果。")
-                    .font(Font::meta(d)).color(t.text_secondary));
-                if ui.add_enabled(vm.data_source_ok, button(t,d,"选择文件").icon(ph::FILE_XLS).primary())
-                    .on_disabled_hover_text("连接数据源后可导入").clicked() {
-                    cmds.push(Cmd::ImportVirtualHoles);
-                }
-                ui.label(RichText::new(if vm.data_source_ok {
-                    "预览只改变内存中的网格。清除预览可恢复原始网格，保留导入记录。"
-                } else { "请先连接数据源。" }).font(Font::meta(d)).color(t.text_muted));
-            });
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::same(d.px(space::S3) as i8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = d.px(space::S2);
+                            ui.label(
+                                RichText::new("导入虚拟孔洞表")
+                                    .font(Font::title(d))
+                                    .color(t.text_primary),
+                            );
+                            if let Some(error) = &vm.hole_import_error {
+                                widgets::notice(ui, t, d, Status::Error, "导入失败", error);
+                            } else {
+                                widgets::notice(
+                                    ui,
+                                    t,
+                                    d,
+                                    Status::Info,
+                                    "支持 xlsx 和 csv",
+                                    "选择 AMS 提资表。通过 RelyItemREF 匹配实体后可预览开孔效果。",
+                                );
+                            }
+                            let label = if vm.hole_import_error.is_some() {
+                                "重新选择文件"
+                            } else {
+                                "选择文件"
+                            };
+                            if ui
+                                .add_enabled(
+                                    vm.data_source_ok && !vm.hole_picking,
+                                    button(t, d, label)
+                                        .icon(ph::FILE_XLS)
+                                        .primary()
+                                        .loading(vm.hole_picking),
+                                )
+                                .on_disabled_hover_text(if vm.hole_picking {
+                                    "等待选择文件"
+                                } else {
+                                    "连接数据源后可导入"
+                                })
+                                .clicked()
+                            {
+                                cmds.push(Cmd::ImportVirtualHoles);
+                            }
+                            ui.label(
+                                RichText::new(if vm.data_source_ok {
+                                    "清除预览会恢复原始网格，导入记录会保留。"
+                                } else {
+                                    "请先连接数据源。"
+                                })
+                                .font(Font::meta(d))
+                                .color(t.text_muted),
+                            );
+                        });
+                });
             return;
         }
         toolbar(ui, t, d, vm, cmds);
@@ -49,6 +93,10 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                if let Some(error) = &vm.hole_import_error {
+                    widgets::notice(ui, t, d, Status::Error, "导入失败，原记录已保留", error);
+                    ui.add_space(d.px(space::S2));
+                }
                 if !vh.row_errors.is_empty() {
                     section_header(ui, t, d, "解析错误", &vh.row_errors.len().to_string());
                     for (line, message) in &vh.row_errors {
@@ -82,8 +130,17 @@ fn toolbar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
             ui.spacing_mut().item_spacing = vec2(d.px(4.), d.px(4.));
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(vm.data_source_ok, button(t, d, "导入").icon(ph::FILE_XLS))
-                    .on_disabled_hover_text("连接数据源后可导入")
+                    .add_enabled(
+                        vm.data_source_ok && !vm.hole_picking,
+                        button(t, d, "导入")
+                            .icon(ph::FILE_XLS)
+                            .loading(vm.hole_picking),
+                    )
+                    .on_disabled_hover_text(if vm.hole_picking {
+                        "等待选择文件"
+                    } else {
+                        "连接数据源后可导入"
+                    })
                     .on_hover_text("选择 xlsx / csv 提资表")
                     .clicked()
                 {

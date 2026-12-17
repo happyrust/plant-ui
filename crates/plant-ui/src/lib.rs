@@ -9,6 +9,7 @@ pub mod data_publish_check;
 pub mod fonts;
 pub mod help;
 pub mod increment_records;
+pub mod increment_view;
 pub mod manual_data_publish;
 pub mod mbd;
 pub mod model_mutation;
@@ -16,6 +17,7 @@ pub mod model_update;
 pub mod pbs_tree;
 pub mod project_picker;
 pub mod room_browser;
+pub mod room_range;
 pub mod room_tree;
 pub mod settings;
 /// Spooling 面板的动作与纯计算。数据查询在 `plant_ui_data::spooling`，
@@ -186,8 +188,11 @@ pub enum CameraGesture {
 ///
 /// 导航历史记的就是它——「回到上一次操作的地方」里的「地方」有一半是相机。
 /// 三个量缺一不可：只记姿态回不到原位，只记位置转起来会绕错心。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CameraPose {
+    /// Vertical span in world units. None selects a perspective camera.
+    #[serde(default)]
+    pub ortho_height: Option<f32>,
     pub position: [f32; 3],
     /// 四元数 `(x, y, z, w)`。
     pub rotation: [f32; 4],
@@ -595,6 +600,7 @@ pub enum Cmd {
     /// 与 `SnapView` 走同一条 0.3s 插值动画，中途任何手势立即让位。绘制层不会发它
     /// ——它和 `ResizeViewport` / `SetViewportGrid` 一样，只是借这条队列过路。
     RestoreCamera(CameraPose),
+    ToggleProjection,
     /// 模型树上的选择集变更（Ctrl 加减 / Shift 区间）。
     ///
     /// 绘制层算好**结果**整体交出，而不是发「加了谁减了谁」：区间要按可见行序算，
@@ -603,9 +609,12 @@ pub enum Cmd {
     /// 定位到元素：选中它、把树上挡着的祖先一路展开、再把行滚进视野。
     /// 与 `SelectElement` 分开，是因为树上点行本来就看得见，不该跟着跳。
     LocateElement(aios_core::RefU64),
+    /// Reveal the canonical path without changing the selection or camera.
+    RevealTree(aios_core::RefU64),
+    InspectReference(aios_core::RefU64),
     /// 展开 / 折叠模型树节点；子层未加载时由 App 侧懒加载。
     ToggleExpand(aios_core::RefU64),
-    FilterTree(String),
+    FilterTree(String, workbench::tree::TreeScope),
     /// 属性面板提交了一次改值（回车或失焦）。`attr` 是真实属性名，
     /// `value` 是已按类型校验过的显示串。
     EditAttr {
@@ -663,6 +672,7 @@ pub enum Cmd {
     /// （专业 / 单元类型 / 其他构件）没有 refno，模型树那套按 refno 的命令套不上。宿主把节点下的
     /// refno 收齐（单元级及以上连所属 BRAN）再转成既有的 [`ModelAction`]，没有第二套显隐路径。
     RoomTree(room_tree::RoomTreeAction),
+    Spatial(room_range::Action),
     /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0037）的动作：取根 / 取一层、展开、过滤、点选、
     /// 显隐 / 聚焦 / 隔离 / 加载。节点身份是服务端的 [`pbs_tree::PbsNodeId`]（骨架节点没有 refno）；宿主问服务端
     /// 要到节点下的构件 refno 再转成既有的 [`ModelAction`]，没有第二套显隐路径。
@@ -742,6 +752,7 @@ pub enum Cmd {
     OpenAbout,
     /// 手动刷新模型后端与数据服务版本信息。
     RefreshVersions,
+    RefreshAccount,
     /// 打开三维数据发布任务窗。
     OpenDataPublish,
     OpenManualDataPublish,
@@ -804,6 +815,12 @@ pub enum Cmd {
     /// 增量记录页展开明细里「变化清单」：按需取这一批的元素级清单 `GET /tasks/{id}/changes`
     /// （gen-model 2026-10-24 W3）。回包进 `task_queue::Vm::changes`，取过就留着。
     LoadTaskChanges(String),
+    /// 在增量记录中查看指定 SITE 的历史变化，只读。
+    ViewSiteChanges(RefU64),
+    /// 未启用队列监视时，仅在增量筛选页按需检查当前库的入库进度。
+    LoadIncrementWindows(increment_view::WindowCheck),
+    /// 仅读取历史保存窗口，切换查询时旧响应作废。
+    LoadIncrementView(increment_view::Query),
     /// 复活一行死信。自动路径到了重试上限就永不再碰它，人按这一下是**唯一**的出路。
     ///
     /// 它不排新的数据批次：服务端只把这一行的 `attempts` 清零、`revision` 加一，
@@ -817,7 +834,7 @@ pub enum Cmd {
     ReconnectQueueFeed,
     /// 点击三维视口；坐标是离屏渲染纹理的归一化 UV。
     /// 测量态下宿主把它当取点，否则当模型拾取——判断哪一种归宿主。
-    PickViewport([f32; 2]),
+    PickViewport(vm::PickRequest),
     /// A confirmed viewport choice. A preview never edits the selection.
     ChooseViewport {
         refno: RefU64,

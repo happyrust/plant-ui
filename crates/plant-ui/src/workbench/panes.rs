@@ -18,12 +18,13 @@ use crate::Cmd;
 use crate::style::tokens::{Density, Tokens};
 use crate::vm::WorkbenchVm;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Pane {
     ModelTree,
     /// 房间树（plant3d-web「房间」页签移植）：与模型树同一侧、同一组页签。单立一个 dock 页签而不是
     /// 模型树里自画子页签：plant-ui 的面板本身就是页签，再套一层是两套页签样式（计划 D1）。
     RoomTree,
+    SpatialQuery,
     /// PBS 树（plant3d-web「PBS」页签移植，ADR-0037）：与模型树、房间树同一侧、同一组页签，理由同房间树（计划 D1）。
     PbsTree,
     /// Spooling（卷管 / 管段）：`SPLDRG` / `SPOOL` / `PSPOOL` / `HSPOOL` / `FIELD` / `PPIECE`
@@ -45,6 +46,7 @@ impl Pane {
         match self {
             Pane::ModelTree => (ph::TREE_STRUCTURE, "模型树"),
             Pane::RoomTree => (ph::TREE_VIEW, "房间树"),
+            Pane::SpatialQuery => (ph::BOUNDING_BOX, "空间查询"),
             Pane::PbsTree => (ph::TREE, "PBS 树"),
             Pane::Spooling => (ph::PACKAGE, "管段"),
             Pane::View3d => (ph::CUBE, "三维视图"),
@@ -118,12 +120,90 @@ pub struct Viewer<'a> {
     pub vm: &'a WorkbenchVm,
     pub queue: &'a crate::task_queue::Vm,
     pub command: &'a mut super::command_line::State,
+    pub(super) spatial: &'a mut super::room_range::Form,
     pub room_tree: &'a mut super::room_tree::State,
     pub pbs_tree: &'a mut super::pbs_tree::State,
     pub(super) tree_filter: &'a mut super::tree::Filter,
     pub queue_state: &'a mut crate::task_queue::State,
     pub records_state: &'a mut crate::increment_records::State,
     pub cmds: &'a mut Vec<Cmd>,
+}
+
+impl Viewer<'_> {
+    // 页签与面板共享同一种拖放。用当前可见区域命中，子控件（如输入框）也能接收。
+    fn site_drop(&mut self, painter: &egui::Painter, rect: egui::Rect, tab: bool) {
+        let ctx = painter.ctx();
+        let Some(site) = egui::DragAndDrop::payload::<super::tree::SiteDrag>(ctx) else {
+            return;
+        };
+        let rect = rect.intersect(painter.clip_rect());
+        if !rect.is_positive() || ctx.memory(|m| m.top_modal_layer().is_some()) {
+            return;
+        }
+        let over = ctx.rect_contains_pointer(painter.layer_id(), rect);
+        let color = if over {
+            self.t.accent_strong
+        } else {
+            self.t.accent
+        };
+        let painter = painter.with_clip_rect(rect);
+        if !tab {
+            let banner = egui::Rect::from_center_size(
+                rect.center(),
+                egui::vec2(rect.width().min(self.d.px(364.)), self.d.px(40.)),
+            );
+            painter.rect_filled(
+                banner,
+                5.,
+                if over {
+                    self.t.accent_strong
+                } else {
+                    self.t.accent_bg
+                },
+            );
+            let action = if over {
+                "松开填入"
+            } else {
+                "拖至此处填入"
+            };
+            painter.text(
+                banner.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{action} SITE {} · 增量筛选", site.0.to_slash_string()),
+                crate::style::theme_tokens::Font::strong(self.d),
+                if over {
+                    self.t.accent_ink
+                } else {
+                    self.t.accent_strong
+                },
+            );
+        }
+        painter.rect_stroke(
+            rect,
+            4.,
+            (if over { 2. } else { 1. }, color),
+            egui::StrokeKind::Inside,
+        );
+        if over {
+            ctx.set_cursor_icon(egui::CursorIcon::Copy);
+            if ctx.input(|i| i.pointer.primary_released())
+                && let Some(dropped) = egui::DragAndDrop::take_payload::<super::tree::SiteDrag>(ctx)
+            {
+                self.cmds.push(Cmd::ViewSiteChanges(dropped.0));
+            }
+        }
+    }
+
+    pub(super) fn hidden_records_target(&mut self, ui: &Ui) {
+        let area = ui.max_rect();
+        let size = egui::vec2(area.width().min(self.d.px(364.)), self.d.px(40.));
+        let center = area.center_bottom() - egui::vec2(0., size.y / 2. + self.d.px(10.));
+        self.site_drop(
+            ui.painter(),
+            egui::Rect::from_center_size(center, size),
+            false,
+        );
+    }
 }
 
 impl TabViewer for Viewer<'_> {
@@ -135,14 +215,24 @@ impl TabViewer for Viewer<'_> {
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         let (icon, label) = tab.title();
-        // 四个专业浏览器共用窄栏，优先让页签名称同时可见。
+        // 各专业浏览器共用窄栏，优先让页签名称同时可见。
         if matches!(
             tab,
-            Pane::ModelTree | Pane::RoomTree | Pane::PbsTree | Pane::Spooling
+            Pane::ModelTree | Pane::SpatialQuery | Pane::RoomTree | Pane::PbsTree | Pane::Spooling
         ) {
             return label.into();
         }
         format!("{icon}  {label}").into()
+    }
+
+    fn on_tab_button(&mut self, tab: &mut Self::Tab, response: &egui::Response) {
+        if *tab == Pane::IncrementRecords && response.enabled() {
+            self.site_drop(
+                &response.ctx.layer_painter(response.layer_id),
+                response.interact_rect,
+                true,
+            );
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Self::Tab) {
@@ -150,6 +240,7 @@ impl TabViewer for Viewer<'_> {
             Pane::ModelTree => {
                 super::tree::show_filtered(ui, self.t, self.d, self.vm, self.tree_filter, self.cmds)
             }
+            Pane::SpatialQuery => self.spatial.show(ui, self.t, self.vm, self.cmds),
             Pane::RoomTree => {
                 super::room_tree::show(ui, self.t, self.d, self.vm, self.room_tree, self.cmds)
             }
@@ -177,14 +268,20 @@ impl TabViewer for Viewer<'_> {
                 self.vm.regen_busy,
                 self.cmds,
             ),
-            Pane::IncrementRecords => crate::increment_records::show(
-                ui,
-                self.t,
-                self.d,
-                self.queue,
-                self.records_state,
-                self.cmds,
-            ),
+            Pane::IncrementRecords => {
+                let rect = ui.available_rect_before_wrap();
+                crate::increment_records::show(
+                    ui,
+                    self.t,
+                    self.d,
+                    self.queue,
+                    self.records_state,
+                    self.cmds,
+                );
+                if ui.is_enabled() {
+                    self.site_drop(ui.painter(), rect, false);
+                }
+            }
         }
     }
 

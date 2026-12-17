@@ -638,6 +638,12 @@ impl App {
                 }
             },
             Evt::Published(request, result) => {
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<crate::data_publish_api::PreviewStale>())
+                {
+                    self.data_handover_state.form.mark_preview_stale(&request);
+                }
                 self.data_handover_state.adopt_published(match &result {
                     Ok(response) => Ok(response.message.clone()),
                     Err(error) => Err(logs::error_chain(error)),

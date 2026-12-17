@@ -13,12 +13,15 @@ mod picking;
 pub mod props;
 pub mod ribbon;
 pub mod room;
+mod room_range;
 pub mod room_tree;
 pub mod search;
+mod selection_toolbar;
 pub mod spooling;
 pub mod tree;
 pub mod view3d;
 pub mod viewcube;
+mod workspace;
 pub mod virtual_holes;
 
 pub use panes::Pane;
@@ -32,7 +35,7 @@ pub enum DockSide {
 }
 
 /// 三侧 dock 的收 / 展状态。属于界面本身而非数据，所以不进 Vm。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DockVisibility {
     pub left: bool,
     pub bottom: bool,
@@ -70,7 +73,7 @@ impl DockVisibility {
 /// 常驻视图归在哪一侧 dock；三维视图在中央，不归任何一侧。
 fn dock_side_of(pane: Pane) -> Option<DockSide> {
     match pane {
-        Pane::ModelTree | Pane::RoomTree | Pane::PbsTree | Pane::Spooling => Some(DockSide::Left),
+        Pane::ModelTree | Pane::SpatialQuery | Pane::RoomTree | Pane::PbsTree | Pane::Spooling => Some(DockSide::Left),
         // 虚拟孔洞与属性 / 房间同一格页签：都是「选中一条记录看详情」的右侧面板。
         Pane::Properties | Pane::Room | Pane::VirtualHoles => Some(DockSide::Right),
         Pane::CommandLine | Pane::Logs | Pane::TaskQueue | Pane::Jobs | Pane::IncrementRecords => {
@@ -150,6 +153,8 @@ pub struct WorkbenchState {
     // its split ratios, dragged tabs and floating windows throughout the round trip.
     transient: Option<(DockVisibility, DockState<Pane>, egui::Vec2)>,
     narrow_side: DockSide,
+    short_panel: Option<DockSide>,
+    short_focus: Option<Pane>,
     follow_queue: bool,
     manual_splits: [Option<f32>; 3],
     vis: DockVisibility,
@@ -157,16 +162,20 @@ pub struct WorkbenchState {
     last_selection: Option<aios_core::RefU64>,
     split_command: bool,
     expanded_queue: bool,
+    // 仅增量筛选临时放大，离开该页签时恢复原始底栏。
+    auto_expanded_records: bool,
     // Window size at the time of the last deliberate layout change.
     dock_size: egui::Vec2,
     command: command_line::State,
     room_tree: room_tree::State,
+    spatial: room_range::Form,
     pbs_tree: pbs_tree::State,
     queue: crate::task_queue::State,
     records: crate::increment_records::State,
     search: search::State,
     tree_filter: tree::Filter,
     ribbon: ribbon::State,
+    profile: workspace::Profile,
 }
 
 impl Default for WorkbenchState {
@@ -176,22 +185,27 @@ impl Default for WorkbenchState {
             dock: build_dock(vis, false, false, egui::vec2(1366., 660.)),
             transient: None,
             narrow_side: DockSide::Left,
+            short_panel: None,
+            short_focus: None,
             follow_queue: true,
             manual_splits: [None; 3],
             auto_properties: false,
             last_selection: None,
             split_command: false,
             expanded_queue: false,
+            auto_expanded_records: false,
             dock_size: egui::Vec2::ZERO,
             vis,
             command: command_line::State::default(),
             room_tree: room_tree::State::default(),
+            spatial: room_range::Form::default(),
             pbs_tree: pbs_tree::State::default(),
             queue: crate::task_queue::State::new(crate::task_queue::Filter::All),
             records: crate::increment_records::State::default(),
             search: search::State::default(),
             tree_filter: tree::Filter::default(),
             ribbon: Default::default(),
+            profile: Default::default(),
         }
     }
 }
@@ -247,6 +261,7 @@ fn build_dock(
             vec![
                 Pane::ModelTree,
                 Pane::RoomTree,
+                Pane::SpatialQuery,
                 Pane::PbsTree,
                 Pane::Spooling,
             ],
@@ -375,6 +390,21 @@ fn normal_splits(
     }
 }
 
+impl WorkbenchVm {
+    fn selected_site(&self) -> Option<aios_core::RefU64> {
+        if self.selection.len() == 1
+            && self
+                .selection_noun
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case("SITE"))
+        {
+            self.selection.primary()
+        } else {
+            None
+        }
+    }
+}
+
 impl WorkbenchState {
     pub fn with_tools(prefs: ribbon::Preferences) -> Self {
         Self {
@@ -396,17 +426,34 @@ impl WorkbenchState {
             .map_or(&self.dock, |(_, dock, _)| dock)
     }
 
+    fn fit_window(&mut self, size: egui::Vec2) {
+        let short = size.y < 390. && size.x < 900.;
+        if self.ribbon.short() != short {
+            self.short_panel = None;
+            self.short_focus = None;
+            self.transient = None;
+            self.ribbon.fit_height(short);
+        }
+    }
+
     fn prepare_layout(&mut self, size: egui::Vec2) {
         let mut visible = self.vis;
         let narrow = size.x < 900.;
-        if narrow && self.ribbon.focused() {
+        if self.ribbon.short() {
+            let panel = self.short_panel.filter(|_| !self.ribbon.focused());
+            visible = DockVisibility {
+                left: panel == Some(DockSide::Left),
+                right: panel == Some(DockSide::Right),
+                bottom: panel == Some(DockSide::Bottom),
+            };
+        } else if narrow && self.ribbon.focused() {
             visible.left = false;
             visible.right = false;
         } else if narrow && visible.left && visible.right {
             visible.left = self.narrow_side == DockSide::Left;
             visible.right = !visible.left;
         }
-        if self.ribbon.focused() || (size.y < 390. && self.follow_queue) {
+        if self.ribbon.focused() || (!self.ribbon.short() && size.y < 390. && self.follow_queue) {
             visible.bottom = false;
         }
         if visible == self.vis && !narrow && size.y >= 390. {
@@ -441,6 +488,11 @@ impl WorkbenchState {
             dock
         };
         sync_tabs(&self.dock, &mut dock);
+        if let Some(pane) = self.short_focus
+            && let Some(path) = dock.find_tab(&pane)
+        {
+            let _ = dock.set_active_tab(path);
+        }
         self.transient = Some((visible, dock, size));
     }
 
@@ -523,9 +575,12 @@ impl WorkbenchState {
         };
         self.auto_properties = self.vis.right;
         self.narrow_side = DockSide::Left;
+        self.short_panel = None;
+        self.short_focus = None;
         self.manual_splits = [None; 3];
         self.split_command = false;
         self.expanded_queue = false;
+        self.auto_expanded_records = false;
         self.follow_queue = true;
         self.ribbon.set_focused(false);
         self.transient = None;
@@ -541,6 +596,16 @@ impl WorkbenchState {
         self.tree_filter = tree::Filter::default();
     }
 
+    /// 显式打开筛选才切换底栏。普通点选不抢走当前页签。
+    pub fn view_site_changes(&mut self, refno: aios_core::RefU64, name: &str, dbnum: Option<u32>) {
+        self.focus(Pane::IncrementRecords);
+        self.records.open_site(refno, name, dbnum);
+    }
+
+    pub fn reset_increment_records(&mut self) {
+        self.records = Default::default();
+    }
+
     pub fn reveal_task(&mut self, task_id: String) {
         self.focus(Pane::TaskQueue);
         self.queue.reveal(task_id);
@@ -554,11 +619,39 @@ impl WorkbenchState {
         self.focus(Pane::TaskQueue);
     }
 
+    // 只调整标准位置的底栏。保留手动分隔条、浮动记录窗口和任务队列的展开选择。
+    fn fit_record_list(&mut self, has_rows: bool) {
+        if self.manual_splits[2].is_some() {
+            self.auto_expanded_records = false;
+            return;
+        }
+        let bottom = NodeIndex::root().right();
+        let records_node = if self.split_command {
+            bottom.right()
+        } else {
+            bottom
+        };
+        let fit = has_rows
+            && self.vis.bottom
+            && tab_active(&self.dock, Pane::IncrementRecords)
+            && matches!(self.dock.find_main_surface_tab(&Pane::IncrementRecords), Some((node, _)) if node == records_node);
+        if fit == self.expanded_queue || (self.expanded_queue && !self.auto_expanded_records) {
+            return;
+        }
+        self.set_queue_height(fit);
+        self.auto_expanded_records = fit;
+    }
+
     pub fn toggle_queue_height(&mut self) {
+        self.auto_expanded_records = false;
+        self.set_queue_height(!self.expanded_queue);
+    }
+
+    fn set_queue_height(&mut self, expanded: bool) {
         self.transient = None;
         self.manual_splits[2] = None;
         self.follow_queue = false;
-        self.expanded_queue = !self.expanded_queue;
+        self.expanded_queue = expanded;
         if let egui_dock::Node::Vertical(split) =
             &mut self.dock.main_surface_mut()[NodeIndex::root()]
         {
@@ -572,6 +665,13 @@ impl WorkbenchState {
     /// 去找页签，等于没说清进度在哪看（ADR-0011）。找不到那个视图就什么也不做：
     /// 用户可以把页签拖走，那是他的布局。
     pub fn focus(&mut self, pane: Pane) {
+        if self.ribbon.short() {
+            self.ribbon.set_focused(false);
+            self.short_panel = dock_side_of(pane);
+            self.short_focus = Some(pane);
+            self.transient = None;
+            return;
+        }
         if dock_side_of(pane) == Some(DockSide::Right) {
             self.auto_properties = false;
         }
@@ -631,6 +731,13 @@ impl WorkbenchState {
 
     pub fn toggle_dock(&mut self, side: DockSide) {
         let on = !self.visible().get(side);
+        if self.ribbon.short() {
+            self.ribbon.set_focused(false);
+            self.short_panel = on.then_some(side);
+            self.short_focus = None;
+            self.transient = None;
+            return;
+        }
         if on {
             self.reveal_side(side);
         } else if side == DockSide::Bottom {
@@ -671,13 +778,18 @@ pub fn show(
     state: &mut WorkbenchState,
 ) -> Vec<Cmd> {
     let mut cmds = Vec::new();
-    let shortcuts = ui.is_enabled() && ui.memory(|m| m.top_modal_layer().is_none());
+    state.restore_workspace(ui, vm);
+    state.fit_window(ui.available_size() / d.scale());
+    use crate::settings::shortcuts::{Action, composing};
+    let keys = &vm.shortcuts;
+    let shortcuts = ui.is_enabled()
+        && !vm.shortcuts_blocked
+        && !composing(ui.ctx())
+        && ui.memory(|m| m.top_modal_layer().is_none())
+        && !egui::Popup::is_any_open(ui.ctx());
     if shortcuts {
-        state.ribbon.shortcuts(ui);
-        if !ui.ctx().text_edit_focused()
-            && !egui::Popup::is_any_open(ui.ctx())
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F8))
-        {
+        state.ribbon.shortcuts(ui, keys);
+        if !ui.ctx().text_edit_focused() && keys.consume(ui.ctx(), Action::FocusMode) {
             state.toggle_focus();
         }
     }
@@ -703,27 +815,31 @@ pub fn show(
     let size = (area / d.scale()).max(egui::vec2(1., 1.));
     state.resize_dock(size.max(egui::vec2(900., 390.)));
     state.sync_properties(vm.selection.primary());
+    state.fit_record_list(state.records.wants_list_space(queue));
     state
         .queue
         .set_dock(state.split_command, state.expanded_queue);
+    state
+        .records
+        .set_dock(vm.selected_site(), state.expanded_queue);
+    let editing = ui.ctx().text_edit_focused();
+    let from_tree = state.tree_filter.project_query(ui);
     if shortcuts
         && (state.tree_filter.search_project
-            || ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)))
+            || (!editing || from_tree.is_some() && keys.key(Action::Search).modifiers.command)
+                && keys.consume(ui.ctx(), Action::Search))
     {
-        state.search.summon(state.tree_filter.project_query(ui));
+        state.search.summon(from_tree);
         state.tree_filter.search_project = false;
     }
-    if shortcuts
-        && !egui::Popup::is_any_open(ui.ctx())
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
-    {
+    if shortcuts && !editing && keys.consume(ui.ctx(), Action::Filter) {
         state.focus(Pane::ModelTree);
         state.tree_filter.summon();
     }
     state.prepare_layout(size);
-    if state.tree_filter.open && !tab_active(&state.dock, Pane::ModelTree) {
+    if state.tree_filter.open && !state.is_pane_active(Pane::ModelTree) {
         state.end_tree_filter();
-        cmds.push(Cmd::FilterTree(String::new()));
+        cmds.push(Cmd::FilterTree(String::new(), tree::TreeScope::All));
     }
     let vis = state.visible();
 
@@ -741,6 +857,8 @@ pub fn show(
                 vis,
                 state.ribbon.focused(),
                 &mut state.search,
+                queue,
+                &mut state.queue,
                 &mut cmds,
             )
         });
@@ -766,6 +884,7 @@ pub fn show(
                 manual_splits,
                 command,
                 room_tree: room_tree_state,
+                spatial,
                 tree_filter,
                 pbs_tree: pbs_tree_state,
                 queue: queue_state,
@@ -779,6 +898,7 @@ pub fn show(
                 queue,
                 command,
                 room_tree: room_tree_state,
+                spatial,
                 tree_filter,
                 pbs_tree: pbs_tree_state,
                 queue_state,
@@ -796,8 +916,13 @@ pub fn show(
                 .show_leaf_close_all_buttons(false)
                 .show_leaf_collapse_buttons(false)
                 .show_inside(ui, &mut viewer);
+            if !vis.bottom && ui.is_enabled() {
+                viewer.hidden_records_target(ui);
+            }
             if let Some((_, shown, _)) = transient {
-                sync_tabs(shown, dock);
+                if !state.ribbon.short() {
+                    sync_tabs(shown, dock);
+                }
             } else {
                 normal_splits(dock, vis, |i, fraction| {
                     if (before[i] - *fraction).abs() > f32::EPSILON {
@@ -810,10 +935,12 @@ pub fn show(
             }
         });
     // 房间树「加载模型」超过阈值的确认框是窗口级的：页签切走了它也得在，不能跟着面板画。
+    state.save_workspace(ui, vm);
     state.ribbon.palette(ui, t, d, vm, &mut cmds);
     state.tree_filter.other_editor =
         ui.ctx().text_edit_focused() && state.tree_filter.project_query(ui).is_none();
     room_tree::confirm_dialog(ui.ctx(), t, d, vm, &mut cmds);
+    room_range::confirm(ui.ctx(),vm,&mut cmds);
     pbs_tree::confirm_dialog(ui.ctx(), t, d, vm, &mut cmds);
 
     cmds
@@ -839,6 +966,109 @@ fn picking_a_new_element_keeps_the_narrow_split_while_the_inspector_is_open() {
         panic!()
     };
     assert_eq!(split.fraction, 0.32);
+}
+
+#[test]
+fn opening_site_changes_reveals_records_in_a_collapsed_dock() {
+    let mut state = WorkbenchState::default();
+    let size = egui::vec2(820., 410.);
+    state.resize_dock(egui::vec2(900., 410.));
+    state.set_dock_visible(DockSide::Bottom, false);
+    state.toggle_focus();
+    state.prepare_layout(size);
+    state.view_site_changes(
+        aios_core::RefU64::from_two_nums(24384, 103641),
+        "/A",
+        Some(8000),
+    );
+    state.prepare_layout(size);
+    assert!(state.is_pane_active(Pane::IncrementRecords));
+    assert!(state.visible().bottom && !state.ribbon.focused() && !state.follow_queue);
+    for expanded in [true, false] {
+        state.toggle_queue_height();
+        state.prepare_layout(size);
+        assert_eq!(state.expanded_queue, expanded);
+        assert!(state.is_pane_active(Pane::IncrementRecords));
+        let egui_dock::Node::Vertical(split) =
+            &state.displayed_dock().main_surface()[NodeIndex::root()]
+        else {
+            panic!("缺少增量记录底栏");
+        };
+        assert_eq!(split.fraction, queue_fraction(size.y, expanded));
+    }
+}
+
+#[test]
+fn fitting_changes_is_scoped_to_the_records_tab_and_respects_dragged_heights() {
+    let mut state = WorkbenchState::default();
+    state.resize_dock(egui::vec2(1366., 660.));
+    state.focus(Pane::IncrementRecords);
+    state.fit_record_list(false);
+    assert!(!state.expanded_queue);
+    for split in [false, true] {
+        if split {
+            state.toggle_command_split();
+            state.focus(Pane::IncrementRecords);
+        }
+        state.fit_record_list(true);
+        assert!(state.expanded_queue && state.auto_expanded_records);
+        state.focus(Pane::TaskQueue);
+        state.fit_record_list(true);
+        assert!(!state.expanded_queue && !state.auto_expanded_records);
+        state.focus(Pane::IncrementRecords);
+    }
+    state.manual_splits[2] = Some(0.65);
+    state.rebuild();
+    state.fit_record_list(true);
+    assert_eq!(state.manual_splits[2], Some(0.65));
+    assert!(!state.expanded_queue);
+    state.toggle_queue_height();
+    state.fit_record_list(false);
+    assert!(state.expanded_queue && !state.auto_expanded_records);
+}
+
+#[test]
+fn short_windows_show_one_requested_panel_and_restore_the_full_canvas_layout() {
+    let mut state = WorkbenchState::default();
+    let wide = egui::vec2(1366., 580.);
+    state.resize_dock(wide);
+    state.sync_properties(Some(1_u64.into()));
+    let saved = state.vis;
+    let small = egui::vec2(536., 328.);
+    state.fit_window(small);
+    state.prepare_layout(small);
+    assert!(!state.visible().left && !state.visible().right && !state.visible().bottom);
+    for (side, pane) in [
+        (DockSide::Right, Pane::Properties),
+        (DockSide::Bottom, Pane::TaskQueue),
+        (DockSide::Left, Pane::ModelTree),
+    ] {
+        state.toggle_dock(side);
+        state.prepare_layout(small);
+        let v = state.visible();
+        assert_eq!(
+            [v.left, v.right, v.bottom]
+                .into_iter()
+                .filter(|v| *v)
+                .count(),
+            1
+        );
+        assert!(state.is_pane_active(pane));
+    }
+    state.toggle_dock(DockSide::Left);
+    state.prepare_layout(small);
+    assert!(!state.visible().left);
+    state.focus(Pane::ModelTree);
+    state.prepare_layout(small);
+    assert!(state.visible().left);
+    state.focus(Pane::Logs);
+    state.prepare_layout(small);
+    assert!(state.is_pane_active(Pane::Logs));
+    state.fit_window(wide);
+    state.prepare_layout(wide);
+    assert_eq!(state.visible(), saved);
+    assert!(!state.is_pane_active(Pane::Logs));
+    assert!(state.transient.is_none());
 }
 
 #[test]

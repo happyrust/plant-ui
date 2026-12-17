@@ -1987,7 +1987,7 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
         // 剧本引擎不分供数模式：换面与重连一样，回一份同样的假身份。
         Req::Reconnect | Req::SwitchReadFace(_) => Evt::Ready(Ok(engine.ready_info())),
         Req::Children(refno) => Evt::Children(refno, Ok(engine.children(refno).into())),
-        Req::Props(refno) => Evt::Props(refno, Ok(engine.props(refno))),
+        Req::Props(refno, sequence) => Evt::Props(refno, sequence, Ok(engine.props(refno))),
         // 范围定位：与真服务同口径地算子树包围盒。剧本里确实有几何的目标
         // （那根 BRAN 及其 SITE / ZONE / PIPE 祖先）照样能飞过去；子树里一条
         // 已生成记录都没有时回 typed 的查空，宿主记 INFO 提示（ADR-0030 D1）。
@@ -2140,6 +2140,14 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
         Req::QueuePoll { id, .. } => Evt::QueuePoll(id, Ok(engine.poll())),
         // 剧本没有历史可翻：空页、没有更早的。
         Req::OlderTasks { .. } => Evt::OlderTasks(Ok(plant_ui::task_queue::TaskList::default())),
+        Req::IncrementWindows { check, .. } => Evt::IncrementWindows(
+            check.id,
+            Err(anyhow::anyhow!("模拟模式没有可比较的增量批次")),
+        ),
+        Req::IncrementView { query, .. } => Evt::IncrementView(
+            query.id,
+            Err(anyhow::anyhow!("模拟模式没有可比较的历史保存数据")),
+        ),
         // 剧本没有元素级清单：空表。
         Req::TaskChanges { task_id, .. } => {
             Evt::TaskChanges(task_id, Ok(plant_ui::task_queue::TaskChanges::default()))
@@ -2160,9 +2168,10 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             }),
         ),
         Req::LookupDataPublishDeletions { .. } => Evt::DataPublishDeletions(Ok(Vec::new())),
-        Req::PreviewDataPublish { .. } => {
-            Evt::DataPublishPreview(Ok(plant_ui::data_publish::PublishPreviewData::default()))
-        }
+        Req::PreviewDataPublish { epoch, .. } => Evt::DataPublishPreview(
+            epoch,
+            Ok(plant_ui::data_publish::PublishPreviewData::default()),
+        ),
         Req::RoomCodePublish { .. } => {
             Evt::RoomCodePublish(Ok(crate::data_publish_api::SubmitResult {
                 message: "模拟模式：已受理（未真正提交）".into(),
@@ -2234,6 +2243,13 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             epoch,
             result: Ok(spatial_rooms_fixture()),
         },
+        Req::SpatialMeasure { epoch, .. } => Evt::SpatialMeasure {
+            epoch, result: Err("演示数据不支持净距精算，请连接模型服务".into()),
+        },
+        Req::SpatialRange { serial, .. } => Evt::SpatialRange {
+            serial,
+            result: Err("演示数据不支持空间查询，请连接模型服务".into()),
+        },
         Req::SpatialRoomTree { epoch, room, only } => {
             let result = spatial_room_tree_fixture(room, only.as_ref());
             Evt::SpatialRoomTree {
@@ -2282,7 +2298,7 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             epoch,
             result: Ok(None),
         },
-        Req::FetchCurrentUser { .. } => Evt::CurrentUser(Ok(None)),
+        Req::FetchCurrentUser { epoch, .. } => Evt::CurrentUser(epoch, Ok(None)),
         Req::FetchServiceVersions { .. } => Evt::ServiceVersions {
             backend_health: Ok(Health {
                 version: "0.1.55".into(),
@@ -2604,6 +2620,9 @@ fn spatial_room_tree_fixture(
         None => None,
     };
     Ok(TreeResponse {
+        tree_revision: None,
+        match_revision: None,
+        room_intersections: None,
         total_count: leaf_count,
         total_tube_count: Some(specs.iter().filter_map(|spec| spec.tube_count).sum()),
         tubes_truncated: false,
@@ -2614,6 +2633,7 @@ fn spatial_room_tree_fixture(
         inlined,
         delivery_unit_types: vec!["BRAN".into(), "EQUI".into()],
         rooms: vec![TreeRoom {
+            intersects_range: false,
             refno: refno.into(),
             room_num: room_num.into(),
             name: name.map(str::to_owned),

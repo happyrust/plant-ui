@@ -13,6 +13,101 @@ use egui::{
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Status, Tokens, radius, space};
 
+pub fn close_on_escape(ctx: &egui::Context) -> bool {
+    !ctx.text_edit_focused()
+        && !egui::Popup::is_any_open(ctx)
+        && !crate::settings::shortcuts::composing(ctx)
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+/// Shared chrome for resizable workbench tools and fixed data-entry dialogs.
+pub fn panel_frame(t: &Tokens) -> egui::Frame {
+    egui::Frame::new()
+        .fill(t.bg_panel)
+        .corner_radius(radius::LG)
+        .stroke(Stroke::new(1., t.border_strong))
+}
+pub fn form_frame(t: &Tokens, d: Density) -> egui::Frame {
+    panel_frame(t).inner_margin(egui::Margin::same(d.px(space::S3).round() as i8))
+}
+pub fn panel_bounds(ctx: &egui::Context, d: Density) -> egui::Vec2 {
+    (ctx.content_rect().size() - egui::Vec2::splat(d.px(24.))).max(egui::Vec2::splat(1.))
+}
+
+/// Fixed-width heading. Both lines keep the action area reachable at high DPI.
+pub fn panel_title(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    icon: &str,
+    title: &str,
+    detail: &str,
+    reserved: f32,
+    tone: Status,
+) {
+    let (fg, bg) = t.status(tone);
+    let (chip, _) = ui.allocate_exact_size(egui::Vec2::splat(d.px(28.)), Sense::hover());
+    ui.painter().rect_filled(chip, radius::MD, bg);
+    ui.painter().text(
+        chip.center(),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        FontId::proportional(d.px(15.)),
+        fg,
+    );
+    let width = (ui.available_width() - d.px(reserved)).clamp(d.px(24.), d.px(420.));
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = d.px(2.);
+        for (text, font, color) in [
+            (title, Font::title(d), t.text_primary),
+            (detail, Font::meta(d), t.text_secondary),
+        ] {
+            if !text.is_empty() {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).font(font).color(color)).truncate(),
+                )
+                .on_hover_text(text);
+            }
+        }
+    });
+}
+
+pub fn notice(ui: &mut Ui, t: &Tokens, d: Density, tone: Status, headline: &str, detail: &str) {
+    let (fg, bg) = t.status(tone);
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(radius::MD)
+        .inner_margin(egui::Margin::symmetric(
+            d.px(space::S2) as i8,
+            d.px(space::S1) as i8,
+        ))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(1.));
+            ui.spacing_mut().item_spacing.y = d.px(2.);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(headline)
+                        .font(Font::meta_strong(d))
+                        .color(fg),
+                )
+                .wrap(),
+            );
+            if !detail.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(detail)
+                            .font(Font::body(d))
+                            .color(t.text_secondary),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            }
+        });
+}
+
 fn lay(ui: &Ui, text: &str, font: FontId) -> Arc<Galley> {
     ui.painter()
         .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
@@ -118,6 +213,7 @@ impl Widget for Btn<'_> {
         let icon = self.icon.map(|i| lay(ui, i, icon_font(d)));
 
         let (rect, resp) = ui.allocate_exact_size(vec2(w, d.btn_h()), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), self.label));
         if !ui.is_rect_visible(rect) {
             return resp;
         }
@@ -586,7 +682,21 @@ pub fn tree_row_ui(ui: &mut Ui, t: &Tokens, d: Density, row: TreeRow<'_>) -> Tre
     fill_rect(ui, rect, radius::SM, bg, border);
 
     let gap = d.px(6.0);
-    let mut x = rect.left() + d.px(10.0) + row.depth as f32 * d.px(13.0);
+    let indent = (row.depth as f32 * d.px(14.)).min((rect.width() - d.px(115.)).max(0.));
+    let mut x = rect.left() + d.px(10.0) + indent;
+    if indent >= d.px(12.) {
+        let guide = x - d.px(8.);
+        ui.painter().vline(
+            guide,
+            rect.top()..=rect.center().y,
+            egui::Stroke::new(1., t.border),
+        );
+        ui.painter().hline(
+            guide..=x - d.px(2.),
+            rect.center().y,
+            egui::Stroke::new(1., t.border),
+        );
+    }
     let mut caret_rect = None;
 
     if let Some(open) = row.expandable {
@@ -641,18 +751,6 @@ pub fn tree_row_ui(ui: &mut Ui, t: &Tokens, d: Density, row: TreeRow<'_>) -> Tre
     // 右侧先量后画：标签与 meta 占多少宽度决定了标题能写到哪，不先量的话
     // 长节点名会直接压在标签底下。
     let mut right = rect.right() - d.px(10.0);
-    if !row.meta.is_empty() {
-        let mg = lay(ui, row.meta, Font::mono_micro(d));
-        right -= mg.size().x;
-        draw_galley(
-            ui,
-            pos2(right, rect.center().y - mg.size().y / 2.0),
-            mg,
-            t.text_muted,
-        );
-        right -= gap;
-    }
-
     // 眼睛的宽度**恒定**参与这轮丈量，未加载时只是不画。让位置跟着悬停走的话，
     // 长 PDMS 名的裁剪点会随鼠标进出而变，鼠标扫过一列就是一列抖动。
     let mut eye_rect = None;
@@ -688,6 +786,20 @@ pub fn tree_row_ui(ui: &mut Ui, t: &Tokens, d: Density, row: TreeRow<'_>) -> Tre
         right -= gap;
     }
 
+    if !row.meta.is_empty() {
+        let mg = lay(ui, row.meta, Font::mono_micro(d));
+        if right - x > mg.size().x + d.px(58.) {
+            right -= mg.size().x;
+            draw_galley(
+                ui,
+                pos2(right, rect.center().y - mg.size().y / 2.0),
+                mg,
+                t.text_muted,
+            );
+            right -= gap;
+        }
+    }
+
     for tag in row.tags.iter().rev() {
         let pad = d.px(7.0);
         let tg = lay(ui, tag.text, Font::mono_micro(d));
@@ -697,6 +809,9 @@ pub fn tree_row_ui(ui: &mut Ui, t: &Tokens, d: Density, row: TreeRow<'_>) -> Tre
         let mut w = pad * 2.0 + tg.size().x;
         if let Some(g) = &ig {
             w += g.size().x + d.px(4.0);
+        }
+        if right - x < w + d.px(42.) {
+            break;
         }
         right -= w;
         let th = d.px(18.0);
@@ -760,7 +875,8 @@ pub struct PropRow<'a> {
 /// 只读属性行。两列各自裁剪：PDMS 的键名和值都可能超长，不裁的话键名会顶穿
 /// 值列、值会溢出面板右缘。
 pub fn prop_row_ui(ui: &mut Ui, t: &Tokens, d: Density, row: PropRow<'_>) -> Response {
-    let h = d.row_h();
+    let stacked = ui.available_width() < d.px(200.);
+    let h = d.row_h() * if stacked { 2. } else { 1. };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return resp;
@@ -771,12 +887,20 @@ pub fn prop_row_ui(ui: &mut Ui, t: &Tokens, d: Density, row: PropRow<'_>) -> Res
     }
     let pad = d.px(12.0);
     let key_x = rect.left() + pad;
-    let value_x = rect.left() + prop_value_x(d);
+    let value_x = if stacked {
+        rect.left() + pad
+    } else {
+        property_divider(ui, t, d, rect)
+    };
+    let key_end = if stacked {
+        rect.right() - pad
+    } else {
+        value_x - d.px(8.)
+    };
+    let key_bottom = rect.top() + d.row_h();
+    let value_top = rect.bottom() - d.row_h();
 
-    let key_clip = Rect::from_min_max(
-        pos2(key_x, rect.top()),
-        pos2(value_x - d.px(4.0), rect.bottom()),
-    );
+    let key_clip = Rect::from_min_max(pos2(key_x, rect.top()), pos2(key_end, key_bottom));
     selectable_at(
         ui,
         key_clip,
@@ -787,7 +911,7 @@ pub fn prop_row_ui(ui: &mut Ui, t: &Tokens, d: Density, row: PropRow<'_>) -> Res
     );
 
     let value_clip = Rect::from_min_max(
-        pos2(value_x, rect.top()),
+        pos2(value_x, value_top),
         pos2(rect.right() - pad, rect.bottom()),
     );
     let fg = if row.muted {
@@ -822,6 +946,73 @@ pub fn prop_value_x(d: Density) -> f32 {
     d.px(12.0) + prop_key_w(d)
 }
 
+pub(crate) fn prop_ratio_id() -> egui::Id {
+    egui::Id::unique("property-column-ratio")
+}
+
+fn column_offset(width: f32, ratio: f32, scale: f32) -> f32 {
+    if width < 200. * scale {
+        return 0.;
+    }
+    let ratio = if ratio.is_finite() && (0.1..=0.9).contains(&ratio) {
+        ratio
+    } else {
+        0.4
+    };
+    (width * ratio).clamp(88. * scale, (width - 112. * scale).max(88. * scale))
+}
+
+fn property_divider(ui: &mut Ui, t: &Tokens, d: Density, rect: Rect) -> f32 {
+    let id = prop_ratio_id();
+    let scale = d.scale();
+    let saved = ui.data(|data| data.get_temp::<f32>(id)).unwrap_or(0.4);
+    let x = rect.left() + column_offset(rect.width(), saved, scale);
+    let handle = Rect::from_center_size(
+        pos2(x - d.px(5.), rect.center().y),
+        vec2(d.px(6.), rect.height()),
+    );
+    let response = ui
+        .interact(
+            handle,
+            ui.next_auto_id().with("column"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+        .on_hover_text("拖动调整属性列宽，双击恢复默认");
+    if response.double_clicked() {
+        ui.data_mut(|data| data.insert_temp(id, 0.4f32));
+        ui.ctx().request_repaint();
+    } else if response.dragged()
+        && let Some(point) = response.interact_pointer_pos()
+    {
+        let ratio = (point.x + d.px(5.) - rect.left()) / rect.width();
+        let offset = column_offset(rect.width(), ratio.clamp(0.1, 0.9), scale);
+        ui.data_mut(|data| data.insert_temp(id, offset / rect.width()));
+        ui.ctx().request_repaint();
+    }
+    let color = if response.hovered() || response.dragged() {
+        t.accent
+    } else {
+        t.border
+    };
+    ui.painter().vline(
+        handle.center().x,
+        rect.y_range(),
+        egui::Stroke::new(1., color),
+    );
+    x
+}
+
+#[test]
+fn property_width_respects_density_and_narrow_panels() {
+    assert_eq!(column_offset(320., 0.4, 1.), 128.);
+    assert_eq!(column_offset(320., 0.9, 1.), 208.);
+    assert_eq!(column_offset(640., 0.1, 2.), 176.);
+    assert_eq!(column_offset(320., f32::NAN, 1.), 128.);
+    assert_eq!(column_offset(200., 0.4, 1.), 88.);
+    assert_eq!(column_offset(199., 0.4, 1.), 0.);
+}
+
 /// 可编辑属性行。
 ///
 /// `prop_row` 是绘制型只读行，而属性面板的值是 reflect 驱动出来的任意可编辑控件
@@ -836,7 +1027,8 @@ pub fn prop_row_edit<R>(
     zebra: bool,
     value_ui: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    let h = d.row_h();
+    let stacked = ui.available_width() < d.px(200.);
+    let h = d.row_h() * if stacked { 2. } else { 1. };
     let pad = d.px(12.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
 
@@ -850,24 +1042,35 @@ pub fn prop_row_edit<R>(
     }
     // 只有键名跟着层级缩进，值列固定不动——值列一旦跟着缩进，同一屏里的数字就
     // 对不成一列了。
-    let value_x = rect.left() + pad + prop_key_w(d);
+    let value_x = if stacked {
+        rect.left() + pad
+    } else {
+        property_divider(ui, t, d, rect)
+    };
+    let key_end = if stacked {
+        rect.right() - pad
+    } else {
+        value_x - d.px(8.)
+    };
+    let key_bottom = rect.top() + d.row_h();
+    let value_top = rect.bottom() - d.row_h();
     let kg = lay(ui, key, Font::meta(d));
     // 与只读行同样裁在值列前 4px：长 UDA 名（`:MechanicalRep` 一类）不裁就会顶进
     // 输入框，而输入框有底色，压上去的键名比只读行顶穿值列更难看。
     let key_clip = Rect::from_min_max(
         pos2(rect.left() + pad, rect.top()),
-        pos2(value_x - d.px(4.0), rect.bottom()),
+        pos2(key_end, key_bottom),
     );
     ui.painter().with_clip_rect(key_clip).galley(
         pos2(
             rect.left() + pad + depth as f32 * d.px(16.0),
-            rect.center().y - kg.size().y / 2.0,
+            key_clip.center().y - kg.size().y / 2.0,
         ),
         kg,
         t.text_muted,
     );
 
-    let value_rect = Rect::from_min_max(pos2(value_x, rect.top()), rect.right_bottom());
+    let value_rect = Rect::from_min_max(pos2(value_x, value_top), rect.right_bottom());
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(value_rect)

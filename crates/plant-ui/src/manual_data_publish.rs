@@ -70,6 +70,7 @@ pub fn show(
     let mut window_open = state.open;
     let mut cancel = std::mem::take(&mut state.cancel_requested);
     egui::Window::new("手动提资")
+        .frame(widgets::form_frame(tokens, density))
         .id(egui::Id::unique("manual-data-publish-window"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut window_open)

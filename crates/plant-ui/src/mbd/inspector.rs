@@ -1,5 +1,6 @@
 //! 单个求解包的明细。行号只对当前 Drawing 有效，按直段分组也不重排绘制记录。
 use super::{Drawing, Kind, Options, Presentation, Record, layout::Visibility};
+use crate::style::theme_tokens::Font;
 use crate::{
     Cmd, ModelAction,
     style::tokens::{Density, Tokens},
@@ -382,7 +383,7 @@ impl Inspector {
                                 row.add(
                                     egui::Label::new(
                                         RichText::new(&meta)
-                                            .size(d.px(11.))
+                                            .font(Font::meta(d))
                                             .color(t.text_secondary),
                                     )
                                     .truncate(),
@@ -478,7 +479,7 @@ fn record_row(
         } else {
             format!("{}  {value}", r.display_name())
         };
-        let mut text = RichText::new(title).size(d.px(12.));
+        let mut text = RichText::new(title).font(Font::body(d));
         if status.is_some_and(|s| s != Visibility::Drawn) && !selected {
             text = text.color(t.text_muted);
         }

@@ -21,7 +21,7 @@ use egui::{
 use egui_phosphor::regular as ph;
 
 use crate::data_publish::{
-    self, DeletionCandidate, PreviewLayerChoice, PreviewStatus, PublishCategory, PublishElement,
+    self, DeletionCandidate, PreviewStatus, PublishCategory, PublishElement,
     PublishPreviewData, PublishRequest,
 };
 use crate::data_publish_check::{self as check, Class, LibForm, LibRow, Outcome, Report, Verdict};
@@ -96,7 +96,6 @@ pub struct State {
     last_run: Option<Run>,
     submission: Submission,
     lookup_epoch: u64,
-    preview_epoch: u64,
     update_epoch: u64,
     /// 点了「更新到最新」、发执行请求之前那次检查还在途。
     update_pending: bool,
@@ -327,6 +326,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|run| !matches!(run.phase, UpdatePhase::Queued(_)));
         self.close();
+        self.form.reset_preview();
         self.last_run = None;
         self.no_ingest = false;
         if cancelled {
@@ -476,15 +476,14 @@ impl State {
         let Cmd::PreviewDataPublish(request) = cmd else {
             return cmd;
         };
-        self.preview_epoch = self.preview_epoch.wrapping_add(1);
         Cmd::DataHandover(Action::Preview {
-            epoch: self.preview_epoch,
+            epoch: self.form.preview_epoch,
             request,
         })
     }
 
     fn awaiting_preview(&self, epoch: u64) -> bool {
-        self.preview_epoch == epoch
+        self.form.preview_epoch == epoch
             && self.form.preview_open
             && matches!(self.form.preview_status, PreviewStatus::Loading)
     }
@@ -493,14 +492,10 @@ impl State {
         if !self.awaiting_preview(epoch) {
             return;
         }
-        match result {
-            Ok(preview) => {
-                self.form.preview_layer = PreviewLayerChoice::Datacenter;
-                self.form.preview_selected_instance =
-                    (!preview.datacenter.instances.is_empty()).then_some(0);
-                self.form.preview_status = PreviewStatus::Ready(preview);
-            }
-            Err(reason) => self.form.preview_status = PreviewStatus::Failed(reason),
+        let was_stale = self.form.needs_new_preview();
+        self.form.adopt_preview(epoch, result);
+        if was_stale && self.form.preview_blocked(&self.form.request).is_none() {
+            self.notice = None;
         }
     }
 
@@ -518,7 +513,7 @@ impl State {
         }
         match result {
             Ok(candidates) => {
-                self.form.deletion_candidates = candidates;
+                self.form.set_candidates(candidates);
                 self.set_submission(Submission::Confirming);
             }
             Err(reason) => {
@@ -709,7 +704,8 @@ impl State {
         {
             return;
         }
-        if !matches!(self.submission, Submission::Idle)
+        if self.form.preview_blocked(&self.form.request).is_some()
+            || !matches!(self.submission, Submission::Idle)
             || matches!(view, View::Empty | View::Checking)
         {
             return;
@@ -1119,6 +1115,14 @@ impl State {
                 }
             },
         };
+        if let Some(reason) = self.form.preview_blocked(&self.form.request) {
+            if footer.submit.is_ok() {
+                footer.hint = reason.to_owned();
+                footer.tone = Status::Warn;
+                footer.icon = ph::INFO;
+            }
+            footer.submit = Err(reason.to_owned());
+        }
         // 表单这一侧的事压在检查之上：一次提交在途时别的都先不让点。
         let in_flight = match self.submission {
             Submission::Held(_) => Some("确认前正在重新检查"),
@@ -1300,13 +1304,6 @@ pub fn show(
     cmds
 }
 
-fn window_frame(t: &Tokens) -> egui::Frame {
-    egui::Frame::new()
-        .fill(t.bg_panel)
-        .corner_radius(CornerRadius::same(radius::LG))
-        .stroke(Stroke::new(1.0_f32, t.border_strong))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn show_window(
     ctx: &egui::Context,
@@ -1321,13 +1318,7 @@ fn show_window(
 ) {
     // 不锚在正中：添加元素要去模型树或三维视图里选，这扇窗得挪得开（拖窗口头），也收得起来。
     let viewport = ctx.input(|i| i.viewport_rect());
-    let margin = d.px(24.0);
-    let max = vec2(
-        (viewport.width() - margin).max(1.),
-        (viewport.height() - margin).max(1.),
-    );
-    // 矮视口（1536×864 这一档的屏很常见）上默认高度收一点，上下各让出一条：首次打开不压住顶上的工具条和
-    // 底下的状态条。右栏自己会滚，左栏的列表跟着短。
+    let max = widgets::panel_bounds(ctx, d);
     let roomy_h = (viewport.height() - d.px(160.0)).max(d.px(520.0));
     let size = vec2(d.px(1040.0).min(max.x), d.px(720.0).min(roomy_h).min(max.y));
     let pos = pos2(
@@ -1344,7 +1335,7 @@ fn show_window(
         .default_size(size)
         .min_size([d.px(880.0).min(max.x), d.px(520.0).min(max.y)])
         .max_size(max)
-        .frame(window_frame(t))
+        .frame(widgets::panel_frame(t))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             // 标签不接选字：窗口头上的字要让得出拖拽。
@@ -1435,7 +1426,7 @@ fn show_bar(
             viewport.top() + d.px(88.0),
         ))
         .fixed_size([w, d.px(52.0)])
-        .frame(window_frame(t))
+        .frame(widgets::panel_frame(t))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.style_mut().interaction.selectable_labels = false;
@@ -1513,23 +1504,16 @@ fn header(
 
 /// 窗口头左边：图标块 + 标题 + 副标题。
 fn title_block(ui: &mut Ui, t: &Tokens, d: Density, sub: &str) {
-    let (chip, _) = ui.allocate_exact_size(vec2(d.px(28.0), d.px(28.0)), Sense::hover());
-    fill(ui, chip, radius::MD, t.accent_bg, None);
-    glyph(ui, chip.center(), ph::SHARE_NETWORK, d.px(15.0), t.accent);
-    let width = (ui.available_width() - d.px(95.)).clamp(d.px(28.), d.px(370.));
-    ui.vertical(|ui| {
-        ui.set_width(width);
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(
-            RichText::new("检查提资")
-                .font(Font::title(d))
-                .color(t.text_primary),
-        );
-        ui.add(
-            egui::Label::new(RichText::new(sub).font(Font::meta(d)).color(t.text_muted)).truncate(),
-        )
-        .on_hover_text(sub);
-    });
+    widgets::panel_title(
+        ui,
+        t,
+        d,
+        ph::SHARE_NETWORK,
+        "检查提资",
+        sub,
+        95.,
+        Status::Info,
+    );
 }
 
 fn subtitle(queue: &task_queue::Vm) -> String {
@@ -2803,7 +2787,10 @@ fn footer_actions(
     }
 
     if ui
-        .add(widgets::button(t, d, "预览"))
+        .add_enabled(
+            matches!(state.submission, Submission::Idle),
+            widgets::button(t, d, state.form.preview_label()),
+        )
         .on_hover_text("只读：看一眼这次会交出去的数据，不提交")
         .clicked()
         && let Some(cmd) = state.form.start_preview()
@@ -3964,6 +3951,52 @@ mod tests {
             assert!(!state.adopt_update(next, [], Some("重复回执")));
             assert!(state.notice.is_none());
         }
+    }
+
+    #[test]
+    fn preview_targets_survive_handover_checks_and_stale_blocks_resubmission() {
+        let q = caught_up_8000();
+        let mut state = opened(&[1]);
+        tick(&mut state, &q);
+        state.adopt_check(1, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (view, _) = tick(&mut state, &q);
+        state.form.start_preview().unwrap();
+        state.adopt_preview(state.form.preview_epoch, Ok(PublishPreviewData {
+            increment: Some(serde_json::from_value(serde_json::json!({
+                "renamed":[], "name_keyed":{"used":true,"targets":[{"dbnum":8000,"target_sesno":92}],
+                "dropped_deletes":["2/1"]}
+            })).unwrap()),
+            ..Default::default()
+        }));
+        state.submit(&view, &mut Vec::new());
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        tick(&mut state, &q);
+        state.adopt_deletions(
+            1,
+            Ok(vec![DeletionCandidate {
+                id: "2/1".into(),
+                name: "A".into(),
+                selected: true,
+            }]),
+        );
+        assert!(!state.form.deletion_candidates[0].selected);
+        let cmds = press_confirm(&mut state);
+        let [Cmd::DataHandover(Action::Publish(request))] = cmds.as_slice() else {
+            panic!("{cmds:?}")
+        };
+        assert_eq!(
+            request.preview_targets.as_ref().unwrap()[0].target_sesno,
+            92
+        );
+        assert_eq!(request.reviewed_delete_refnos, ["2/1"]);
+        assert!(request.delete_refnos.is_empty());
+        state.form.mark_preview_stale(request);
+        state.adopt_published(Err("请重新预览".into()));
+        assert!(state.footer(&view).submit.is_err());
+        let mut cmds = Vec::new();
+        state.submit(&view, &mut cmds);
+        assert!(cmds.is_empty());
+        assert_eq!(state.form.request.elements.len(), 1);
     }
 
     #[test]
