@@ -133,6 +133,14 @@ pub fn search_box(
     }
     let (rect, _) = ui.allocate_exact_size(vec2(width, d.px(26.0)), Sense::hover());
     let id = Id::unique("chrome-search-input");
+    if ui.is_enabled()
+        && ui
+            .ctx()
+            .data_mut(|data| data.remove_temp::<bool>(Id::unique("guide-search")))
+            .unwrap_or_default()
+    {
+        state.summon(None);
+    }
     let summoned = ui.is_enabled() && std::mem::take(&mut state.summon);
     if summoned {
         ui.memory_mut(|m| m.request_focus(id));

@@ -8482,6 +8482,7 @@ impl App {
             TreeVm::Ready(rows)
         };
         self.vm.element_count = self.tree.element_count();
+        self.vm.scene_empty = self.loaded_models.is_empty();
         if self.vm.selection.len() > 1 {
             self.refresh_selection_summary();
         }

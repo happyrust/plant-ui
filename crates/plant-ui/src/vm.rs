@@ -186,6 +186,7 @@ pub struct WorkbenchVm {
     pub watermark_lag: Option<crate::task_queue::WatermarkLag>,
     /// 已加载元素计数（状态栏右侧）。
     pub element_count: usize,
+    pub scene_empty: bool,
     /// 当前选择集（状态栏 + 属性视图跟随其 `primary`）。
     pub selection: Selection,
     /// 「把这个元素滚进模型树视野」的待办（M1-6 命令行定位、日志行回指）。
@@ -388,6 +389,7 @@ impl ModelLoadVm {
 pub struct QueueStatusVm {
     /// Last finished batch and newest incident from this project's filtered snapshot.
     pub latest: Option<(u32, crate::task_queue::Phase)>,
+    pub recent_tasks: Vec<(u32, String, crate::task_queue::Phase)>,
     pub incident: Option<(u32, String)>,
     pub unavailable: bool,
     /// 还没干完的行数：运行中 + 排队中。

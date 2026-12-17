@@ -221,7 +221,40 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     } else {
         Rect::NOTHING
     };
-    let overlays = [bar, cube, hud[0], hud[1], stats, nav, card];
+    let mut guide = Rect::NOTHING;
+    if vm.scene_empty
+        && vm.selection.is_empty()
+        && !vm.measuring
+        && vm.room_view.is_none()
+        && vm.model_load.is_none()
+        && vm.data_source_ok
+        && !vm.isolated
+    {
+        let bounds = Rect::from_center_size(rect.center(), vec2(d.px(260.), d.px(96.)));
+        if rect.contains_rect(bounds) && !occupied.iter().any(|r| r.intersects(bounds)) {
+            guide = bounds;
+            ui.painter().rect_filled(bounds, 8., t.viewport_bottom);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bounds.shrink(d.px(6.))));
+            child.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("开始浏览模型")
+                        .font(Font::strong(d))
+                        .color(t.text_primary),
+                );
+                ui.label(
+                    RichText::new("在模型树选择构件，按 V 显示")
+                        .font(Font::meta(d))
+                        .color(t.text_muted),
+                );
+                if ui.button("搜索名称或参考号  Ctrl+K").clicked() {
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(egui::Id::unique("guide-search"), true));
+                    ui.ctx().request_repaint();
+                }
+            });
+        }
+    }
+    let overlays = [bar, cube, hud[0], hud[1], stats, nav, if guide.is_positive() { guide } else { card }];
     let free = |p: egui::Pos2| rect.contains(p) && !overlays.iter().any(|r| r.contains(p));
     let to_uv = |pos: egui::Pos2| pointer_texture_uv(rect.size(), view.size, pos - rect.min);
     let blocked = pick.interact(ui, &response, rect, vm, t, d, &free, &to_uv, cmds);

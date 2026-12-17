@@ -2195,6 +2195,21 @@ pub fn status(vm: &Vm) -> crate::vm::QueueStatusVm {
         .clone()
         .max_by_key(|(at, _)| *at)
         .map(|(_, r)| (r.dbnum, r.phase));
+    let mut recent: Vec<_> = done
+        .clone()
+        .filter(|(_, r)| !r.task_id.trim().is_empty())
+        .collect();
+    recent.reverse();
+    recent.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let mut recent_tasks = Vec::new();
+    for (_, row) in recent {
+        if !recent_tasks.iter().any(|(_, id, _)| id == &row.task_id) {
+            recent_tasks.push((row.dbnum, row.task_id.clone(), row.phase));
+            if recent_tasks.len() == 5 {
+                break;
+            }
+        }
+    }
     let incident = done
         .filter(|(_, r)| {
             matches!(r.phase, Phase::Failed | Phase::Partial) && !r.task_id.trim().is_empty()
@@ -2203,6 +2218,7 @@ pub fn status(vm: &Vm) -> crate::vm::QueueStatusVm {
         .map(|(_, r)| (r.dbnum, r.task_id.clone()));
     crate::vm::QueueStatusVm {
         latest,
+        recent_tasks,
         incident,
         unavailable: vm.error.is_some() || vm.tasks_error.is_some(),
         active: all.iter().filter(|row| row.phase.active()).count(),
@@ -5308,9 +5324,18 @@ mod tests {
             ],
         );
         assert_eq!(status(&state).latest, Some((6, Phase::Succeeded)));
+        assert_eq!(
+            status(&state)
+                .recent_tasks
+                .iter()
+                .map(|t| t.1.as_str())
+                .collect::<Vec<_>>(),
+            ["last", "later", "first"]
+        );
         assert_eq!(status(&state).incident, Some((5, "later".to_owned())));
         state.tasks = vec![timed(" ", 7, "failed", "2026-07-30T18:15:00+08:00")];
         assert!(status(&state).incident.is_none());
+        assert!(status(&state).recent_tasks.is_empty());
     }
 
     #[test]

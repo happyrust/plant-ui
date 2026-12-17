@@ -106,7 +106,7 @@ pub fn title_bar(
                         }
                     }
                     if !compact {
-                        notification_bell(ui, t, d);
+                        notification_bell(ui, t, d, vm, cmds);
                         divider(ui, t, d);
                         user_badge(ui, t, d, vm);
                     }
@@ -1268,23 +1268,80 @@ fn panel_glyph(ui: &Ui, btn: Rect, side: DockSide, color: Color32, d: Density) {
     painter.rect_filled(dock, CornerRadius::ZERO, color);
 }
 
-/// 通知铃铛。应用还没有通知源，点开是一句诚实的「暂无通知」——**不摆假的未读红点**
-/// （与状态栏「宁可少一格」同一条准绳）。接上真正的通知流后，未读点与列表在这里补。
-fn notification_bell(ui: &mut Ui, t: &Tokens, d: Density) {
-    let bell = ui.add(widgets::tool_btn(t, d, ph::BELL, false));
+fn notification_bell(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    use crate::task_queue::Phase;
+    let bell = ui
+        .add(widgets::tool_btn(t, d, ph::BELL, false))
+        .on_hover_text("任务通知");
+    let q = &vm.queue;
     egui::Popup::menu(&bell).show(|ui| {
-        ui.set_min_width(d.px(220.0));
+        ui.set_width(d.px(290.).min(ui.ctx().content_rect().width() - 24.));
         ui.label(
-            RichText::new("通知")
+            RichText::new("任务通知")
                 .font(Font::strong(d))
                 .color(t.text_primary),
         );
-        ui.add_space(space::S1);
-        ui.label(
-            RichText::new("暂无通知")
-                .font(Font::meta(d))
-                .color(t.text_muted),
-        );
+        let note = if !vm.data_source_ok {
+            Some("数据源未连接")
+        } else if !vm.background_monitoring {
+            Some("后台监控未开启，可在任务队列中查看记录")
+        } else if q.unavailable {
+            Some("队列更新失败，请打开任务队列重试")
+        } else if !q.known {
+            Some("正在获取任务记录…")
+        } else {
+            None
+        };
+        if let Some(msg) = note {
+            ui.label(RichText::new(msg).color(t.text_muted));
+        } else {
+            ui.label(format!(
+                "{}  ·  {} 项待处理或执行中",
+                if q.paused { "已暂停" } else { "队列" },
+                q.active
+            ));
+            if q.recent_tasks.is_empty() {
+                ui.label("当前项目暂无已结束的任务");
+            }
+            for (db, id, phase) in &q.recent_tasks {
+                let label = match phase {
+                    Phase::Succeeded => "已完成",
+                    Phase::Failed => "失败",
+                    Phase::Partial => "部分完成",
+                    _ => continue,
+                };
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).color(phase.tone(t)));
+                    if ui
+                        .button(format!("db{db} · 查看任务"))
+                        .on_hover_text(id)
+                        .clicked()
+                    {
+                        cmds.push(Cmd::RevealTask(id.clone()));
+                        ui.close();
+                    }
+                    if ui.button("日志").clicked() {
+                        super::logs::filter_task(ui.ctx(), id);
+                        cmds.push(Cmd::FocusPane(super::Pane::Logs));
+                        ui.close();
+                    }
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(id.as_str())
+                            .font(Font::micro(d))
+                            .color(t.text_muted),
+                    )
+                    .truncate(),
+                );
+            }
+        }
+        ui.separator();
+        if ui.button("打开任务队列").clicked() {
+            cmds.push(Cmd::FocusPane(super::Pane::TaskQueue));
+            ui.close();
+        }
     });
 }
 
