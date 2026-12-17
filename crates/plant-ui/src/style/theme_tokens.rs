@@ -249,6 +249,10 @@ pub fn text_styles(d: Density) -> std::collections::BTreeMap<TextStyle, FontId> 
 pub struct Font;
 
 impl Font {
+    /// 三维标注的字高由投影决定，调用方已换算成屏幕逻辑点。
+    pub fn annotation(points: f32) -> FontId {
+        FontId::proportional(points)
+    }
     pub fn micro(d: Density) -> FontId {
         FontId::new(d.micro(), FontFamily::Proportional)
     }

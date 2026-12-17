@@ -449,6 +449,8 @@ pub struct View3d {
     /// 隔离前的可见性快照（refno -> 是否可见）。`Some` = 正处于隔离中。
     /// 只记第一次：连续隔离退出时回到隔离前的世界，而不是上一间房。
     isolate_restore: Option<HashMap<RefU64, bool>>,
+    /// 仅在标注启用且场景发生变化时重建可见构件的障碍盒。
+    dimension_obstacles: Option<(RefU64, [[f32; 3]; 2], Arc<Vec<[[f32; 3]; 2]>>)>,
     /// 尺寸标注层的文字（毫米锚点 + 文字），随 `Dimensions` 命令整层替换（计划 B3）。
     dimension_labels: Vec<DimensionLabel>,
     /// 上一帧把每条文字锚点投影到纹理上的结果，与 `dimension_labels` 同长同序；
@@ -563,6 +565,7 @@ impl View3d {
 
     /// 把一个盒子并进构件的包围盒，缓存有效时同步更新场景范围。
     fn extend_model_bounds(&mut self, refno: RefU64, min: Vec3, max: Vec3) {
+        self.dimension_obstacles = None;
         extend_bounds(&mut self.bounds, refno, min, max);
         if !self.bounds_dirty {
             self.scene_aabb = Some(match self.scene_aabb {
@@ -573,6 +576,7 @@ impl View3d {
     }
 
     fn remove_bounds(&mut self, removed: &HashSet<RefU64>) {
+        self.dimension_obstacles = None;
         let before = self.bounds.len();
         self.bounds.retain(|refno, _| !removed.contains(refno));
         if self.bounds.len() != before {
@@ -581,6 +585,7 @@ impl View3d {
     }
 
     fn clear_bounds(&mut self) {
+        self.dimension_obstacles = None;
         self.bounds.clear();
         self.scene_aabb = None;
         self.bounds_dirty = false;
@@ -785,8 +790,39 @@ impl View3d {
         ));
     }
 
-    /// 挂一批尺寸标注线（计划 B3）。**整层替换**：上一批（不论哪条 BRAN 的）先撤，
-    /// 同时只挂一条 BRAN 的标注是宿主那边定的口径，这里不留叠加的口子。
+    /// 只将源毫米到裁剪空间的变换交给 egui，避免与测量点（已转轴）混用。
+    pub fn dimension_projection(&mut self, branch: RefU64, area: [[f32; 3]; 2]) -> plant_ui::mbd::Projection {
+        if self.dimension_obstacles.as_ref().is_none_or(|(id, bounds, _)| *id != branch || *bounds != area) {
+            let [min, max] = area.map(Vec3::from);
+            let margin = Vec3::splat(((max-min).max_element() * 0.25).max(500.));
+            let mut boxes = Vec::new();
+            for (&id, state) in &self.render_states {
+                // BRAN 自身的包围盒包括所有成员，不能用它封死整条管路。
+                if id == branch || !state.visible || state.mesh_loaded == 0 {
+                    continue;
+                }
+                if let Some(&(lo, hi)) = self.bounds.get(&id) {
+                    let mm = |x: f32, y: f32, z: f32| (Vec3::new(x, -z, y) * MM_PER_WORLD).to_array();
+                    let bounds = [mm(lo.x, lo.y, hi.z), mm(hi.x, hi.y, lo.z)];
+                    if Vec3::from(bounds[0]).cmple(max + margin).all()
+                        && Vec3::from(bounds[1]).cmpge(min - margin).all() {
+                        boxes.push(bounds);
+                    }
+                }
+            }
+            self.dimension_obstacles = Some((branch, area, Arc::new(boxes)));
+        }
+        plant_ui::mbd::Projection {
+            clip_from_mm: (self.clip_from_world * scene_transform().to_matrix()).to_cols_array_2d(),
+            obstacles_mm: self.dimension_obstacles.as_ref().unwrap().2.clone(),
+        }
+    }
+
+    pub fn has_model_bounds(&self) -> bool {
+        !self.bounds.is_empty()
+    }
+
+    /// 空间查询的净距与包围盒共用这一批线段和文字。管道 MBD 由工作台独立排版。
     pub fn set_dimensions(&mut self, batch: DimensionBatch) {
         self.commands
             .push_back(ViewCommand::Dimensions(Some(batch)));
@@ -892,6 +928,9 @@ impl View3d {
             settled.push(state.publish(*refno));
             false
         });
+        if !settled.is_empty() {
+            self.dimension_obstacles = None;
+        }
         settled
     }
 
@@ -1572,6 +1611,7 @@ fn setup(
         scene_aabb: None,
         bounds_dirty: false,
         isolate_restore: None,
+        dimension_obstacles: None,
         dimension_labels: Vec::new(),
         dimension_label_uvs: Vec::new(),
         room_clip_ops: VecDeque::new(),
@@ -3687,6 +3727,7 @@ pub(crate) fn blank_view() -> View3d {
         scene_aabb: None,
         bounds_dirty: false,
         isolate_restore: None,
+        dimension_obstacles: None,
         dimension_labels: Vec::new(),
         dimension_label_uvs: Vec::new(),
         room_clip_ops: VecDeque::new(),
@@ -3771,6 +3812,25 @@ mod tests {
         for pair in positions.chunks_exact(2).collect::<Vec<_>>().windows(2) {
             assert!(pair[1][0][2] > pair[0][1][2], "dashes need a visible gap");
         }
+    }
+
+    #[test]
+    fn dimension_projection_uses_visible_members_and_excludes_the_aggregate() {
+        let mut view = test_view();
+        let branch = RefU64(1);
+        assert!(!view.has_model_bounds());
+        for id in [branch, RefU64(2), RefU64(3)] {
+            view.extend_model_bounds(id, Vec3::new(1., 2., -4.), Vec3::new(3., 6., -1.));
+            view.render_states.insert(id, RenderState {
+                visible: id != RefU64(3), mesh_total: 1, mesh_immediate: 0, mesh_loaded: 1, mesh_failed: 0,
+            });
+        }
+        let p = view.dimension_projection(branch, [[0.;3], [700.;3]]);
+        assert_eq!(p.obstacles_mm.as_slice(), &[[[100., 100., 200.], [300., 400., 600.]]]);
+        assert!(Arc::ptr_eq(&p.obstacles_mm, &view.dimension_projection(branch, [[0.;3], [700.;3]]).obstacles_mm));
+        record_applied_visibility(&mut view, vec![RefU64(2)], false);
+        view.take_render_states();
+        assert!(view.dimension_projection(branch, [[0.;3], [700.;3]]).obstacles_mm.is_empty());
     }
 
     /// 尺寸标注层的一批线段合进一个 LineList：每条两顶点、按毫米原样落进网格（换系交给

@@ -18,6 +18,7 @@
 | 命令行 | [command-line.md](./command-line.md) | 已实现 | `workbench/command_line.rs` |
 | 日志（分级） | [logs.md](./logs.md) | 已实现 | `workbench/logs.rs` |
 | 三维视口（工具栏、ViewCube、显示优化） | [viewport.md](./viewport.md) | 已实现 | `workbench/view3d.rs`、`viewcube.rs` |
+| 管道 MBD 尺寸标注 | [mbd-dimensions.md](./mbd-dimensions.md) | 已实现（单分支只读） | `mbd/`、`plant-ui-app/src/dimension_layer.rs` |
 
 ## 任务窗
 

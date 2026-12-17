@@ -93,7 +93,7 @@ impl Preview {
         let dbnums = super::query_value(search, "dbnums").and_then(|raw| parse_dbnums(&raw));
         preview.requested = room.zip(dbnums);
         if preview.requested.is_none() {
-            preview.message = Some("部署预览缺少有效房间或设计库，请从部署向导重新打开".into());
+            preview.message = Some("部署预览缺少有效房间或设计库，请从监控部署面板重新打开".into());
         }
         preview
     }
@@ -113,7 +113,7 @@ impl Preview {
 
     pub(super) fn cancel_confirmation(&mut self) {
         if self.confirm.take().is_some() {
-            self.message = Some("已取消预览，请从部署向导重新打开".into());
+            self.message = Some("已取消预览，请从监控部署面板重新打开".into());
             self.invalidate();
         }
     }
@@ -170,7 +170,7 @@ fn targets(room: RefU64, tree: &TreeResponse) -> Result<Vec<RefU64>, String> {
     let mut refs = refnos_under(&root);
     refs.retain(|r| *r != room);
     if refs.is_empty() {
-        return Err("该房间没有所选库的构件，请回到部署向导换选房间".into());
+        return Err("该房间没有所选库的构件，请在监控部署面板换一个房间".into());
     }
     // 房间自己的墙面板与筛选出的构件共用一次显隐、一次取景。
     refs.push(room);
@@ -255,7 +255,7 @@ impl App {
             preview.message = Some(if loaded == 0 {
                 "未显示所选库的构件，请检查模型资源或换选房间".into()
             } else {
-                format!("预览构件已显示 {loaded}/{total}，请返回部署向导核对")
+                format!("预览构件已显示 {loaded}/{total}，可在房间树切换房间")
             });
             // 保留校验码供切换项目时撤销旧回执，停止每帧遍历。
             preview.members.clear();
@@ -273,7 +273,7 @@ impl App {
             .root(room)
             .is_some_and(|item| item.panel_count > 0)
         {
-            preview.message = Some("目标房间不在册或没有墙面板，请在部署向导中换选房间".into());
+            preview.message = Some("目标房间不在册或没有墙面板，请在监控部署面板换一个房间".into());
         } else if self
             .bridge
             .req

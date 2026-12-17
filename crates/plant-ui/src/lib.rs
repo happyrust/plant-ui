@@ -11,6 +11,7 @@ pub mod help;
 pub mod increment_records;
 pub mod increment_view;
 pub mod manual_data_publish;
+pub mod mbd;
 pub mod model_mutation;
 pub mod model_update;
 pub mod pbs_tree;

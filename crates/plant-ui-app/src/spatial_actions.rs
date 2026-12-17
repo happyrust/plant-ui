@@ -1,6 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::settings_store;
-use super::{App, DimensionLayerUpdate, data, model_update_api};
+use super::{App, data, model_update_api};
 use plant_ui::room_tree::Aabb;
 use plant_ui::{
     Cmd, ModelAction, RefU64, room_range::*, room_tree::LARGE_LOAD_CONFIRM_THRESHOLD,
@@ -24,7 +24,6 @@ pub(super) struct State {
     key: String,
     blocked: bool,
     initial: bool,
-    layer: DimensionBatch,
     dirty: bool,
     generation: u64,
 }
@@ -315,17 +314,11 @@ impl App {
             self.vm.room_range.measuring = None;
             self.spatial.dirty = true;
         }
-        if let Some(update) = self.pending_dimensions.take() {
-            self.spatial.layer = match update {
-                DimensionLayerUpdate::Set(batch) => batch,
-                DimensionLayerUpdate::Clear => DimensionBatch::default(),
-            };
-            self.spatial.dirty = true;
-        }
         if !std::mem::take(&mut self.spatial.dirty) {
             return;
         }
-        let mut batch = self.spatial.layer.clone();
+        // 管道 MBD 单独投影，更新净距或代理盒时只替换空间查询自己的图层。
+        let mut batch = DimensionBatch::default();
         if let Some(a) = self.spatial.proxy {
             box_lines(a, &mut batch);
         }

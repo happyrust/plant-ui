@@ -887,6 +887,7 @@ mod tests {
             axis_labels: [None; 3],
             grid_cell_mm: 1_000.0,
             dimension_labels: Vec::new(),
+            dimension_projection: None,
             hole_labels: Vec::new(),
             background: None,
             line_layers: crate::LineLayerVisibility::default(),

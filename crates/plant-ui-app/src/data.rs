@@ -480,9 +480,7 @@ pub enum Req {
         tool: String,
         arguments: serde_json::Value,
     },
-    /// 一条 BRAN 的 MBD 尺寸标注（`GET /api/mbd/v2/pipe/{refno}`，
-    /// `gen-model/.planning/2026-09-09-plant-ui-mbd-dimensions` B1）。
-    ///
+    /// 一条 BRAN 的 MBD 尺寸标注（优先按对象判型，旧服务回退管道端点）。
     /// 不走读面：尺寸标注只有模型服务这一条路（计划边界「MBD 永远走模型服务，与命令面
     /// 同口径」）——求解器要的成员结点视图只有服务端会拼，库供数下也一样。
     /// `epoch` 认帧：右键换了别的 BRAN、或者已经点了隐藏，晚到的旧结果不许再贴回来。
