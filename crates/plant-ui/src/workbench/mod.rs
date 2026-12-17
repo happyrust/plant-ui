@@ -15,6 +15,7 @@ pub mod ribbon;
 pub mod room;
 pub mod room_tree;
 pub mod search;
+mod selection_toolbar;
 pub mod spooling;
 pub mod tree;
 pub mod view3d;
@@ -723,7 +724,7 @@ pub fn show(
     state.prepare_layout(size);
     if state.tree_filter.open && !tab_active(&state.dock, Pane::ModelTree) {
         state.end_tree_filter();
-        cmds.push(Cmd::FilterTree(String::new()));
+        cmds.push(Cmd::FilterTree(String::new(), tree::TreeScope::All));
     }
     let vis = state.visible();
 

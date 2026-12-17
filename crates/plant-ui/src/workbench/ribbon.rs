@@ -19,7 +19,7 @@ use layout::{Mode, Plan};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-enum Tool {
+pub(super) enum Tool {
     Browse,
     RoomTree,
     Pbs,
@@ -126,7 +126,7 @@ impl Tool {
             .position(|items| items.contains(&self))
             .unwrap_or(0)
     }
-    fn label(self, vm: &WorkbenchVm) -> (&'static str, &'static str) {
+    pub(super) fn label(self, vm: &WorkbenchVm) -> (&'static str, &'static str) {
         use Tool::*;
         match self {
             Browse => (ph::TREE_STRUCTURE, "模型树"),
@@ -186,7 +186,7 @@ impl Tool {
             Help => (ph::QUESTION, "使用指引"),
         }
     }
-    fn display_name(self, vm: &WorkbenchVm) -> String {
+    pub(super) fn display_name(self, vm: &WorkbenchVm) -> String {
         if vm.selection.len() > 1 {
             match self {
                 Self::Show => return vm.selection.scope_label("显示"),
@@ -255,7 +255,7 @@ impl Tool {
             Help => "查看操作说明和快捷键",
         }
     }
-    fn command(self, vm: &WorkbenchVm) -> Result<Cmd, &'static str> {
+    pub(super) fn command(self, vm: &WorkbenchVm) -> Result<Cmd, &'static str> {
         use Tool::*;
         let selection = &vm.selection;
         let live = vm.view3d.as_ref().is_some_and(|v| v.live);

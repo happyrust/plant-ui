@@ -648,6 +648,8 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
         F::Gradient => "使用 E3D 灰色背景时，叠加明暗渐变。",
         F::AntiAlias => "超采样保留更多细节，FXAA 开销较低。",
         F::Stats => "在视口中显示绘制数量和帧率。",
+        F::SelectionToolbar => "在所选构件旁显示定位、隔离、隐藏等操作。",
+        F::FollowSelection => "选中构件后在模型树中展开原路径。筛选、输入或滚动时暂停。",
         F::FullNames => "在模型树中显示包含上级路径的完整名称。",
         F::Generate => "默认仅查询已有模型。开启后可能向服务端提交生成任务。",
         F::MeshDir => {
@@ -820,6 +822,12 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
             }
             F::Stats => {
                 ui.add(widgets::toggle(t, d, &mut draft.viewport_stats));
+            }
+            F::SelectionToolbar => {
+                ui.add(widgets::toggle(t, d, &mut draft.selection_toolbar));
+            }
+            F::FollowSelection => {
+                ui.add(widgets::toggle(t, d, &mut draft.follow_selection));
             }
             F::FullNames => {
                 ui.add(widgets::toggle(t, d, &mut draft.tree_full_names));

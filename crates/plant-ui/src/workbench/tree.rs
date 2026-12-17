@@ -25,19 +25,58 @@ fn matches_query(row: &TreeRowVm, needle: &str) -> bool {
 /// Group references can appear under more than one parent. A reverse pass
 /// retains the relevant ancestor paths of each matching occurrence.
 pub fn filtered_rows(
-    mut rows: Vec<TreeRowVm>,
+    rows: Vec<TreeRowVm>,
     query: &str,
 ) -> (Vec<TreeRowVm>, Vec<aios_core::RefU64>) {
+    scoped_rows(
+        rows,
+        query,
+        TreeScope::All,
+        &crate::vm::Selection::default(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TreeScope {
+    #[default]
+    All,
+    Selected,
+    Visible,
+    Issues,
+}
+
+pub fn scoped_rows(
+    mut rows: Vec<TreeRowVm>,
+    query: &str,
+    scope: TreeScope,
+    selection: &Selection,
+) -> (Vec<TreeRowVm>, Vec<aios_core::RefU64>) {
     let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
+    if needle.is_empty() && scope == TreeScope::All {
         return (rows, Vec::new());
     }
+    let selected = (scope == TreeScope::Selected).then(|| {
+        selection
+            .to_vec()
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+    });
     let mut seen = std::collections::HashSet::new();
     let mut matches = Vec::new();
     let mut keep = vec![false; rows.len()];
     let mut needed_parent = None;
     for (i, row) in rows.iter_mut().enumerate().rev() {
-        let hit = matches_query(row, &needle);
+        let hit = match scope {
+            TreeScope::All => true,
+            TreeScope::Selected => selected.as_ref().is_some_and(|s| s.contains(&row.refno)),
+            TreeScope::Visible => matches!(
+                row.visibility,
+                RowVisibility::Shown | RowVisibility::Partial
+            ),
+            TreeScope::Issues => {
+                row.load_failed || row.unresolved > 0 || row.group_view_unsupported
+            }
+        } && (needle.is_empty() || matches_query(row, &needle));
         let ancestor = needed_parent == Some(row.depth);
         if hit || ancestor {
             keep[i] = true;
@@ -128,17 +167,39 @@ impl Filter {
                                 .hint_text("名称、类型或参考号"),
                         );
                         if input.changed() {
-                            cmds.push(Cmd::FilterTree(self.text.clone()));
+                            cmds.push(Cmd::FilterTree(self.text.clone(), vm.tree_scope));
                         }
                         close |= ui.button(ph::X).on_hover_text("退出筛选  Esc").clicked();
                     }
                 });
-                if self.open && !self.text.trim().is_empty() {
+                if self.open {
+                    ui.horizontal_wrapped(|ui| {
+                        for (scope, label) in [
+                            (TreeScope::All, "全部"),
+                            (TreeScope::Selected, "已选"),
+                            (TreeScope::Visible, "可见"),
+                            (TreeScope::Issues, "异常"),
+                        ] {
+                            if ui.selectable_label(vm.tree_scope == scope, label).clicked() {
+                                cmds.push(Cmd::FilterTree(self.text.clone(), scope));
+                            }
+                        }
+                        ui.label(
+                            egui::RichText::new("仅已加载节点")
+                                .font(Font::micro(d))
+                                .color(t.text_muted),
+                        );
+                    });
+                }
+                if self.open && (!self.text.trim().is_empty() || vm.tree_scope != TreeScope::All) {
                     let ready = vm.tree_filter == self.text && !vm.tree_matches.is_empty();
                     if vm.tree_filter == self.text
                         && vm.tree_matches.is_empty()
                         && matches!(&vm.tree, TreeVm::Ready(_))
                     {
+                        if self.text.trim().is_empty() {
+                            return;
+                        }
                         let label = format!("在项目中搜索「{}」", self.text.trim());
                         if ui
                             .add_sized(
@@ -199,7 +260,7 @@ impl Filter {
         if close {
             ui.memory_mut(|m| m.surrender_focus(id));
             *self = Self::default();
-            cmds.push(Cmd::FilterTree(String::new()));
+            cmds.push(Cmd::FilterTree(String::new(), TreeScope::All));
         }
     }
 }
@@ -240,7 +301,7 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                 d,
                 PaneState::Empty,
                 ph::TREE_STRUCTURE,
-                if vm.tree_filter.trim().is_empty() {
+                if vm.tree_filter.trim().is_empty() && vm.tree_scope == TreeScope::All {
                     "当前库下没有 SITE"
                 } else {
                     "已加载节点中没有匹配项"
@@ -262,7 +323,11 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                     // 设在闭包里就晚了：行按 26 画、位子却按 26+6 留，滚动条会比
                     // 内容长出近四分之一，能一路滚进底下的空白里。
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let mut area = ScrollArea::vertical().auto_shrink([false, false]);
+                    let filtering =
+                        !vm.tree_filter.trim().is_empty() || vm.tree_scope != TreeScope::All;
+                    let mut area = ScrollArea::vertical()
+                        .id_salt(("tree-scroll", &vm.project, filtering))
+                        .auto_shrink([false, false]);
                     if let Some(y) = reveal_offset(ui, d, rows, vm.tree_reveal) {
                         area = super::jump_scroll_to(ui, area, y);
                     }
@@ -278,6 +343,11 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                             }
                             let meta = if row.loading {
                                 "加载中…"
+                            } else if row.load_failed {
+                                tone.text_muted = t.danger;
+                                "加载失败"
+                            } else if row.visibility_unknown {
+                                "状态未知"
                             } else {
                                 row.noun.as_str()
                             };
@@ -352,6 +422,27 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                             // 自动化只认真正的树行：AccessKit 角色负责排除命令历史、
                             // 属性面板和状态栏，标签里的 refno 则提供跨重命名稳定身份。
                             // 当前名称仍随数据刷新，便于同时断言 rename 的新旧语义。
+                            if out.response.hovered() {
+                                let status = if row.loading {
+                                    "加载中"
+                                } else if row.load_failed {
+                                    "加载失败，请重新展开或显示"
+                                } else if row.visibility_unknown {
+                                    "未知"
+                                } else {
+                                    match row.visibility {
+                                        RowVisibility::Shown => "可见",
+                                        RowVisibility::Hidden => "已隐藏",
+                                        RowVisibility::Unloaded => "未加载",
+                                        RowVisibility::Partial => "部分可见",
+                                    }
+                                };
+                                out.response.clone().on_hover_text(format!(
+                                    "{} · {} · {status}",
+                                    row.noun,
+                                    row.refno.to_e3d_id()
+                                ));
+                            }
                             let accessible_label =
                                 tree_item_accessible_label(row.refno, row.name.as_str());
                             ui.ctx().accesskit_node_builder(out.response.id, |node| {
@@ -386,14 +477,16 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                                 }
                             } else if out.response.double_clicked()
                                 && row.expandable.is_some()
-                                && vm.tree_filter.trim().is_empty()
+                                && (vm.tree_filter.trim().is_empty()
+                                    && vm.tree_scope == TreeScope::All)
                                 && !on_caret
                             {
                                 cmds.push(Cmd::ToggleExpand(row.refno));
                             } else if out.response.clicked() {
                                 if on_caret
                                     && !out.response.double_clicked()
-                                    && vm.tree_filter.trim().is_empty()
+                                    && (vm.tree_filter.trim().is_empty()
+                                        && vm.tree_scope == TreeScope::All)
                                 {
                                     cmds.push(Cmd::ToggleExpand(row.refno));
                                 } else if !out.response.double_clicked() {
@@ -419,7 +512,8 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                                     t,
                                     d,
                                     row,
-                                    vm.tree_filter.trim().is_empty(),
+                                    vm.tree_filter.trim().is_empty()
+                                        && vm.tree_scope == TreeScope::All,
                                     &vm.selection,
                                     &vm.rooms,
                                     &vm.room_refnos,
@@ -440,6 +534,7 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
 fn row_id(row: &TreeRowVm) -> Id {
     Id::unique((
         "wb-tree-row",
+        row.path_id,
         row.parent,
         row.refno,
         row.group.and_then(|link| link.via),
@@ -536,7 +631,7 @@ fn row_menu(
             .button(format!("{}  定位到原位置", ph::CROSSHAIR))
             .clicked()
         {
-            cmds.push(Cmd::LocateElement(row.refno));
+            cmds.push(Cmd::RevealTree(row.refno));
             ui.close();
         }
         grouped = true;
@@ -1092,7 +1187,9 @@ fn reveal_offset(
     reveal: Option<aios_core::RefU64>,
 ) -> Option<f32> {
     let refno = reveal?;
-    let idx = rows.iter().position(|r| r.refno == refno)?;
+    let idx = rows
+        .iter()
+        .position(|r| r.refno == refno && r.group.is_none())?;
     let row_h = d.row_h();
     let view_h = ui.available_height();
     let max = (rows.len() as f32 * row_h - view_h).max(0.0);
@@ -1396,6 +1493,9 @@ mod tests {
             parent: None,
             group: None,
             unresolved: 0,
+            path_id: 0,
+            load_failed: false,
+            visibility_unknown: false,
             group_view_unsupported: false,
         };
         let rows = vec![
@@ -1407,6 +1507,65 @@ mod tests {
             row(6, 0, "GROUP"),
             row(3, 1, "PUMP"),
         ];
+        let mut fixture = rows.clone();
+        fixture[2].visibility = RowVisibility::Partial;
+        fixture[4].unresolved = 1;
+        let (visible, hits) = super::scoped_rows(
+            fixture.clone(),
+            "pump",
+            super::TreeScope::Visible,
+            &crate::vm::Selection::default(),
+        );
+        assert_eq!(visible.len(), 3);
+        assert_eq!(hits, vec![RefU64(3)]);
+        assert!(
+            super::scoped_rows(
+                fixture.clone(),
+                "pump",
+                super::TreeScope::Issues,
+                &crate::vm::Selection::default()
+            )
+            .0
+            .is_empty()
+        );
+        assert_eq!(
+            super::scoped_rows(
+                fixture,
+                "",
+                super::TreeScope::Issues,
+                &crate::vm::Selection::default()
+            )
+            .1,
+            vec![RefU64(5)]
+        );
+        let selected = crate::vm::Selection::single(RefU64(3));
+        let (paths, ids) =
+            super::scoped_rows(rows.clone(), "pump", super::TreeScope::Selected, &selected);
+        assert_eq!(ids, vec![RefU64(3)]);
+        assert_eq!(paths.len(), 5);
+        let flat: Vec<_> = (0..10000)
+            .map(|i| {
+                row(
+                    i + 1,
+                    (i % 10) as usize,
+                    if i % 10 == 9 {
+                        "管线-测试-PUMP"
+                    } else {
+                        "单元"
+                    },
+                )
+            })
+            .collect();
+        for _ in 0..3 {
+            let input = flat.clone();
+            let start = std::time::Instant::now();
+            let (filtered, ids) = super::filtered_rows(input, "pump");
+            eprintln!(
+                "10k loaded nodes, 10 levels, 1000 matches: {:?}",
+                start.elapsed()
+            );
+            assert_eq!((filtered.len(), ids.len()), (10000, 1000));
+        }
         let (shown, matches) = super::filtered_rows(rows.clone(), " pump ");
         assert_eq!(matches, vec![RefU64(3)]);
         assert_eq!(
@@ -1437,6 +1596,9 @@ mod tests {
             parent: Some(RefU64(0x1000)),
             group: None,
             unresolved: 0,
+            path_id: 0,
+            load_failed: false,
+            visibility_unknown: false,
             group_view_unsupported: false,
         };
         let member = TreeRowVm {
@@ -1474,6 +1636,9 @@ mod tests {
                 rule: true,
             }),
             unresolved: 0,
+            path_id: 0,
+            load_failed: false,
+            visibility_unknown: false,
             group_view_unsupported: false,
         };
         let tags = row_tags(&row, "");
@@ -1515,6 +1680,9 @@ mod tests {
                 rule: false,
             }),
             unresolved: 0,
+            path_id: 0,
+            load_failed: false,
+            visibility_unknown: false,
             group_view_unsupported: false,
         };
         let tags = row_tags(&row, "");
@@ -1546,6 +1714,9 @@ mod tests {
             parent: None,
             group: None,
             unresolved: 2,
+            path_id: 0,
+            load_failed: false,
+            visibility_unknown: false,
             group_view_unsupported: true,
         };
         let hint = unresolved_hint(&row).expect("两个坏槽要出声");

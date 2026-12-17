@@ -291,6 +291,10 @@ struct BrowserPreferences {
     density: plant_ui::style::tokens::Density,
     tree_full_names: bool,
     #[serde(default)]
+    selection_toolbar: Option<bool>,
+    #[serde(default)]
+    follow_selection: bool,
+    #[serde(default)]
     tools: plant_ui::workbench::ribbon::Preferences,
 }
 
@@ -303,6 +307,8 @@ impl From<&Settings> for BrowserPreferences {
             selection_appearance: s.selection_appearance,
             density: s.density,
             tree_full_names: s.tree_full_names,
+            selection_toolbar: Some(s.selection_toolbar),
+            follow_selection: s.follow_selection,
             tools: s.tools.clone(),
         }
     }
@@ -327,6 +333,8 @@ pub fn restore_browser_preferences(s: &mut Settings) {
         s.selection_appearance = prefs.selection_appearance;
         s.density = prefs.density;
         s.tree_full_names = prefs.tree_full_names;
+        s.selection_toolbar = prefs.selection_toolbar.unwrap_or(true);
+        s.follow_selection = prefs.follow_selection;
         s.tools = prefs.tools;
     }
 }
@@ -398,11 +406,15 @@ mod tests {
         );
         let map = payload.as_object_mut().unwrap();
         map.remove("selection_appearance");
+        map.remove("selection_toolbar");
+        map.remove("follow_selection");
         let previous: super::BrowserPreferences = serde_json::from_value(payload).unwrap();
         assert_eq!(
             previous.selection_appearance,
             SelectionAppearance::default()
         );
+        assert!(previous.selection_toolbar.unwrap_or(true));
+        assert!(!previous.follow_selection);
         let settings = Settings {
             selection_appearance: SelectionAppearance {
                 style: SelectionStyle::OutlineOnly,
@@ -426,6 +438,8 @@ mod tests {
             read_face: ReadFaceKind::Store,
             tree_source: TreeSourceKind::Db,
             mesh_dir: "D:/models/meshes".into(),
+            selection_toolbar: false,
+            follow_selection: true,
             tree_full_names: true,
             generate_on_display: false,
             e3d_background: true,

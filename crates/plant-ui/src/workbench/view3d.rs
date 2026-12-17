@@ -254,16 +254,39 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             });
         }
     }
-    let overlays = [bar, cube, hud[0], hud[1], stats, nav, if guide.is_positive() { guide } else { card }];
+    let anchor = pick.selection_anchor(vm, rect, uv);
+    let selection_bar = super::selection_toolbar::show(
+        ui,
+        t,
+        d,
+        rect,
+        vm,
+        &occupied,
+        anchor,
+        &response,
+        pick.choosing(),
+        cmds,
+    );
+    let overlays = [
+        selection_bar.bounds,
+        bar,
+        cube,
+        hud[0],
+        hud[1],
+        stats,
+        nav,
+        if guide.is_positive() { guide } else { card },
+    ];
     let free = |p: egui::Pos2| rect.contains(p) && !overlays.iter().any(|r| r.contains(p));
     let to_uv = |pos: egui::Pos2| pointer_texture_uv(rect.size(), view.size, pos - rect.min);
-    let blocked = pick.interact(ui, &response, rect, vm, t, d, &free, &to_uv, cmds);
+    let blocked =
+        selection_bar.captured || pick.interact(ui, &response, rect, vm, t, d, &free, &to_uv, cmds);
     if !blocked {
         let zooming = ui.input(|i| i.smooth_scroll_delta.y) != 0.0
             && response.hovered()
             && ui.ctx().pointer_hover_pos().is_some_and(free);
-        hover_pick(ui, &response, rect, view, overlays, zooming, cmds);
-        camera(ui, rect, view.size, overlays, &response, cmds);
+        hover_pick(ui, &response, rect, view, &overlays, zooming, cmds);
+        camera(ui, rect, view.size, &overlays, &response, cmds);
         if zooming || response.dragged() {
             pick.reset_cycle();
         }
@@ -274,44 +297,46 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     {
         pick.context_point = Some(pointer);
     }
-    response.context_menu(|ui| {
-        if let Some(p) = pick.context_point.filter(|p| free(*p))
-            && ui.button(format!("{}  选择其他…", ph::STACK)).clicked()
-        {
-            pick.request(
-                p,
-                to_uv(p),
-                true,
-                ui.input(|i| i.modifiers),
-                ui.input(|i| i.time),
-                cmds,
-            );
-            ui.close();
-        }
-        if let Some(primary) = vm.selection.primary() {
-            ui.separator();
-            super::tree::element_menu(
-                ui,
-                t,
-                d,
-                primary,
-                vm.selection_noun.as_deref(),
-                &vm.room_refnos,
-                vm.selection_next_visible,
-                &vm.selection.to_vec(),
-                &vm.rooms,
-                // 主选中能挂尺寸标注的 BRAN 由宿主对着已加载的树算好（计划 B2）。
-                super::tree::ElementDimensions {
-                    branch: vm.selection_branch,
-                    layer: &vm.dimensions,
-                },
-                true,
-                vm.regen_busy,
-                cmds,
-                false,
-            );
-        }
-    });
+    if !selection_bar.captured {
+        response.context_menu(|ui| {
+            if let Some(p) = pick.context_point.filter(|p| free(*p))
+                && ui.button(format!("{}  选择其他…", ph::STACK)).clicked()
+            {
+                pick.request(
+                    p,
+                    to_uv(p),
+                    true,
+                    ui.input(|i| i.modifiers),
+                    ui.input(|i| i.time),
+                    cmds,
+                );
+                ui.close();
+            }
+            if let Some(primary) = vm.selection.primary() {
+                ui.separator();
+                super::tree::element_menu(
+                    ui,
+                    t,
+                    d,
+                    primary,
+                    vm.selection_noun.as_deref(),
+                    &vm.room_refnos,
+                    vm.selection_next_visible,
+                    &vm.selection.to_vec(),
+                    &vm.rooms,
+                    // 主选中能挂尺寸标注的 BRAN 由宿主对着已加载的树算好（计划 B2）。
+                    super::tree::ElementDimensions {
+                        branch: vm.selection_branch,
+                        layer: &vm.dimensions,
+                    },
+                    true,
+                    vm.regen_busy,
+                    cmds,
+                    false,
+                );
+            }
+        });
+    }
     pick.store(ui, response.id);
     if !blocked
         && !ui.ctx().text_edit_focused()
@@ -346,7 +371,7 @@ fn camera(
     ui: &Ui,
     view: Rect,
     texture: Vec2,
-    blocked: [Rect; 7],
+    blocked: &[Rect],
     response: &egui::Response,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -806,7 +831,7 @@ fn hover_pick(
     response: &egui::Response,
     rect: Rect,
     view: &View3dVm,
-    overlays: [Rect; 7],
+    overlays: &[Rect],
     camera_busy: bool,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -1894,6 +1919,45 @@ mod tests {
 
     /// 房间视图徽章带着「退出」按钮，HUD 从此是控件不是模型——点在它上面
     /// 不该穿成拾取（与工具栏、立方体同一条规矩）。
+    #[test]
+    fn selection_toolbar_uses_primary_and_consumes_quick_press_drag_and_wheel() {
+        let mut vm = live_vm(vec2(1200., 700.));
+        vm.selection = Selection::from_ordered(&[RefU64(1), RefU64(2)]);
+        vm.measurement_projection = Some(glam::Mat4::IDENTITY.to_cols_array_2d());
+        vm.selection_center_mm = Some((RefU64(2), [0., 0., 0.5]));
+        let position = pos2(633., 320.);
+        let mut frames = click_at(position);
+        frames.push(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., 120.),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        }]);
+        let cmds = viewport_cmds_on(vm.clone(), frames);
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, Cmd::PickViewport(_) | Cmd::Camera(_))),
+            "{cmds:?}"
+        );
+        let mut frames = click_at(position);
+        frames.insert(2, vec![egui::Event::PointerMoved(pos2(520., 410.))]);
+        let cmds = viewport_cmds_on(vm.clone(), frames);
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, Cmd::PickViewport(_) | Cmd::Camera(_))),
+            "{cmds:?}"
+        );
+        vm.hide_selection_toolbar = true;
+        assert!(
+            viewport_cmds_on(vm, click_at(position))
+                .iter()
+                .any(|c| matches!(c, Cmd::PickViewport(_)))
+        );
+    }
+
     fn room_view(truncate: bool, truncation: TruncationVm) -> RoomViewVm {
         RoomViewVm {
             room: RefU64(7),

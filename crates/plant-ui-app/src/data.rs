@@ -176,7 +176,7 @@ pub enum Req {
     /// 懒加载某节点的直接子层。
     Children(RefU64),
     /// 选中元素的 UI 属性表。
-    Props(RefU64),
+    Props(RefU64, u64),
     /// 选中元素的房间归属（右键「查看所属房间」子菜单与「房间」页签共用），
     /// 与 `Props` 同拍预取。经读面（ADR-0035）；`seq` 由宿主递增，原样带回 `Evt::ElementRooms`。
     /// `noun` 是模型树上已知的类型，库供数靠它拒层级容器（平表化库里 `pe` 常缺这一行）。
@@ -557,7 +557,7 @@ pub enum Evt {
     },
     Ready(anyhow::Result<ReadyInfo>),
     Children(RefU64, anyhow::Result<TreeLevel>),
-    Props(RefU64, anyhow::Result<Vec<plant_ui_data::Attr>>),
+    Props(RefU64, u64, anyhow::Result<Vec<plant_ui_data::Attr>>),
     /// 构件的房间归属，已分型。`refno` / `seq` 原样带回：宿主只采纳「仍是主选中、且是最后一次问的」
     /// 那一份，重试前发出的旧问题晚到也盖不掉新答案。
     ElementRooms {
@@ -1217,9 +1217,9 @@ async fn handle_read(
             let r = face.children_resolved(refno).await;
             let _ = evt_tx.send(Evt::Children(refno, r));
         }
-        Req::Props(refno) => {
+        Req::Props(refno, sequence) => {
             let r = face.props(refno, &scope).await;
-            let _ = evt_tx.send(Evt::Props(refno, r));
+            let _ = evt_tx.send(Evt::Props(refno, sequence, r));
         }
         Req::ElementRooms { refno, noun, seq } => {
             let outcome = face.element_rooms(refno, noun.as_deref(), &scope).await;
@@ -2538,7 +2538,7 @@ mod tests {
     #[test]
     fn property_requests_go_through_the_read_face() {
         let branch = body()
-            .split_once("Req::Props(refno) =>")
+            .split_once("Req::Props(refno, sequence) =>")
             .expect("property request branch")
             .1
             .split_once("Req::ElementRooms")
@@ -3135,8 +3135,8 @@ mod tests {
                     && namespace == "plant"
         ));
         assert!(matches!(
-            route_model_load(Req::Props(RefU64::default()), &model_tx),
-            Ok(Some(Req::Props(_)))
+            route_model_load(Req::Props(RefU64::default(), 1), &model_tx),
+            Ok(Some(Req::Props(..)))
         ));
         assert!(matches!(
             route_model_load(Req::Children(RefU64::default()), &model_tx),

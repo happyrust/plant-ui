@@ -1987,7 +1987,7 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
         // 剧本引擎不分供数模式：换面与重连一样，回一份同样的假身份。
         Req::Reconnect | Req::SwitchReadFace(_) => Evt::Ready(Ok(engine.ready_info())),
         Req::Children(refno) => Evt::Children(refno, Ok(engine.children(refno).into())),
-        Req::Props(refno) => Evt::Props(refno, Ok(engine.props(refno))),
+        Req::Props(refno, sequence) => Evt::Props(refno, sequence, Ok(engine.props(refno))),
         // 范围定位：与真服务同口径地算子树包围盒。剧本里确实有几何的目标
         // （那根 BRAN 及其 SITE / ZONE / PIPE 祖先）照样能飞过去；子树里一条
         // 已生成记录都没有时回 typed 的查空，宿主记 INFO 提示（ADR-0030 D1）。

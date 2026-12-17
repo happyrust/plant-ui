@@ -179,6 +179,8 @@ pub struct SelectionAppearance {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub selection_toolbar: bool,
+    pub follow_selection: bool,
     pub theme: Theme,
     /// Opt in to the legacy E3D grey background independently of the UI theme.
     pub e3d_background: bool,
@@ -224,6 +226,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            selection_toolbar: true,
+            follow_selection: false,
             theme: Theme::Light,
             e3d_background: false,
             selection_appearance: SelectionAppearance::default(),
@@ -267,6 +271,11 @@ pub struct State {
 }
 
 impl State {
+    /// Only appearance fields of this draft are used for live preview.
+    pub fn preview(&self) -> &Settings {
+        if self.open { &self.draft } else { &self.saved }
+    }
+
     pub fn set_tools(&mut self, tools: crate::workbench::ribbon::Preferences) {
         self.saved.tools = tools.clone();
         self.draft.tools = tools;
@@ -390,6 +399,8 @@ enum Field {
     Gradient,
     AntiAlias,
     Stats,
+    SelectionToolbar,
+    FollowSelection,
     FullNames,
     Generate,
     MeshDir,
@@ -400,10 +411,12 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 23] = [
         Self::Theme,
         Self::Density,
         Self::Background,
+        Self::SelectionToolbar,
+        Self::FollowSelection,
         Self::Selection,
         Self::Weight,
         Self::HiddenEdges,
@@ -426,7 +439,9 @@ impl Field {
 
     fn page(self) -> Page {
         match self {
-            Self::Theme | Self::Density | Self::Background => Page::Appearance,
+            Self::Theme | Self::Density | Self::Background | Self::SelectionToolbar => {
+                Page::Appearance
+            }
             Self::Selection | Self::Weight | Self::HiddenEdges => Page::Selection,
             Self::Mode
             | Self::Preset
@@ -436,7 +451,7 @@ impl Field {
             | Self::Gradient
             | Self::AntiAlias
             | Self::Stats => Page::Graphics,
-            Self::FullNames | Self::Generate | Self::MeshDir => Page::Model,
+            Self::FollowSelection | Self::FullNames | Self::Generate | Self::MeshDir => Page::Model,
             Self::ModelUrl | Self::DataUrl | Self::ReadFace | Self::TreeSource => Page::Services,
         }
     }
@@ -457,6 +472,8 @@ impl Field {
             Self::Gradient => "背景渐变",
             Self::AntiAlias => "抗锯齿",
             Self::Stats => "渲染统计",
+            Self::SelectionToolbar => "选中浮动工具栏",
+            Self::FollowSelection => "模型树跟随选择",
             Self::FullNames => "无名元素显示全称",
             Self::Generate => "显示时自动补齐模型",
             Self::MeshDir => "网格目录",
@@ -483,6 +500,8 @@ impl Field {
             Self::Gradient => "灰色 视口",
             Self::AntiAlias => "超采样 FXAA SSAA",
             Self::Stats => "性能 帧率 FPS 视口",
+            Self::SelectionToolbar => "就近 浮条 toolbar",
+            Self::FollowSelection => "自动定位 展开 跟随 follow",
             Self::FullNames => "树 完整 名称 路径",
             Self::Generate => "自动生成 补齐 模型 缺失",
             Self::MeshDir => "本地 路径 文件 目录 mesh",
@@ -516,6 +535,7 @@ impl State {
                 value.theme = defaults.theme;
                 value.density = defaults.density;
                 value.e3d_background = defaults.e3d_background;
+                value.selection_toolbar = defaults.selection_toolbar;
             }
             Page::Selection => value.selection_appearance = defaults.selection_appearance,
             Page::Graphics => {
@@ -524,6 +544,7 @@ impl State {
             }
             Page::Model => {
                 value.tree_full_names = defaults.tree_full_names;
+                value.follow_selection = defaults.follow_selection;
                 value.generate_on_display = defaults.generate_on_display;
                 if !cfg!(target_arch = "wasm32") {
                     value.mesh_dir = defaults.mesh_dir;

@@ -101,6 +101,18 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
         PropsVm::Loading(None) => {
             note(ui, t, d, PaneState::Loading, ph::SPINNER, "属性加载中…");
         }
+        PropsVm::Loading(Some(data)) | PropsVm::Ready(data)
+            if Some(data.refno) != vm.selection.primary() =>
+        {
+            note(
+                ui,
+                t,
+                d,
+                PaneState::Loading,
+                ph::SPINNER,
+                "正在加载当前对象属性…",
+            );
+        }
         PropsVm::Loading(Some(data)) => {
             // 上一份属性数据只负责撑住布局；查询未完成前产生的编辑命令不能落到旧元素。
             let mut ignored = Vec::new();
@@ -128,16 +140,27 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     }
 }
 
-fn common_value<'a>(mut values: impl Iterator<Item = &'a str>) -> &'a str {
-    let Some(first) = values.next() else {
-        return "未加载";
-    };
-    if values.any(|v| v != first) {
-        "多个值"
-    } else if first.is_empty() {
-        "未加载"
-    } else {
-        first
+fn common_value<'a>(values: impl Iterator<Item = &'a str>) -> String {
+    let mut first = None;
+    let (mut valid, mut total, mut mixed) = (0, 0, false);
+    for s in values {
+        total += 1;
+        if s.trim().is_empty() {
+            continue;
+        }
+        valid += 1;
+        if let Some(old) = first {
+            mixed |= old != s;
+        } else {
+            first = Some(s);
+        }
+    }
+    match first {
+        None => "未加载".to_owned(),
+        Some(_) if mixed && valid < total => format!("多个值 · 部分缺失 {valid}/{total}"),
+        Some(_) if valid < total => format!("部分缺失 · {valid}/{total}"),
+        Some(_) if mixed => format!("多个值 · {valid}/{total}"),
+        Some(s) => s.to_owned(),
     }
 }
 
@@ -283,7 +306,7 @@ fn multiple(
                         ("类型", common_value(items.iter().map(|s| s.noun.as_str()))),
                         ("设计库", common_value(dbs.iter().map(String::as_str))),
                         ("名称", common_value(items.iter().map(|s| s.name.as_str()))),
-                        ("参考号", "多个值"),
+                        ("参考号", format!("多个值 · {0}/{0}", items.len())),
                     ] {
                         ui.horizontal(|ui| {
                             ui.add_sized(
@@ -291,8 +314,8 @@ fn multiple(
                                 egui::Label::new(RichText::new(key).color(t.text_muted)),
                             );
                             ui.add(
-                                egui::Label::new(RichText::new(value).color(
-                                    if value == "多个值" {
+                                egui::Label::new(RichText::new(&value).color(
+                                    if value.starts_with("多个值") {
                                         t.accent
                                     } else {
                                         t.text_primary
@@ -309,12 +332,20 @@ fn multiple(
 
 #[test]
 fn common_properties_distinguish_mixed_missing_and_equal() {
-    assert_eq!(common_value(["PIPE", "BRAN"].into_iter()), "多个值");
+    assert_eq!(common_value(["PIPE", "BRAN"].into_iter()), "多个值 · 2/2");
     assert_eq!(common_value(["PIPE", "PIPE"].into_iter()), "PIPE");
     assert_eq!(common_value(["", ""].into_iter()), "未加载");
+    assert_eq!(common_value(["PIPE", ""].into_iter()), "部分缺失 · 1/2");
+    assert_eq!(
+        common_value(["PIPE", "BRAN", ""].into_iter()),
+        "多个值 · 部分缺失 2/3"
+    );
 }
 
 fn matches_field(row: &PropRowVm, needle: &str) -> bool {
+    if row.restricted() {
+        return needle.is_empty() || row.key.to_lowercase().contains(needle);
+    }
     needle.is_empty()
         || [&row.key, &row.attr, &row.value]
             .iter()
@@ -374,19 +405,23 @@ fn ready(
                 });
             });
         let needle = filter.trim().to_lowercase();
-        let total = data.common.len() + data.attrs.len() + data.udas.len();
+        let mut seen = std::collections::HashSet::new();
         let mut groups: [Vec<&PropRowVm>; 4] = Default::default();
         let mut editable = false;
         for (i, group) in [&data.common, &data.attrs, &data.udas]
             .into_iter()
             .enumerate()
         {
-            for row in group.iter().filter(|row| matches_field(row, &needle)) {
-                editable |= row.kind.editable();
+            for row in group {
+                if !seen.insert(row.attr.as_str()) || !matches_field(row, &needle) {
+                    continue;
+                }
+                editable |= row.can_edit();
                 let target = if pins.contains(&row.attr) { 0 } else { i + 1 };
                 groups[target].push(row);
             }
         }
+        let total = seen.len();
         let count: usize = groups.iter().map(Vec::len).sum();
         ui.horizontal_wrapped(|ui| {
             ui.add_space(d.px(8.));
@@ -395,6 +430,24 @@ fn ready(
                     .font(Font::meta_strong(d))
                     .color(t.accent),
             );
+            let export: Vec<_> = groups
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|r| !r.restricted())
+                .collect();
+            let scope = if needle.is_empty() {
+                "全部可见字段"
+            } else {
+                "筛选结果"
+            };
+            if ui
+                .add_enabled(!export.is_empty(), egui::Button::new(ph::COPY).frame(false))
+                .on_hover_text(format!("复制{scope} · {} 项，排除受限字段", export.len()))
+                .clicked()
+            {
+                ui.ctx().copy_text(group_text(&export));
+            }
             let note = if count == 0 {
                 "没有匹配字段"
             } else if editable && vm.selection.len() <= 1 {
@@ -609,8 +662,23 @@ fn section(
     let mut collapsed =
         !filtering && ui.data_mut(|store| *store.get_temp_mut_or(id, title == "UDA 属性"));
 
-    let (rect, resp) =
-        ui.allocate_exact_size(vec2(ui.available_width(), d.px(30.0)), Sense::click());
+    let (header, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), d.px(30.0)), Sense::hover());
+    let mut rect = header;
+    if header.width() >= d.px(140.) {
+        rect.max.x -= d.px(30.);
+        let copy = egui::Rect::from_min_max(egui::pos2(rect.right(), header.top()), header.max);
+        let available = rows.iter().filter(|r| !r.restricted()).count();
+        if available > 0
+            && ui
+                .put(copy, egui::Button::new(ph::COPY).frame(false))
+                .on_hover_text(format!("复制本组「{title}」· {available} 项，排除受限字段"))
+                .clicked()
+        {
+            ui.ctx().copy_text(group_text(rows));
+        }
+    }
+    let resp = ui.interact(rect, id.with("toggle"), Sense::click());
     if !filtering && resp.clicked() {
         collapsed = !collapsed;
         ui.data_mut(|store| store.insert_temp(id, collapsed));
@@ -659,8 +727,8 @@ fn section(
                     ui.spacing_mut().item_spacing.x = 0.;
                     ui.vertical(|ui| {
                         ui.set_width((width - tools).max(1.));
-                        if read_only {
-                            readonly_row(ui, t, d, row, i % 2 == 0);
+                        if read_only || !row.can_edit() {
+                            readonly_row(ui, t, d, row, i % 2 == 0, cmds);
                         } else {
                             prop_row(ui, t, d, data, row, i % 2 == 0, cmds);
                         }
@@ -693,6 +761,93 @@ fn section(
 /// 一行属性：只读的走绘制型 `prop_row_ui`，可编辑的走容器型 `prop_row_edit`
 /// 并在值区放控件。两者共用组件层的键列宽，值列落在同一条竖线上。
 // Egui normally clears focus before the viewport can tell who owns Escape.
+fn spreadsheet_cell(value: &str) -> String {
+    let clean = value.replace(['\r', '\n', '\t'], " ");
+    let trimmed = clean.trim_start();
+    let is_number = trimmed.parse::<f64>().is_ok_and(f64::is_finite);
+    let formula = trimmed.starts_with(['=', '@', '+', '-']) && !is_number;
+    let identifier = trimmed.starts_with('0')
+        && trimmed.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        || (trimmed.len() > 15 && trimmed.bytes().all(|b| b.is_ascii_digit()));
+    if formula || identifier {
+        format!("'{clean}")
+    } else {
+        clean
+    }
+}
+
+fn group_text(rows: &[&PropRowVm]) -> String {
+    rows.iter()
+        .filter(|r| !r.restricted())
+        .map(|row| {
+            format!(
+                "{}\t{}",
+                spreadsheet_cell(&row.key),
+                spreadsheet_cell(&row.value)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn reference(value: &str) -> Option<crate::RefU64> {
+    let raw = value.trim().strip_prefix('=').unwrap_or(value.trim());
+    let (db, item) = raw.split_once('/')?;
+    if ![db, item]
+        .into_iter()
+        .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let (db, item) = (db.parse::<u32>().ok()?, item.parse::<u32>().ok()?);
+    (db > 0 && item > 0).then(|| crate::RefU64::from_two_nums(db, item))
+}
+
+fn quantity(value: &str) -> Option<(&str, &str)> {
+    let value = value.trim();
+    let (number, unit) = value.split_once(char::is_whitespace)?;
+    let unit = unit.trim();
+    if !matches!(
+        unit,
+        "mm" | "cm" | "m" | "kg" | "MPa" | "kPa" | "Pa" | "°" | "°C" | "m²" | "m³" | "%"
+    ) {
+        return None;
+    }
+    number
+        .parse::<f64>()
+        .ok()?
+        .is_finite()
+        .then_some((number, unit))
+}
+
+#[test]
+fn table_export_sanitizes_cells_preserves_ids_and_omits_secrets() {
+    let row = |attr: &str, value: &str| PropRowVm {
+        key: attr.into(),
+        attr: attr.into(),
+        value: value.into(),
+        kind: PropKind::Text,
+        muted: false,
+    };
+    let secret = row(":PASSWORD", "confidential");
+    assert!(!matches_field(&secret, "confidential") && !secret.can_edit());
+    assert_eq!(
+        group_text(&[
+            &row("标识", "0012"),
+            &secret,
+            &row("备注", " =A1\t\n"),
+            &row("温度", "-2.50")
+        ]),
+        "标识\t'0012\n备注\t' =A1  \n温度\t-2.50"
+    );
+    assert!(reference("=24384/23225").is_some());
+    for s in ["0/0", "1/2/3", "a1/2", "=1/2+3", "3.0"] {
+        assert!(reference(s).is_none());
+    }
+    assert_eq!(quantity("2.50 mm"), Some(("2.50", "mm")));
+    assert!(quantity("NaN mm").is_none() && quantity("42 xyz").is_none());
+}
+
 fn editor_keys() -> egui::EventFilter {
     egui::EventFilter {
         escape: true,
@@ -702,20 +857,95 @@ fn editor_keys() -> egui::EventFilter {
     }
 }
 
-fn readonly_row(ui: &mut Ui, t: &Tokens, d: Density, row: &PropRowVm, zebra: bool) {
-    prop_row_ui(
-        ui,
-        t,
-        d,
-        PropRow {
-            key: &format!("{} {}", ph::LOCK_SIMPLE, row.key),
-            value: &row.value,
-            mono: true,
-            zebra,
-            muted: row.muted,
-        },
-    )
-    .on_hover_text(format!("{}  ·  只读", row.attr));
+fn readonly_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    row: &PropRowVm,
+    zebra: bool,
+    cmds: &mut Vec<Cmd>,
+) {
+    let restricted = row.restricted();
+    let key = format!("{} {}", ph::LOCK_SIMPLE, row.key);
+    let text = if restricted {
+        "无权限"
+    } else if row.muted || row.value.trim().is_empty() {
+        "未设置"
+    } else {
+        row.value.as_str()
+    };
+    let target = (row.kind == PropKind::ReadOnly)
+        .then(|| reference(text))
+        .flatten();
+    if let Some(target) = target {
+        prop_row_edit(ui, t, d, &key, 0, zebra, |ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{} {text}", ph::ARROW_RIGHT)).color(t.accent),
+                    )
+                    .frame(false)
+                    .truncate(),
+                )
+                .on_hover_text(format!("查看引用对象 {text}，将切换选择"))
+                .clicked()
+            {
+                cmds.push(Cmd::InspectReference(target));
+            }
+            if ui.button(ph::COPY).on_hover_text("复制原参考号").clicked() {
+                ui.ctx().copy_text(text.to_owned());
+            }
+        });
+    } else if let Some((number, unit)) = quantity(text) {
+        prop_row_edit(ui, t, d, &key, 0, zebra, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_sized(
+                    [d.px(42.), d.row_h()],
+                    egui::Label::new(RichText::new(unit).color(t.text_muted)),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(number).font(Font::mono(d)))
+                        .truncate()
+                        .sense(Sense::click()),
+                )
+                .on_hover_text(text)
+                .context_menu(|ui| {
+                    for (label, value) in [("复制数值", number), ("复制带单位文本", text)]
+                    {
+                        if ui.button(label).clicked() {
+                            ui.ctx().copy_text(value.to_owned());
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
+    } else {
+        let response = prop_row_ui(
+            ui,
+            t,
+            d,
+            PropRow {
+                key: &key,
+                value: text,
+                mono: true,
+                zebra,
+                muted: row.muted || restricted,
+            },
+        );
+        if restricted {
+            response.on_hover_text("受限字段，不可复制");
+        } else {
+            response
+                .on_hover_text(format!("{} · 只读\n{text}", row.attr))
+                .context_menu(|ui| {
+                    if ui.button("复制原值").clicked() {
+                        ui.ctx().copy_text(row.value.clone());
+                        ui.close();
+                    }
+                });
+        }
+    }
 }
 
 fn prop_row(
@@ -727,8 +957,8 @@ fn prop_row(
     zebra: bool,
     cmds: &mut Vec<Cmd>,
 ) {
-    if !row.kind.editable() {
-        readonly_row(ui, t, d, row, zebra);
+    if !row.can_edit() {
+        readonly_row(ui, t, d, row, zebra, cmds);
         return;
     }
 
@@ -764,6 +994,11 @@ fn prop_row(
                 .id(id)
                 .event_filter(editor_keys())
                 .font(Font::mono(d))
+                .align(if matches!(row.kind, PropKind::Int | PropKind::Real) {
+                    Align2::RIGHT_CENTER
+                } else {
+                    Align2::LEFT_CENTER
+                })
                 .margin(Margin::symmetric(inset as i8, d.px(2.0) as i8))
                 .background_color(t.bg_input)
                 .text_color(if bad { t.danger } else { t.text_primary }),

@@ -51,6 +51,9 @@ fn row(refno: u64, depth: u16, name: &str, noun: &str, expandable: Option<bool>)
         parent: None,
         group: None,
         unresolved: 0,
+        path_id: 0,
+        load_failed: false,
+        visibility_unknown: false,
         group_view_unsupported: false,
     }
 }

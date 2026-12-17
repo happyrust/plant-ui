@@ -873,7 +873,12 @@ fn show_app(
     });
     // 导航历史抄的相机：这一帧的位姿，与下面 `camera_rot` 同拍。
     app.vm.isolated = view3d.is_isolated();
-    app.vm.measurement_projection = app.vm.measuring.then(|| {
+    app.vm.selection_center_mm = app
+        .vm
+        .selection
+        .primary()
+        .and_then(|r| view3d.model_center_mm(r).map(|point| (r, point)));
+    app.vm.measurement_projection = (app.vm.measuring || !app.vm.selection.is_empty()).then(|| {
         (view3d.clip_from_world
             * bevy::prelude::Mat4::from_scale(bevy::prelude::Vec3::splat(
                 plant_ui_view3d::MODEL_SCALE,
@@ -908,7 +913,7 @@ fn show_app(
             })
             .collect(),
         // 视口底色跟着视口此刻生效的外观走（E3D 外观移植计划）：纹理空白处透明，底色由绘制层画。
-        background: if app.settings_state.saved.e3d_background {
+        background: if app.settings_state.preview().e3d_background {
             look_background(view3d.look())
         } else {
             None
@@ -927,7 +932,7 @@ fn show_app(
             app.ui(ui);
         });
     // 主选中一并下发：E3D 外观把它染 CE 黄，其余选中染 highlight 白。
-    let appearance = &app.settings_state.saved;
+    let appearance = app.settings_state.preview();
     view3d.set_theme_background((!appearance.e3d_background).then(|| {
         let palette = appearance.theme.tokens();
         (palette.viewport_top, palette.viewport_bottom)
@@ -1056,6 +1061,7 @@ struct TreeModel {
     expanded: HashSet<RefU64>,
     /// 子层查询在途的节点。
     loading: HashSet<RefU64>,
+    failed_children: HashSet<RefU64>,
     /// 三维回执上来的**实际渲染结果**，按模型参考号记（ADR-0016）。
     /// 树上任何一行的 eye 都由它聚合出来，容器行也不例外。
     visibility: HashMap<RefU64, ModelVisibility>,
@@ -1246,6 +1252,7 @@ impl TreeModel {
             nodes: &[EleTreeNode],
             depth: u16,
             branch: Option<RefU64>,
+            parent_path: u64,
             on_path: &mut HashSet<RefU64>,
             rows: &mut Vec<TreeRowVm>,
         ) {
@@ -1263,7 +1270,18 @@ impl TreeModel {
                 } else {
                     branch
                 };
+                use std::hash::{Hash, Hasher};
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                (parent_path, refno, group.and_then(|g| g.via)).hash(&mut hash);
+                let path_id = hash.finish();
                 rows.push(TreeRowVm {
+                    path_id,
+                    load_failed: model.failed_children.contains(&refno)
+                        || model
+                            .visibility
+                            .get(&refno)
+                            .is_some_and(|state| state.mesh_failed > 0 && state.mesh_loaded == 0),
+                    visibility_unknown: model.visibility_unavailable.contains(&refno),
                     refno,
                     depth,
                     name: tree_label(n, model.full_names),
@@ -1297,6 +1315,7 @@ impl TreeModel {
                         kids,
                         depth + 1,
                         dimension_branch,
+                        path_id,
                         on_path,
                         rows,
                     );
@@ -1314,6 +1333,7 @@ impl TreeModel {
             &self.roots,
             0,
             None,
+            0,
             &mut on_path,
             &mut rows,
         );
@@ -1325,6 +1345,7 @@ impl TreeModel {
             &self.group_roots,
             0,
             None,
+            1,
             &mut on_path,
             &mut rows,
         );
@@ -1362,6 +1383,7 @@ impl TreeModel {
         } else {
             self.stored_views.remove(&parent);
         }
+        self.failed_children.remove(&parent);
         self.children.insert(parent, level.nodes);
     }
 
@@ -1834,6 +1856,9 @@ struct App {
     tree: TreeModel,
     /// 还没落地的那一次树定位。同时只留一个：连续定位只完成最后一次。
     pending_locate: Option<PendingLocate>,
+    follow_target: Option<RefU64>,
+    prop_sequence: u64,
+    reference_jump: Option<(RefU64, u64)>,
     logs: logs::LogBuffer,
     pending_models: Option<Vec<plant_ui::ModelRecord>>,
     pending_incremental_models: Vec<Vec<plant_ui::ModelRecord>>,
@@ -3040,6 +3065,9 @@ impl App {
                 ..TreeModel::default()
             },
             pending_locate: None,
+            follow_target: None,
+            prop_sequence: 0,
+            reference_jump: None,
             logs: logs::LogBuffer::default(),
             pending_models: None,
             pending_incremental_models: Vec::new(),
@@ -3227,6 +3255,7 @@ impl App {
                     dirty = true;
                 }
                 data::Evt::Children(refno, Err(e)) => {
+                    self.tree.failed_children.insert(refno);
                     // 展开失败就收回箭头，别让行卡在「加载中」。
                     self.tree.loading.remove(&refno);
                     self.tree.expanded.remove(&refno);
@@ -3243,7 +3272,26 @@ impl App {
                     dirty = true;
                 }
                 // 晚到的旧选中结果直接丢弃，属性面板只认当前选中。
-                data::Evt::Props(refno, result) if self.vm.selection.primary() == Some(refno) => {
+                data::Evt::Props(refno, sequence, result)
+                    if self.reference_jump == Some((refno, sequence)) =>
+                {
+                    self.reference_jump = None;
+                    match result {
+                        Ok(attrs) if !attrs.is_empty() => {
+                            self.select(refno);
+                            self.vm.props = PropsVm::Ready(self.build_props(refno, attrs));
+                            self.prop_sequence = self.prop_sequence.wrapping_add(1);
+                        }
+                        _ => self.logs.warn(
+                            &mut self.vm.logs,
+                            "引用不可用或无权查看，保留当前选择".to_owned(),
+                        ),
+                    }
+                }
+                data::Evt::Props(refno, sequence, result)
+                    if self.vm.selection.primary() == Some(refno)
+                        && sequence == self.prop_sequence =>
+                {
                     self.vm.props = match result {
                         // 空表不画成一张只剩 refno 的表：库供数下它另有由来，替它说出来。
                         Ok(kvs) if kvs.is_empty() => match empty_props_verdict(
@@ -5289,9 +5337,8 @@ impl App {
                         let mut selection = self.vm.selection.clone();
                         selection.append(refno);
                         self.set_selection(selection);
-                        dirty |= matches!(self.reveal_tree(refno, false, false), Locate::Ready);
                     } else {
-                        dirty |= matches!(self.locate(refno, false), Locate::Ready);
+                        self.select(refno);
                     }
                 }
                 // 日志行上点元素名过来的定位。祖先链要现查时这一帧还没什么可展平的，
@@ -5299,8 +5346,31 @@ impl App {
                 Cmd::LocateElement(refno) => {
                     dirty |= matches!(self.locate(refno, false), Locate::Ready);
                 }
-                Cmd::FilterTree(query) => {
-                    if self.vm.tree_filter != query {
+                Cmd::InspectReference(refno) => {
+                    self.prop_sequence = self.prop_sequence.wrapping_add(1);
+                    self.reference_jump = Some((refno, self.prop_sequence));
+                    if self
+                        .bridge
+                        .req
+                        .send(data::Req::Props(refno, self.prop_sequence))
+                        .is_err()
+                    {
+                        self.reference_jump = None;
+                        self.logs
+                            .warn(&mut self.vm.logs, "属性服务未连接，保留当前选择".to_owned());
+                    }
+                }
+                Cmd::RevealTree(refno) => {
+                    self.state.focus(Pane::ModelTree);
+                    self.state.end_tree_filter();
+                    self.vm.tree_filter.clear();
+                    self.vm.tree_scope = Default::default();
+                    self.reveal_tree(refno, false, false);
+                    dirty = true;
+                }
+                Cmd::FilterTree(query, scope) => {
+                    if self.vm.tree_filter != query || self.vm.tree_scope != scope {
+                        self.vm.tree_scope = scope;
                         self.vm.tree_filter = query;
                         dirty |= matches!(self.vm.tree, TreeVm::Ready(_));
                     }
@@ -5321,9 +5391,15 @@ impl App {
                 // 独立应用里派发层就是这里：先只落到内存 Vm，写回 SurrealDB 要连
                 // 会话号、撤销、依赖重算一起做，归 M3-3 命令派发接现有 Event。
                 Cmd::EditAttr { refno, attr, value } => {
+                    if self.vm.selection.len() != 1
+                        || self.vm.selection.primary() != Some(refno)
+                        || !matches!(&self.vm.props, PropsVm::Ready(data) if data.refno == refno && data.common.iter().chain(&data.attrs).chain(&data.udas).any(|r| r.attr == attr && r.can_edit()))
+                    {
+                        continue;
+                    }
                     self.vm.props.edit(refno, &attr, value.clone());
                     let el = self.tree.element(refno);
-                    let msg = format!("{attr} = {value}（仅改内存，未写回数据库）");
+                    let msg = format!("已修改 {attr}（仅改内存，未写回数据库）");
                     self.logs.warn_of(&mut self.vm.logs, el, msg);
                 }
                 Cmd::GetWork => self.get_work(),
@@ -7060,6 +7136,7 @@ impl App {
     /// 展开到位，不在就现查一条，滚动等子层回来。不切换 MDB、不生成或显示三维、
     /// 不动相机。
     fn reveal_tree(&mut self, refno: RefU64, from_command: bool, selects: bool) -> Locate {
+        self.follow_target = None;
         if let Some(chain) = self.tree.ancestors(refno) {
             // 链来自本端缓存：目标既然在 `tree.parent` 里，它那一行本来就在树上，
             // 没有「父分支比目标还老」这回事，不必重查。
@@ -7216,7 +7293,7 @@ impl App {
         let Some(refno) = self.vm.tree_reveal else {
             return false;
         };
-        matches!(&self.vm.tree, TreeVm::Ready(rows) if rows.iter().any(|r| r.refno == refno))
+        matches!(&self.vm.tree, TreeVm::Ready(rows) if rows.iter().any(|r| r.refno == refno && r.group.is_none()))
     }
 
     /// 每帧末尾结算待滚动：行已经画出来了就把请求收掉，还没有就留着。
@@ -7343,7 +7420,27 @@ impl App {
             return;
         }
         let before = self.vm.selection.primary();
+        self.reference_jump = None;
         self.vm.selection = selection;
+        if before != self.vm.selection.primary() {
+            if self
+                .pending_locate
+                .as_ref()
+                .is_some_and(|p| Some(p.target) != self.vm.selection.primary())
+            {
+                self.end_locate();
+            }
+            self.follow_target = self
+                .vm
+                .selection
+                .primary()
+                .filter(|_| self.settings_state.saved.follow_selection);
+        }
+        if self.vm.tree_scope == workbench::tree::TreeScope::Selected
+            && matches!(self.vm.tree, TreeVm::Ready(_))
+        {
+            self.rebuild_tree();
+        }
         self.refresh_selection_summary();
         self.sync_selection_branch();
         if before != self.vm.selection.primary() {
@@ -7649,8 +7746,17 @@ impl App {
     }
 
     fn refetch_props(&mut self, refno: RefU64) {
+        self.reference_jump = None;
+        self.prop_sequence = self.prop_sequence.wrapping_add(1);
         self.vm.props.begin_query();
-        let _ = self.bridge.req.send(data::Req::Props(refno));
+        if self
+            .bridge
+            .req
+            .send(data::Req::Props(refno, self.prop_sequence))
+            .is_err()
+        {
+            self.vm.props = PropsVm::Failed("属性服务未连接".into());
+        }
     }
 
     /// 房间归属随选中预取（计划决定 5）：查询极轻，右键菜单打开的瞬间就有现成数据。
@@ -8338,6 +8444,7 @@ impl App {
         self.tree.stored_views.clear();
         self.tree.expanded.clear();
         self.tree.loading.clear();
+        self.tree.failed_children.clear();
         self.tree.roots.clear();
         self.tree.group_roots.clear();
         self.rebuild_tree();
@@ -8457,6 +8564,10 @@ impl App {
         self.vm.selection_summary.clear();
         self.state.end_tree_filter();
         self.vm.tree_filter.clear();
+        self.follow_target = None;
+        self.reference_jump = None;
+        self.prop_sequence = self.prop_sequence.wrapping_add(1);
+        self.vm.tree_scope = Default::default();
         self.vm.tree_matches.clear();
         self.tree = TreeModel::default();
         self.tube_visibility.clear();
@@ -8644,12 +8755,16 @@ impl App {
             &self.tree.visibility,
         );
         self.vm.tree_matches.clear();
-        self.vm.tree = if self.vm.tree_filter.trim().is_empty() {
+        self.vm.tree = if self.vm.tree_filter.trim().is_empty()
+            && self.vm.tree_scope == workbench::tree::TreeScope::All
+        {
             TreeVm::Ready(self.tree.flatten(&self.model_scopes))
         } else {
-            let (rows, matches) = workbench::tree::filtered_rows(
+            let (rows, matches) = workbench::tree::scoped_rows(
                 self.tree.flatten_cached(&self.model_scopes, true),
                 &self.vm.tree_filter,
+                self.vm.tree_scope,
+                &self.vm.selection,
             );
             self.vm.tree_matches = matches;
             TreeVm::Ready(rows)
@@ -13038,6 +13153,25 @@ impl App {
 impl App {
     fn ui(&mut self, ui: &mut egui::Ui) {
         self.pump_events(ui.ctx());
+        if !self.settings_state.saved.follow_selection {
+            self.follow_target = None;
+        }
+        if self.follow_target.is_some()
+            && self.state.is_pane_active(Pane::ModelTree)
+            && self.vm.tree_filter.trim().is_empty()
+            && self.vm.tree_scope == workbench::tree::TreeScope::All
+            && !ui.ctx().text_edit_focused()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !self.settings_state.open
+            && ui.memory(|m| m.top_modal_layer().is_none())
+            && ui.input(|i| !i.pointer.any_down() && i.smooth_scroll_delta == egui::Vec2::ZERO)
+            && let Some(target) = self.follow_target.take()
+            && self.vm.selection.primary() == Some(target)
+            && self.pending_locate.is_none()
+            && matches!(self.reveal_tree(target, false, false), Locate::Ready)
+        {
+            self.rebuild_tree();
+        }
         // 上一趟模型变更刚落定的话，排着队的下一批在画这一帧之前就接上，进度框不闪。
         self.drain_auto_generate_queue();
         self.tick_model_progress();
@@ -13046,7 +13180,17 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         let t = theme_tokens::current();
-        let d = self.settings_state.saved.density;
+        let d = self.settings_state.preview().density;
+        self.vm.hide_selection_toolbar = !self.settings_state.preview().selection_toolbar
+            || self.settings_state.open
+            || self.project_picker_state.open
+            || self.room_browser_state.open
+            || self.model_update_state.open
+            || self.help_state.help_open
+            || self.help_state.about_open
+            || self.manual_data_publish_state.open
+            || self.data_publish_state.open
+            || self.data_handover_state.open;
         // 首帧与每次换主题，把网格线色送给三维侧（视口底色由绘制层画，不经三维侧）。对着当前生效令牌
         // 比对而不是监听设置变更：主题的写入口不止设置窗一处，这里只认结果。
         if self.sent_viewport_grid != Some(t.viewport_grid) {
@@ -13055,7 +13199,7 @@ impl App {
                 .push(Cmd::SetViewportGrid(t.viewport_grid));
         }
         // 同理把三维外观送下去：首帧一次，之后只在已存设置变了时发（设置窗「保存」落到 saved 的那一帧）。
-        let look = self.settings_state.saved.look;
+        let look = self.settings_state.preview().look;
         if self.sent_look != Some(look) {
             // 首次启动说一句：默认已经不是老的 PBR 画面了，知道去哪切回。这台设备跑不了边线 / 伪阴影时不说有。
             if self.sent_look.is_none() && look.mode == plant_ui::LookMode::E3d {
@@ -13176,7 +13320,13 @@ impl App {
             &mut self.room_browser_state,
         ));
         self.refresh_mesh_dir_status();
+        let prior_theme = self.settings_state.preview().theme;
         let saved = settings::show(ui.ctx(), &t, d, &mut self.settings_state);
+        let preview = self.settings_state.preview();
+        if prior_theme != preview.theme || d != preview.density {
+            theme_tokens::apply(ui.ctx(), &preview.theme.tokens(), preview.density);
+            ui.ctx().request_repaint();
+        }
         cmds.extend(plant_ui::help::show(
             ui.ctx(),
             &t,

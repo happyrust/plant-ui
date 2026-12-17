@@ -554,6 +554,13 @@ impl View3d {
     }
 
     /// 把一个盒子并进 `refno` 的包围盒。并集缓存是新鲜的就顺手扩上，不必重算。
+    /// Same cached world bounds as Focus. No mesh or subtree scan per frame.
+    pub fn model_center_mm(&self, refno: RefU64) -> Option<[f32; 3]> {
+        let &(min, max) = self.bounds.get(&refno)?;
+        let center = (min + max) * (0.5 * MM_PER_WORLD);
+        center.is_finite().then(|| center.to_array())
+    }
+
     fn extend_model_bounds(&mut self, refno: RefU64, min: Vec3, max: Vec3) {
         extend_bounds(&mut self.bounds, refno, min, max);
         if !self.bounds_dirty {

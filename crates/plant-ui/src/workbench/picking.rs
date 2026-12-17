@@ -266,6 +266,7 @@ pub(super) struct State {
     view_rect: Option<Rect>,
     preview: Option<RefU64>,
     anchor: Option<(Pos2, Rect, [f32; 3])>,
+    selected_point: Option<(crate::RefU64, [f32; 3])>,
     measure: Measurement,
     project: String,
 }
@@ -341,6 +342,9 @@ impl State {
     // unanswered rays and hover previews are only valid in the original view.
     pub(super) fn sync_view(&mut self, vm: &WorkbenchVm, rect: Rect, cmds: &mut Vec<Cmd>) {
         let new_session = self.project != vm.project || self.measuring != vm.measuring;
+        if new_session || self.selected_point.as_ref().map(|p| p.0) != vm.selection.primary() {
+            self.selected_point = None;
+        }
         if new_session || self.revision != vm.pick_revision || self.view_rect != Some(rect) {
             if self.preview.take().is_some() {
                 cmds.push(Cmd::PreviewViewport(None));
@@ -361,6 +365,20 @@ impl State {
             self.revision = vm.pick_revision;
             self.view_rect = Some(rect);
         }
+    }
+
+    pub(super) fn choosing(&self) -> bool {
+        self.choices.is_some() || self.pending.as_ref().is_some_and(|p| p.other)
+    }
+
+    pub(super) fn selection_anchor(&self, vm: &WorkbenchVm, rect: Rect, uv: Rect) -> Option<Pos2> {
+        let matrix = vm.measurement_projection.as_ref()?;
+        let primary = vm.selection.primary()?;
+        let (_, point) = self
+            .selected_point
+            .or(vm.selection_center_mm)
+            .filter(|p| p.0 == primary)?;
+        super::view3d::texture_uv_to_view(rect, uv, project_point(matrix, point)?)
     }
 
     pub fn load(ui: &Ui, id: Id) -> Self {
@@ -430,6 +448,7 @@ impl State {
         if vm.selection.is_empty() {
             self.anchor = Some((request.at, rect, hit.point_mm));
         }
+        self.selected_point = Some((hit.refno, hit.point_mm));
         cmds.push(Cmd::ChooseViewport {
             refno: hit.refno,
             append: request.append,
