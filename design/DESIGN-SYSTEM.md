@@ -250,21 +250,21 @@ pub mod space {
 
 ## 3. 字体
 
-| 用途 | 设计稿字体 | 应用实际使用 | 说明 |
-|---|---|---|---|
-| 界面 / 中文 | Noto Sans SC | **AlibabaPuHuiTi 2** | 走 Bevy 资源管线从 `assets/fonts/zh-CN/*.ttf.egui` **运行时加载**，不是编译期嵌入 |
-| 数据 / 日志 / 编号 | Fira Mono | **egui 自带的 Hack** | 不需要新增字体。原来没有等宽，是因为中文字体被 `insert(0, ..)` 到了 Monospace 家族首位，把 Hack 挤到了后面 |
+| 用途 | Web | 桌面 |
+|---|---|---|
+| 正文、强调、标题 | 内嵌 Noto Sans SC 可变字体子集，三档共用一份字形数据 | 从磁盘加载阿里巴巴普惠体 2 的 Regular、Medium、SemiBold |
+| 编号、坐标、时间、日志 | DejaVu Sans Mono 子集 | egui 默认等宽字体 Hack |
+| 图标 | 项目用到的 Phosphor Regular 图标子集 | Phosphor Regular |
 
-**必须走等宽的内容**：REFNO、DBNUM、会话号、坐标、面积/体积、时间戳、文件路径、日志正文前缀。
-现在这些用比例字体渲染，数字不对齐，是表格看起来乱的主要原因。
+Web 字体随 WASM 一次加载，启动和打开模型时无需单独请求字体。内置中文字体保留 Noto Sans SC 的 27,900 个汉字，包括原普惠体的全部 27,519 个汉字。GB 2312 的 6,763 个汉字和英文字母、数字等保留 400、500、600 三档字重，其余汉字使用 400 的轮廓。中文字体使用 Zstandard 压缩，首次注册时解压一次，各字重共享数据。
 
-### 三个已经踩过的坑
+`crates/plant-ui/src/fonts.rs` 负责注册家族。等宽数字优先使用等宽字体，中文和图标作为后备。正文也能使用等宽字体补齐 `⌀`、`₂` 等符号。Web 在内置字库和可选的宿主字体都缺字时，才通过 Canvas 尝试系统字体。图标在复制比例字体链给 Medium、SemiBold 之前注册。通过 `Font::title`、`Font::page`、`Font::strong` 等入口选择字重，待 egui 在下一帧启用新字体后再使用命名家族。
 
-**一、`ch_fonts()` 只是兜底，不是主路径。** 正常运行时中文字体来自资源目录；`ch_fonts()` 里的 `include_bytes!` 只在资源缺失时才用得上。因此它**只嵌入常规一档**——为一条正常不走的路径多嵌两档字重要付 16 MB 二进制体积。代价是兜底状态下没有真字重层次。
+### 更新 Web 字库
 
-**二、字重只能表达成独立的命名家族，而 egui 对未绑定字体的命名家族是直接 panic。** 界面在 Bevy 资源就绪之前就已经开始绘制，`setup_egui_fonts` 却挂在 `OnEnter(PlantAssetsStates::Loaded)` 上，比首帧晚。所以 `Font::title / page / strong` 内部会先查 `WEIGHTS_READY` 标志，未就绪就退回常规字重。**新增任何用到命名家族的代码，都不要绕过这个入口。**
+修改界面文字或新增图标后，在仓库根目录运行 `python -X utf8 scripts/build-web-font.py --check`。检查需要 `fonttools==4.63.0` 和 `zstandard==0.25.0`，可离线进行。脚本检查汉字范围和轮廓、GB 2312 字重变化、工程符号、等宽、图标、许可和三份文件的总大小（上限 6,000,000 字节）。
 
-**三、字重家族必须在图标字体并入之后再注册。** 它是从 Proportional 链复制出来的，复制得早了，凡是走 `Font::title` / `Font::strong` 渲染的 phosphor 图标全部变成豆腐块。
+缺字时运行 `python -X utf8 scripts/build-web-font.py` 重新生成，再运行检查。离线时传入 `--source <本地 Noto Sans SC 可变字体路径> --mono-source <本地 DejaVuSansMono.ttf 路径>`。脚本会核对两份源文件和仓库内 Phosphor 的 SHA-256。将 `crates/plant-ui/fonts/` 下的生成文件与源码一同更新，再运行 `scripts/build-wasm.ps1`。日常 Cargo 构建直接嵌入已生成的字体。
 
 字号只用这 6 档（固定 px，不做流体缩放）：`10` 微标签 · `11` 元信息 / 表格 · `12` 正文 / 字段 · `13` 面板标题 · `14` 弹窗标题 · `18` 页面标题。
 
@@ -326,7 +326,7 @@ pub mod space {
 
 两条都遵循同一个原则：**组件负责排版与配色，交互归属留在调用点**。整行只有一个 `Response`，组件自己再开一个交互区只会和调用点抢事件。
 
-行尾标签 `RowTag { icon, text, tone }` 的图标与文本必须分开绘制——图标字形只并入了比例字体家族，跟着等宽正文一起排会变成豆腐块。
+行尾标签 `RowTag { icon, text, tone }` 的图标与文本可分开绘制，便于微调对齐和间距。等宽、比例和两个命名字重家族都包含图标。
 
 只读的 `prop_row` 与可编辑的 `prop_row_edit` 共用 `prop_key_w`，分组标题栏的右半区读 `prop_value_x`。三处对齐同一条竖线；标题栏原来按「宽度的 35%」摆，面板一窄一宽就和值列错开。
 
@@ -351,21 +351,9 @@ pub mod space {
 
 ## 8. 怎么跑起来，怎么验收
 
-### 直接运行 exe 必须带 `BEVY_ASSET_ROOT`
+### 桌面端字体位置
 
-```powershell
-$env:BEVY_ASSET_ROOT = "D:\work\plant-code\rs-plant3-d-ui-redesign"
-& "D:\Rust\target\debug\rs-plant.exe"
-```
-
-`CARGO_TARGET_DIR` 指向仓库外时，exe 落在 target 目录里，Bevy 会去 **exe 旁边**找 `assets/`：
-
-```
-ERROR bevy_asset::server: Path not found:
-  D:\Rust\target\debug\assets\fonts/zh-CN/AlibabaPuHuiTi-2-65-Medium.ttf.egui
-```
-
-找不到资源 → `PlantAssetsStates` 走不到 `Loaded` → `setup_egui_fonts` 不执行 → **字体和主题一起不生效**，界面中文全是豆腐块。这个现象很像代码改坏了，实际只是启动方式不对。`cargo run` 不受影响（Cargo 会设 `CARGO_MANIFEST_DIR`）。
+发布时将三份完整的普惠体 TTF 放在可执行文件旁的 `assets/fonts/`。如果这个目录不存在，开发版会尝试编译时仓库的 `web/public/assets/fonts/`。普惠体不含的字形（如 ㎥）由内置字体补齐。常规字体缺失或无效时，界面使用内置的可变中文字体。仅缺某个较粗字重时，该家族使用常规字重。查看启动警告可定位缺失的文件。
 
 ### 验收以像素采样为准，不要只看截图
 

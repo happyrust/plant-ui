@@ -1,0 +1,1252 @@
+//! Workspaces share the command catalogue. Tabs, order, size and visibility
+//! are independent. Previewing a command never changes the stored tab.
+mod layout;
+use super::Pane;
+use crate::{
+    Cmd, IsolateMatching, ModelAction,
+    style::{
+        theme_tokens::Font,
+        tokens::{Density, Tokens},
+    },
+    vm::WorkbenchVm,
+};
+use egui::{
+    Align, Align2, Button, FontId, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, pos2, vec2,
+};
+use egui_phosphor::regular as ph;
+use layout::{Mode, Plan};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum Tool {
+    Browse,
+    RoomTree,
+    Pbs,
+    Spool,
+    Show,
+    Hide,
+    Focus,
+    Properties,
+    Isolate,
+    Fit,
+    All,
+    HideAll,
+    Stats,
+    Distance,
+    Dimensions,
+    ClearDimensions,
+    Rooms,
+    Holes,
+    Import,
+    Refresh,
+    Update,
+    Tasks,
+    Jobs,
+    Records,
+    Publish,
+    Check,
+    Manual,
+    Project,
+    Monitor,
+    Console,
+    Logs,
+    Settings,
+    Theme,
+    Help,
+}
+
+const TABS: [&str; 6] = ["模型", "视图", "测量", "数据", "提资", "管理"];
+const SPACES: [&str; 3] = ["三维设计", "模型审查", "数据管理"];
+const GROUPS: [&[Tool]; 6] = {
+    use Tool::*;
+    [
+        &[Browse, RoomTree, Pbs, Spool, Show, Hide, Focus, Properties],
+        &[Fit, Isolate, All, HideAll, Stats],
+        &[Distance, Dimensions, ClearDimensions, Rooms],
+        &[Refresh, Update, Tasks, Jobs, Records, Holes, Import],
+        &[Publish, Check, Manual],
+        &[Project, Monitor, Console, Logs, Settings, Theme, Help],
+    ]
+};
+
+impl Tool {
+    fn group(self) -> usize {
+        GROUPS
+            .iter()
+            .position(|items| items.contains(&self))
+            .unwrap_or(0)
+    }
+    fn label(self, vm: &WorkbenchVm) -> (&'static str, &'static str) {
+        use Tool::*;
+        match self {
+            Browse => (ph::TREE_STRUCTURE, "模型树"),
+            RoomTree => (ph::TREE_VIEW, "房间树"),
+            Pbs => (ph::TREE, "PBS 树"),
+            Spool => (ph::PACKAGE, "管段"),
+            Show => (ph::EYE, "显示所选"),
+            Hide => (ph::EYE_SLASH, "隐藏所选"),
+            Focus => (ph::CROSSHAIR_SIMPLE, "定位"),
+            Properties => (ph::SLIDERS_HORIZONTAL, "属性"),
+            Isolate => (
+                ph::CUBE_FOCUS,
+                if vm.isolated {
+                    "退出隔离"
+                } else {
+                    "隔离"
+                },
+            ),
+            Fit => (ph::CORNERS_OUT, "适应窗口"),
+            All => (ph::EYES, "显示全部"),
+            HideAll => (ph::EYE_CLOSED, "隐藏全部"),
+            Stats => (ph::CHART_BAR, "渲染统计"),
+            Distance => (
+                ph::RULER,
+                if vm.measuring {
+                    "结束测距"
+                } else {
+                    "两点测距"
+                },
+            ),
+            Dimensions => (ph::RULER, "管道尺寸"),
+            ClearDimensions => (ph::ERASER, "清除尺寸"),
+            Rooms => (ph::DOOR_OPEN, "房间浏览"),
+            Holes => (ph::CIRCLE_DASHED, "虚拟孔洞"),
+            Import => (ph::FOLDER_OPEN, "导入孔洞"),
+            Refresh => (ph::ARROW_CLOCKWISE, "取回工作"),
+            Update => (ph::ARROWS_CLOCKWISE, "模型更新"),
+            Tasks => (ph::LIST_CHECKS, "任务队列"),
+            Jobs => (ph::STACK, "作业跟踪"),
+            Records => (ph::GIT_COMMIT, "增量记录"),
+            Publish => (ph::SHARE_NETWORK, "普通提资"),
+            Check => (ph::SHIELD_CHECK, "检查提资"),
+            Manual => (ph::HAND_POINTING, "手动提资"),
+            Project => (ph::FOLDER_OPEN, "当前项目"),
+            Monitor => (
+                ph::PLUGS,
+                if vm.background_monitoring {
+                    "手动取回"
+                } else {
+                    "后台监控"
+                },
+            ),
+            Console => (ph::TERMINAL_WINDOW, "命令行"),
+            Logs => (ph::LIST_DASHES, "日志"),
+            Settings => (ph::GEAR, "设置"),
+            Theme => (ph::PALETTE, "切换主题"),
+            Help => (ph::QUESTION, "使用指引"),
+        }
+    }
+    fn display_name(self, vm: &WorkbenchVm) -> String {
+        if vm.selection.len() > 1 {
+            match self {
+                Self::Show => return vm.selection.scope_label("显示"),
+                Self::Hide => return vm.selection.scope_label("隐藏"),
+                Self::Focus => return vm.selection.scope_label("定位"),
+                Self::Isolate if !vm.isolated => return vm.selection.scope_label("隔离"),
+                _ => {}
+            }
+        }
+        self.label(vm).1.to_owned()
+    }
+    fn pressed(self, vm: &WorkbenchVm) -> bool {
+        match self {
+            Self::Isolate => vm.isolated,
+            Self::Distance => vm.measuring,
+            Self::Stats => vm.view3d.as_ref().is_some_and(|v| v.stats.is_some()),
+            Self::Monitor => vm.background_monitoring,
+            _ => false,
+        }
+    }
+    fn ink(self, t: &Tokens) -> egui::Color32 {
+        use Tool::*;
+        match self {
+            Show | All | Check | Refresh => t.success,
+            Hide | HideAll | ClearDimensions => t.text_secondary,
+            Spool | Holes | Rooms | Project | Distance => t.warn,
+            _ => t.accent,
+        }
+    }
+    fn hint(self) -> &'static str {
+        use Tool::*;
+        match self {
+            Browse => "切换到模型树，按 Ctrl+F 筛选",
+            RoomTree => "按房间浏览构件与空间",
+            Pbs => "按 PBS 层级浏览",
+            Spool => "按管段浏览",
+            Show => "显示选中对象的模型  V",
+            Hide => "隐藏所有选中的构件",
+            Focus => "在模型树中定位主选对象",
+            Properties => "查看选中对象的属性",
+            Isolate => "切换隔离状态，Esc 不会退出隔离",
+            Fit => "调整相机以容纳当前模型",
+            All => "显示所有已加载构件",
+            HideAll => "隐藏所有已加载构件",
+            Stats => "切换视口渲染统计",
+            Distance => "拾取两点查看三维距离，Esc 结束",
+            Dimensions => "显示选中管道分支的尺寸",
+            ClearDimensions => "移除当前管道尺寸标注",
+            Rooms => "打开房间浏览器",
+            Holes => "查看虚拟孔洞",
+            Import => "从文件中导入虚拟孔洞",
+            Refresh => "从服务端取回最新工作",
+            Update => "查看模型更新及设计库状态",
+            Tasks => "查看设计库任务与进度",
+            Jobs => "查看已跟踪的任务与会话回执",
+            Records => "打开增量更新记录",
+            Publish => "使用普通提资流程",
+            Check => "检查模型和房间归属，提交前再次复核",
+            Manual => "手动创建提资任务",
+            Project => "查看当前项目和数据源信息",
+            Monitor => "切换后台监控与手动取回",
+            Console => "打开命令行",
+            Logs => "查看应用日志",
+            Settings => "设置主题、选中高亮、渲染和数据源",
+            Theme => "在亮色与深色之间切换",
+            Help => "查看操作说明和快捷键",
+        }
+    }
+    fn command(self, vm: &WorkbenchVm) -> Result<Cmd, &'static str> {
+        use Tool::*;
+        let selection = &vm.selection;
+        let live = vm.view3d.as_ref().is_some_and(|v| v.live);
+        if matches!(
+            self,
+            Show | Hide | Focus | Fit | All | HideAll | Isolate | Stats | Distance | Dimensions
+        ) && !live
+        {
+            return Err("需要可用的三维视口");
+        }
+        if matches!(self, Show | Hide | Focus) && selection.is_empty() {
+            return Err("请先选择对象");
+        }
+        if matches!(self, Import | Refresh | Update) && !vm.data_source_ok {
+            return Err("请先连接数据源");
+        }
+        Ok(match self {
+            Browse => Cmd::FocusPane(Pane::ModelTree),
+            RoomTree => Cmd::FocusPane(Pane::RoomTree),
+            Pbs => Cmd::FocusPane(Pane::PbsTree),
+            Spool => Cmd::FocusPane(Pane::Spooling),
+            Show | Hide => Cmd::Model(ModelAction::SetVisible {
+                refnos: selection.to_vec(),
+                visible: self == Show,
+            }),
+            Focus => Cmd::FocusTreeScope(selection.primary().ok_or("请先选择对象")?),
+            Properties => Cmd::FocusPane(Pane::Properties),
+            Isolate if vm.isolated => Cmd::Model(ModelAction::ExitIsolate),
+            Isolate if selection.is_empty() => return Err("请先选择要隔离的对象"),
+            Isolate => Cmd::Model(ModelAction::Isolate {
+                refnos: selection.to_vec(),
+                matching: IsolateMatching::RefnoOrOwner,
+            }),
+            Fit => Cmd::Model(ModelAction::FitAll),
+            All => Cmd::Model(ModelAction::ShowAll),
+            HideAll => Cmd::Model(ModelAction::HideAll),
+            Stats => Cmd::SetViewportStats(!vm.view3d.as_ref().is_some_and(|v| v.stats.is_some())),
+            Distance => Cmd::Model(ModelAction::ToggleMeasure),
+            Dimensions => {
+                Cmd::ShowPipeDimensions(vm.selection_branch.ok_or("请先选择管道分支或其构件")?)
+            }
+            ClearDimensions if vm.dimensions.refno().is_none() => return Err("没有可清除的尺寸"),
+            ClearDimensions => Cmd::ClearPipeDimensions,
+            Rooms => Cmd::OpenRoomBrowser,
+            Holes => Cmd::FocusPane(Pane::VirtualHoles),
+            Import => Cmd::ImportVirtualHoles,
+            Refresh if vm.get_work_busy || vm.regen_busy => {
+                return Err("正在取回或更新模型，请稍候");
+            }
+            Refresh => Cmd::GetWork,
+            Update => Cmd::OpenModelUpdate,
+            Tasks => Cmd::FocusPane(Pane::TaskQueue),
+            Jobs => Cmd::FocusPane(Pane::Jobs),
+            Records => Cmd::FocusPane(Pane::IncrementRecords),
+            Publish => Cmd::OpenDataPublish,
+            Check => Cmd::DataHandover(crate::data_handover::Action::OpenChecked),
+            Manual => Cmd::OpenManualDataPublish,
+            Project => Cmd::OpenProjectPicker,
+            Monitor => Cmd::SetBackgroundMonitoring(!vm.background_monitoring),
+            Console => Cmd::FocusPane(Pane::CommandLine),
+            Logs => Cmd::FocusPane(Pane::Logs),
+            Settings => Cmd::OpenSettings,
+            Theme => Cmd::ToggleTheme,
+            Help => Cmd::OpenHelp,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Tab {
+    order: Option<Vec<Tool>>,
+    large: bool,
+}
+impl Tab {
+    fn items(&self, group: usize) -> &[Tool] {
+        self.order.as_deref().unwrap_or(GROUPS[group])
+    }
+    fn reorder(&mut self, group: usize, from: Tool, to: Tool) {
+        let mut v = self.items(group).to_vec();
+        if let (Some(i), Some(j)) = (
+            v.iter().position(|&x| x == from),
+            v.iter().position(|&x| x == to),
+        ) {
+            v.remove(i);
+            v.insert(j, from);
+            self.order = Some(v);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    mode: Mode,
+    expanded_mode: Mode,
+    workspace: usize,
+    tabs: [usize; 3],
+    groups: [[Tab; 6]; 3],
+    favorites: Vec<Tool>,
+    recent: Vec<Tool>,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Expanded,
+            expanded_mode: Mode::Expanded,
+            workspace: 0,
+            tabs: [0, 1, 3],
+            groups: Default::default(),
+            favorites: vec![
+                Tool::Fit,
+                Tool::Isolate,
+                Tool::Properties,
+                Tool::Tasks,
+                Tool::Check,
+            ],
+            recent: Vec::new(),
+        }
+    }
+}
+impl Preferences {
+    fn record(&mut self, tool: Tool) {
+        self.recent.retain(|&x| x != tool);
+        self.recent.insert(0, tool);
+        self.recent.truncate(12);
+    }
+    fn favorite(&mut self, tool: Tool) {
+        if self.favorites.contains(&tool) {
+            self.favorites.retain(|&x| x != tool);
+        } else {
+            self.favorites.push(tool);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    prefs: Preferences,
+    // F8 changes only the live presentation, even when other preferences are saved.
+    focus_mode: Option<Mode>,
+    open: bool,
+    selection_at_open: Option<crate::vm::Selection>,
+    anchor: egui::Pos2,
+    preview: Option<Tool>,
+    filter: String,
+    focus: bool,
+    changed: bool,
+}
+fn panel_width_fits(p: &egui::Painter, label: &str, width: f32, d: Density) -> bool {
+    p.layout_no_wrap(label.to_owned(), Font::body(d), egui::Color32::WHITE)
+        .size()
+        .x
+        <= width
+}
+
+impl State {
+    pub(super) fn new(mut prefs: Preferences) -> Self {
+        prefs.workspace = prefs.workspace.min(SPACES.len() - 1);
+        for tab in &mut prefs.tabs {
+            *tab = (*tab).min(TABS.len() - 1);
+        }
+        if prefs.expanded_mode == Mode::Tabs {
+            prefs.expanded_mode = Mode::Expanded;
+        }
+        for space in &mut prefs.groups {
+            for (i, tab) in space.iter_mut().enumerate() {
+                if let Some(order) = tab.order.as_mut() {
+                    let mut seen = Vec::new();
+                    order.retain(|tool| {
+                        if tool.group() != i || seen.contains(tool) {
+                            return false;
+                        }
+                        seen.push(*tool);
+                        true
+                    });
+                }
+            }
+        }
+        prefs.recent.truncate(12);
+        Self {
+            prefs,
+            ..Default::default()
+        }
+    }
+    fn active(&self) -> usize {
+        self.preview
+            .map(Tool::group)
+            .unwrap_or(self.prefs.tabs[self.prefs.workspace])
+    }
+    fn summon(&mut self, anchor: egui::Pos2) {
+        self.anchor = anchor;
+        self.selection_at_open = None;
+        self.open = true;
+        self.filter.clear();
+        self.focus = true;
+    }
+    fn input_id() -> egui::Id {
+        egui::Id::unique("workbench-command-filter")
+    }
+    pub(super) fn shortcuts(&mut self, ui: &Ui) {
+        // Route navigation before drawing any text fields. A fast Esc, Ctrl+F can
+        // arrive in the same frame as a palette edit, especially with WebGL.
+        if self.open {
+            let cancel=ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)
+                || i.events.iter().any(|event| matches!(event,
+                    egui::Event::Key {key:Key::F | Key::K, pressed:true, modifiers,..} if modifiers.command)));
+            if cancel {
+                self.open = false;
+                self.focus = false;
+                self.preview = None;
+                ui.memory_mut(|m| m.surrender_focus(Self::input_id()));
+            }
+            return;
+        }
+        if ui.ctx().text_edit_focused()
+            || ui.memory(|m| m.top_modal_layer().is_some())
+            || egui::Popup::is_any_open(ui.ctx())
+        {
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F1)) {
+            self.toggle_fold();
+            return;
+        }
+        if ui.input_mut(|i| {
+            if !i.modifiers.any() && i.consume_key(Modifiers::NONE, Key::S) {
+                if let Some(index) = i
+                    .events
+                    .iter()
+                    .position(|e| matches!(e,egui::Event::Text(s) if s.eq_ignore_ascii_case("s")))
+                {
+                    i.events.remove(index);
+                }
+                true
+            } else {
+                false
+            }
+        }) {
+            self.summon(
+                ui.ctx()
+                    .pointer_hover_pos()
+                    .unwrap_or_else(|| ui.ctx().content_rect().center()),
+            );
+        }
+    }
+    pub(super) fn height(&self, d: Density) -> f32 {
+        d.px(30.) + d.px(self.mode().height())
+    }
+
+    pub(super) fn focused(&self) -> bool {
+        self.focus_mode.is_some()
+    }
+
+    pub(super) fn set_focused(&mut self, on: bool) {
+        self.focus_mode = on.then_some(Mode::Tabs);
+    }
+
+    fn mode(&self) -> Mode {
+        self.focus_mode.unwrap_or(self.prefs.mode)
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        if self.focused() {
+            self.focus_mode = Some(mode);
+            return;
+        }
+        if self.prefs.mode != mode {
+            self.prefs.mode = mode;
+            if mode != Mode::Tabs {
+                self.prefs.expanded_mode = mode;
+            }
+            self.changed = true;
+        }
+    }
+    fn toggle_fold(&mut self) {
+        self.set_mode(if self.mode() == Mode::Tabs {
+            self.prefs.expanded_mode
+        } else {
+            Mode::Tabs
+        });
+    }
+
+    fn switch_tab(&mut self, tab: usize) {
+        self.prefs.tabs[self.prefs.workspace] = tab;
+        if self.mode() == Mode::Tabs {
+            self.toggle_fold();
+        }
+        self.changed = true;
+    }
+
+    pub(super) fn tabs(&mut self, ui: &mut Ui, t: &Tokens, d: Density, _cmds: &mut Vec<Cmd>) {
+        let space = self.prefs.workspace;
+        let narrow = ui.available_width() < d.px(503.);
+        ui.spacing_mut().item_spacing.x = d.px(3.);
+        let ws = if narrow {
+            ph::CUBE.to_string()
+        } else {
+            format!("{}  {}", ph::CUBE, SPACES[space])
+        };
+        ui.menu_button(
+            RichText::new(ws)
+                .font(Font::strong(d))
+                .color(t.text_primary),
+            |ui| {
+                for (i, title) in SPACES.iter().enumerate() {
+                    if ui.selectable_label(space == i, *title).clicked() {
+                        self.prefs.workspace = i;
+                        self.changed = true;
+                        ui.close();
+                    }
+                }
+            },
+        )
+        .response
+        .on_hover_text("切换工作空间");
+        let tab_w = d.px(if narrow { 39. } else { 56. });
+        if ui.available_width() >= 6. * (tab_w + d.px(3.)) + d.px(87.) {
+            for (i, title) in TABS.iter().enumerate() {
+                let on = self.active() == i;
+                let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, d.px(28.)), Sense::click());
+                let painter = ui.painter();
+                if on || resp.hovered() {
+                    painter.rect_filled(
+                        rect.shrink2(vec2(0., 1.)),
+                        4.,
+                        if on { t.accent_bg } else { t.bg_hover },
+                    );
+                }
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    *title,
+                    if on { Font::strong(d) } else { Font::label(d) },
+                    if on { t.accent } else { t.text_secondary },
+                );
+                if on {
+                    painter.hline(
+                        rect.x_range().shrink(4.),
+                        rect.bottom() - 1.,
+                        Stroke::new(2., t.accent),
+                    );
+                }
+                if resp.double_clicked() {
+                    self.toggle_fold();
+                } else if resp.clicked() {
+                    self.switch_tab(i);
+                }
+                resp.on_hover_text("单击切换工具，双击折叠或展开功能区");
+            }
+        } else {
+            ui.menu_button(TABS[self.active()], |ui| {
+                for (i, title) in TABS.iter().enumerate() {
+                    if ui.selectable_label(self.active() == i, *title).clicked() {
+                        self.switch_tab(i);
+                        ui.close();
+                    }
+                }
+            });
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let folded = self.mode() == Mode::Tabs;
+            if ui
+                .add(Button::new(if folded { ph::CARET_DOWN } else { ph::CARET_UP }).frame(false))
+                .on_hover_text(if folded {
+                    "展开功能区  Ctrl+F1"
+                } else {
+                    "折叠功能区  Ctrl+F1"
+                })
+                .clicked()
+            {
+                self.toggle_fold();
+            }
+            let r = ui
+                .button(if ui.available_width() > d.px(100.) {
+                    "命令   S"
+                } else {
+                    "S"
+                })
+                .on_hover_text("收藏与最近命令  S");
+            if r.clicked() {
+                self.summon(r.rect.left_bottom());
+            }
+        });
+    }
+
+    fn invoke(&mut self, tool: Tool, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+        if let Ok(cmd) = tool.command(vm) {
+            cmds.push(cmd);
+            self.prefs.record(tool);
+            self.changed = true;
+            self.open = false;
+            self.preview = None;
+        }
+    }
+
+    fn section_menu(&mut self, ui: &mut Ui, tools: &[Tool], vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+        for &tool in tools {
+            let icon = tool.label(vm).0;
+            let label = tool.display_name(vm);
+            let check = tool.command(vm);
+            let btn = Button::new(format!("{icon}   {label}")).selected(tool.pressed(vm));
+            let resp = ui.add_enabled(check.is_ok(), btn);
+            if resp.clicked() {
+                self.invoke(tool, vm, cmds);
+                ui.close();
+            }
+            if let Err(reason) = check {
+                resp.on_disabled_hover_text(reason);
+            }
+        }
+    }
+
+    fn customize(&mut self, ui: &mut Ui, group: usize, vm: &WorkbenchVm) {
+        let space = self.prefs.workspace;
+        ui.label(RichText::new(format!("{} · {}", SPACES[space], TABS[group])).strong());
+        for (mode, label) in [
+            (Mode::Expanded, "图标与名称"),
+            (Mode::Compact, "紧凑图标"),
+            (Mode::Tabs, "仅显示页签"),
+        ] {
+            if ui.selectable_label(self.mode() == mode, label).clicked() {
+                self.set_mode(mode);
+                ui.close();
+            }
+        }
+        ui.separator();
+        ui.label("拖动排序，右键收藏");
+        let tab = &mut self.prefs.groups[space][group];
+        for &tool in GROUPS[group] {
+            let mut visible = tab.items(group).contains(&tool);
+            if ui.checkbox(&mut visible, tool.label(vm).1).changed() {
+                let mut order = tab.items(group).to_vec();
+                if visible {
+                    order.push(tool);
+                } else {
+                    order.retain(|&x| x != tool);
+                }
+                tab.order = Some(order);
+                self.changed = true;
+            }
+        }
+        ui.separator();
+        self.changed |= ui.checkbox(&mut tab.large, "大图标").changed();
+        if ui.button("恢复本页默认值").clicked() {
+            *tab = Tab::default();
+            self.changed = true;
+            ui.close();
+        }
+    }
+
+    fn context(&mut self, ui: &mut Ui, group: usize, tool: Tool) {
+        let fav = self.prefs.favorites.contains(&tool);
+        if ui
+            .button(if fav {
+                "取消收藏"
+            } else {
+                "添加到收藏"
+            })
+            .clicked()
+        {
+            self.prefs.favorite(tool);
+            self.changed = true;
+            ui.close();
+        }
+        let tab = &mut self.prefs.groups[self.prefs.workspace][group];
+        let items = tab.items(group).to_vec();
+        let Some(i) = items.iter().position(|x| *x == tool) else {
+            return;
+        };
+        if ui.button("从工具栏移除").clicked() {
+            tab.order = Some(items.iter().copied().filter(|&x| x != tool).collect());
+            self.changed = true;
+            ui.close();
+        }
+        for (label, neighbor) in [
+            ("左移", i.checked_sub(1)),
+            ("右移", (i + 1 < items.len()).then_some(i + 1)),
+        ] {
+            if ui
+                .add_enabled(neighbor.is_some(), Button::new(label))
+                .clicked()
+                && let Some(j) = neighbor
+            {
+                tab.reorder(group, tool, items[j]);
+                self.changed = true;
+                ui.close();
+            }
+        }
+        self.changed |= ui.checkbox(&mut tab.large, "大图标").changed();
+        if ui.button("恢复本页默认值").clicked() {
+            *tab = Tab::default();
+            self.changed = true;
+            ui.close();
+        }
+    }
+
+    pub(super) fn tools(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        d: Density,
+        vm: &WorkbenchVm,
+        cmds: &mut Vec<Cmd>,
+    ) {
+        let group = self.active();
+        let tab = &self.prefs.groups[self.prefs.workspace][group];
+        let items = tab.items(group).to_vec();
+        let large = tab.large;
+        let mode = self.mode();
+        let compact = mode == Mode::Compact;
+        let size = vec2(ui.available_width(), d.px(mode.height()));
+        let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+        let p = ui.painter().clone();
+        let scale = d.scale();
+        let available = (row.width() / scale - 48.).max(0.);
+        let plan = Plan::fit(&items, available, mode, large);
+        let mut left = row.left();
+        let gap = layout::GAP * scale;
+        let button_h = d.px(if compact { 36. } else { 60. });
+        let top = row.top() + d.px(if compact { 5. } else { 3. });
+        let hot = self.preview;
+        for (ix, panel) in plan.panels[..plan.shown].iter().enumerate() {
+            let width = panel.width(plan.button_width) * scale;
+            if ix != 0 {
+                p.vline(
+                    left - gap / 2.,
+                    row.y_range().shrink(d.px(8.)),
+                    Stroke::new(1., t.border),
+                );
+            }
+            let bounds = Rect::from_min_size(pos2(left, top), vec2(width, button_h));
+            if !panel.folded {
+                for (n, &tool) in panel.tools.iter().enumerate() {
+                    let w = plan.button_width * scale;
+                    let rect =
+                        Rect::from_min_size(pos2(left + n as f32 * w, top), vec2(w, button_h))
+                            .shrink2(vec2(1., 0.));
+                    let resp = ui.interact(
+                        rect,
+                        ui.scope_id().with(("ribbon-tool", group, tool)),
+                        Sense::click_and_drag(),
+                    );
+                    let cmd = tool.command(vm);
+                    let icon = tool.label(vm).0;
+                    let name = tool.display_name(vm);
+                    let active = hot == Some(tool) || tool.pressed(vm);
+                    let hover = resp.hovered() && cmd.is_ok();
+                    let fg = if cmd.is_err() {
+                        t.text_muted
+                    } else if active || hover {
+                        t.accent
+                    } else {
+                        t.text_primary
+                    };
+                    if active
+                        || hover
+                        || resp.is_pointer_button_down_on()
+                        || resp.context_menu_opened()
+                    {
+                        p.rect_filled(
+                            rect,
+                            5.,
+                            if active || resp.is_pointer_button_down_on() {
+                                t.accent_bg
+                            } else {
+                                t.bg_hover
+                            },
+                        );
+                    }
+                    if active || resp.has_focus() {
+                        p.rect_stroke(rect, 5., Stroke::new(1., t.accent), StrokeKind::Inside);
+                    }
+                    let icon_at = if compact {
+                        rect.center()
+                    } else {
+                        pos2(rect.center().x, rect.top() + d.px(18.))
+                    };
+                    let icon_size = match (compact, large) {
+                        (true, true) => 25.,
+                        (true, false) => 20.,
+                        (false, true) => 30.,
+                        (false, false) => 25.,
+                    };
+                    let icon_color = if cmd.is_err() {
+                        t.text_muted
+                    } else if active || hover {
+                        t.accent
+                    } else {
+                        tool.ink(t)
+                    };
+                    p.text(
+                        icon_at,
+                        Align2::CENTER_CENTER,
+                        icon,
+                        FontId::proportional(d.px(icon_size)),
+                        icon_color,
+                    );
+                    if !compact {
+                        let full = panel_width_fits(&p, &name, rect.width() - 4., d);
+                        let label = if full {
+                            &name
+                        } else {
+                            tool.short_label(tool.label(vm).1)
+                        };
+                        p.text(
+                            pos2(rect.center().x, rect.bottom() - d.px(14.)),
+                            Align2::CENTER_CENTER,
+                            label,
+                            Font::body(d),
+                            fg,
+                        );
+                    }
+                    if (compact || !panel_width_fits(&p, &name, rect.width() - 4., d))
+                        && vm.selection.len() > 1
+                        && matches!(tool, Tool::Show | Tool::Hide | Tool::Focus | Tool::Isolate)
+                        && !(tool == Tool::Isolate && vm.isolated)
+                    {
+                        let count = vm.selection.len();
+                        let tag = if tool == Tool::Focus {
+                            "主".into()
+                        } else if count > 99 {
+                            "99+".into()
+                        } else {
+                            count.to_string()
+                        };
+                        let badge = Rect::from_min_size(
+                            rect.min + vec2(1., 1.),
+                            vec2(d.px(if tag.len() >= 3 { 22. } else { 17. }), d.px(14.)),
+                        );
+                        p.rect_filled(badge, 4., t.accent_bg);
+                        p.text(
+                            badge.center(),
+                            Align2::CENTER_CENTER,
+                            tag,
+                            Font::micro(d),
+                            t.accent,
+                        );
+                    }
+                    if self.prefs.favorites.contains(&tool) && !compact {
+                        p.text(
+                            rect.right_top() + vec2(-3., 3.),
+                            Align2::RIGHT_TOP,
+                            ph::STAR,
+                            FontId::proportional(d.px(10.)),
+                            t.text_secondary,
+                        );
+                    }
+                    if resp.clicked() && cmd.is_ok() {
+                        self.invoke(tool, vm, cmds);
+                    }
+                    resp.dnd_set_drag_payload(tool);
+                    if resp
+                        .dnd_hover_payload::<Tool>()
+                        .is_some_and(|src| *src != tool && src.group() == group)
+                    {
+                        p.vline(rect.left(), rect.y_range(), Stroke::new(2., t.accent));
+                    }
+                    if let Some(src) = resp.dnd_release_payload::<Tool>()
+                        && *src != tool
+                        && src.group() == group
+                    {
+                        self.prefs.groups[self.prefs.workspace][group].reorder(group, *src, tool);
+                        self.changed = true;
+                    }
+                    resp.context_menu(|ui| self.context(ui, group, tool));
+                    resp.on_hover_ui(|ui| {
+                        ui.label(RichText::new(name).font(Font::strong(d)));
+                        ui.label(
+                            RichText::new(cmd.err().unwrap_or_else(|| tool.hint()))
+                                .font(Font::body(d))
+                                .color(t.text_secondary),
+                        );
+                    });
+                }
+            }
+            if !compact || panel.folded {
+                let label_rect = if panel.folded {
+                    bounds
+                } else {
+                    Rect::from_min_max(
+                        pos2(left, bounds.bottom() + 1.),
+                        pos2(left + width, row.bottom() - 2.),
+                    )
+                };
+                let resp = ui.interact(
+                    label_rect,
+                    ui.scope_id().with(("ribbon-panel", group, ix)),
+                    Sense::click(),
+                );
+                let popup = egui::Popup::menu(&resp);
+                if resp.hovered()
+                    || popup.is_open()
+                    || panel.folded && panel.tools.iter().any(|x| Some(*x) == hot)
+                {
+                    p.rect_filled(label_rect, 4., t.bg_hover);
+                }
+                if panel.folded && !compact {
+                    p.text(
+                        pos2(bounds.center().x, bounds.top() + d.px(19.)),
+                        Align2::CENTER_CENTER,
+                        panel.tools[0].label(vm).0,
+                        FontId::proportional(d.px(23.)),
+                        t.accent,
+                    );
+                }
+                let y = if panel.folded && !compact {
+                    bounds.bottom() - d.px(12.)
+                } else {
+                    label_rect.center().y
+                };
+                let show_arrow = width > d.px(11. * panel.title.chars().count() as f32 + 19.);
+                p.text(
+                    pos2(
+                        label_rect.center().x - if show_arrow { d.px(6.) } else { 0. },
+                        y,
+                    ),
+                    Align2::CENTER_CENTER,
+                    panel.title,
+                    Font::meta(d),
+                    t.text_secondary,
+                );
+                if show_arrow {
+                    let half = d.px(5.5 * panel.title.chars().count() as f32);
+                    p.text(
+                        pos2(label_rect.center().x + half + d.px(2.), y),
+                        Align2::CENTER_CENTER,
+                        ph::CARET_DOWN,
+                        FontId::proportional(d.px(10.)),
+                        t.text_secondary,
+                    );
+                }
+                popup.show(|ui| self.section_menu(ui, panel.tools, vm, cmds));
+            }
+            left += width + gap;
+        }
+        if plan.shown < plan.panels.len() {
+            let rect = Rect::from_min_size(
+                pos2(left - if plan.shown > 0 { gap / 2. } else { 0. }, top),
+                vec2(d.px(36.), button_h),
+            );
+            let response = ui
+                .put(
+                    rect,
+                    Button::new(RichText::new("»").size(d.px(20.))).frame(false),
+                )
+                .on_hover_text("更多工具组");
+            egui::Popup::menu(&response).show(|ui| {
+                for panel in &plan.panels[plan.shown..] {
+                    ui.label(RichText::new(panel.title).color(t.text_secondary));
+                    self.section_menu(ui, panel.tools, vm, cmds);
+                }
+            });
+            left += layout::MORE * scale;
+        }
+        let customize = Rect::from_center_size(
+            pos2(row.right() - d.px(19.), row.center().y),
+            vec2(d.px(34.), d.px(33.)),
+        );
+        let button = ui
+            .put(
+                customize,
+                Button::new(RichText::new(ph::SLIDERS_HORIZONTAL).size(d.px(18.))).frame(false),
+            )
+            .on_hover_text("自定义功能区");
+        egui::Popup::menu(&button).show(|ui| self.customize(ui, group, vm));
+        if items.is_empty() {
+            p.text(
+                row.left_center() + vec2(10., 0.),
+                Align2::LEFT_CENTER,
+                "本页工具已隐藏，可从右侧自定义菜单恢复",
+                Font::body(d),
+                t.text_secondary,
+            );
+        } else if group != 3 && customize.left() - left > d.px(145.) {
+            let update = Rect::from_center_size(
+                customize.left_center() - vec2(d.px(68.), 0.),
+                vec2(d.px(112.), d.px(30.)),
+            );
+            let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(update));
+            if slot
+                .add_enabled(
+                    vm.data_source_ok,
+                    Button::new(format!("{}  模型更新", ph::ARROWS_CLOCKWISE))
+                        .min_size(update.size()),
+                )
+                .clicked()
+            {
+                self.invoke(Tool::Update, vm, cmds);
+            }
+        }
+    }
+
+    fn selection_changed(&mut self, selection: &crate::vm::Selection) -> bool {
+        self.selection_at_open
+            .get_or_insert_with(|| selection.clone())
+            != selection
+    }
+
+    pub(super) fn palette(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        d: Density,
+        vm: &WorkbenchVm,
+        cmds: &mut Vec<Cmd>,
+    ) {
+        let old = self.preview.take();
+        if self.open && self.selection_changed(&vm.selection) {
+            self.open = false;
+            self.focus = false;
+            ui.memory_mut(|m| m.surrender_focus(Self::input_id()));
+        }
+        if self.open {
+            let mut open = true;
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            let esc = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            egui::Popup::new(
+                egui::Id::unique("workbench-commands"),
+                ui.ctx().clone(),
+                self.anchor,
+                ui.layer_id(),
+            )
+            .width(d.px(330.))
+            .open_bool(&mut open)
+            .show(|ui| {
+                ui.set_width(d.px(320.));
+                ui.spacing_mut().item_spacing.y = d.px(4.);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .id(Self::input_id())
+                        .desired_width(f32::INFINITY)
+                        .hint_text("查找命令  ·  输入名称"),
+                );
+                if std::mem::take(&mut self.focus) {
+                    r.request_focus();
+                }
+                let needle = self.filter.trim().to_lowercase();
+                let results: Vec<_> = GROUPS
+                    .iter()
+                    .flat_map(|g| g.iter().copied())
+                    .filter(|tool| tool.label(vm).1.to_lowercase().contains(&needle))
+                    .collect();
+                let mut groups = if needle.is_empty() {
+                    vec![
+                        ("收藏", self.prefs.favorites.clone()),
+                        ("最近使用", self.prefs.recent.clone()),
+                    ]
+                } else {
+                    vec![("搜索结果", results)]
+                };
+                let selected = format!("当前选择  ·  {} 项", vm.selection.len());
+                if needle.is_empty() && !vm.selection.is_empty() {
+                    groups.insert(
+                        0,
+                        (
+                            selected.as_str(),
+                            vec![
+                                Tool::Focus,
+                                Tool::Properties,
+                                Tool::Show,
+                                Tool::Hide,
+                                Tool::Isolate,
+                            ],
+                        ),
+                    );
+                }
+                let mut first = true;
+                egui::ScrollArea::vertical()
+                    .max_height(d.px(430.).min(ui.ctx().content_rect().height() * 0.65))
+                    .show(ui, |ui| {
+                        for (section, items) in groups {
+                            ui.label(
+                                RichText::new(section)
+                                    .font(Font::meta_strong(d))
+                                    .color(t.text_muted),
+                            );
+                            if items.is_empty() {
+                                ui.label(RichText::new("暂无命令").color(t.text_muted));
+                            }
+                            for tool in items {
+                                ui.horizontal(|ui| {
+                                    let icon = tool.label(vm).0;
+                                    let name = tool.display_name(vm);
+                                    let fav = self.prefs.favorites.contains(&tool);
+                                    let enabled = tool.command(vm);
+                                    let r = ui.add_sized(
+                                        [d.px(208.), d.px(25.)],
+                                        Button::new(
+                                            RichText::new(format!("{icon}   {name}")).color(
+                                                if enabled.is_ok() {
+                                                    t.text_primary
+                                                } else {
+                                                    t.text_muted
+                                                },
+                                            ),
+                                        )
+                                        .frame(false),
+                                    );
+                                    if r.hovered() {
+                                        self.preview = Some(tool);
+                                    }
+                                    if enabled.is_ok() {
+                                        if r.clicked() || (enter && first) {
+                                            self.invoke(tool, vm, cmds);
+                                        }
+                                        first = false;
+                                    } else if let Err(reason) = enabled {
+                                        r.on_hover_text(reason);
+                                    }
+                                    ui.label(
+                                        RichText::new(TABS[tool.group()])
+                                            .font(Font::micro(d))
+                                            .color(t.text_muted),
+                                    );
+                                    if ui
+                                        .button(RichText::new(ph::STAR).color(if fav {
+                                            t.warn
+                                        } else {
+                                            t.text_muted
+                                        }))
+                                        .on_hover_text(if fav { "取消收藏" } else { "收藏" })
+                                        .clicked()
+                                    {
+                                        self.prefs.favorite(tool);
+                                        self.changed = true;
+                                    }
+                                });
+                            }
+                        }
+                    });
+            });
+            self.open &= open && !esc;
+            if !self.open {
+                self.preview = None;
+                ui.memory_mut(|m| m.surrender_focus(Self::input_id()));
+            }
+        }
+        if !self.open {
+            self.selection_at_open = None;
+        }
+        if old != self.preview {
+            ui.ctx().request_repaint();
+        }
+        if std::mem::take(&mut self.changed) {
+            cmds.push(Cmd::SaveTools(Box::new(self.prefs.clone())));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quick_commands_expire_even_when_the_new_selection_has_the_same_length() {
+        let mut state = State::default();
+        let single = |n: u64| crate::vm::Selection::from_ordered(&[n.into()]);
+        state.summon(egui::Pos2::ZERO);
+        assert!(!state.selection_changed(&single(1)));
+        assert!(!state.selection_changed(&single(1)));
+        assert!(state.selection_changed(&single(2)));
+        state.summon(egui::Pos2::ZERO);
+        assert!(!state.selection_changed(&single(2)));
+        assert!(state.selection_changed(&Default::default()));
+    }
+
+    #[test]
+    fn focus_view_never_persists_an_incidental_fold() {
+        let mut state = State::default();
+        state.set_mode(Mode::Compact);
+        let saved = state.prefs.clone();
+        state.set_focused(true);
+        assert_eq!(state.mode(), Mode::Tabs);
+        state.switch_tab(2);
+        assert_eq!(state.mode(), Mode::Compact);
+        state.toggle_fold();
+        assert_eq!(state.prefs.mode, saved.mode);
+        state.set_focused(false);
+        assert_eq!(state.mode(), Mode::Compact);
+        assert_eq!(state.active(), 2);
+    }
+
+    #[test]
+    fn ribbon_mode_round_trips_and_folded_tabs_reopen_in_the_previous_mode() {
+        let mut s = State::new(Preferences::default());
+        let d = Density::Standard;
+        assert_eq!(s.height(d), 116.);
+        s.set_mode(Mode::Compact);
+        assert_eq!(s.height(d), 76.);
+        s.toggle_fold();
+        assert_eq!(s.height(d), 30.);
+        let mut loaded = State::new(s.prefs);
+        loaded.switch_tab(1);
+        assert_eq!(loaded.active(), 1);
+        assert_eq!(loaded.prefs.mode, Mode::Compact);
+        assert!(loaded.changed);
+    }
+
+    #[test]
+    fn bad_saved_orders_cannot_duplicate_commands_or_mix_tabs() {
+        let mut p = Preferences::default();
+        p.workspace = 100;
+        p.groups[0][0].order = Some(vec![Tool::Browse, Tool::Check, Tool::Browse, Tool::Spool]);
+        p.expanded_mode = Mode::Tabs;
+        let s = State::new(p);
+        assert_eq!(s.prefs.workspace, 2);
+        assert_eq!(s.prefs.groups[0][0].items(0), [Tool::Browse, Tool::Spool]);
+        assert_eq!(s.prefs.expanded_mode, Mode::Expanded);
+    }
+
+    #[test]
+    fn recent_is_bounded_unique_and_preview_does_not_change_tabs() {
+        let mut state = State::default();
+        for &tool in GROUPS.iter().flat_map(|g| g.iter()) {
+            state.prefs.record(tool);
+        }
+        state.prefs.record(Tool::Help);
+        assert_eq!(state.prefs.recent.len(), 12);
+        assert_eq!(state.prefs.recent[0], Tool::Help);
+        assert_eq!(
+            state
+                .prefs
+                .recent
+                .iter()
+                .filter(|t| **t == Tool::Help)
+                .count(),
+            1
+        );
+        state.preview = Some(Tool::Check);
+        assert_eq!(state.active(), 4);
+        state.preview = None;
+        assert_eq!(state.active(), 0);
+    }
+    #[test]
+    fn tab_customization_is_local_and_resettable() {
+        let mut p = Preferences::default();
+        p.groups[0][0].reorder(0, Tool::RoomTree, Tool::Browse);
+        assert_eq!(p.groups[0][0].items(0)[0], Tool::RoomTree);
+        assert_eq!(p.groups[1][0].items(0)[0], Tool::Browse);
+        p.groups[0][0] = Tab::default();
+        assert_eq!(p.groups[0][0].items(0), GROUPS[0]);
+    }
+}

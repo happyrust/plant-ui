@@ -279,6 +279,66 @@ pub fn browser_look() -> Option<plant_ui::ViewportLook> {
     BROWSER_LOOK.get().copied()
 }
 
+// Never put endpoint overrides, local paths or credentials into localStorage.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+struct BrowserPreferences {
+    theme: plant_ui::settings::Theme,
+    #[serde(default)]
+    e3d_background: bool,
+    #[serde(default)]
+    selection_appearance: plant_ui::settings::SelectionAppearance,
+    density: plant_ui::style::tokens::Density,
+    tree_full_names: bool,
+    #[serde(default)]
+    tools: plant_ui::workbench::ribbon::Preferences,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl From<&Settings> for BrowserPreferences {
+    fn from(s: &Settings) -> Self {
+        Self {
+            theme: s.theme,
+            e3d_background: s.e3d_background,
+            selection_appearance: s.selection_appearance,
+            density: s.density,
+            tree_full_names: s.tree_full_names,
+            tools: s.tools.clone(),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+const APPEARANCE: &str = "plant-ui.appearance.v1";
+
+#[cfg(target_arch = "wasm32")]
+fn browser_store() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn restore_browser_preferences(s: &mut Settings) {
+    if let Some(store) = browser_store()
+        && let Ok(Some(text)) = store.get_item(APPEARANCE)
+        && let Ok(prefs) = serde_json::from_str::<BrowserPreferences>(&text)
+    {
+        s.theme = prefs.theme;
+        s.e3d_background = prefs.e3d_background;
+        s.selection_appearance = prefs.selection_appearance;
+        s.density = prefs.density;
+        s.tree_full_names = prefs.tree_full_names;
+        s.tools = prefs.tools;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_browser_preferences(s: &Settings) -> bool {
+    browser_store().is_some_and(|store| {
+        serde_json::to_string(&BrowserPreferences::from(s))
+            .is_ok_and(|value| store.set_item(APPEARANCE, &value).is_ok())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +366,57 @@ mod tests {
     }
 
     #[test]
+    fn web_preferences_only_store_display_options() {
+        let s = Settings {
+            theme: plant_ui::settings::Theme::Dark,
+            model_api_url: "do-not-copy".into(),
+            mesh_dir: "do-not-copy".into(),
+            ..Default::default()
+        };
+        let prefs = super::BrowserPreferences::from(&s);
+        let text = serde_json::to_string(&prefs).unwrap();
+        assert!(!text.contains("do-not-copy"));
+        assert_eq!(
+            serde_json::from_str::<super::BrowserPreferences>(&text).unwrap(),
+            prefs
+        );
+    }
+
+    #[test]
+    fn web_selection_preferences_are_backwards_compatible() {
+        use plant_ui::settings::{OutlineWeight, SelectionAppearance, SelectionStyle};
+        let mut payload =
+            serde_json::to_value(super::BrowserPreferences::from(&Settings::default())).unwrap();
+        payload["selection_appearance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hidden_edges");
+        let older: super::BrowserPreferences = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(
+            older.selection_appearance.hidden_edges,
+            plant_ui::settings::HiddenEdges::Hidden
+        );
+        let map = payload.as_object_mut().unwrap();
+        map.remove("selection_appearance");
+        let previous: super::BrowserPreferences = serde_json::from_value(payload).unwrap();
+        assert_eq!(
+            previous.selection_appearance,
+            SelectionAppearance::default()
+        );
+        let settings = Settings {
+            selection_appearance: SelectionAppearance {
+                style: SelectionStyle::OutlineOnly,
+                weight: OutlineWeight::Fine,
+                hidden_edges: plant_ui::settings::HiddenEdges::Faded,
+            },
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&super::BrowserPreferences::from(&settings)).unwrap();
+        let restored: super::BrowserPreferences = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.selection_appearance, settings.selection_appearance);
+    }
+
+    #[test]
     fn settings_survive_a_round_trip_through_ron() {
         let settings = Settings {
             theme: plant_ui::settings::Theme::Dark,
@@ -316,6 +427,14 @@ mod tests {
             tree_source: TreeSourceKind::Db,
             mesh_dir: "D:/models/meshes".into(),
             tree_full_names: true,
+            generate_on_display: false,
+            e3d_background: true,
+            selection_appearance: plant_ui::settings::SelectionAppearance {
+                style: plant_ui::settings::SelectionStyle::OutlineOnly,
+                weight: plant_ui::settings::OutlineWeight::Bold,
+                hidden_edges: plant_ui::settings::HiddenEdges::Full,
+            },
+            tools: Default::default(),
             room_view_truncate_tubes: false,
             room_view_only_room: true,
             look: {

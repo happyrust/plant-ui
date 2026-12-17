@@ -2,7 +2,7 @@
 use super::{App, RefU64, build_room_detail, data, expand_room_model_targets, logs};
 use aios_core::GeomInstQuery;
 use plant_ui::{
-    Cmd, IsolateMatching, ModelAction,
+    CameraPose, Cmd, IsolateMatching, ModelAction,
     vm::{RoomDetailVm, RoomViewVm, TruncationVm, WorkbenchVm},
 };
 use plant_ui_data::room::RoomDetail;
@@ -43,6 +43,7 @@ enum Framing {
 
 struct Active {
     detail: RoomDetail,
+    return_camera: Option<CameraPose>,
     epoch: u64,
     awaiting: Option<Framing>,
     volume_failed: bool,
@@ -113,6 +114,10 @@ impl RoomView {
         }
     }
 
+    pub fn return_camera(&self) -> Option<CameraPose> {
+        self.active.as_ref()?.return_camera
+    }
+
     pub fn leave(&mut self, hud: &mut Option<RoomViewVm>) {
         self.viewport = None;
         *hud = None;
@@ -163,6 +168,7 @@ impl RoomView {
 /// 只借用本次视口操作需要的宿主资源，几何和图层仍由 View3d 处理。
 pub(super) struct Scene<'a> {
     view: &'a mut RoomView,
+    camera: Option<CameraPose>,
     vm: &'a mut WorkbenchVm,
     commands: &'a mut Vec<Cmd>,
     scopes: &'a Scopes,
@@ -174,6 +180,7 @@ impl App {
     pub(super) fn room_scene(&mut self) -> Scene<'_> {
         Scene {
             view: &mut self.room_view,
+            camera: self.camera_pose,
             vm: &mut self.vm,
             commands: &mut self.view3d_commands,
             scopes: &self.model_scopes,
@@ -354,8 +361,11 @@ impl Scene<'_> {
             only_room,
             truncation: TruncationVm::Loading { done: 0, total: 0 },
         });
+        // Switching rooms belongs to the same visit. Keep the original view.
+        let return_camera = self.view.return_camera().or(self.camera);
         self.view.active = Some(Active {
             detail,
+            return_camera,
             epoch: 0,
             awaiting: Some(frame),
             volume_failed: false,
@@ -721,6 +731,7 @@ mod tests {
         run(
             &mut Scene {
                 view: &mut RoomView::default(),
+                camera: None,
                 vm: &mut vm,
                 commands: &mut Vec::new(),
                 scopes: &Scopes::new(),
@@ -779,6 +790,32 @@ mod tests {
             Some(RoomVolumeUpdate::Clear)
         ));
         volume(rx)
+    }
+
+    #[test]
+    fn room_visits_restore_the_first_camera_and_forget_it_on_exit() {
+        scene_test(|scene, rx| {
+            let pose = |z| CameraPose {
+                position: [1., 2., z],
+                rotation: [0., 0., 0., 1.],
+                focus: [0.; 3],
+            };
+            scene.camera = Some(pose(5.));
+            scene.view.request(RefU64(1), Target::Pane);
+            assert!(scene.view.return_camera().is_none());
+            enter(scene, &rx);
+            scene.camera = Some(pose(2.));
+            let mut second = room_detail(&[20], &[10], &[]);
+            second.room = RefU64(2);
+            scene.enter(second, Framing::Focus, false, false);
+            assert_eq!(scene.view.return_camera(), Some(pose(5.)));
+            scene.view.leave(&mut scene.vm.room_view);
+            assert!(scene.view.return_camera().is_none());
+            scene.enter(room_detail(&[20], &[10], &[]), Framing::Focus, false, false);
+            assert_eq!(scene.view.return_camera(), Some(pose(2.)));
+            scene.view.reset(scene.vm);
+            assert!(scene.view.return_camera().is_none());
+        });
     }
 
     #[test]

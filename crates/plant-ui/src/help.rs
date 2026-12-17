@@ -1,4 +1,4 @@
-//! 帮助菜单与「关于 布置平台」弹窗。
+//! 帮助菜单与「关于 三维布置平台」弹窗。
 //!
 //! 展示前端 (`plant-ui`) 版本、模型后端 (`aios-database` `/api/v1/health`) 版本与构建信息，
 //! 以及数据中心服务 (`rs-server` `/api/metadata/meta`) 版本，并提供常用操作与命令行指引。
@@ -12,6 +12,15 @@ use crate::style::widgets;
 use crate::vm::{ServiceVersionsVm, WorkbenchVm};
 use crate::workbench::Pane;
 use crate::Cmd;
+
+/// 产品版本独立于前端构建号，后者保留在版本详情和诊断报告里。
+pub const PRODUCT_NAME: &str = "三维布置平台";
+pub const PRODUCT_VERSION: &str = "V1.0";
+pub const ABOUT_TITLE: &str = "关于 三维布置平台";
+
+pub fn product_title() -> String {
+    format!("{PRODUCT_NAME} {PRODUCT_VERSION}")
+}
 
 /// 编译期注入的 `plant-ui` 前端版本号（与工作区 `Cargo.toml` 同步）。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -85,7 +94,8 @@ pub fn version_summary_text(vm: &WorkbenchVm) -> String {
     let v = &vm.versions;
     let ap = &vm.access_point;
     let mut lines = vec![
-        format!("布置平台 (plant-ui): {}", app_version_tag()),
+        product_title(),
+        format!("前端 (plant-ui): {}", app_version_tag()),
         format!("运行形态: {}", runtime_platform_label()),
     ];
 
@@ -179,7 +189,7 @@ fn clamped_window_rect(
     (default_pos, [default_w, default_h], [min_w, min_h], [max_w, max_h])
 }
 
-/// 绘制「使用指引与快捷键」及「关于 布置平台」浮窗。
+/// 绘制「使用指引与快捷键」及「关于 三维布置平台」浮窗。
 pub fn show(
     ctx: &egui::Context,
     t: &Tokens,
@@ -253,7 +263,25 @@ fn show_help_window(
                             "导航与全局快捷键",
                             &[
                                 ("Alt + ← / Alt + →", "按浏览历史后退或前进选中项与相机位姿"),
-                                ("顶部搜索框", "按元素名称前缀或子串检索并快速定位"),
+                                ("Ctrl + F", "筛选已加载的模型树，Esc 恢复原来的展开状态"),
+                                (
+                                    "Ctrl + K",
+                                    "从模型树筛选框带词查找，也可直接搜索名称或参考号",
+                                ),
+                                ("S", "收藏和最近命令，右键工具可自定义"),
+                                ("Ctrl + F1", "折叠或展开功能区，也可以双击页签"),
+                                ("F8", "专注视图收起底栏和功能区，窄屏同时隐藏侧栏，再按恢复"),
+                                ("设置中按 Ctrl + F", "跨分类搜索设置，按 Esc 清除搜索"),
+                                (
+                                    "设置 → 选择高亮",
+                                    "切换蓝色、仅描边或经典样式，调整轮廓线宽",
+                                ),
+                                (
+                                    "V / H / F",
+                                    "在视口显示、隐藏、定位所选对象，Shift+S 显示全部",
+                                ),
+                                ("长按 0.5 秒", "从指针下的对象中选择，Ctrl 或 Shift 追加"),
+                                ("隔离", "通过视口的退出隔离按钮恢复，Esc 只取消临时操作"),
                                 ("Esc", "关闭当前打开的预览、设置或帮助浮窗"),
                             ],
                         );
@@ -263,10 +291,30 @@ fn show_help_window(
                             d,
                             "常用工作台入口",
                             &[
-                                ("项目 → 打开项目 / 取回工作", "切换项目接入点，或清除缓存刷新树与模型"),
-                                ("项目 → 导入虚拟孔洞", "导入 AMS 提资表进行孔洞映射与布尔预览"),
-                                ("创建 → 三维数据接口", "预览提取元数据或向数据中心发布提资包"),
-                                ("创建 → 三维数据提资", "提交前先检查数据是否最新，落后就先更新"),
+                                (
+                                    "项目 → 打开项目 / 取回工作",
+                                    "切换项目接入点，或清除缓存刷新树与模型",
+                                ),
+                                (
+                                    "项目 → 导入虚拟孔洞",
+                                    "导入 AMS 提资表进行孔洞映射与布尔预览",
+                                ),
+                                (
+                                    "创建 → 三维数据接口",
+                                    "预览提取元数据或向数据中心发布提资包",
+                                ),
+                                (
+                                    "作业跟踪",
+                                    "右键设计库任务可加入跟踪，提交回执仅保留在本次会话",
+                                ),
+                                (
+                                    "提资 → 先检查再提资",
+                                    "检查只读，通过后才能提交。提交前会再次检查",
+                                ),
+                                (
+                                    "创建 → 三维数据提资",
+                                    "兼容旧服务。支持检查时先确认数据是否最新",
+                                ),
                                 ("模型更新", "扫描并执行待更新 dbnum 的增量数据与模型重建"),
                                 ("底栏接入点芯片", "查看模型库、MDB、服务地址与供数模式明细"),
                             ],
@@ -291,7 +339,7 @@ fn show_help_window(
             ui.separator();
             ui.horizontal(|ui| {
                 if ui
-                    .add(widgets::button(t, d, "关于 布置平台").icon(ph::INFO))
+                    .add(widgets::button(t, d, ABOUT_TITLE).icon(ph::INFO))
                     .clicked()
                 {
                     state.open_about();
@@ -330,7 +378,7 @@ fn show_about_window(
     let (default_pos, default_size, min_size, max_size) =
         clamped_window_rect(ctx, d, 520.0, 460.0, 420.0, 340.0);
 
-    egui::Window::new("关于 布置平台")
+    egui::Window::new(ABOUT_TITLE)
         .id(egui::Id::unique("plant-about-window"))
         .open(&mut open)
         .movable(true)
@@ -351,14 +399,14 @@ fn show_about_window(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
 
-                        // 顶部品牌与前端版本条
+                        // 顶部品牌与产品版本条
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new("布置平台")
+                                RichText::new(PRODUCT_NAME)
                                     .font(Font::strong(d))
                                     .color(t.text_primary),
                             );
-                            ui.add(widgets::status_tag(t, d, &app_version_tag(), Status::Info));
+                            ui.add(widgets::status_tag(t, d, PRODUCT_VERSION, Status::Info));
                             ui.add(widgets::status_tag(
                                 t,
                                 d,
@@ -691,6 +739,7 @@ mod tests {
         };
 
         let text = version_summary_text(&vm);
+        assert!(text.starts_with("三维布置平台 V1.0"), "{text}");
         assert!(text.contains(&app_version_tag()), "{text}");
         assert!(text.contains("v0.1.55"), "{text}");
         assert!(text.contains("0.1.55+g97739569"), "{text}");

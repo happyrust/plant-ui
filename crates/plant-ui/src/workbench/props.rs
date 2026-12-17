@@ -1,18 +1,6 @@
-//! 属性视图（M1-3）：跟随选中元素，按「通用 / 元件 / UDA」三组展示真实属性。
-//!
-//! 规格来自设计稿的「当前元素」头（bg-header 底 + 下边框，类型图标 16 accent +
-//! 名称 14/600 + refno 芯片）与 Sec-* 分组头（高 30 可折叠，标题 11/600，
-//! 右侧行数 10 等宽），行沿用组件层的 `prop_row_ui`。
-//!
-//! 标量属性（数值 / 布尔 / 文本）走组件层的 `prop_row_edit` 给行内控件，回车或失焦
-//! 提交成 `Cmd::EditAttr`；引用、方位、数组、未设值一律只读——它们要元素选择器或
-//! 方位串解析器才能安全地改，给个自由文本框只会写进去非法值。
-//!
-//! 设计稿里这一屏还有三样东西没画，都不是遗漏：
-//! - 会话号 / 修改人 / 修改时间、「待重新生成」状态芯片 —— 版本数据（his_pe），
-//!   M4 接入前不摆假值；
-//! - 「定位到模型」「在树中显示」两个按钮 —— 要等三维视图与四视图联动（M1-5/M1-6），
-//!   现在画出来只能是死按钮。
+//! 属性视图跟随选中对象，支持按名称、属性代码或值筛选，并按项目置顶常用字段。
+//! 可编辑的标量在回车或失焦时提交到本次会话，非法数字保留到改正或撤销。
+//! 引用、方位、数组和未设值保持只读，加载上一条记录时不允许写入。
 
 use egui::{
     Align2, CornerRadius, CursorIcon, FontId, Margin, RichText, ScrollArea, Sense, Stroke,
@@ -29,6 +17,76 @@ use crate::style::widgets::{
 use crate::vm::{PropKind, PropRowVm, PropsDataVm, PropsVm, RoomVm, WorkbenchVm};
 
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    if !vm.selection.is_empty() {
+        egui::Frame::new()
+            .fill(t.bg_panel)
+            .inner_margin(Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let live = vm.view3d.as_ref().is_some_and(|v| v.live);
+                    if ui
+                        .add_enabled(
+                            live,
+                            egui::Button::new(format!(
+                                "{}  {}",
+                                ph::CUBE_FOCUS,
+                                if vm.isolated {
+                                    "退出隔离".to_owned()
+                                } else {
+                                    vm.selection.scope_label("隔离")
+                                },
+                            ))
+                            .selected(vm.isolated),
+                        )
+                        .clicked()
+                    {
+                        cmds.push(Cmd::Model(if vm.isolated {
+                            crate::ModelAction::ExitIsolate
+                        } else {
+                            crate::ModelAction::Isolate {
+                                refnos: vm.selection.to_vec(),
+                                matching: crate::IsolateMatching::RefnoOrOwner,
+                            }
+                        }));
+                    }
+                    if ui
+                        .add_enabled(
+                            live,
+                            egui::Button::new(format!(
+                                "{}  {}",
+                                ph::CROSSHAIR_SIMPLE,
+                                vm.selection.scope_label("定位")
+                            )),
+                        )
+                        .clicked()
+                        && let Some(r) = vm.selection.primary()
+                    {
+                        cmds.push(Cmd::FocusTreeScope(r));
+                    }
+                    if ui.button(ph::X).on_hover_text("清空选择").clicked() {
+                        cmds.push(Cmd::SetSelection(Default::default()));
+                    }
+                });
+            });
+    }
+    let tab_id = ui.scope_id().with(("inspect-member", &vm.project));
+    if vm.selection.len() > 1 {
+        let mut inspect = ui.data(|m| m.get_temp::<bool>(tab_id)).unwrap_or(false);
+        multiple(ui, t, d, vm, cmds, &mut inspect);
+        ui.data_mut(|m| m.insert_temp(tab_id, inspect));
+        if !inspect {
+            return;
+        }
+        if matches!(&vm.props, PropsVm::Loading(_) | PropsVm::Uninit)
+            || matches!(&vm.props,PropsVm::Ready(data) if Some(data.refno)!=vm.selection.primary())
+        {
+            note(ui, t, d, PaneState::Loading, ph::SPINNER, "主项属性加载中…");
+            return;
+        }
+    } else {
+        ui.data_mut(|m| m.remove::<bool>(tab_id));
+    }
     match &vm.props {
         PropsVm::Uninit => {
             note(
@@ -46,7 +104,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
         PropsVm::Loading(Some(data)) => {
             // 上一份属性数据只负责撑住布局；查询未完成前产生的编辑命令不能落到旧元素。
             let mut ignored = Vec::new();
-            ready(ui, t, d, data, &vm.rooms, &mut ignored);
+            ui.label(
+                RichText::new("正在更新属性…")
+                    .font(Font::meta(d))
+                    .color(t.text_muted),
+            );
+            ui.add_enabled_ui(false, |ui| ready(ui, t, d, data, vm, &mut ignored));
         }
         // 查成功、就是一条属性都没有。这不是错误：没有可重试的动作，
         // 画成红的加一枚「重试」只会让人反复按（ADR-0026 / 计划 §5.5）。
@@ -61,8 +124,201 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                 cmds.push(Cmd::RetryProps(refno));
             }
         }
-        PropsVm::Ready(data) => ready(ui, t, d, data, &vm.rooms, cmds),
+        PropsVm::Ready(data) => ready(ui, t, d, data, vm, cmds),
     }
+}
+
+fn common_value<'a>(mut values: impl Iterator<Item = &'a str>) -> &'a str {
+    let Some(first) = values.next() else {
+        return "未加载";
+    };
+    if values.any(|v| v != first) {
+        "多个值"
+    } else if first.is_empty() {
+        "未加载"
+    } else {
+        first
+    }
+}
+
+fn type_counts(items: &[crate::vm::SelectionSummary]) -> String {
+    let mut counts = std::collections::BTreeMap::new();
+    for item in items {
+        let kind = if item.noun.is_empty() {
+            "未加载"
+        } else {
+            item.noun.as_str()
+        };
+        *counts.entry(kind).or_insert(0usize) += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(noun, count)| format!("{noun} × {count}"))
+        .collect::<Vec<_>>()
+        .join("   ·   ")
+}
+
+fn multiple(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    vm: &WorkbenchVm,
+    cmds: &mut Vec<Cmd>,
+    inspect: &mut bool,
+) {
+    let items = &vm.selection_summary;
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(8, 5))
+        .fill(t.bg_panel)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = d.px(4.);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("已选 {} 项", vm.selection.len()))
+                        .font(Font::strong(d))
+                        .color(t.text_primary),
+                );
+                let counts = type_counts(items);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&counts)
+                            .font(Font::meta(d))
+                            .color(t.text_secondary),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(counts);
+            });
+            let list_h = (ui.available_height() * 0.28).clamp(d.row_h(), d.row_h() * 5.);
+            ScrollArea::vertical()
+                .id_salt("selection-list")
+                .max_height(list_h)
+                .show_rows(ui, d.row_h(), items.len(), |ui, range| {
+                    for item in &items[range] {
+                        ui.push_id(item.refno.0, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = d.px(3.);
+                                let primary = vm.selection.primary() == Some(item.refno);
+                                let title = if primary {
+                                    format!("主项  ·  {}", item.name)
+                                } else {
+                                    item.name.clone()
+                                };
+                                let name = ui.add_sized(
+                                    [(ui.available_width() - d.px(57.)).max(1.), d.row_h()],
+                                    egui::Button::new(
+                                        RichText::new(title)
+                                            .font(Font::meta(d))
+                                            .color(if primary { t.accent } else { t.text_primary }),
+                                    )
+                                    .selected(primary)
+                                    .truncate(),
+                                );
+                                if name
+                                    .on_hover_text(format!(
+                                        "切换主项，保留多选和视角\n{}  {}  {}",
+                                        item.noun,
+                                        item.name,
+                                        item.refno.to_e3d_id()
+                                    ))
+                                    .clicked()
+                                {
+                                    let mut selection = vm.selection.clone();
+                                    selection.set_primary(item.refno);
+                                    cmds.push(Cmd::SetSelection(selection));
+                                    *inspect = true;
+                                }
+                                if ui
+                                    .add_sized(
+                                        [d.px(24.), d.row_h()],
+                                        egui::Button::new(ph::CURSOR_CLICK).frame(false),
+                                    )
+                                    .on_hover_text("仅选此项")
+                                    .clicked()
+                                {
+                                    cmds.push(Cmd::SetSelection(crate::vm::Selection::single(
+                                        item.refno,
+                                    )));
+                                }
+                                if ui
+                                    .add_sized(
+                                        [d.px(24.), d.row_h()],
+                                        egui::Button::new(ph::X).frame(false),
+                                    )
+                                    .on_hover_text("从选择集中移除")
+                                    .clicked()
+                                {
+                                    let mut selection = vm.selection.clone();
+                                    selection.toggle(item.refno);
+                                    cmds.push(Cmd::SetSelection(selection));
+                                }
+                            });
+                        });
+                    }
+                });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(inspect, false, "共同属性");
+                ui.selectable_value(inspect, true, "主项属性");
+                if *inspect {
+                    ui.label(
+                        RichText::new("只读")
+                            .font(Font::meta(d))
+                            .color(t.text_muted),
+                    );
+                }
+            });
+            if *inspect {
+                return;
+            }
+            ScrollArea::vertical()
+                .id_salt("common-properties")
+                .show(ui, |ui| {
+                    let dbs: Vec<_> = items
+                        .iter()
+                        .map(|r| r.dbnum.map(|db| db.to_string()).unwrap_or_default())
+                        .collect();
+                    for (key, value) in [
+                        ("类型", common_value(items.iter().map(|s| s.noun.as_str()))),
+                        ("设计库", common_value(dbs.iter().map(String::as_str))),
+                        ("名称", common_value(items.iter().map(|s| s.name.as_str()))),
+                        ("参考号", "多个值"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [d.px(65.), d.row_h()],
+                                egui::Label::new(RichText::new(key).color(t.text_muted)),
+                            );
+                            ui.add(
+                                egui::Label::new(RichText::new(value).color(
+                                    if value == "多个值" {
+                                        t.accent
+                                    } else {
+                                        t.text_primary
+                                    },
+                                ))
+                                .truncate(),
+                            )
+                            .on_hover_text(value);
+                        });
+                    }
+                });
+        });
+}
+
+#[test]
+fn common_properties_distinguish_mixed_missing_and_equal() {
+    assert_eq!(common_value(["PIPE", "BRAN"].into_iter()), "多个值");
+    assert_eq!(common_value(["PIPE", "PIPE"].into_iter()), "PIPE");
+    assert_eq!(common_value(["", ""].into_iter()), "未加载");
+}
+
+fn matches_field(row: &PropRowVm, needle: &str) -> bool {
+    needle.is_empty()
+        || [&row.key, &row.attr, &row.value]
+            .iter()
+            .any(|s| s.to_lowercase().contains(needle))
 }
 
 fn ready(
@@ -70,28 +326,126 @@ fn ready(
     t: &Tokens,
     d: Density,
     data: &PropsDataVm,
-    rooms: &RoomVm,
+    vm: &WorkbenchVm,
     cmds: &mut Vec<Cmd>,
 ) {
     egui::Frame::new().fill(t.bg_panel).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
-        // 头部、下边框、分组行之间不能有间距，否则边框会被推离头部。
-        ui.spacing_mut().item_spacing.y = 0.0;
-        current_element(ui, t, d, data, rooms, cmds);
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
+        ui.spacing_mut().item_spacing.y = 0.;
+        current_element(ui, t, d, data, &vm.rooms, cmds);
+        let filter_id = egui::Id::unique("props-filter").with((&vm.project, data.refno));
+        let pins_id = egui::Id::unique("props-pins").with(&vm.project);
+        let mut pins = ui
+            .data(|m| m.get_temp::<Vec<String>>(pins_id))
+            .unwrap_or_default();
+        let mut filter = ui
+            .data(|m| m.get_temp::<String>(filter_id))
+            .unwrap_or_default();
+        let mut reset_scroll = false;
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(8, 5))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                section(ui, t, d, data, "通用属性", &data.common, false, cmds);
-                section(ui, t, d, data, "元件属性", &data.attrs, false, cmds);
-                if !data.udas.is_empty() {
-                    section(ui, t, d, data, "UDA 属性", &data.udas, true, cmds);
-                }
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        TextEdit::singleline(&mut filter)
+                            .id(filter_id)
+                            .event_filter(editor_keys())
+                            .hint_text("筛选字段名或值")
+                            .desired_width((ui.available_width() - d.px(35.)).max(32.)),
+                    );
+                    let cancel = ui
+                        .memory(|m| m.had_focus_last_frame(filter_id) || m.has_focus(filter_id))
+                        && ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    if cancel {
+                        r.surrender_focus();
+                    }
+                    if !filter.is_empty()
+                        && (ui.button(ph::X).on_hover_text("清空筛选").clicked() || cancel)
+                    {
+                        filter.clear();
+                        reset_scroll = true;
+                    }
+                    reset_scroll |= r.changed();
+                    if reset_scroll {
+                        ui.data_mut(|m| m.insert_temp(filter_id, filter.clone()));
+                    }
+                });
             });
+        let needle = filter.trim().to_lowercase();
+        let total = data.common.len() + data.attrs.len() + data.udas.len();
+        let mut groups: [Vec<&PropRowVm>; 4] = Default::default();
+        let mut editable = false;
+        for (i, group) in [&data.common, &data.attrs, &data.udas]
+            .into_iter()
+            .enumerate()
+        {
+            for row in group.iter().filter(|row| matches_field(row, &needle)) {
+                editable |= row.kind.editable();
+                let target = if pins.contains(&row.attr) { 0 } else { i + 1 };
+                groups[target].push(row);
+            }
+        }
+        let count: usize = groups.iter().map(Vec::len).sum();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(d.px(8.));
+            ui.label(
+                RichText::new(format!("{count} / {total}"))
+                    .font(Font::meta_strong(d))
+                    .color(t.accent),
+            );
+            let note = if count == 0 {
+                "没有匹配字段"
+            } else if editable && vm.selection.len() <= 1 {
+                "编辑仅本次有效"
+            } else {
+                "只读"
+            };
+            ui.label(RichText::new(note).font(Font::meta(d)).color(t.text_muted))
+                .on_hover_text("编辑只修改内存中的属性，重新加载后恢复。锁定字段为只读。");
+        });
+        let mut area = ScrollArea::vertical()
+            .id_salt(("properties", data.refno))
+            .auto_shrink([false, false]);
+        if reset_scroll {
+            area = super::jump_scroll_to(ui, area, 0.);
+        }
+        let mut toggle_pin = None;
+        area.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            for (title, rows) in ["常用字段", "通用属性", "元件属性", "UDA 属性"]
+                .into_iter()
+                .zip(groups)
+            {
+                if !rows.is_empty() {
+                    section(
+                        ui,
+                        t,
+                        d,
+                        data,
+                        title,
+                        &rows,
+                        !needle.is_empty(),
+                        vm.selection.len() > 1,
+                        &mut toggle_pin,
+                        cmds,
+                    );
+                }
+            }
+        });
+        if let Some(attr) = toggle_pin {
+            if let Some(index) = pins.iter().position(|s| s == &attr) {
+                pins.remove(index);
+            } else {
+                pins.push(attr);
+            }
+            ui.data_mut(|m| m.insert_temp(pins_id, pins));
+            ui.ctx().request_repaint();
+        }
     });
 }
 
-/// 「当前元素」头：类型图标 + 「NOUN 名称」+ refno 芯片 + 房号芯片。
 fn current_element(
     ui: &mut Ui,
     t: &Tokens,
@@ -117,14 +471,26 @@ fn current_element(
                 } else {
                     format!("{} {}", data.noun, data.name)
                 };
-                ui.label(
-                    RichText::new(title)
-                        .font(Font::title(d))
-                        .color(t.text_primary),
-                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&title)
+                            .font(Font::title(d))
+                            .color(t.text_primary),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(title);
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(d.px(4.), d.px(3.));
                 refno_chip(ui, t, d, &data.refno.to_e3d_id());
+                if ui
+                    .add(egui::Button::new(ph::COPY_SIMPLE).frame(false))
+                    .on_hover_text("复制参考号")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(data.refno.to_e3d_id());
+                }
                 room_chip(ui, t, d, data, rooms, cmds);
             });
         });
@@ -218,16 +584,19 @@ fn section(
     d: Density,
     data: &PropsDataVm,
     title: &str,
-    rows: &[PropRowVm],
-    collapsed_by_default: bool,
+    rows: &[&PropRowVm],
+    filtering: bool,
+    read_only: bool,
+    toggle_pin: &mut Option<String>,
     cmds: &mut Vec<Cmd>,
 ) {
     let id = ui.scope_id().with(("props-sec", title));
-    let mut collapsed = ui.data_mut(|store| *store.get_temp_mut_or(id, collapsed_by_default));
+    let mut collapsed =
+        !filtering && ui.data_mut(|store| *store.get_temp_mut_or(id, title == "UDA 属性"));
 
     let (rect, resp) =
         ui.allocate_exact_size(vec2(ui.available_width(), d.px(30.0)), Sense::click());
-    if resp.clicked() {
+    if !filtering && resp.clicked() {
         collapsed = !collapsed;
         ui.data_mut(|store| store.insert_temp(id, collapsed));
     }
@@ -261,17 +630,79 @@ fn section(
             t.text_muted,
         );
     }
-    resp.on_hover_cursor(CursorIcon::PointingHand);
+    if !filtering {
+        resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
 
     if !collapsed {
         for (i, row) in rows.iter().enumerate() {
-            prop_row(ui, t, d, data, row, i % 2 == 0, cmds);
+            ui.push_id((&row.attr, data.refno), |ui| {
+                let pinned = title == "常用字段";
+                let width = ui.available_width();
+                let tools = d.px(25.);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.;
+                    ui.vertical(|ui| {
+                        ui.set_width((width - tools).max(1.));
+                        if read_only {
+                            readonly_row(ui, t, d, row, i % 2 == 0);
+                        } else {
+                            prop_row(ui, t, d, data, row, i % 2 == 0, cmds);
+                        }
+                    });
+                    let pin = ui.add_sized(
+                        [tools, d.row_h()],
+                        egui::Button::new(RichText::new(ph::STAR).color(if pinned {
+                            t.warn
+                        } else {
+                            t.text_muted
+                        }))
+                        .frame(false),
+                    );
+                    if pin
+                        .on_hover_text(if pinned {
+                            "取消置顶"
+                        } else {
+                            "置顶到常用字段"
+                        })
+                        .clicked()
+                    {
+                        *toggle_pin = Some(row.attr.clone());
+                    }
+                });
+            });
         }
     }
 }
 
 /// 一行属性：只读的走绘制型 `prop_row_ui`，可编辑的走容器型 `prop_row_edit`
 /// 并在值区放控件。两者共用组件层的键列宽，值列落在同一条竖线上。
+// Egui normally clears focus before the viewport can tell who owns Escape.
+fn editor_keys() -> egui::EventFilter {
+    egui::EventFilter {
+        escape: true,
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        ..Default::default()
+    }
+}
+
+fn readonly_row(ui: &mut Ui, t: &Tokens, d: Density, row: &PropRowVm, zebra: bool) {
+    prop_row_ui(
+        ui,
+        t,
+        d,
+        PropRow {
+            key: &format!("{} {}", ph::LOCK_SIMPLE, row.key),
+            value: &row.value,
+            mono: true,
+            zebra,
+            muted: row.muted,
+        },
+    )
+    .on_hover_text(format!("{}  ·  只读", row.attr));
+}
+
 fn prop_row(
     ui: &mut Ui,
     t: &Tokens,
@@ -282,22 +713,12 @@ fn prop_row(
     cmds: &mut Vec<Cmd>,
 ) {
     if !row.kind.editable() {
-        prop_row_ui(
-            ui,
-            t,
-            d,
-            PropRow {
-                key: &row.key,
-                value: &row.value,
-                mono: true,
-                zebra,
-                muted: row.muted,
-            },
-        );
+        readonly_row(ui, t, d, row, zebra);
         return;
     }
 
-    let id = ui.make_persistent_id(("prop-edit", data.refno.to_string(), &row.attr));
+    let id = egui::Id::unique("prop-edit").with((data.refno, &row.attr));
+    let mut invalid = false;
     let mut edited: Option<String> = None;
     prop_row_edit(ui, t, d, &row.key, 0, zebra, |ui| {
         if row.kind == PropKind::Bool {
@@ -311,7 +732,7 @@ fn prop_row(
         let mut text = ui
             .data_mut(|m| m.get_temp::<String>(id))
             .unwrap_or_else(|| row.value.clone());
-        let bad = !valid(row.kind, &text);
+        let bad = text != row.value && !valid(row.kind, &text);
         // 输入框整体左移一个内边距，让框内文字而不是框的边缘落在值列竖线上：
         // 面板里只读行占多数，眼睛跟的是值本身，框边对齐反而看着是错开的。
         let inset = d.px(6.0);
@@ -326,31 +747,67 @@ fn prop_row(
             rect,
             TextEdit::singleline(&mut text)
                 .id(id)
+                .event_filter(editor_keys())
                 .font(Font::mono(d))
                 .margin(Margin::symmetric(inset as i8, d.px(2.0) as i8))
                 .background_color(t.bg_input)
                 .text_color(if bad { t.danger } else { t.text_primary }),
         );
-        if bad {
+        if !ui.is_enabled() {
+            return;
+        }
+        let cancel = ui.memory(|m| m.had_focus_last_frame(id) || m.has_focus(id))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if cancel {
+            ui.memory_mut(|m| m.surrender_focus(id));
+            ui.data_mut(|m| m.remove_temp::<String>(id));
+            ui.ctx().request_repaint();
+            return;
+        }
+        invalid = text != row.value && !valid(row.kind, &text);
+        if invalid {
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                resp.request_focus();
+            }
             ui.painter().rect_stroke(
                 resp.rect,
                 CornerRadius::same(radius::SM),
-                Stroke::new(1.0, t.danger),
+                Stroke::new(1., t.danger),
                 egui::StrokeKind::Inside,
             );
         }
         if resp.changed() {
             ui.data_mut(|m| m.insert_temp(id, text.clone()));
         }
-        // 回车与点走别处都算提交；非法值不提交，缓冲一丢，下一帧回到 Vm 的值。
-        if resp.lost_focus() {
-            ui.data_mut(|m| m.remove_temp::<String>(id));
-            if !bad && text != row.value {
-                edited = Some(text);
-            }
+        // lost_focus can be true on two consecutive frames. Only a live draft
+        // can commit, and parsing is based on the text from this frame.
+        if resp.lost_focus()
+            && !invalid
+            && ui.data_mut(|m| m.remove_temp::<String>(id)).is_some()
+            && text != row.value
+        {
+            edited = Some(text);
         }
     });
-
+    if invalid {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(d.px(8.));
+            let hint = if row.kind == PropKind::Int {
+                "请输入整数"
+            } else {
+                "请输入有限数值"
+            };
+            ui.label(RichText::new(hint).font(Font::meta(d)).color(t.danger));
+            if ui
+                .small_button("撤销")
+                .on_hover_text("恢复原值  Esc")
+                .clicked()
+            {
+                ui.data_mut(|m| m.remove_temp::<String>(id));
+                ui.ctx().request_repaint();
+            }
+        });
+    }
     if let Some(value) = edited {
         cmds.push(Cmd::EditAttr {
             refno: data.refno,
@@ -365,7 +822,7 @@ fn prop_row(
 fn valid(kind: PropKind, text: &str) -> bool {
     match kind {
         PropKind::Int => text.trim().parse::<i64>().is_ok(),
-        PropKind::Real => text.trim().parse::<f64>().is_ok(),
+        PropKind::Real => text.trim().parse::<f64>().is_ok_and(f64::is_finite),
         _ => true,
     }
 }
@@ -384,4 +841,100 @@ fn note(ui: &mut Ui, t: &Tokens, d: Density, state: PaneState, icon: &str, text:
             retry: state == PaneState::Error,
         },
     )
+}
+
+#[test]
+fn property_search_matches_display_name_attribute_and_value_and_excludes_bad_numbers() {
+    let row = PropRowVm {
+        attr: "DESIGN_TEMP".into(),
+        key: "设计温度".into(),
+        value: "90 C".into(),
+        kind: PropKind::ReadOnly,
+        muted: false,
+    };
+    for term in ["", "温度", "temp", "90 c"] {
+        assert!(matches_field(&row, term));
+    }
+    assert!(!matches_field(&row, "pipe"));
+    for value in ["NaN", "inf", "1e999", "-", ""] {
+        assert!(!valid(PropKind::Real, value));
+    }
+    assert!(valid(PropKind::Real, "-0.25"));
+    assert!(!valid(PropKind::Int, "-0.25"));
+}
+
+#[test]
+fn numeric_editor_preserves_invalid_input_until_escape_and_commits_valid_input_once() {
+    use egui::{Event, Key, Modifiers, Pos2, Rect};
+
+    let ctx = egui::Context::default();
+    let data = PropsDataVm::default();
+    let row = PropRowVm {
+        attr: "BORE".into(),
+        key: "管径".into(),
+        value: "2".into(),
+        kind: PropKind::Real,
+        muted: false,
+    };
+    let id = egui::Id::unique("prop-edit").with((data.refno, &row.attr));
+    let draft = || ctx.data_mut(|m| m.get_temp::<String>(id));
+    let key = |key, pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let render = |events| {
+        let mut cmds = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320., 160.));
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        });
+        egui::Area::new(egui::Id::unique("test-prop-row"))
+            .fixed_pos(screen.min)
+            .show(&ctx, |ui| {
+                ui.set_min_size(screen.size());
+                ui.set_max_size(screen.size());
+                prop_row(
+                    ui,
+                    &Tokens::light(),
+                    Density::Standard,
+                    &data,
+                    &row,
+                    false,
+                    &mut cmds,
+                );
+            });
+        ctx.end_pass().textures_delta.clear();
+        cmds
+    };
+    let focus = || {
+        ctx.memory_mut(|m| m.request_focus(id));
+        assert!(render(vec![]).is_empty());
+    };
+    assert!(render(vec![]).is_empty());
+    focus();
+    assert!(render(vec![Event::Text("x".into())]).is_empty());
+    assert!(render(vec![key(Key::Enter, true)]).is_empty());
+    assert!(render(vec![key(Key::Enter, false)]).is_empty());
+    assert!(draft().unwrap().contains('x'));
+    assert!(render(vec![key(Key::Escape, true)]).is_empty());
+    assert!(render(vec![key(Key::Escape, false)]).is_empty());
+    assert_eq!(draft(), None);
+
+    focus();
+    assert!(render(vec![Event::Text("4".into())]).is_empty());
+    let expected = draft().unwrap();
+    assert!(expected.contains('4'));
+    let cmds = render(vec![key(Key::Enter, true)]);
+    assert!(
+        matches!(cmds.as_slice(), [Cmd::EditAttr { refno, attr, value }]
+        if *refno == data.refno && attr == "BORE" && *value == expected)
+    );
+    assert!(render(vec![key(Key::Enter, false)]).is_empty());
+    assert!(render(vec![]).is_empty());
+    assert_eq!(draft(), None);
 }

@@ -11,14 +11,39 @@ use egui::{Align, Layout, Margin, ScrollArea, Ui};
 use egui_phosphor::regular as ph;
 
 use crate::Cmd;
+use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Tokens, space};
 use crate::style::widgets::{self, LogRow};
 use crate::vm::{LogLevel, LogLineVm, WorkbenchVm};
 
+fn task_id() -> egui::Id {
+    egui::Id::unique("logs-task-filter")
+}
+
+pub(super) fn filter_task(ctx: &egui::Context, id: &str) {
+    ctx.data_mut(|m| {
+        m.insert_temp(task_id(), id.to_owned());
+        m.insert_temp(egui::Id::unique("logs-filter"), None::<LogLevel>);
+    });
+}
+
+fn mentions_task(line: &LogLineVm, id: &str) -> bool {
+    !id.is_empty()
+        && [Some(line.message.as_str()), line.detail.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|text| {
+                text.match_indices(id).any(|(at, _)| {
+                    let part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+                    !text[..at].ends_with(part) && !text[at + id.len()..].starts_with(part)
+                })
+            })
+}
+
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
     // 筛选是界面自己的状态而非数据，跟属性面板的分组折叠一样存在 egui 的临时数据里，
     // 这样 show 的签名仍是 &Vm 进、Vec<Cmd> 出。
-    let filter_id = ui.scope_id().with("logs-filter");
+    let filter_id = egui::Id::unique("logs-filter");
     let mut filter = ui.data_mut(|s| *s.get_temp_mut_or::<Option<LogLevel>>(filter_id, None));
 
     egui::Frame::new().fill(t.bg_panel).show(ui, |ui| {
@@ -29,7 +54,29 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             ui.data_mut(|s| s.insert_temp(filter_id, filter));
         }
         super::chrome::hairline(ui, t);
-        list(ui, t, d, vm, filter, cmds);
+        let mut task = ui.data(|m| m.get_temp::<String>(task_id()));
+        if let Some(id) = task.as_deref() {
+            let clear = ui
+                .horizontal(|ui| {
+                    ui.add_space(d.px(6.));
+                    let clear = ui.small_button("显示全部任务").clicked();
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("任务 {id}"))
+                                .font(Font::meta(d))
+                                .color(t.accent),
+                        )
+                        .truncate(),
+                    );
+                    clear
+                })
+                .inner;
+            if clear {
+                ui.data_mut(|m| m.remove_temp::<String>(task_id()));
+                task = None;
+            }
+        }
+        list(ui, t, d, vm, filter, task.as_deref(), cmds);
     });
 }
 
@@ -88,6 +135,7 @@ fn list(
     d: Density,
     vm: &WorkbenchVm,
     filter: Option<LogLevel>,
+    task: Option<&str>,
     cmds: &mut Vec<Cmd>,
 ) {
     // show_rows 要按下标取行，筛选后必须先落成一张可索引的表。缓冲是限长的，
@@ -96,14 +144,21 @@ fn list(
         .logs
         .lines
         .iter()
-        .filter(|l| filter.is_none_or(|f| l.level == f))
+        .filter(|l| {
+            filter.is_none_or(|f| l.level == f) && task.is_none_or(|id| mentions_task(l, id))
+        })
         .collect();
 
     if lines.is_empty() {
         // 两种空不是一回事：缓冲真的空是「空态」，筛掉之后才空得给用户指条路
         // ——不然他会以为是这一屏坏了。日志没有加载中与错误态：内容是 App
         // 自己往里写的，既不查库也不会失败。
-        let (text, detail) = if vm.logs.lines.is_empty() {
+        let (text, detail) = if task.is_some() {
+            (
+                "当前分级中没有这项任务的日志",
+                Some("可在任务队列中查看任务详情"),
+            )
+        } else if vm.logs.lines.is_empty() {
             ("暂无日志", None)
         } else {
             ("当前分级没有输出", Some("点上面的「全部」看其余分级"))
@@ -180,4 +235,22 @@ fn full_text(line: &LogLineVm) -> String {
         Some(detail) if detail != &line.message => format!("{head}\n{detail}"),
         _ => head,
     }
+}
+
+#[test]
+fn task_log_filter_matches_whole_ids_in_messages_or_details() {
+    let mut line = LogLineVm {
+        id: 1,
+        time: String::new(),
+        level: LogLevel::Error,
+        element: None,
+        message: "task-1000 failed".into(),
+        detail: None,
+        retryable: false,
+    };
+    assert!(!mentions_task(&line, "task-100"));
+    assert!(!mentions_task(&line, "1000"));
+    assert!(mentions_task(&line, "task-1000"));
+    line.detail = Some("task_id=task-100，正在检查".into());
+    assert!(mentions_task(&line, "task-100"));
 }

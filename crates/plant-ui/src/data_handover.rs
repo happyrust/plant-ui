@@ -54,6 +54,8 @@ const CONFIRM_WINDOW_ID: &str = "data-publish-delete-confirmation";
 pub enum Action {
     /// 菜单「创建 → 三维数据提资」。
     Open,
+    /// Ribbon entry. Unlike the legacy menu, this requires a positive check.
+    OpenChecked,
     /// 提资前检查：逐个元素问模型服务。只读，不排任何任务。`epoch` 原样带回，过期的回包丢弃。
     /// 元素多的时候宿主分批问，中途报进度（[`State::adopt_progress`]）；这扇窗不再等这一次了（[`State::checking`]），
     /// 宿主就不再往下问。
@@ -84,6 +86,7 @@ pub struct State {
     pub open: bool,
     /// 收成一条：只留窗口头，好去模型树或三维视图里选元素。
     pub collapsed: bool,
+    show_results: bool,
     /// 表单、预览子窗与确认删除子窗的状态，与旧入口同一个类型。
     pub form: data_publish::State,
     check: CheckState,
@@ -98,6 +101,7 @@ pub struct State {
     update_pending: bool,
     /// 队列轮询已经说得出这台模型服务判不了（读透形态）。这时点「提交」不必再问一次。
     no_ingest: bool,
+    require_check: bool,
     notice: Option<Notice>,
     /// 提资元素所在的库上一次的状态签名（队列里的活 + 库登记表上的两枚水位），以及它是对着第几份检查结果记的。
     signature: check::QueueSignature,
@@ -285,13 +289,36 @@ pub fn receipt_line(kind: &str, asked: &[u32], receipt: &Enqueued) -> String {
 
 impl State {
     /// 菜单点进来：打开并展开。
+    pub fn cancel_top(&mut self) {
+        let confirming = self.form.delete_confirmation_open;
+        self.form.cancel_top();
+        if confirming && !self.form.delete_confirmation_open {
+            self.set_submission(Submission::Idle);
+        }
+    }
+
     pub fn request_open(&mut self) {
+        if !self.open {
+            self.require_check = false;
+        }
         self.open = true;
         self.collapsed = false;
+        self.show_results = false;
+    }
+
+    /// Strict submissions must never inherit a pending legacy confirmation.
+    pub fn request_checked(&mut self) {
+        if !self.require_check && self.open {
+            // Cancel any pending legacy authorization. Already sent requests cannot be recalled.
+            self.close();
+        }
+        self.request_open();
+        self.require_check = true;
     }
 
     /// 表单可以带到新连接，检查结果和待发送的命令只对原连接有效。
     pub fn endpoint_changed(&mut self) {
+        self.form.clear_receipt();
         let cancelled = !matches!(self.submission, Submission::Idle | Submission::Sent)
             || self.update_pending
             || self
@@ -313,7 +340,7 @@ impl State {
     /// 宿主在派发前认领。画完窗口后设置仍可能变更，新连接不能沿用原连接的放行。
     pub fn claim_action(&mut self, action: &Action) -> bool {
         match action {
-            Action::Open => true,
+            Action::Open | Action::OpenChecked => true,
             Action::Check { epoch, .. } => self.checking() == Some(*epoch),
             Action::Update { epoch, .. } => {
                 let Some(run) = self.run.as_mut() else {
@@ -505,6 +532,7 @@ impl State {
         if !matches!(self.submission, Submission::Sent) {
             return;
         }
+        self.form.finish_publish(result.is_ok());
         self.set_submission(Submission::Idle);
         self.notice = Some(match result {
             Ok(message) => Notice {
@@ -672,6 +700,10 @@ impl State {
     }
 
     fn submit(&mut self, view: &View, cmds: &mut Vec<Cmd>) {
+        if self.require_check && (self.check.pending.is_some() || self.footer(view).submit.is_err())
+        {
+            return;
+        }
         if self.form.preview_blocked(&self.form.request).is_some()
             || !matches!(self.submission, Submission::Idle)
             || matches!(view, View::Empty | View::Checking)
@@ -760,7 +792,7 @@ impl State {
             return;
         }
         let released = match view {
-            View::Unsupported(_) => true,
+            View::Unsupported(_) => !self.require_check,
             View::Checked { report, .. } => report.allows_submit() && self.run.is_none(),
             View::Empty | View::Checking => false,
         };
@@ -981,6 +1013,15 @@ impl State {
                 ph::HOURGLASS,
                 "正在检查提资元素所在的库 · 只读，不排任何任务",
             ),
+            View::Unsupported(_) if self.require_check => Footer {
+                side: (!self.no_ingest).then_some(Side::Recheck),
+                ..plain(
+                    Err("当前服务无法检查，不能提交".to_owned()),
+                    Status::Warn,
+                    ph::WARNING,
+                    "尚未通过检查，不能提交",
+                )
+            },
             View::Unsupported(_) => plain(
                 Ok(()),
                 Status::Neutral,
@@ -1131,11 +1172,21 @@ impl State {
                 Some(progress) => format!("正在检查，{progress}"),
                 None => "正在检查".to_owned(),
             },
+            View::Unsupported(_) if self.require_check => "无法检查，提交已禁用".to_owned(),
             View::Unsupported(_) => "不检查，提资照旧".to_owned(),
             View::Checked { .. } if self.run.is_some() => "正在更新到最新".to_owned(),
             View::Checked { report, .. } => report.banner().1,
         };
         format!("{count} 个提资元素 · {state}")
+    }
+
+    fn cancel_preflight(&mut self) {
+        // A check that completes while the close dialog is up must not start
+        // an update or advance to deletion confirmation behind the dialog.
+        self.update_pending = false;
+        if matches!(self.submission, Submission::Checking) {
+            self.set_submission(Submission::Idle);
+        }
     }
 
     fn finish_frame(&mut self, keep_open: bool, view: &View, cmds: &mut Vec<Cmd>) {
@@ -1208,6 +1259,20 @@ pub fn show(
     }
 
     // 自动放行或撤回会改变刚画过的底栏，即使没发命令也要显示新结果。
+    let cancel = std::mem::take(&mut state.form.cancel_requested);
+    let request_close = (!keep_open || cancel)
+        && !state.form.delete_confirmation_open
+        && !state.form.preview_open
+        && !state.form.submitting;
+    if request_close {
+        state.cancel_preflight();
+    }
+    let close =
+        data_publish::close_draft(ctx, t, d, "检查提资", request_close, state.form.has_draft());
+    keep_open = close == data_publish::CloseDraft::Edit;
+    if close == data_publish::CloseDraft::Discard {
+        state.form = data_publish::State::default();
+    }
     let waiting = state.update_pending || !matches!(state.submission, Submission::Idle);
     state.finish_frame(keep_open, &view, &mut cmds);
     if !state.open {
@@ -1262,8 +1327,8 @@ fn show_window(
     let viewport = ctx.input(|i| i.viewport_rect());
     let margin = d.px(24.0);
     let max = vec2(
-        (viewport.width() - margin).max(d.px(640.0)),
-        (viewport.height() - margin).max(d.px(420.0)),
+        (viewport.width() - margin).max(1.),
+        (viewport.height() - margin).max(1.),
     );
     // 矮视口（1536×864 这一档的屏很常见）上默认高度收一点，上下各让出一条：首次打开不压住顶上的工具条和
     // 底下的状态条。右栏自己会滚，左栏的列表跟着短。
@@ -1273,7 +1338,7 @@ fn show_window(
         viewport.left() + ((viewport.width() - size.x) * 0.5).max(0.0),
         viewport.top() + ((viewport.height() - size.y) * 0.5).max(0.0),
     );
-    egui::Window::new("三维数据提资")
+    egui::Window::new("检查提资")
         .id(egui::Id::unique("data-handover-window"))
         .title_bar(false)
         .collapsible(false)
@@ -1290,7 +1355,42 @@ fn show_window(
             ui.style_mut().interaction.selectable_labels = false;
             header(ui, t, d, queue, state, keep_open);
 
-            let footer_h = d.px(56.0);
+            let small = ui.available_width() < d.px(805.);
+            let footer_h = d.px(if small { 96. } else { 56. });
+            if small {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), d.px(34.)),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add_space(d.px(12.));
+                        ui.spacing_mut().item_spacing.x = d.px(6.);
+                        ui.selectable_value(
+                            &mut state.show_results,
+                            false,
+                            format!("提资内容  {}", state.form.request.elements.len()),
+                        );
+                        ui.selectable_value(&mut state.show_results, true, "检查结果");
+                    },
+                );
+                let h = (ui.available_height() - footer_h).max(d.px(36.));
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+                let mut body = column(ui, rect, d.px(10.), "handover-narrow");
+                if state.show_results {
+                    right_column(&mut body, t, d, queue, view, state, cmds);
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("handover-form-small")
+                        .auto_shrink([false, false])
+                        .show(&mut body, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_max_height((h - d.px(20.)).max(d.px(370.)));
+                            left_column(ui, t, d, workbench, view, state);
+                        });
+                }
+                footer(ui, t, d, footer_h, view, state, cmds);
+                return;
+            }
             let body_h = (ui.available_height() - footer_h).max(d.px(200.0));
             let (rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), body_h), Sense::hover());
@@ -1328,7 +1428,7 @@ fn show_bar(
     let w = d
         .px(640.0)
         .min((viewport.width() - d.px(24.0)).max(d.px(320.0)));
-    egui::Window::new("三维数据提资（收起）")
+    egui::Window::new("检查提资（收起）")
         .id(egui::Id::unique("data-handover-bar"))
         .title_bar(false)
         .collapsible(false)
@@ -1381,7 +1481,12 @@ fn header(
     hairline(ui.painter(), rect, t.border);
     let mut ui = child(ui, rect.shrink2(vec2(d.px(16.0), 0.0)), Align::Center);
     ui.spacing_mut().item_spacing.x = d.px(12.0);
-    title_block(&mut ui, t, d, &subtitle(queue));
+    let summary = format!(
+        "{} · {} 个元素",
+        subtitle(queue),
+        state.form.request.elements.len()
+    );
+    title_block(&mut ui, t, d, &summary);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = d.px(4.0);
         if ui
@@ -1399,6 +1504,9 @@ fn header(
             state.collapsed = true;
         }
         ui.add_space(d.px(8.0));
+        if ui.available_width() < d.px(220.) {
+            return;
+        }
         ui.label(
             RichText::new("关闭窗口不会中断已排入的任务")
                 .font(Font::meta(d))
@@ -1412,14 +1520,19 @@ fn title_block(ui: &mut Ui, t: &Tokens, d: Density, sub: &str) {
     let (chip, _) = ui.allocate_exact_size(vec2(d.px(28.0), d.px(28.0)), Sense::hover());
     fill(ui, chip, radius::MD, t.accent_bg, None);
     glyph(ui, chip.center(), ph::SHARE_NETWORK, d.px(15.0), t.accent);
+    let width = (ui.available_width() - d.px(95.)).clamp(d.px(28.), d.px(370.));
     ui.vertical(|ui| {
+        ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(
-            RichText::new("三维数据提资")
+            RichText::new("检查提资")
                 .font(Font::title(d))
                 .color(t.text_primary),
         );
-        ui.label(RichText::new(sub).font(Font::meta(d)).color(t.text_muted));
+        ui.add(
+            egui::Label::new(RichText::new(sub).font(Font::meta(d)).color(t.text_muted)).truncate(),
+        )
+        .on_hover_text(sub);
     });
 }
 
@@ -1801,6 +1914,15 @@ fn right_column(
                 None => "正在检查…".to_owned(),
             },
             "只查提资元素所在的库；检查只读，不排任何任务",
+        ),
+        View::Unsupported(reason) if state.require_check => note_card(
+            ui,
+            t,
+            d,
+            Status::Warn,
+            ph::PLUGS,
+            "当前服务无法完成提资前检查",
+            &format!("{reason}。请确认服务和项目配置，检查通过后才能提交。"),
         ),
         View::Unsupported(reason) => note_card(
             ui,
@@ -2539,6 +2661,35 @@ fn footer(
     let inner = rect.shrink2(vec2(d.px(16.0), 0.0));
 
     // 按钮先摆（靠右），提示句占剩下的宽度：理由有长有短，不许把按钮挤出去。
+    let compact = rect.width() < d.px(805.);
+    if compact {
+        let mut actions = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("data-handover-small-actions")
+                .max_rect(inner.shrink2(vec2(0., d.px(5.))))
+                .layout(Layout::top_down(Align::Min)),
+        );
+        let color = if model.tone == Status::Neutral {
+            t.text_secondary
+        } else {
+            t.status(model.tone).0
+        };
+        actions
+            .add(
+                egui::Label::new(RichText::new(&model.hint).font(Font::meta(d)).color(color))
+                    .truncate(),
+            )
+            .on_hover_text(&model.hint);
+        actions.spacing_mut().item_spacing = vec2(d.px(5.), d.px(4.));
+        actions.with_layout(
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.set_row_height(d.btn_h());
+                footer_actions(ui, t, d, view, &model, state, cmds);
+            },
+        );
+        return;
+    }
     let mut actions = ui.new_child(
         egui::UiBuilder::new()
             .id_salt("data-handover-actions")
@@ -2667,11 +2818,17 @@ fn footer_actions(
         cmds.push(state.own_preview(cmd));
     }
 
+    if ui
+        .add_enabled(
+            !state.form.submitting && !state.form.delete_confirmation_open,
+            widgets::button(t, d, "取消"),
+        )
+        .clicked()
+    {
+        state.form.cancel_requested = true;
+    }
     let diag_avail = data_publish::diagnose_availability(&state.form.request);
-    let diag_btn = ui.add_enabled(
-        diag_avail.is_ok(),
-        widgets::button(t, d, "提取诊断"),
-    );
+    let diag_btn = ui.add_enabled(diag_avail.is_ok(), widgets::button(t, d, "提取诊断"));
     let diag_btn = match diag_avail {
         Ok(()) => diag_btn.on_hover_text("在浏览器打开元数据诊断页，自动带入当前范围并加载诊断信息"),
         Err(reason) => diag_btn.on_disabled_hover_text(reason),
@@ -3299,6 +3456,7 @@ mod tests {
         assert!(state.form.delete_confirmation_open && !state.form.submitting);
         assert_eq!(published(&press_confirm(&mut state)), 1);
         state.adopt_published(Ok("已受理".into()));
+        assert!(!state.form.has_draft());
         assert!(!state.form.delete_confirmation_open && state.form.pending_request.is_none());
         let (view, _) = tick(&mut state, &q);
         let footer = state.footer(&view);
@@ -3998,6 +4156,41 @@ mod tests {
     }
 
     #[test]
+    fn opening_the_close_dialog_cancels_preflight_before_a_ready_reply_can_dispatch() {
+        let q = queue();
+        for updating in [true, false] {
+            let mut state = opened(&[1]);
+            tick(&mut state, &q);
+            let outcome = || {
+                checked(vec![fact(
+                    1,
+                    8000,
+                    "latest",
+                    if updating { 89 } else { 92 },
+                    92,
+                )])
+            };
+            state.adopt_check(1, outcome());
+            let (view, _) = tick(&mut state, &q);
+            if updating {
+                state.request_update(&mut Vec::new());
+                assert!(state.update_pending);
+            } else {
+                state.submit(&view, &mut Vec::new());
+                assert!(matches!(state.submission, Submission::Checking));
+            }
+            state.adopt_check(2, outcome());
+            let mut cmds = Vec::new();
+            let view = state.tick(&q, &mut cmds);
+            state.cancel_preflight();
+            state.finish_frame(true, &view, &mut cmds);
+            assert!(cmds.is_empty());
+            assert!(!state.update_pending && matches!(state.submission, Submission::Idle));
+            assert!(state.form.has_draft());
+        }
+    }
+
+    #[test]
     fn editing_or_closing_in_the_update_release_frame_cancels_execution() {
         let q = queue();
         for close in [false, true] {
@@ -4520,6 +4713,50 @@ mod tests {
             panic!("{view:?}");
         };
         assert_eq!(rooms_note(&plain, report), None);
+    }
+
+    #[test]
+    fn checked_entry_requires_a_positive_result_even_if_the_route_is_missing() {
+        let q = queue();
+        let mut state = opened(&[1]);
+        state.request_checked();
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(asked(&cmds), vec![(1, vec![refno(1)])]);
+        assert!(state.footer(&view).submit.is_err());
+        state.adopt_check(1, Outcome::Unsupported(check::UNSUPPORTED_NO_ROUTE.into()));
+        let (view, _) = tick(&mut state, &q);
+        assert!(state.footer(&view).submit.is_err());
+        let mut cmds = Vec::new();
+        state.submit(&view, &mut cmds);
+        assert!(cmds.is_empty());
+        state.request_open();
+        assert!(state.footer(&view).submit.is_err());
+        state.recheck(&mut cmds);
+        state.adopt_check(2, checked(vec![fact(1, 8000, "latest", 92, 92)]));
+        let (view, _) = tick(&mut state, &q);
+        assert!(state.footer(&view).submit.is_ok());
+        state.submit(&view, &mut cmds);
+        assert_eq!(lookups(&cmds), 0);
+        state.adopt_check(3, Outcome::Unsupported(check::UNSUPPORTED_NO_ROUTE.into()));
+        let (view, cmds) = tick(&mut state, &q);
+        assert_eq!(lookups(&cmds), 0);
+        assert!(state.footer(&view).submit.is_err());
+    }
+
+    #[test]
+    fn checked_entry_does_not_inherit_a_legacy_confirmation() {
+        let q = queue();
+        let mut state = confirming(&q);
+        state.request_checked();
+        assert!(press_confirm(&mut state).is_empty());
+        let mut other = q;
+        other.health = Some(task_queue::Health {
+            data_face: "read-through".into(),
+            ..Default::default()
+        });
+        let (view, cmds) = tick(&mut state, &other);
+        assert!(cmds.is_empty());
+        assert!(state.footer(&view).submit.is_err());
     }
 
     #[test]

@@ -302,7 +302,7 @@ fn spawn_part(
                     line: false,
                     room_shell: is_room_shell(part.generic),
                 },
-                ModelPickTarget { refno },
+                ModelPickTarget { refno, noun: part.generic.into() },
             ));
         });
     world_bounds

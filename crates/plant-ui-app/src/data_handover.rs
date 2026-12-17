@@ -418,18 +418,24 @@ impl App {
             return;
         }
         match action {
-            Action::Open => {
+            Action::Open | Action::OpenChecked => {
                 // 两扇窗共用预览与确认删除两扇子窗，同时开着会抢同一个子窗：后开的顶掉先开的。
                 // 旧窗一次提交在途时不顶——回包要落回它身上。
-                if self.data_publish_state.open && self.data_publish_state.submitting {
-                    self.logs.warn(
-                        &mut self.vm.logs,
-                        "「三维数据接口」正在提交，等它回来再打开「三维数据提资」",
-                    );
+                if self.data_publish_state.submitting
+                    || self.data_publish_state.delete_confirmation_open
+                    || self.manual_data_publish_state.submitting
+                {
+                    self.logs
+                        .warn(&mut self.vm.logs, "请先完成当前提资确认或等待提交结果");
                     return;
                 }
+                self.manual_data_publish_state.open = false;
                 self.data_publish_state.open = false;
-                self.data_handover_state.request_open();
+                if matches!(action, Action::OpenChecked) {
+                    self.data_handover_state.request_checked();
+                } else {
+                    self.data_handover_state.request_open();
+                }
             }
             Action::Check { epoch, refnos } => {
                 // 新的一次顶掉上一次：上一次要是还在一批批问，后面的不用再发了。
@@ -588,6 +594,7 @@ impl App {
                     let (asked, result) = *executed;
                     match result {
                         Ok(receipt) => {
+                            self.vm.jobs.enqueued(kind, &receipt);
                             self.logs.info(
                                 &mut self.vm.logs,
                                 window::receipt_line(kind, &asked, &receipt),

@@ -1162,6 +1162,7 @@ pub struct RoomTreeModel {
     pub status: RootsStatus,
     /// 在册房间，按房间号自然序。
     roots: Vec<RoomListItem>,
+    definition_version: Option<String>,
     /// 每间房的根节点；取过树的整棵都在它底下。
     nodes: HashMap<RefU64, RoomTreeNode>,
     /// 每间房取回的整树（补叶子时合并后再展一遍）。
@@ -1219,6 +1220,7 @@ impl RoomTreeModel {
             self.fetched.clear();
             return;
         }
+        self.definition_version = response.definition_version;
         let mut rooms = response.rooms;
         rooms.sort_by(compare_rooms);
         let keep: HashSet<RefU64> = rooms.iter().filter_map(|r| parse_refno(&r.refno)).collect();
@@ -1254,6 +1256,42 @@ impl RoomTreeModel {
                     .unwrap_or_else(|| "房间体制降级运行".to_owned())
             }),
         };
+    }
+
+    /// 只给同一版清单补构件数。树已展开或正在取树时，以该房自己的树为准。
+    pub fn apply_member_counts(&mut self, response: RoomsResponse) -> bool {
+        if !matches!(self.status, RootsStatus::Ready { .. })
+            || !matches!(response.status.as_str(), STATUS_READY | STATUS_DEGRADED)
+            || self.definition_version != response.definition_version
+        {
+            return false;
+        }
+        let counts: HashMap<_, _> = response
+            .rooms
+            .into_iter()
+            .filter_map(|room| Some((parse_refno(&room.refno)?, room.member_count?)))
+            .collect();
+        let mut changed = false;
+        for root in &mut self.roots {
+            let Some(room) = parse_refno(&root.refno) else {
+                continue;
+            };
+            let Some(&count) = counts.get(&room) else {
+                continue;
+            };
+            if root.member_count.is_some()
+                || self.fetched.contains(&room)
+                || self.loading.contains(&RoomNodeId::Room(room))
+            {
+                continue;
+            }
+            root.member_count = Some(count);
+            if let Some(node) = room_root_node(root) {
+                self.nodes.insert(room, node);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn fail_roots(&mut self, reason: String) {
@@ -2504,6 +2542,53 @@ mod tests {
             model.toggle_expand(&RoomNodeId::Room(r(1, 100))),
             Some(ExpandNeed::Tree(r(1, 100)))
         );
+    }
+
+    #[test]
+    fn late_counts_only_fill_unknown_roots_from_the_same_definition() {
+        let mut model = RoomTreeModel::default();
+        let list = RoomsResponse {
+            status: STATUS_READY.into(),
+            reason: None,
+            definition_version: Some("current".into()),
+            rooms: vec![
+                room_item("1_100", "R101", None, 2),
+                room_item("1_200", "R202", None, 1),
+                room_item("1_300", "R303", None, 1),
+                room_item("1_400", "R404", None, 1),
+            ],
+        };
+        model.set_roots(list.clone());
+        model.hide_empty = true;
+        model.set_tree(r(1, 100), sample_tree()).unwrap();
+        let first = RoomNodeId::Room(r(1, 100));
+        model.expanded.insert(first.clone());
+        model.loading.insert(RoomNodeId::Room(r(1, 200)));
+        assert!(!model.apply_member_counts(list.clone()));
+        assert_eq!(model.filtered_roots().len(), 4);
+
+        let mut counts = list;
+        for item in &mut counts.rooms {
+            item.member_count = Some(0);
+        }
+        counts.rooms[3].member_count = Some(9);
+        counts.rooms.reverse();
+        counts.definition_version = Some("old".into());
+        assert!(!model.apply_member_counts(counts.clone()));
+        assert!(model.needs_tree(r(1, 300)));
+        counts.definition_version = Some("current".into());
+        assert!(model.apply_member_counts(counts.clone()));
+        assert!(model.expanded.contains(&first));
+        assert_eq!(model.node(&first).unwrap().count, Some(5));
+        assert!(!model.is_empty_room(r(1, 100)));
+        assert!(!model.is_empty_room(r(1, 200)));
+        assert!(model.is_empty_room(r(1, 300)));
+        assert!(!model.needs_tree(r(1, 300)));
+        assert_eq!(model.root(r(1, 400)).unwrap().member_count, Some(9));
+        assert_eq!(model.filtered_roots().len(), 3);
+        assert!(!model.apply_member_counts(counts.clone()));
+        model.clear();
+        assert!(!model.apply_member_counts(counts));
     }
 
     #[test]

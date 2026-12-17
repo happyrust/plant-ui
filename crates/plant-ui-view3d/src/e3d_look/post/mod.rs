@@ -145,7 +145,7 @@ pub enum SglLookDebugView {
     Off = 0,
     /// prepass 里的线性深度，1 m 一个锯齿周期。
     Depth = 1,
-    /// ND 纹理存回的深度相对 prepass 30 bit 深度的误差，按边线深度阈值归一（绿 0 → 红 ≥ 1 个阈值）：
+    /// ND 纹理存回的深度相对 prepass 29 bit 深度的误差，按边线深度阈值归一（绿 0 → 红 ≥ 1 个阈值）：
     /// ND 是 f16 时百米外一片红，f32 时全绿。
     DepthError = 2,
     /// ND 眼空间面法线。
@@ -1094,40 +1094,46 @@ mod tests {
         );
     }
 
-    /// prepass 把线性深度拆成 3 × 10 bit 存进 Rgb10a2Unorm，ND 再拼回来：按两段着色器同样的算式在 f32 里走一遍
-    ///（中间过一次 UNORM10 的整数化），误差不超过一个定点步长（65504 / 2³⁰ ≈ 0.006 mm）加浮点舍入；0 原样回 0。
+    /// prepass 把 29 bit 线性深度和 1 bit 选中标记 存进 Rgb10a2Unorm，ND 再拼回来：按两段着色器同样的算式在 f32 里走一遍
+    ///（中间过一次 UNORM10 的整数化），误差不超过一个定点步长（65504 / 2²⁹ ≈ 0.012 mm）加浮点舍入；0 原样回 0。
     #[test]
     fn linear_depth_survives_the_three_ten_bit_channels() {
         const RANGE: f32 = 65504.0;
-        let encode = |depth: f32| -> [f32; 3] {
+        let encode = |depth: f32, selected: bool| -> [f32; 3] {
             let v = (depth / RANGE).clamp(0.0, 0.99999994);
             let s0 = v * 1024.0;
             let hi = s0.floor();
             let s1 = (s0 - hi) * 1024.0;
             let mid = s1.floor();
-            let lo = ((s1 - mid) * 1024.0).floor();
+            let lo = ((s1 - mid) * 512.0).floor() * 2.0 + u8::from(selected) as f32;
             // 着色器写 k/1023，Rgb10a2Unorm 存成 round(f × 1023) 的 10 bit 整数，读回 u/1023
             [hi, mid, lo].map(|k| ((k / 1023.0) * 1023.0).round() / 1023.0)
         };
         let decode = |rgb: [f32; 3]| -> f32 {
             let q = rgb.map(|c| (c * 1023.0).round());
-            (q[0] / 1024.0 + q[1] / 1_048_576.0 + q[2] / 1_073_741_824.0) * RANGE
+            (q[0] / 1024.0 + q[1] / 1_048_576.0 + (q[2] * 0.5).floor() / 536_870_912.0) * RANGE
         };
-        let step = RANGE / 1_073_741_824.0;
+        assert!(SHADER.contains("floor(q.z * 0.5) / 536870912.0"));
+        let step = RANGE / 536_870_912.0;
         for depth in [0.001_f32, 0.37, 1.0, 12.5, 123.456, 2_500.0, 65_000.0] {
-            let back = decode(encode(depth));
+            let plain = encode(depth, false);
+            let selected = encode(depth, true);
+            let back = decode(plain);
+            assert_eq!(back, decode(selected));
+            assert_eq!((plain[2] * 1023.).round() as u32 & 1, 0);
+            assert_eq!((selected[2] * 1023.).round() as u32 & 1, 1);
             assert!(
                 (back - depth).abs() <= step + depth * 4.0 * f32::EPSILON,
                 "{depth} 编码再解码成了 {back}"
             );
         }
         assert_eq!(
-            decode(encode(0.0)),
+            decode(encode(0.0, false)),
             0.0,
             "清零的法线纹理解出来是背景（深度 0）"
         );
         assert!(
-            decode(encode(1.0e9)) < RANGE,
+            decode(encode(1.0e9, true)) < RANGE,
             "超出范围的深度夹在范围内，不会溢出 f16 的 ND 纹理"
         );
     }

@@ -36,6 +36,7 @@ pub enum Pane {
     Room,
     VirtualHoles,
     TaskQueue,
+    Jobs,
     IncrementRecords,
 }
 
@@ -53,6 +54,7 @@ impl Pane {
             Pane::Room => (ph::DOOR_OPEN, "房间"),
             Pane::VirtualHoles => (ph::CIRCLE_DASHED, "虚拟孔洞"),
             Pane::TaskQueue => (ph::LIST_CHECKS, "任务队列"),
+            Pane::Jobs => (ph::STACK, "作业跟踪"),
             Pane::IncrementRecords => (ph::GIT_COMMIT, "增量记录"),
         }
     }
@@ -101,6 +103,7 @@ pub fn dock_style(ui: &Ui, t: &Tokens, d: Density) -> DockStyle {
     s.tab.hovered.corner_radius = CornerRadius::ZERO;
 
     s.separator.width = 1.0;
+    s.separator.extra = d.px(110.);
     s.separator.color_idle = t.border;
     s.separator.color_hovered = t.accent;
     s.separator.color_dragged = t.accent_strong;
@@ -117,6 +120,7 @@ pub struct Viewer<'a> {
     pub command: &'a mut super::command_line::State,
     pub room_tree: &'a mut super::room_tree::State,
     pub pbs_tree: &'a mut super::pbs_tree::State,
+    pub(super) tree_filter: &'a mut super::tree::Filter,
     pub queue_state: &'a mut crate::task_queue::State,
     pub records_state: &'a mut crate::increment_records::State,
     pub cmds: &'a mut Vec<Cmd>,
@@ -131,12 +135,21 @@ impl TabViewer for Viewer<'_> {
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         let (icon, label) = tab.title();
+        // 四个专业浏览器共用窄栏，优先让页签名称同时可见。
+        if matches!(
+            tab,
+            Pane::ModelTree | Pane::RoomTree | Pane::PbsTree | Pane::Spooling
+        ) {
+            return label.into();
+        }
         format!("{icon}  {label}").into()
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Self::Tab) {
         match tab {
-            Pane::ModelTree => super::tree::show(ui, self.t, self.d, self.vm, self.cmds),
+            Pane::ModelTree => {
+                super::tree::show_filtered(ui, self.t, self.d, self.vm, self.tree_filter, self.cmds)
+            }
             Pane::RoomTree => {
                 super::room_tree::show(ui, self.t, self.d, self.vm, self.room_tree, self.cmds)
             }
@@ -154,27 +167,24 @@ impl TabViewer for Viewer<'_> {
             }
             Pane::Logs => super::logs::show(ui, self.t, self.d, self.vm, self.cmds),
             Pane::View3d => super::view3d::show(ui, self.t, self.d, self.vm, self.cmds),
-            Pane::TaskQueue => {
-                crate::task_queue::show(
-                    ui,
-                    self.t,
-                    self.d,
-                    self.queue,
-                    self.queue_state,
-                    self.vm.regen_busy,
-                    self.cmds,
-                )
-            }
-            Pane::IncrementRecords => {
-                crate::increment_records::show(
-                    ui,
-                    self.t,
-                    self.d,
-                    self.queue,
-                    self.records_state,
-                    self.cmds,
-                )
-            }
+            Pane::Jobs => super::jobs::show(ui, self.t, self.d, self.vm, self.queue, self.cmds),
+            Pane::TaskQueue => crate::task_queue::show(
+                ui,
+                self.t,
+                self.d,
+                self.queue,
+                self.queue_state,
+                self.vm.regen_busy,
+                self.cmds,
+            ),
+            Pane::IncrementRecords => crate::increment_records::show(
+                ui,
+                self.t,
+                self.d,
+                self.queue,
+                self.records_state,
+                self.cmds,
+            ),
         }
     }
 

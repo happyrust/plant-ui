@@ -420,7 +420,9 @@ mod tests {
             mask: Handle::default(),
             coverage: Handle::default(),
             colour: Color::WHITE,
+            rim: Color::NONE,
             width_px: 2.0,
+            hidden_edges: Default::default(),
             active: true,
         });
         app.update();

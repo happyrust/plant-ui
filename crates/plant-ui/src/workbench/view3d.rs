@@ -76,7 +76,7 @@ impl Tool {
     /// hover 文案带上快捷键——按钮上只有一个图标，说不出自己是谁。
     fn hint(self) -> &'static str {
         match self {
-            Tool::Show => "显示所选 (S)",
+            Tool::Show => "显示所选 (V)",
             Tool::Hide => "隐藏所选 (H)",
             Tool::HideAll => "隐藏全部 (Shift+H)",
             // 不写「显示所有元素」：它只把已加载的显示回来，不替用户加载没加载过的。
@@ -89,7 +89,7 @@ impl Tool {
 
     fn shortcut(self) -> KeyboardShortcut {
         match self {
-            Tool::Show => KeyboardShortcut::new(Modifiers::NONE, Key::S),
+            Tool::Show => KeyboardShortcut::new(Modifiers::NONE, Key::V),
             Tool::Hide => KeyboardShortcut::new(Modifiers::NONE, Key::H),
             Tool::HideAll => KeyboardShortcut::new(Modifiers::SHIFT, Key::H),
             Tool::ShowAll => KeyboardShortcut::new(Modifiers::SHIFT, Key::S),
@@ -154,7 +154,21 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
             Color32::from_white_alpha(PLACEHOLDER_ALPHA)
         },
     );
-    let hud = hud(ui, t, d, rect, view, vm.room_view.as_ref(), cmds);
+    let compact = view.live
+        && (rect.width() < d.px(520.)
+            || rect.height() < d.px(300.)
+            || (vm.measuring && vm.room_view.is_some() && rect.width() < d.px(960.)));
+    let cube_visible = !compact || (rect.width() >= d.px(420.) && rect.height() >= d.px(245.));
+    let hud = if compact && vm.measuring && vm.room_view.is_none() && rect.height() < d.px(150.) {
+        [Rect::NOTHING; 2]
+    } else if compact {
+        [
+            compact_hud(ui, t, d, rect, vm, cube_visible, cmds),
+            Rect::NOTHING,
+        ]
+    } else {
+        hud(ui, t, d, rect, view, vm.room_view.as_ref(), cmds)
+    };
     if !view.live {
         return;
     }
@@ -167,11 +181,13 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
         cmds.push(Cmd::ResizeViewport(wanted));
     }
 
+    let mut pick = super::picking::State::load(ui, response.id);
+    pick.sync_view(vm, rect, cmds);
     axis_labels(ui, t, d, rect, view);
     dimension_labels(ui, t, d, rect, view, &view.dimension_labels);
     // 虚拟孔洞选中行的标签（ADR-0031）：同一套投影与画字，单独一份名单。
     dimension_labels(ui, t, d, rect, view, &view.hole_labels);
-    // 浮层先画完再判拾取：工具栏、立方体、HUD、线框图层条、渲染统计盖住的这几片是控件与读数，不是模型。
+    // 浮层先画完再判拾取：工具栏、立方体、HUD、底部导航、渲染统计盖住的这几片是控件与读数，不是模型。
     let hud_bottom = if hud[1].is_positive() {
         hud[1].bottom()
     } else if hud[0].is_positive() {
@@ -179,75 +195,68 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     } else {
         rect.top()
     };
-    let bar = toolbar(ui, t, d, rect, hud_bottom, vm, response.id, cmds);
-    let line_bar = line_layer_bar(ui, t, d, rect, view, response.id, cmds);
-    let cube = viewcube::show(ui, t, d, view, rect, response.id, cmds);
+    let mut tools_rect = rect;
+    if vm.measuring && rect.width() < d.px(245.) {
+        tools_rect.max.y -= d.px(45.);
+    }
+    let bar = if rect.width() < d.px(165.) {
+        Rect::NOTHING
+    } else {
+        toolbar(ui, t, d, tools_rect, hud_bottom, vm, response.id, cmds)
+    };
+    let nav = pick.navigation(ui, rect, t, d, vm, cmds);
+    let cube = if cube_visible {
+        viewcube::show(ui, t, d, view, rect, response.id, cmds)
+    } else {
+        Rect::NOTHING
+    };
     // 渲染统计贴在立方体下面，所以排在它后面画；放不下就整块不画（`Rect::NOTHING`，谁也挡不住）。
     let stats = view.stats.as_ref().map_or(Rect::NOTHING, |stats| {
-        stats_panel(ui, t, d, rect, stats, cube, [hud[0], hud[1], bar, line_bar])
+        stats_panel(ui, t, d, rect, stats, cube, [hud[0], hud[1], bar, nav])
     });
-    if response.clicked_by(egui::PointerButton::Primary)
-        && let Some(pointer) = response.interact_pointer_pos()
-    {
-        // TODO(诊断): 拾取排查完删除。
-        #[cfg(not(target_arch = "wasm32"))]
-        eprintln!(
-            "[诊断] 视口收到左键点击 pointer={pointer:?} rect={rect:?} 落在工具栏={} 落在立方体={}",
-            bar.contains(pointer),
-            cube.contains(pointer)
-        );
-        // 点过视口，键盘就归视口。快捷键的开关是焦点，不是「鼠标在不在上面」。
-        ui.memory_mut(|m| m.request_focus(response.id));
-        if !bar.contains(pointer)
-            && !line_bar.contains(pointer)
-            && !cube.contains(pointer)
-            && !hud.iter().any(|r| r.contains(pointer))
-            && !stats.contains(pointer)
-        {
-            cmds.push(Cmd::PickViewport(pointer_texture_uv(
-                rect.size(),
-                view.size,
-                pointer - rect.min,
-            )));
+    let occupied = [bar, cube, hud[0], hud[1], stats, nav];
+    let card = if vm.measuring {
+        let points = pick.paint_measure(ui, rect, uv, vm, t, d, &occupied);
+        pick.measure_card(ui, rect, t, d, &occupied, points)
+    } else {
+        Rect::NOTHING
+    };
+    let overlays = [bar, cube, hud[0], hud[1], stats, nav, card];
+    let free = |p: egui::Pos2| rect.contains(p) && !overlays.iter().any(|r| r.contains(p));
+    let to_uv = |pos: egui::Pos2| pointer_texture_uv(rect.size(), view.size, pos - rect.min);
+    let blocked = pick.interact(ui, &response, rect, vm, t, d, &free, &to_uv, cmds);
+    if !blocked {
+        let zooming = ui.input(|i| i.smooth_scroll_delta.y) != 0.0
+            && response.hovered()
+            && ui.ctx().pointer_hover_pos().is_some_and(free);
+        hover_pick(ui, &response, rect, view, overlays, zooming, cmds);
+        camera(ui, rect, view.size, overlays, &response, cmds);
+        if zooming || response.dragged() {
+            pick.reset_cycle();
         }
     }
-    // 悬停预选（E3D 的 active，计划 2026-10-29 阶段四）：指针在视口里、不在浮层上、也不在拖拽中时，
-    // 按屏幕位移节流发一次 `HoverViewport`；离开时发 `None` 撤掉悬停色。
-    // 节流在绘制层做（每发一次宿主就要走一遍射线，整库五万网格按 60 Hz 发不起）：位移小于
-    // `HOVER_STEP_PX` 就不发，目标是同一个元素时宿主自己也不会翻脏标。
-    // 滚轮缩放要在这里先读：`camera` 会把 `smooth_scroll_delta` 清零，读到就晚了。
-    let zooming = ui.input(|i| i.smooth_scroll_delta.y) != 0.0
-        && response.hovered()
-        && ui.input(|i| i.pointer.hover_pos()).is_some_and(|pointer| {
-            !bar.contains(pointer)
-                && !line_bar.contains(pointer)
-                && !cube.contains(pointer)
-                && !hud.iter().any(|r| r.contains(pointer))
-                && !stats.contains(pointer)
-        });
-    hover_pick(
-        ui,
-        &response,
-        rect,
-        view,
-        [bar, cube, hud[0], hud[1], stats],
-        zooming,
-        cmds,
-    );
-    camera(
-        ui,
-        rect,
-        view.size,
-        [bar, cube, hud[0], hud[1], stats],
-        &response,
-        cmds,
-    );
-    // 视口右键菜单：与模型树行菜单同一段构造器，内容一致（S13 稿）。作用对象
-    // 是**当前选中**——视口的拾取是一次异步往返，右键当帧拿不到指针底下是谁，
-    // 「先左键选中、再右键操作」与树上的习惯一致。没有选中就不摆空菜单，
-    // 右键拖拽旋转不受影响（拖过门槛就不算点击）。
-    if let Some(primary) = vm.selection.primary() {
-        response.context_menu(|ui| {
+    if !blocked
+        && response.secondary_clicked()
+        && let Some(pointer) = response.interact_pointer_pos().filter(|p| free(*p))
+    {
+        pick.context_point = Some(pointer);
+    }
+    response.context_menu(|ui| {
+        if let Some(p) = pick.context_point.filter(|p| free(*p))
+            && ui.button(format!("{}  选择其他…", ph::STACK)).clicked()
+        {
+            pick.request(
+                p,
+                to_uv(p),
+                true,
+                ui.input(|i| i.modifiers),
+                ui.input(|i| i.time),
+                cmds,
+            );
+            ui.close();
+        }
+        if let Some(primary) = vm.selection.primary() {
+            ui.separator();
             super::tree::element_menu(
                 ui,
                 t,
@@ -268,12 +277,17 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                 cmds,
                 false,
             );
-        });
-    }
-    // 焦点在命令行或属性输入框里时，敲 s / h / f 是在打字，不是在发命令。
-    if response.has_focus() {
+        }
+    });
+    pick.store(ui, response.id);
+    if !blocked
+        && !ui.ctx().text_edit_focused()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.memory(|memory| memory.top_modal_layer().is_none())
+    {
         for tool in Tool::BAR {
-            if consume_exact(ui, tool.shortcut())
+            if (response.has_focus() || matches!(tool, Tool::Show) && !vm.selection.is_empty())
+                && consume_exact(ui, tool.shortcut())
                 && let Some(action) = tool.action(&vm.selection)
             {
                 cmds.push(super::tree::model_cmd(action));
@@ -299,7 +313,7 @@ fn camera(
     ui: &Ui,
     view: Rect,
     texture: Vec2,
-    blocked: [Rect; 5],
+    blocked: [Rect; 7],
     response: &egui::Response,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -422,7 +436,11 @@ fn dimension_labels(
 
 /// 宿主投影出来的纹理 UV 落到视口上的哪一点；被等比裁切裁掉的部分回 None。
 /// 与拾取的换算（[`pointer_texture_uv`]）互为反函数，truth 都压在 [`cover_uv`] 一处。
-fn texture_uv_to_view(view: Rect, uv_rect: Rect, [u, v]: [f32; 2]) -> Option<egui::Pos2> {
+pub(super) fn texture_uv_to_view(
+    view: Rect,
+    uv_rect: Rect,
+    [u, v]: [f32; 2],
+) -> Option<egui::Pos2> {
     let rel = vec2(
         (u - uv_rect.min.x) / uv_rect.width(),
         (v - uv_rect.min.y) / uv_rect.height(),
@@ -506,12 +524,23 @@ fn tool_buttons(
 ) {
     for tool in Tool::BAR {
         let action = tool.action(&vm.selection);
+        let hint = match tool {
+            Tool::Show | Tool::Hide | Tool::Focus if vm.selection.len() > 1 => {
+                let (verb, key) = match tool {
+                    Tool::Show => ("显示", "V"),
+                    Tool::Hide => ("隐藏", "H"),
+                    _ => ("定位", "F"),
+                };
+                format!("{} ({key})", vm.selection.scope_label(verb))
+            }
+            _ => tool.hint().to_owned(),
+        };
         let resp = ui
             .add_enabled(
                 action.is_some(),
                 widgets::tool_btn(t, d, tool.icon(), false),
             )
-            .on_hover_text(tool.hint())
+            .on_hover_text(hint)
             .on_disabled_hover_text(tool.hint());
         if resp.clicked() {
             // 按过工具栏也算「在视口里操作」，键盘跟着回到视口。
@@ -523,74 +552,41 @@ fn tool_buttons(
     }
 }
 
-/// 视口底部居中的 5 类 3D 线框图层开关条（轴网 / 辅助线 / 等高线 / 节点 / 中心线）。
-fn line_layer_bar(
+/// A single anchored menu keeps all five layers accessible on narrow viewports.
+pub(super) fn layer_menu(
     ui: &mut Ui,
-    t: &Tokens,
     d: Density,
-    view_rect: Rect,
     view: &View3dVm,
-    viewport: Id,
+    wide: bool,
     cmds: &mut Vec<Cmd>,
-) -> Rect {
-    let h = d.px(26.0);
-    let w = d.px(300.0).min((view_rect.width() - d.px(24.0)).max(0.0));
-    if w < d.px(120.0) || view_rect.height() < d.px(120.0) {
-        return Rect::NOTHING;
-    }
-    let rect = Rect::from_center_size(
-        pos2(view_rect.center().x, view_rect.bottom() - d.px(10.0) - h / 2.0),
-        vec2(w, h),
-    );
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .max_rect(rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    let out = egui::Frame::new()
-        .fill(t.bg_elevated.gamma_multiply(0.92))
-        .stroke(Stroke::new(1.0, t.border))
-        .corner_radius(radius::MD)
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(&mut child, |ui| {
-            ui.spacing_mut().item_spacing.x = d.px(4.0);
-            for kind in crate::LineKind::ALL {
-                let active = view.line_layers.is_visible(kind);
-                let [r, g, b, _] = kind.rgba();
-                let dot = Color32::from_rgb(r, g, b);
-                let fill = if active {
-                    Color32::from_rgba_unmultiplied(r, g, b, 38)
-                } else {
-                    Color32::TRANSPARENT
-                };
-                let btn = egui::Button::new(
-                    RichText::new(format!("● {}", kind.label()))
-                        .size(d.px(11.0))
-                        .color(if active { dot } else { t.text_muted }),
-                )
-                .fill(fill)
-                .stroke(Stroke::new(1.0, if active { dot } else { t.border }));
-                if ui
-                    .add(btn)
-                    .on_hover_text(format!(
-                        "{}3D {}线框图层",
-                        if active { "隐藏" } else { "显示" },
-                        kind.label()
-                    ))
-                    .clicked()
-                {
-                    ui.memory_mut(|m| m.request_focus(viewport));
+) {
+    let label = if wide {
+        format!("{}  图层", ph::STACK)
+    } else {
+        ph::STACK.to_owned()
+    };
+    ui.menu_button(RichText::new(label).font(Font::meta(d)), |ui| {
+        ui.set_min_width(d.px(138.));
+        ui.label(RichText::new("线框图层").font(Font::meta_strong(d)));
+        ui.separator();
+        for kind in crate::LineKind::ALL {
+            let mut active = view.line_layers.is_visible(kind);
+            let [red, green, blue, _] = kind.rgba();
+            ui.horizontal(|ui| {
+                ui.colored_label(Color32::from_rgb(red, green, blue), "●");
+                if ui.checkbox(&mut active, kind.label()).changed() {
                     cmds.push(Cmd::SetLineKindVisible {
                         kind,
-                        visible: !active,
+                        visible: active,
                     });
                 }
-            }
-        });
-    out.response.rect
+            });
+        }
+    })
+    .response
+    .on_hover_text("轴网、辅助线、等高线、节点和中心线");
 }
 
-/// 渲染统计整块的宽度上限。显卡名可以很长，不封顶的话一个名字就能把面板撑过半个视口。
 const STATS_MAX_W: f32 = 340.0;
 /// 读数那一栏至少留这么宽。再窄就只剩一串省略号，不如不画。
 const STATS_MIN_VALUE_W: f32 = 96.0;
@@ -601,7 +597,7 @@ const STATS_MIN_VALUE_W: f32 = 96.0;
 ///
 /// 位置贴着立方体的下沿与视口的右内缩线；立方体没画出来（视口太小）时贴上内缩线。先量字再定框，框随读数
 /// 的长短变宽窄、右沿不动。**放不下就整块不画**（回 `Rect::NOTHING`）：出了视口的内缩线、会压到 `avoid` 里哪一块
-/// 浮层（HUD、工具栏、线框图层条），或者读数那一栏窄得只剩省略号——它是读数，让给控件。
+/// 浮层（HUD、工具栏、底部导航），或者读数那一栏窄得只剩省略号——它是读数，让给控件。
 fn stats_panel(
     ui: &mut Ui,
     t: &Tokens,
@@ -611,6 +607,9 @@ fn stats_panel(
     cube: Rect,
     avoid: [Rect; 4],
 ) -> Rect {
+    if view.height() < d.px(245.) || view.width() < d.px(280.) {
+        return Rect::NOTHING;
+    }
     let rows = stats.rows();
     let font = Font::mono_meta(d);
     let inset = d.px(HUD_INSET);
@@ -774,7 +773,7 @@ fn hover_pick(
     response: &egui::Response,
     rect: Rect,
     view: &View3dVm,
-    overlays: [Rect; 5],
+    overlays: [Rect; 7],
     camera_busy: bool,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -787,7 +786,12 @@ fn hover_pick(
         .ctx()
         .pointer_hover_pos()
         .filter(|pointer| rect.contains(*pointer))
-        .filter(|_| !dragging && !camera_busy)
+        .filter(|_| !dragging && !camera_busy && !egui::Popup::is_any_open(ui.ctx()))
+        .filter(|p| {
+            ui.ctx()
+                .layer_id_at(*p)
+                .is_none_or(|layer| layer.order <= response.layer_id.order)
+        })
         .filter(|pointer| !overlays.iter().any(|overlay| overlay.contains(*pointer)));
     let Some(pointer) = pointer else {
         // 离开视口 / 落在浮层上 / 开始拖拽 / 正在缩放：撤一次就够。
@@ -975,7 +979,7 @@ fn hud_room_controls(ui: &mut Ui, t: &Tokens, d: Density, room: &RoomViewVm, cmd
     }
     if ui
         .add(widgets::chip(t, d, "退出", false))
-        .on_hover_text("退出房间视图，恢复隔离前的可见性")
+        .on_hover_text("退出房间，恢复进入前的视角和可见性")
         .clicked()
     {
         cmds.push(Cmd::Model(ModelAction::ExitIsolate));
@@ -989,6 +993,116 @@ fn hud_room_controls(ui: &mut Ui, t: &Tokens, d: Density, room: &RoomViewVm, cmd
 /// 穿到拾取与相机上——与工具栏、立方体同一条规矩。
 ///
 /// 接着渲染器时，格距读数后面还有一枚「统计」芯片：拨渲染统计（[`stats_panel`]）展开 / 收起。
+fn compact_hud(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    view: Rect,
+    vm: &WorkbenchVm,
+    cube: bool,
+    cmds: &mut Vec<Cmd>,
+) -> Rect {
+    let inset = d.px(8.);
+    let reserve = if cube {
+        viewcube::reserved_right(d)
+    } else {
+        inset
+    };
+    let width = (view.width() - inset - reserve).min(d.px(if vm.room_view.is_some() {
+        328.
+    } else {
+        192.
+    }));
+    if width < d.px(82.) || view.height() < d.px(52.) {
+        return Rect::NOTHING;
+    }
+    let rect = Rect::from_min_size(view.min + vec2(inset, inset), vec2(width, d.px(32.)));
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("compact-view-info")
+            .max_rect(rect.shrink2(vec2(d.px(5.), 0.)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    row.set_clip_rect(ui.clip_rect().intersect(rect));
+    row.painter().rect_filled(rect, radius::MD, t.bg_elevated);
+    row.painter().rect_stroke(
+        rect,
+        radius::MD,
+        Stroke::new(1., t.border),
+        egui::StrokeKind::Inside,
+    );
+    row.spacing_mut().item_spacing.x = d.px(4.);
+    if let Some(room) = &vm.room_view {
+        if row
+            .add(widgets::chip(
+                t,
+                d,
+                if width < d.px(150.) { ph::X } else { "退出" },
+                false,
+            ))
+            .on_hover_text("退出房间，恢复视角和可见性")
+            .clicked()
+        {
+            cmds.push(Cmd::Model(ModelAction::ExitIsolate));
+        }
+        if width >= d.px(170.) {
+            row.menu_button(ph::DOTS_THREE, |ui| {
+                ui.label(format!("{}  ·  成员 {}", room.room_num, room.member_count));
+                let chip = truncation_chip(room);
+                if ui
+                    .selectable_label(chip.active, chip.label)
+                    .on_hover_text(chip.hint)
+                    .clicked()
+                {
+                    cmds.push(Cmd::SetTubeTruncation(!room.truncate));
+                    ui.close();
+                }
+                let (scope, hint) = room_scope_chip(room.only_room);
+                if ui
+                    .selectable_label(room.only_room, scope)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    cmds.push(Cmd::SetRoomViewOnlyRoom(!room.only_room));
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("房间范围与直段截断");
+        }
+        row.add(
+            egui::Label::new(
+                RichText::new(&room.room_num)
+                    .font(Font::meta_strong(d))
+                    .color(t.accent_strong),
+            )
+            .truncate(),
+        )
+        .on_hover_text(format!(
+            "房间视图 · {} · 成员 {}",
+            room.room_num, room.member_count
+        ));
+    } else if let Some(view) = &vm.view3d {
+        if row
+            .add(widgets::chip(t, d, "统计", view.stats.is_some()))
+            .clicked()
+        {
+            cmds.push(Cmd::SetViewportStats(view.stats.is_none()));
+        }
+        let info =
+            grid_cell(view).map_or_else(|| "实时模型".to_owned(), |cell| format!("一格 {cell}"));
+        row.add(
+            egui::Label::new(
+                RichText::new(info)
+                    .font(Font::meta(d))
+                    .color(t.text_secondary),
+            )
+            .truncate(),
+        );
+    }
+    rect
+}
+
 fn hud(
     ui: &mut Ui,
     t: &Tokens,
@@ -1406,7 +1520,7 @@ mod tests {
         assert!(zooms(pos2(600.0, 350.0)) > 0, "空处的滚轮该照常缩放");
     }
 
-    /// 放不下就整块不画，不压到别的浮层上：视口矮到面板会伸出底边（或压上线框图层条）时，那一片照常是视口，
+    /// 放不下就整块不画，不压到别的浮层上：视口矮到面板会伸出底边（或压上底部导航）时，那一片照常是视口，
     /// 点得到模型。窄到读数那一栏只剩省略号时同理。
     #[test]
     fn the_stats_panel_gives_way_when_it_does_not_fit() {
@@ -1680,7 +1794,7 @@ mod tests {
         let picks: Vec<_> = cmds
             .iter()
             .filter_map(|cmd| match cmd {
-                Cmd::PickViewport(uv) => Some(*uv),
+                Cmd::PickViewport(request) => Some(request.uv),
                 _ => None,
             })
             .collect();

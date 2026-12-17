@@ -34,10 +34,18 @@ pub struct State {
     open: bool,
     /// 上一次交出去的查询串。绘制层每帧都在跑，没有它同一个串会每帧发一遍。
     sent: String,
+    summon: bool,
 }
 
 impl State {
-    fn close(&mut self) {
+    pub(super) fn summon(&mut self, from_tree: Option<&str>) {
+        self.input = from_tree.unwrap_or_default().trim().to_owned();
+        self.cursor = 0;
+        self.summon = true;
+    }
+
+    pub(super) fn close(&mut self) {
+        self.summon = false;
         self.input.clear();
         self.sent.clear();
         self.cursor = 0;
@@ -119,14 +127,31 @@ pub fn search_box(
     state: &mut State,
     cmds: &mut Vec<Cmd>,
 ) {
-    let (rect, _) = ui.allocate_exact_size(vec2(d.px(320.0), d.px(26.0)), Sense::hover());
+    let width = ui.available_width().min(d.px(320.0));
+    if width < d.px(24.0) {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(width, d.px(26.0)), Sense::hover());
     let id = Id::unique("chrome-search-input");
+    let summoned = ui.is_enabled() && std::mem::take(&mut state.summon);
+    if summoned {
+        ui.memory_mut(|m| m.request_focus(id));
+        let mut edit = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        edit.cursor
+            .set_char_range(Some(egui::text::CCursorRange::select_all_str(&state.input)));
+        TextEdit::store_state(ui.ctx(), id, edit);
+    }
     let focused = ui.memory(|memory| memory.has_focus(id));
 
     // 键盘要抢在 TextEdit 前面处理：单行输入自己会吃掉上下键（移光标）与回车
     // （失焦提交），等它处理完再问就什么都不剩了。
     let mut hotkey = None;
-    if focused {
+    // egui surrenders focus at the start of the Esc frame. Consume it here
+    // before the dock can interpret it as "clear tree filter".
+    if ui.is_enabled()
+        && ui.memory(|m| m.top_modal_layer().is_none())
+        && (focused || state.open || ui.memory(|m| m.had_focus_last_frame(id)))
+    {
         ui.input_mut(|i| {
             if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
                 hotkey = Some(Hotkey::Move(1));
@@ -139,9 +164,12 @@ pub fn search_box(
             }
         });
     }
-    let summoned = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
-
     let text_rect = frame_and_text_rect(ui, t, d, rect, focused, state.input.is_empty());
+    let hint = if text_rect.width() >= d.px(104.0) {
+        "搜索名称或参考号"
+    } else {
+        "搜索"
+    };
     let mut field = ui.new_child(
         UiBuilder::new()
             .max_rect(text_rect)
@@ -156,11 +184,8 @@ pub fn search_box(
             .desired_width(text_rect.width())
             .font(Font::meta(d))
             .text_color(t.text_primary)
-            .hint_text(RichText::new("搜索名称或参考号").color(t.text_muted)),
+            .hint_text(RichText::new(hint).color(t.text_muted)),
     );
-    if summoned {
-        response.request_focus();
-    }
     if response.changed() {
         state.cursor = 0;
     }
@@ -207,7 +232,7 @@ pub fn search_box(
         Some(Hotkey::Move(_)) | None => {}
     }
 
-    if state.open {
+    if state.open && ui.is_enabled() {
         let mut open = true;
         let cursor = state.cursor;
         let clicked = egui::Popup::from_response(&response)
@@ -261,6 +286,9 @@ fn frame_and_text_rect(
         Stroke::new(1.0_f32, if focused { t.accent } else { t.border }),
         egui::StrokeKind::Inside,
     );
+    if rect.width() < d.px(76.0) {
+        return rect.shrink2(vec2(d.px(4.0), 0.0));
+    }
     let pad = d.px(10.0);
     let icon = painter.layout_no_wrap(
         ph::MAGNIFYING_GLASS.to_owned(),
@@ -274,7 +302,7 @@ fn frame_and_text_rect(
         t.text_muted,
     );
     let mut right = rect.right() - pad;
-    if empty && !focused {
+    if empty && !focused && rect.width() >= d.px(196.0) {
         let key = painter.layout_no_wrap("Ctrl K".to_owned(), Font::mono_micro(d), t.text_muted);
         let size = key.size();
         painter.galley(
@@ -584,6 +612,55 @@ mod tests {
 
     /// 两段拼成一串，前缀在前、子串在后，分界报得准——段界只用来插标注，
     /// 键盘要能一路穿过去。
+    #[test]
+    fn tree_search_prefills_and_selects_text_then_esc_dismisses_only_search() {
+        use super::{Cmd, Id, Key, Modifiers, State, search_box};
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let vm = WorkbenchVm::default();
+        let run = |state: &mut State, events: Vec<egui::Event>| {
+            let mut cmds = Vec::new();
+            ctx.begin_pass(egui::RawInput {
+                events,
+                ..Default::default()
+            });
+            egui::Area::new(Id::unique("search-test")).show(&ctx, |ui| {
+                ui.set_width(500.);
+                search_box(
+                    ui,
+                    &Tokens::light(),
+                    Density::Standard,
+                    &vm,
+                    state,
+                    &mut cmds,
+                );
+            });
+            ctx.end_pass().textures_delta.clear();
+            cmds
+        };
+        run(&mut state, vec![]); // Area's sizing pass disables input.
+        state.summon(Some(" FTUB "));
+        let cmds = run(&mut state, vec![]);
+        assert!(matches!(&cmds[..], [Cmd::SearchElements { query }] if query == "FTUB"));
+        assert!(state.open);
+        run(&mut state, vec![egui::Event::Text("LINE".into())]);
+        assert_eq!(state.input, "LINE");
+        let cmds = run(
+            &mut state,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(matches!(cmds.as_slice(), [Cmd::CloseSearch]));
+        assert!(!state.open);
+        state.summon(None);
+        assert!(state.input.is_empty());
+    }
+
     #[test]
     fn the_two_sections_join_into_one_selectable_run() {
         let vm = vm_with("rs", &["/rs-a", "/rs-b"], &["/x-rs-1"]);

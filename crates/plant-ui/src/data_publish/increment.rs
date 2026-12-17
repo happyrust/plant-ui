@@ -238,6 +238,7 @@ impl State {
     }
 
     pub fn endpoint_changed(&mut self) {
+        self.clear_receipt();
         self.reset_preview();
         self.pending_request = None;
         self.delete_confirmation_open = false;

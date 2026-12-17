@@ -9,7 +9,7 @@
 // 正是 sglDx11 采样前做的那次换轴（见 env_cube.rs）。
 //
 // 两条管线共用这一个文件：Bevy 编 prepass 管线时定义 PREPASS_PIPELINE，prepass 片元把**线性眼空间深度**写进
-// 法线纹理的 RGB（3 × 10 bit 定点，见 encode_linear_depth）、把参与标记写进 alpha（Rgb10a2Unorm 的 2 bit，
+// 法线纹理的 RGB（29 bit 深度 + 1 bit 选中标记，见 encode_linear_depth）、把参与标记写进 alpha（Rgb10a2Unorm 的 2 bit，
 // flags / 3 精确可表示）。后处理不读硬件深度纹理：WebGL2 的 GLSL 后端做不了深度纹理的 textureLoad
 //（阶段四 spike 实测），面法线本来就是由深度差分重建的，所以法线纹理里不存法线、存深度，两端一套。
 
@@ -19,19 +19,19 @@ import bevy_pbr::prepass::io::{VertexOutput, FragmentOutput};
 import bevy_pbr::render::forward_io::VertexOutput;
 import bevy_pbr::render::mesh_view_bindings::view;
 
-// ND 深度的归一范围（世界单位，1 单位 = 100 mm：65504 单位 = 6.5 km）；30 bit 定点的分辨率 ≈ 0.006 mm。
+// ND 深度的归一范围（世界单位，1 单位 = 100 mm：65504 单位 = 6.5 km）；29 bit 定点的分辨率 ≈ 0.012 mm。
 // 与 post/sgl_look_post.wesl 的 decode_linear_depth 是一对。
 const ND_DEPTH_RANGE: f32 = 65504.0;
 
-// 线性深度 → 3 × 10 bit（高 / 中 / 低），每段存成 k/1023，UNORM10 能精确存回。分段在浮点里做，
+// 线性深度 → 10 + 10 + 9 bit；低位留给可见选中面，每段存成 k/1023，UNORM10 能精确存回。分段在浮点里做，
 // 避开 f32 只有 24 bit 尾数的限制。
-fn encode_linear_depth(depth: f32) -> vec3<f32> {
+fn encode_linear_depth(depth: f32, selected: u32) -> vec3<f32> {
     let v = clamp(depth / ND_DEPTH_RANGE, 0.0, 0.99999994);
     let s0 = v * 1024.0;
     let hi = floor(s0);
     let s1 = (s0 - hi) * 1024.0;
     let mid = floor(s1);
-    let lo = floor((s1 - mid) * 1024.0);
+    let lo = floor((s1 - mid) * 512.0) * 2.0 + f32(selected);
     return vec3(hi, mid, lo) / 1023.0;
 }
 
@@ -44,7 +44,7 @@ struct SglLookParams {
     shading: vec4<f32>,
     // 头灯在眼空间的方向
     lamp_dir_eye: vec4<f32>,
-    // x = 参与标记 0..3；y = 1 用环境贴图；z = 着色方式：0 按公式打光、1 颜色直出、2 染色（选中 / 悬停）
+    // x = 参与标记 0..3；y = 1 用环境贴图；z = 着色方式：0 按公式打光、1 颜色直出、2 染色（选中 / 悬停）；w = 选中
     flags: vec4<u32>,
 }
 
@@ -87,7 +87,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // RGB = 线性眼空间深度（世界单位），alpha = 参与标记（sglDx11 是法线纹理 .w 的两位）
     @if(NORMAL_PREPASS) {
         let eye = view.view_from_world * in.world_position;
-        out.normal = vec4(encode_linear_depth(-eye.z), f32(material.flags.x) / 3.0);
+        out.normal = vec4(encode_linear_depth(-eye.z, material.flags.w), f32(material.flags.x) / 3.0);
     }
     @if(MOTION_VECTOR_PREPASS)
     out.motion_vector = vec2(0.0);

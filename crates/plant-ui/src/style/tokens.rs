@@ -199,9 +199,6 @@ impl Density {
     pub fn title_bar_h(self) -> f32 {
         self.px(38.0)
     }
-    pub fn command_bar_h(self) -> f32 {
-        self.px(40.0)
-    }
     pub fn status_bar_h(self) -> f32 {
         self.px(26.0)
     }

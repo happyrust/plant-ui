@@ -1,11 +1,13 @@
-//! S6 设置任务窗。只暴露当前两端都能立即生效的选项。
+//! 工作台偏好、当前编辑的草稿和设置分类。
 
-use egui::{Align, ComboBox, Layout, RichText, TextEdit};
+mod window;
 
-use crate::style::theme_tokens::Font;
+pub use window::show;
+
+use egui_phosphor::regular as ph;
+
+use crate::ViewportLook;
 use crate::style::tokens::{Density, Tokens};
-use crate::style::widgets;
-use crate::{AntiAlias, ColourScheme, LookMode, LookPreset, ViewportLook};
 
 /// 模型服务地址的出厂默认。
 ///
@@ -26,8 +28,7 @@ const ANTI_ALIAS_AVAILABLE: bool = true;
 const PENDING_HINT: &str = "这一格在这个端还没落地，落地前不生效";
 /// 设备跑不了后处理时「抗锯齿」那一行的悬停说明：超采样与 FXAA 都跟着边线 / 伪阴影那条链走
 ///（`render_scale_for` / `sync_camera_look` 看的是同一个能力位），那台设备上留的是 MSAA 4×。
-const AA_LOCK_HINT: &str =
-    "这台设备没有半浮点颜色附件，超采样与 FXAA 在这里不生效，抗锯齿走默认的 MSAA 4×；设置照存，换台机器就有";
+const AA_LOCK_HINT: &str = "这台设备没有半浮点颜色附件，超采样与 FXAA 在这里不生效，抗锯齿走默认的 MSAA 4×；设置照存，换台机器就有";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Theme {
@@ -131,10 +132,60 @@ impl TreeSourceKind {
     }
 }
 
+/// 选择反馈独立于视口光照预设，切换 E3D / PBR 时沿用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum SelectionStyle {
+    #[default]
+    Blue,
+    OutlineOnly,
+    Classic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum OutlineWeight {
+    Fine,
+    #[default]
+    Regular,
+    Bold,
+}
+
+impl OutlineWeight {
+    pub fn points(self) -> f32 {
+        match self {
+            Self::Fine => 1.25,
+            Self::Regular => 2.0,
+            Self::Bold => 2.75,
+        }
+    }
+}
+
+/// 选中对象被其他不透明几何挡住时，怎样显示轮廓。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum HiddenEdges {
+    #[default]
+    Hidden,
+    Faded,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SelectionAppearance {
+    pub style: SelectionStyle,
+    pub weight: OutlineWeight,
+    pub hidden_edges: HiddenEdges,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: Theme,
+    /// Opt in to the legacy E3D grey background independently of the UI theme.
+    pub e3d_background: bool,
+    pub selection_appearance: SelectionAppearance,
+    pub tools: crate::workbench::ribbon::Preferences,
+    /// Opt in only. Browsing an empty scope is read-only by default.
+    pub generate_on_display: bool,
     pub density: Density,
     pub model_api_url: String,
     pub data_api_url: String,
@@ -174,6 +225,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: Theme::Light,
+            e3d_background: false,
+            selection_appearance: SelectionAppearance::default(),
+            tools: Default::default(),
+            generate_on_display: false,
             density: Density::Standard,
             model_api_url: DEFAULT_MODEL_API_URL.to_owned(),
             data_api_url: DEFAULT_DATA_API_URL.to_owned(),
@@ -204,13 +259,28 @@ pub struct State {
     /// （WebGL2 缺 `EXT_color_buffer_float`）：两格灰掉、悬停说这一句；设置里的值照存照发，换台机器就生效。宿主填。
     pub post_effects_lock: Option<String>,
     draft: Settings,
+    page: Page,
+    query: String,
+    last_query: String,
     mesh_dir_status: MeshDirStatus,
     browse_requested: bool,
 }
 
 impl State {
+    pub fn set_tools(&mut self, tools: crate::workbench::ribbon::Preferences) {
+        self.saved.tools = tools.clone();
+        self.draft.tools = tools;
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.saved.theme = theme;
+        self.draft.theme = theme;
+    }
+
     pub fn open(&mut self) {
         self.draft = self.saved.clone();
+        self.query.clear();
+        self.last_query.clear();
         self.open = true;
     }
 
@@ -263,429 +333,251 @@ impl State {
 }
 
 /// Returns the saved settings when the user confirms the dialog.
-pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> Option<Settings> {
-    if !state.open {
-        return None;
-    }
-
-    let mut open = true;
-    let mut save = false;
-    let mut cancel = false;
-    egui::Window::new("设置")
-        .id(egui::Id::unique("plant-settings-window"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([880.0, 640.0])
-        .min_size([620.0, 480.0])
-        .show(ctx, |ui| {
-            egui::Panel::bottom("plant-settings-footer")
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(widgets::button(t, d, "保存").primary()).clicked() {
-                            save = true;
-                        }
-                        if ui.add(widgets::button(t, d, "取消")).clicked() {
-                            cancel = true;
-                        }
-                        if ui.add(widgets::button(t, d, "恢复默认值")).clicked() {
-                            state.draft = Settings::default();
-                        }
-                    });
-                });
-
-            // 「渲染外观」一节进来后内容比窗高：不滚的话底下「服务」那几行会被底栏盖住、点不到。
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.label(RichText::new("外观").strong().color(t.text_secondary));
-                    setting_row(ui, t, "主题", "亮色为默认主题", |ui| {
-                        widgets::segmented(
-                            ui,
-                            t,
-                            d,
-                            &mut state.draft.theme,
-                            &[(Theme::Light, "亮色"), (Theme::Dark, "深色")],
-                        );
-                    });
-                    setting_row(
-                        ui,
-                        t,
-                        "界面密度",
-                        "影响字号、行高和控件尺寸",
-                        |ui| {
-                            widgets::segmented(
-                                ui,
-                                t,
-                                d,
-                                &mut state.draft.density,
-                                &[
-                                    (Density::Compact, "紧凑 12"),
-                                    (Density::Standard, "标准 13"),
-                                    (Density::Relaxed, "宽松 15"),
-                                ],
-                            );
-                        },
-                    );
-                    setting_row(
-                        ui,
-                        t,
-                        "无名元素显示全称",
-                        "模型树里没有名字的元素默认显示 E3D 起的短名（ZONE 4）；勾上显示整条（ZONE 4 of SITE 2）",
-                        |ui| {
-                            ui.checkbox(&mut state.draft.tree_full_names, "");
-                        },
-                    );
-                    setting_row(
-                        ui,
-                        t,
-                        "数据服务地址",
-                        "数据中心与房间查询接口，保存后下一次提交生效",
-                        |ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut state.draft.data_api_url)
-                                    .desired_width(300.0)
-                                    .font(Font::mono(d))
-                                    .hint_text(DEFAULT_DATA_API_URL),
-                            );
-                        },
-                    );
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("渲染外观").strong().color(t.text_secondary));
-                    look_rows(ui, t, d, &mut state.draft.look, state.post_effects_lock.as_deref());
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("资产").strong().color(t.text_secondary));
-                    // 浏览器端整行不适用：禁用而不是隐藏，两端的设置窗才长得一样
-                    // （与模型树菜单里「取回工作」同一条房规）。
-                    let local_files = cfg!(not(target_arch = "wasm32"));
-                    let hint = state.mesh_dir_hint.clone();
-                    setting_row(
-                        ui,
-                        t,
-                        "网格目录",
-                        "三维网格文件所在的目录；留空则使用灰字那个默认目录",
-                        |ui| {
-                            let browse = ui.add_enabled(local_files, widgets::button(t, d, "浏览…"));
-                            if browse.clicked() {
-                                state.browse_requested = true;
-                            }
-                            browse.on_disabled_hover_text(WEB_MESH_DIR_HINT);
-                            ui.add_enabled(
-                                local_files,
-                                TextEdit::singleline(&mut state.draft.mesh_dir)
-                                    .desired_width(300.0)
-                                    .font(Font::mono(d))
-                                    .hint_text(hint.as_str()),
-                            )
-                            .on_disabled_hover_text(WEB_MESH_DIR_HINT);
-                        },
-                    );
-                    if local_files && let Some((notice, color)) = mesh_dir_notice(t, &state.mesh_dir_status)
-                    {
-                        // 外面这层 `horizontal` 不能省：`with_layout` 会把剩下的竖直空间整块吃掉，
-                        // 这一行就飘到窗口底部去了，离它解释的那个输入框十万八千里。
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(notice).small().color(color));
-                            });
-                        });
-                    }
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("服务").strong().color(t.text_secondary));
-                    setting_row(
-                        ui,
-                        t,
-                        "模型服务地址",
-                        "gen-model 的 REST 与 WebSocket 入口，保存后下一次预览生效",
-                        |ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut state.draft.model_api_url)
-                                    .desired_width(300.0)
-                                    .font(Font::mono(d))
-                                    .hint_text(DEFAULT_MODEL_API_URL),
-                            );
-                        },
-                    );
-                    // 环境变量压过时这一格改了也不生效：灰掉而不是藏起来，人才看得见现在是哪一面、
-                    // 为什么改不了（与浏览器端「网格目录」那一行同一条房规）。
-                    let read_face_lock = state.read_face_lock.clone();
-                    setting_row(
-                        ui,
-                        t,
-                        "供数模式",
-                        "模型树 / 属性 / 搜索 / 三维实例从哪儿读；保存后清场并重装已加载范围",
-                        |ui| {
-                            let combo = ui.add_enabled_ui(read_face_lock.is_none(), |ui| {
-                                ComboBox::from_id_salt("plant-read-face")
-                                    .selected_text(state.draft.read_face.label())
-                                    .width(160.0)
-                                    .show_ui(ui, |ui| {
-                                        for kind in ReadFaceKind::ALL {
-                                            ui.selectable_value(
-                                                &mut state.draft.read_face,
-                                                kind,
-                                                kind.label(),
-                                            );
-                                        }
-                                    })
-                                    .response
-                            });
-                            if let Some(lock) = read_face_lock.as_deref() {
-                                combo.inner.on_disabled_hover_text(lock);
-                            }
-                        },
-                    );
-                    if let Some(lock) = read_face_lock.as_deref() {
-                        // 同「网格目录」的校验提示：外面这层 `horizontal` 挡住 `with_layout` 吃掉
-                        // 剩余竖直空间，这一行才贴在它解释的那个下拉底下。
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(lock).small().color(t.warn));
-                            });
-                        });
-                    }
-                    let tree_source_lock = state.tree_source_lock.clone();
-                    let store_face_active = state.draft.read_face == ReadFaceKind::Store;
-                    let tree_source_enabled = !store_face_active && tree_source_lock.is_none();
-                    setting_row(
-                        ui,
-                        t,
-                        "模型树数据源",
-                        "仅服务供数下生效：E3D 项目数据（e3d-io 文件直读）或数据库查询接口（SurrealDB）",
-                        |ui| {
-                            let selected_label = if store_face_active {
-                                "数据库查询接口（库供数）"
-                            } else {
-                                state.draft.tree_source.label()
-                            };
-                            let combo = ui.add_enabled_ui(tree_source_enabled, |ui| {
-                                ComboBox::from_id_salt("plant-tree-source")
-                                    .selected_text(selected_label)
-                                    .width(160.0)
-                                    .show_ui(ui, |ui| {
-                                        for kind in TreeSourceKind::ALL {
-                                            ui.selectable_value(
-                                                &mut state.draft.tree_source,
-                                                kind,
-                                                kind.label(),
-                                            );
-                                        }
-                                    })
-                                    .response
-                            });
-                            if store_face_active {
-                                combo.inner.on_disabled_hover_text(
-                                    "库供数模式下模型树直连 SurrealDB 数据库；切回服务供数后可选择 E3D 项目数据或数据库查询接口",
-                                );
-                            } else if let Some(lock) = tree_source_lock.as_deref() {
-                                combo.inner.on_disabled_hover_text(lock);
-                            }
-                        },
-                    );
-                    if !store_face_active
-                        && let Some(lock) = tree_source_lock.as_deref()
-                    {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(lock).small().color(t.warn));
-                            });
-                        });
-                    }
-                });
-        });
-
-    if cancel || !open {
-        state.open = false;
-        return None;
-    }
-    if save {
-        state.draft.model_api_url = normalize_api_url(&state.draft.model_api_url);
-        state.draft.data_api_url = normalize_data_api_url(&state.draft.data_api_url);
-        state.draft.mesh_dir = normalize_mesh_dir(&state.draft.mesh_dir);
-        state.saved = state.draft.clone();
-        state.open = false;
-        return Some(state.saved.clone());
-    }
-    None
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Page {
+    #[default]
+    Appearance,
+    Selection,
+    Graphics,
+    Model,
+    Services,
 }
 
-/// 「渲染外观」一节（E3D 外观移植计划）：外观 / 预设 / 元素配色 / 三个效果开关 / 抗锯齿 /
-/// 「恢复预设出厂位」。除「三维外观」外整节只在 E3D 外观下可用：PBR 外观没有预设也没有这些效果，
-/// 灰掉而不藏起来，人才看得见切过去会多出什么。
-fn look_rows(
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    d: Density,
-    look: &mut ViewportLook,
-    post_effects_lock: Option<&str>,
-) {
-    // 边线 / 伪阴影：没落地或这台设备不支持都灰掉，悬停说清是哪一种。
-    let effects_ok = POST_EFFECTS_AVAILABLE && post_effects_lock.is_none();
-    let effects_hint = post_effects_lock.unwrap_or(PENDING_HINT);
-    setting_row(
-        ui,
-        t,
-        "三维外观",
-        "E3D 外观复刻 AVEVA E3D 3.1 的显示效果（头灯着色 + 环境反射 + 边线 + 伪阴影）；web PBR 是之前的视口",
-        |ui| {
-            widgets::segmented(
-                ui,
-                t,
-                d,
-                &mut look.mode,
-                &[(LookMode::E3d, "E3D 外观"), (LookMode::Pbr, "web PBR")],
-            );
-        },
-    );
-    let e3d = look.mode == LookMode::E3d;
-    let preset_detail = look.preset.description();
-    setting_row(ui, t, "E3D 预设", preset_detail, |ui| {
-        ui.add_enabled_ui(e3d, |ui| {
-            let mut preset = look.preset;
-            let changed = widgets::segmented(
-                ui,
-                t,
-                d,
-                &mut preset,
-                &[
-                    (LookPreset::E3d31Factory, LookPreset::E3d31Factory.label()),
-                    (LookPreset::SglMachine, LookPreset::SglMachine.label()),
-                ],
-            );
-            if changed {
-                look.apply_preset(preset);
-            }
-        });
-    });
-    setting_row(
-        ui,
-        t,
-        "元素配色",
-        "E3D 出厂把所有元素画成一色 lightgrey；按类型是之前的管道黄 / 结构蓝…，只换光照与后处理",
-        |ui| {
-            ui.add_enabled_ui(e3d, |ui| {
-                widgets::segmented(
-                    ui,
-                    t,
-                    d,
-                    &mut look.colour_scheme,
-                    &[
-                        (ColourScheme::E3dFactory, "E3D 出厂"),
-                        (ColourScheme::ByType, "按类型"),
-                    ],
-                );
-            });
-        },
-    );
-    setting_row(
-        ui,
-        t,
-        "边线",
-        "EnhancedEdges：按法线 / 深度差判边并去杂，黑色轮廓线",
-        |ui| {
-            let response =
-                ui.add_enabled(e3d && effects_ok, egui::Checkbox::new(&mut look.hlr, ""));
-            if e3d {
-                response.on_disabled_hover_text(effects_hint);
-            }
-        },
-    );
-    setting_row(
-        ui,
-        t,
-        "伪阴影",
-        "PseudoShadows：HBAO 环境光遮蔽 + 深度感知模糊，接触面 / 管口发暗",
-        |ui| {
-            let response = ui.add_enabled(e3d && effects_ok, egui::Checkbox::new(&mut look.ao, ""));
-            if e3d {
-                response.on_disabled_hover_text(effects_hint);
-            }
-        },
-    );
-    setting_row(
-        ui,
-        t,
-        "背景渐变",
-        "BackgroundGradient：背景色 grey 在上 → 端色白在下的纵向渐变；关掉是纯 grey",
-        |ui| {
-            ui.add_enabled(e3d, egui::Checkbox::new(&mut look.gradient, ""));
-        },
-    );
-    setting_row(
-        ui,
-        t,
-        "抗锯齿",
-        "E3D 出厂是 4× MSAA；这里用整帧 2×2 超采样代替（颜色与边线都是 4 样本平均），FXAA 更便宜",
-        |ui| {
-            // 超采样 / FXAA 与边线 / 伪阴影同一把锁：设备跑不了后处理时它们也不生效（留 MSAA 4×）。
-            let aa_ok = ANTI_ALIAS_AVAILABLE && post_effects_lock.is_none();
-            let response = ui
-                .add_enabled_ui(e3d && aa_ok, |ui| {
-                    widgets::segmented(
-                        ui,
-                        t,
-                        d,
-                        &mut look.aa,
-                        &[
-                            (AntiAlias::Ssaa2x2, "2×2 超采样"),
-                            (AntiAlias::Fxaa, "FXAA"),
-                            (AntiAlias::Off, "关"),
-                        ],
-                    );
-                })
-                .response;
-            if e3d {
-                response.on_disabled_hover_text(if post_effects_lock.is_some() {
-                    AA_LOCK_HINT
-                } else {
-                    PENDING_HINT
-                });
-            }
-        },
-    );
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let reset = ui.add_enabled(
-                e3d && look.is_modified_from_preset(),
-                widgets::button(t, d, "恢复预设出厂位"),
-            );
-            if reset.clicked() {
-                look.apply_preset(look.preset);
-            }
-            if e3d && look.is_modified_from_preset() {
-                ui.label(
-                    RichText::new("子开关已偏离预设出厂位")
-                        .small()
-                        .color(t.text_muted),
-                );
-            }
-        });
-    });
-    // 浏览器端没有 settings.ron：这里改的只活到刷新，站点默认与地址栏覆盖在别处（E3D 外观移植计划阶段四）。
-    if cfg!(target_arch = "wasm32") {
-        const WEB_LOOK_HINT: &str = "浏览器端不落盘：这里改的只活到刷新。站点默认写在 config.json 的 look 段，地址栏 ?look=pbr、?look_hlr=0 这类参数只覆盖本次。";
-        ui.add_space(4.0);
-        ui.label(RichText::new(WEB_LOOK_HINT).small().color(t.text_muted));
+impl Page {
+    const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::Selection,
+        Self::Graphics,
+        Self::Model,
+        Self::Services,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => "外观",
+            Self::Selection => "选择高亮",
+            Self::Graphics => "渲染外观",
+            Self::Model => "模型与资产",
+            Self::Services => "服务与数据",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Appearance => ph::PALETTE,
+            Self::Selection => ph::CURSOR_CLICK,
+            Self::Graphics => ph::CUBE,
+            Self::Model => ph::FOLDERS,
+            Self::Services => ph::DATABASE,
+        }
     }
 }
 
-/// 校验结论那一行的文案与颜色；没什么可说的时候不画。
-fn mesh_dir_notice(t: &Tokens, status: &MeshDirStatus) -> Option<(String, egui::Color32)> {
-    match status {
-        MeshDirStatus::Unknown => None,
-        MeshDirStatus::Ok => Some(("已找到网格文件".to_owned(), t.success)),
-        MeshDirStatus::NoMeshFiles => Some((
-            "这个目录里没有网格文件；网格通常在资产根底下的 meshes 里".to_owned(),
-            t.warn,
-        )),
-        MeshDirStatus::Unreachable(reason) => Some((reason.clone(), t.danger)),
+// 每项声明一次，分类、搜索、控件顺序和恢复默认值使用同一份清单。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Field {
+    Theme,
+    Density,
+    Background,
+    Selection,
+    Weight,
+    HiddenEdges,
+    Mode,
+    Preset,
+    Colour,
+    Edges,
+    Ambient,
+    Gradient,
+    AntiAlias,
+    Stats,
+    FullNames,
+    Generate,
+    MeshDir,
+    ModelUrl,
+    DataUrl,
+    ReadFace,
+    TreeSource,
+}
+
+impl Field {
+    const ALL: [Self; 21] = [
+        Self::Theme,
+        Self::Density,
+        Self::Background,
+        Self::Selection,
+        Self::Weight,
+        Self::HiddenEdges,
+        Self::Mode,
+        Self::Preset,
+        Self::Colour,
+        Self::Edges,
+        Self::Ambient,
+        Self::Gradient,
+        Self::AntiAlias,
+        Self::Stats,
+        Self::FullNames,
+        Self::Generate,
+        Self::MeshDir,
+        Self::ModelUrl,
+        Self::DataUrl,
+        Self::ReadFace,
+        Self::TreeSource,
+    ];
+
+    fn page(self) -> Page {
+        match self {
+            Self::Theme | Self::Density | Self::Background => Page::Appearance,
+            Self::Selection | Self::Weight | Self::HiddenEdges => Page::Selection,
+            Self::Mode
+            | Self::Preset
+            | Self::Colour
+            | Self::Edges
+            | Self::Ambient
+            | Self::Gradient
+            | Self::AntiAlias
+            | Self::Stats => Page::Graphics,
+            Self::FullNames | Self::Generate | Self::MeshDir => Page::Model,
+            Self::ModelUrl | Self::DataUrl | Self::ReadFace | Self::TreeSource => Page::Services,
+        }
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Theme => "界面主题",
+            Self::Density => "界面密度",
+            Self::Background => "使用 E3D 灰色背景",
+            Self::Selection => "选中样式",
+            Self::Weight => "描边粗细",
+            Self::HiddenEdges => "被遮挡的轮廓",
+            Self::Mode => "三维外观",
+            Self::Preset => "E3D 预设",
+            Self::Colour => "元素配色",
+            Self::Edges => "边线",
+            Self::Ambient => "伪阴影",
+            Self::Gradient => "背景渐变",
+            Self::AntiAlias => "抗锯齿",
+            Self::Stats => "渲染统计",
+            Self::FullNames => "无名元素显示全称",
+            Self::Generate => "显示时自动补齐模型",
+            Self::MeshDir => "网格目录",
+            Self::ModelUrl => "模型服务地址",
+            Self::DataUrl => "数据服务地址",
+            Self::ReadFace => "供数模式",
+            Self::TreeSource => "模型树数据源",
+        }
+    }
+
+    fn keywords(self) -> &'static str {
+        match self {
+            Self::Theme => "深色 亮色 暗色 浅色 颜色 theme light dark",
+            Self::Density => "行高 字号 紧凑 标准 宽松 缩放 density",
+            Self::Background => "灰色 跟随 视口 background",
+            Self::Selection => "选择 选中 描边 高亮 经典 颜色 蓝色 填充 轮廓 selection outline",
+            Self::Weight => "线宽 选中 高亮 粗细 轮廓 描边 outline width",
+            Self::HiddenEdges => "遮挡 隐藏线 选中 描边 淡显 穿透 完整 hidden edges occlusion",
+            Self::Mode => "E3D PBR 光照",
+            Self::Preset => "SGL 出厂 预设",
+            Self::Colour => "按类型 出厂 颜色 灰色",
+            Self::Edges => "轮廓线 HLR EnhancedEdges",
+            Self::Ambient => "遮蔽 AO HBAO",
+            Self::Gradient => "灰色 视口",
+            Self::AntiAlias => "超采样 FXAA SSAA",
+            Self::Stats => "性能 帧率 FPS 视口",
+            Self::FullNames => "树 完整 名称 路径",
+            Self::Generate => "自动生成 补齐 模型 缺失",
+            Self::MeshDir => "本地 路径 文件 目录 mesh",
+            Self::ModelUrl => "gen-model REST WebSocket URL 接口 连接",
+            Self::DataUrl => "提资 数据中心 房间 URL 接口 连接",
+            Self::ReadFace => "供数 服务 库 数据库 store",
+            Self::TreeSource => "E3D 查询 数据库 SurrealDB 项目",
+        }
+    }
+
+    fn matches(self, query: &str) -> bool {
+        let words = format!(
+            "{} {} {}",
+            self.page().title(),
+            self.label(),
+            self.keywords()
+        )
+        .to_lowercase();
+        query
+            .split_whitespace()
+            .all(|term| words.contains(&term.to_lowercase()))
+    }
+}
+
+impl State {
+    fn reset_page(&mut self) {
+        let defaults = Settings::default();
+        let value = &mut self.draft;
+        match self.page {
+            Page::Appearance => {
+                value.theme = defaults.theme;
+                value.density = defaults.density;
+                value.e3d_background = defaults.e3d_background;
+            }
+            Page::Selection => value.selection_appearance = defaults.selection_appearance,
+            Page::Graphics => {
+                value.look = defaults.look;
+                value.viewport_stats = defaults.viewport_stats;
+            }
+            Page::Model => {
+                value.tree_full_names = defaults.tree_full_names;
+                value.generate_on_display = defaults.generate_on_display;
+                if !cfg!(target_arch = "wasm32") {
+                    value.mesh_dir = defaults.mesh_dir;
+                }
+            }
+            Page::Services => {
+                value.model_api_url = defaults.model_api_url;
+                value.data_api_url = defaults.data_api_url;
+                if self.read_face_lock.is_none() {
+                    value.read_face = defaults.read_face;
+                }
+                if self.tree_source_lock.is_none() && value.read_face != ReadFaceKind::Store {
+                    value.tree_source = defaults.tree_source;
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, action: SettingsAction) -> Option<Settings> {
+        match action {
+            SettingsAction::None => return None,
+            SettingsAction::Cancel => {
+                self.draft = self.saved.clone();
+                self.open = false;
+                return None;
+            }
+            SettingsAction::Ok => self.open = false,
+            SettingsAction::Apply => {}
+        }
+        // 只规范化实际编辑过的值，避免应用外观时把站点派发的相对地址改回本机默认值。
+        if self.draft.model_api_url != self.saved.model_api_url {
+            self.draft.model_api_url = normalize_api_url(&self.draft.model_api_url);
+        }
+        if self.draft.data_api_url != self.saved.data_api_url {
+            self.draft.data_api_url = normalize_data_api_url(&self.draft.data_api_url);
+        }
+        if self.draft.mesh_dir != self.saved.mesh_dir {
+            self.draft.mesh_dir = normalize_mesh_dir(&self.draft.mesh_dir);
+        }
+        if self.draft == self.saved {
+            return None;
+        }
+        self.saved = self.draft.clone();
+        Some(self.saved.clone())
+    }
+}
+
+#[derive(Default, PartialEq)]
+enum SettingsAction {
+    #[default]
+    None,
+    Ok,
+    Apply,
+    Cancel,
 }
 
 /// 资源管理器的「复制文件地址」给的是带引号的路径，直接粘进来会多一对引号，
@@ -715,27 +607,82 @@ fn normalize_data_api_url(raw: &str) -> String {
     }
 }
 
-fn setting_row(
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    title: &str,
-    detail: &str,
-    trailing: impl FnOnce(&mut egui::Ui),
-) {
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(340.0);
-            ui.label(RichText::new(title).color(t.text_primary));
-            ui.label(RichText::new(detail).small().color(t.text_muted));
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), trailing);
-    });
-}
-
 #[cfg(test)]
 mod tests {
+    use super::window::{mesh_dir_notice, tree_source_widget};
     use super::*;
+    use crate::LookMode;
+
+    #[test]
+    fn search_finds_individual_fields_and_page_titles() {
+        let matching = |q: &str| {
+            Field::ALL
+                .into_iter()
+                .filter(|f| f.matches(q))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(matching("选中   线宽"), [Field::Weight]);
+        assert_eq!(matching("pBr"), [Field::Mode]);
+        assert_eq!(matching("服务地址"), [Field::ModelUrl, Field::DataUrl]);
+        assert_eq!(
+            matching("选择高亮"),
+            [Field::Selection, Field::Weight, Field::HiddenEdges]
+        );
+        assert_eq!(matching("隐藏线"), [Field::HiddenEdges]);
+        assert_eq!(matching("遮挡 轮廓"), [Field::HiddenEdges]);
+        assert!(matching("没有这个命令").is_empty());
+        for page in Page::ALL {
+            assert!(Field::ALL.iter().any(|f| f.page() == page));
+        }
+    }
+
+    #[test]
+    fn apply_then_cancel_preserves_applied_preferences_and_site_urls() {
+        let mut state = State::default();
+        state.saved.model_api_url = String::new();
+        state.saved.data_api_url = "/data/".into();
+        state.open();
+        state.draft.selection_appearance.style = SelectionStyle::OutlineOnly;
+        let saved = state.finish(SettingsAction::Apply).unwrap();
+        assert!(state.open);
+        assert!(saved.model_api_url.is_empty());
+        assert_eq!(saved.data_api_url, "/data/");
+        state.draft.selection_appearance.style = SelectionStyle::Classic;
+        assert!(state.finish(SettingsAction::Cancel).is_none());
+        assert!(!state.open);
+        assert_eq!(state.draft, saved);
+        state.open();
+        assert!(state.finish(SettingsAction::Ok).is_none());
+        assert!(!state.open);
+    }
+
+    #[test]
+    fn reset_only_affects_the_active_page_and_respects_locks() {
+        let mut state = State::default();
+        state.open();
+        state.draft.theme = Theme::Dark;
+        state.draft.generate_on_display = true;
+        state.draft.model_api_url = "/test".to_owned();
+        state.draft.selection_appearance.weight = OutlineWeight::Fine;
+        state.draft.read_face = ReadFaceKind::Store;
+        state.read_face_lock = Some("环境指定".into());
+        let before = state.draft.clone();
+        state.page = Page::Selection;
+        state.reset_page();
+        assert_eq!(
+            state.draft,
+            Settings {
+                selection_appearance: SelectionAppearance::default(),
+                ..before
+            }
+        );
+        state.page = Page::Services;
+        state.reset_page();
+        assert_eq!(state.draft.read_face, ReadFaceKind::Store);
+        assert_eq!(state.draft.model_api_url, DEFAULT_MODEL_API_URL);
+        assert_eq!(state.draft.theme, Theme::Dark);
+        assert!(state.draft.generate_on_display);
+    }
 
     #[test]
     fn default_theme_is_light() {
@@ -902,12 +849,66 @@ mod tests {
     }
 
     /// 开着设置窗转 8 帧，逐帧记下窗口高度。
+    #[test]
+    fn segmented_settings_fit_narrow_and_right_aligned_rows() {
+        let ctx = egui::Context::default();
+        for density in Density::ALL {
+            for layout in [
+                egui::Layout::top_down(egui::Align::Min),
+                egui::Layout::right_to_left(egui::Align::Center),
+            ] {
+                ctx.begin_pass(egui::RawInput::default());
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 370.));
+                let mut ui = egui::Ui::new(
+                    ctx.clone(),
+                    egui::Id::unique("settings-segments"),
+                    egui::UiBuilder::new().max_rect(bounds).layout(layout),
+                );
+                let mut weight = OutlineWeight::Regular;
+                crate::style::widgets::segmented(
+                    &mut ui,
+                    &Tokens::light(),
+                    density,
+                    &mut weight,
+                    &[
+                        (OutlineWeight::Fine, "细"),
+                        (OutlineWeight::Regular, "标准"),
+                        (OutlineWeight::Bold, "粗"),
+                    ],
+                );
+                let row = ui.min_rect();
+                if layout.is_vertical() {
+                    assert!(row.height() <= density.px(24.) + 5., "{row:?}");
+                }
+                assert!(row.width() < 240., "{row:?}");
+                let mut output = ctx.end_pass();
+                output.textures_delta.clear();
+                let background = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.fill == Tokens::light().bg_input => {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("分段控件底色");
+                assert!(
+                    background.height() <= density.px(24.) + 5.,
+                    "{background:?}"
+                );
+                assert!(background.width() < 240., "{background:?}");
+            }
+        }
+    }
+
     fn window_heights(status: MeshDirStatus, read_face_lock: Option<&str>) -> Vec<f32> {
         let ctx = egui::Context::default();
         let window_id = egui::Id::unique(WINDOW_ID);
         let mut state = State::default();
         state.read_face_lock = read_face_lock.map(str::to_owned);
         state.open();
+        state.page = Page::Services;
         state.set_mesh_dir_status(status);
 
         (0..8)
@@ -942,7 +943,7 @@ mod tests {
 
     /// 这一帧设置窗那一层里有几个灰掉的控件。
     fn disabled_widgets(ctx: &egui::Context) -> usize {
-        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(WINDOW_ID));
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(WINDOW_ID));
         ctx.viewport(|viewport| {
             viewport
                 .prev_pass
@@ -964,6 +965,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = State::default();
         state.open();
+        state.page = Page::Services;
         for _ in 0..3 {
             one_frame(&ctx, &mut state);
         }
@@ -993,6 +995,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = State::default();
         state.open();
+        state.page = Page::Graphics;
         for _ in 0..3 {
             one_frame(&ctx, &mut state);
         }
@@ -1000,7 +1003,7 @@ mod tests {
         if POST_EFFECTS_AVAILABLE && ANTI_ALIAS_AVAILABLE {
             // 出厂位上唯一有资格灰着的是「恢复预设出厂位」（没什么可恢复）；把外观拨离出厂位它就亮了，
             // 这张窗里再没有别的东西该灰。
-            assert_eq!(pending, 1, "出厂位上只有「恢复预设出厂位」一个灰控件");
+            assert_eq!(pending, 2, "出厂位上「应用」和「恢复预设出厂位」均不可用");
             state.draft.look.hlr = false;
             for _ in 0..3 {
                 one_frame(&ctx, &mut state);
@@ -1029,6 +1032,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = State::default();
         state.open();
+        state.page = Page::Graphics;
         state.draft.look.hlr = false;
         for _ in 0..3 {
             one_frame(&ctx, &mut state);
@@ -1078,31 +1082,29 @@ mod tests {
     #[test]
     fn tree_source_lock_and_store_face_disable_the_dropdown() {
         let ctx = egui::Context::default();
-        let mut state = State::default();
-        state.open();
-        for _ in 0..3 {
-            one_frame(&ctx, &mut state);
+        let mut draft = Settings::default();
+        for (face, locked, expected) in [
+            (ReadFaceKind::Service, false, true),
+            (ReadFaceKind::Service, true, false),
+            (ReadFaceKind::Store, false, false),
+            (ReadFaceKind::Store, true, false),
+            (ReadFaceKind::Service, false, true),
+        ] {
+            draft.read_face = face;
+            ctx.begin_pass(egui::RawInput::default());
+            let mut ui = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::unique("tree-source-test"),
+                egui::UiBuilder::new(),
+            );
+            let response = tree_source_widget(&mut ui, Density::Standard, &mut draft, locked);
+            assert_eq!(
+                response.enabled(),
+                expected,
+                "供数模式 {face:?}，锁定 {locked}"
+            );
+            ctx.end_pass().textures_delta.clear();
         }
-        let baseline = disabled_widgets(&ctx);
-
-        state.tree_source_lock = Some("由 PLANT_TREE_SOURCE=db 压过".to_owned());
-        for _ in 0..3 {
-            one_frame(&ctx, &mut state);
-        }
-        assert!(
-            disabled_widgets(&ctx) > baseline,
-            "环境变量压过时模型树数据源下拉必须灰掉"
-        );
-
-        state.tree_source_lock = None;
-        state.draft.read_face = ReadFaceKind::Store;
-        for _ in 0..3 {
-            one_frame(&ctx, &mut state);
-        }
-        assert!(
-            disabled_widgets(&ctx) > baseline,
-            "库供数模式下模型树数据源下拉必须灰掉"
-        );
     }
 
     #[test]
@@ -1112,6 +1114,7 @@ mod tests {
         let mut state = State::default();
         state.tree_source_lock = Some("由 PLANT_TREE_SOURCE=db 压过".to_owned());
         state.open();
+        state.page = Page::Services;
         let heights: Vec<f32> = (0..8)
             .map(|_| {
                 one_frame(&ctx, &mut state);

@@ -444,8 +444,20 @@ pub fn update_text_agent(editing_text: bool) {
     .unwrap();
 
     let keyboard_open = !input.hidden();
+    // Winit receives modifier key events on the canvas. Restore the same
+    // canvas after IME editing, but never take focus from another control.
+    thread_local! {
+        static RETURN_CANVAS: std::cell::RefCell<Option<web_sys::HtmlElement>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     if editing_text {
+        if !keyboard_open {
+            let canvas = document.active_element()
+                .filter(|element| element.tag_name() == "CANVAS")
+                .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok());
+            RETURN_CANVAS.with(|previous| previous.replace(canvas));
+        }
         // Open the keyboard.
         input.set_hidden(false);
         match input.focus().ok() {
@@ -455,6 +467,8 @@ pub fn update_text_agent(editing_text: bool) {
             }
         }
     } else if keyboard_open {
+        let owned_focus = document.active_element().is_some_and(|element| element.id() == AGENT_ID);
+        let previous = RETURN_CANVAS.with(std::cell::RefCell::take);
         // Close the keyboard.
         if input.blur().is_err() {
             bevy_log::error!("Agent element not found");
@@ -462,6 +476,9 @@ pub fn update_text_agent(editing_text: bool) {
         }
 
         input.set_hidden(true);
+        if let Some(canvas) = previous.filter(|_| owned_focus) {
+            let _ = canvas.focus();
+        }
     }
 }
 

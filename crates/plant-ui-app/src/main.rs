@@ -40,6 +40,8 @@ mod startup;
 mod virtual_hole;
 mod virtual_hole_pick;
 mod virtual_hole_session;
+#[cfg(target_arch = "wasm32")]
+mod web_fonts;
 
 use std::collections::{HashMap, HashSet};
 use web_time::{Duration, Instant};
@@ -64,6 +66,7 @@ use egui;
 use logs::Retry;
 use plant_ui::data_publish::{self, State as DataPublishState};
 use plant_ui::fonts;
+use plant_ui::help::product_title;
 use plant_ui::manual_data_publish::{self, State as ManualDataPublishState};
 use plant_ui::model_mutation;
 use plant_ui::model_update::{
@@ -126,9 +129,6 @@ fn main() {
 fn main() {}
 
 #[cfg(target_arch = "wasm32")]
-static WEB_ASSETS_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn preload_font(bytes: Vec<u8>) {
     fonts::set_web_regular_font(bytes);
@@ -173,7 +173,6 @@ pub fn start(canvas: String, config_json: String) -> Result<(), wasm_bindgen::Js
         .apply(plant_ui::ViewportLook::default());
     settings_store::set_browser_look(look);
     let assets_url = config.assets_url.unwrap_or_else(|| "assets".into());
-    let _ = WEB_ASSETS_URL.set(assets_url.clone());
     queue_schedule::listen();
     run(&canvas, assets_url);
     Ok(())
@@ -445,9 +444,9 @@ fn run_gallery(scene: &str) -> eframe::Result {
     let app = gallery::GalleryApp::with_scene(scene);
     // 场景窗口的标题带上场景名：一眼看得出这不是主程序。
     let title = if scene.is_empty() {
-        "rs-plant".to_owned()
+        product_title()
     } else {
-        format!("rs-plant 画廊 · {scene}")
+        format!("{} 画廊 · {scene}", product_title())
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -460,9 +459,8 @@ fn run_gallery(scene: &str) -> eframe::Result {
         options,
         Box::new(move |cc| {
             let (defs, _warnings) = fonts::definitions();
-            let weights_ready = defs.font_data.contains_key(fonts::MEDIUM);
             cc.egui_ctx.set_fonts(defs);
-            set_weight_families_ready(weights_ready);
+            set_weight_families_ready(true);
             theme_tokens::apply(&cc.egui_ctx, &Tokens::of(dark), Density::Standard);
             Ok(Box::new(app))
         }),
@@ -471,7 +469,7 @@ fn run_gallery(scene: &str) -> eframe::Result {
 
 fn run(canvas: &str, asset_root: String) {
     let window = Window {
-        title: "rs-plant".into(),
+        title: product_title(),
         resolution: (1600_u32, 1000_u32).into(),
         ..Default::default()
     };
@@ -789,7 +787,6 @@ fn reply_screenshot_to_egui(captured: On<ScreenshotCaptured>, replies: Query<&Sc
 fn show_app(
     mut contexts: EguiContexts,
     mut app: bevy::prelude::Local<Option<App>>,
-    #[cfg(target_arch = "wasm32")] mut web_font_applied: bevy::prelude::Local<bool>,
     mut view3d: bevy::prelude::ResMut<plant_ui_view3d::View3d>,
     tasks: bevy_wasm_tasks::Tasks,
     windows: bevy::prelude::Query<&Window, bevy::prelude::With<bevy::window::PrimaryWindow>>,
@@ -799,63 +796,16 @@ fn show_app(
     if first_frame {
         attach_inspection(ctx);
         #[cfg(target_arch = "wasm32")]
-        if fonts::has_web_regular_font() {
-            *web_font_applied = true;
-        } else {
-            let ctx_clone = ctx.clone();
-            let assets_url = WEB_ASSETS_URL
-                .get()
-                .cloned()
-                .unwrap_or_else(|| "assets".into());
-            wasm_bindgen_futures::spawn_local(async move {
-                let primary = format!(
-                    "{}/fonts/AlibabaPuHuiTi-2-55-Regular.ttf",
-                    assets_url.trim_end_matches('/')
-                );
-                let fallback = "/assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf".to_owned();
-                let mut candidates = vec![primary];
-                if candidates[0] != fallback {
-                    candidates.push(fallback);
-                }
-                let mut loaded = false;
-                for url in &candidates {
-                    let mut req = ehttp::Request::get(url);
-                    req.timeout = Some(std::time::Duration::from_secs(30));
-                    if let Ok(resp) = crate::http::fetch(req).await {
-                        if resp.ok && fonts::set_web_regular_font(resp.bytes) {
-                            let (defs, _) = fonts::definitions();
-                            ctx_clone.set_fonts(defs);
-                            ctx_clone.request_repaint();
-                            loaded = true;
-                            break;
-                        }
-                    }
-                }
-                if !loaded && !fonts::has_web_regular_font() {
-                    console_warn(&format!(
-                        "常规中文字体加载失败，已尝试: {}",
-                        candidates.join(", ")
-                    ));
-                }
-            });
-        }
+        web_fonts::install(ctx);
     }
     let app = app.get_or_insert_with(|| {
         let (defs, warnings) = fonts::definitions();
-        let weights_ready = defs.font_data.contains_key(fonts::MEDIUM);
         ctx.set_fonts(defs);
         // Bevy 在当前 egui pass 结束后才应用 set_fonts；本帧启用命名字体会直接 panic。
         set_weight_families_ready(false);
         theme_tokens::apply(ctx, &Tokens::light(), Density::Standard);
-        App::new(ctx.clone(), warnings, weights_ready, &tasks)
+        App::new(ctx.clone(), warnings, &tasks)
     });
-    #[cfg(target_arch = "wasm32")]
-    if !*web_font_applied && fonts::has_web_regular_font() {
-        let (defs, _) = fonts::definitions();
-        ctx.set_fonts(defs);
-        ctx.request_repaint();
-        *web_font_applied = true;
-    }
     if !first_frame && app.font_weights_pending {
         app.font_weights_pending = false;
         set_weight_families_ready(true);
@@ -865,8 +815,27 @@ fn show_app(
             app.settings_state.saved.density,
         );
     }
-    if let Some(refno) = view3d.take_picked() {
-        app.handle_cmds(ctx, vec![Cmd::LocateElement(refno)]);
+    app.vm.pick_revision = view3d.pick_revision;
+    app.vm.pick_result = view3d.take_pick_result();
+    if let Some(result) = &mut app.vm.pick_result {
+        // One pass over the local cache, even when many components overlap.
+        let mut wanted: HashMap<_, _> =
+            result.hits.iter_mut().map(|hit| (hit.refno, hit)).collect();
+        for node in app
+            .tree
+            .root_nodes()
+            .chain(app.tree.children.values().flatten())
+        {
+            if wanted.is_empty() {
+                break;
+            }
+            if let Some(hit) = wanted.remove(&node.refno.refno()) {
+                if !node.noun.trim().is_empty() {
+                    hit.noun.clone_from(&node.noun);
+                }
+                hit.name.clone_from(&node.name);
+            }
+        }
     }
     // 装载计时（T0）：帧间隔在取网格进度之前量，落定那一帧也算进「期间」。
     app.tick_load_timing();
@@ -898,6 +867,14 @@ fn show_app(
             .to_owned()
     });
     // 导航历史抄的相机：这一帧的位姿，与下面 `camera_rot` 同拍。
+    app.vm.isolated = view3d.is_isolated();
+    app.vm.measurement_projection = app.vm.measuring.then(|| {
+        (view3d.clip_from_world
+            * bevy::prelude::Mat4::from_scale(bevy::prelude::Vec3::splat(
+                plant_ui_view3d::MODEL_SCALE,
+            )))
+        .to_cols_array_2d()
+    });
     app.camera_pose = Some(view3d.camera_pose);
     // 渲染统计量不量跟着设置里那一格走（HUD 上的「统计」拨的就是它）；值没变时视口那边什么都不做。
     view3d.set_stats_enabled(app.settings_state.saved.viewport_stats);
@@ -905,7 +882,7 @@ fn show_app(
         texture: view3d.texture,
         size: egui::vec2(view3d.size.x as f32, view3d.size.y as f32),
         live: true,
-        measurement_active: false,
+        measurement_active: app.vm.measuring,
         camera_rot: view3d.camera_rot,
         axis_labels: view3d.axis_labels,
         grid_cell_mm: view3d.grid_cell_mm,
@@ -926,7 +903,11 @@ fn show_app(
             })
             .collect(),
         // 视口底色跟着视口此刻生效的外观走（E3D 外观移植计划）：纹理空白处透明，底色由绘制层画。
-        background: look_background(view3d.look()),
+        background: if app.settings_state.saved.e3d_background {
+            look_background(view3d.look())
+        } else {
+            None
+        },
         line_layers: app.line_layers,
         // 渲染统计：关着时视口不量，这里是 `None`，绘制层就不画那块读数。
         stats: view3d.stats().cloned(),
@@ -941,6 +922,12 @@ fn show_app(
             app.ui(ui);
         });
     // 主选中一并下发：E3D 外观把它染 CE 黄，其余选中染 highlight 白。
+    let appearance = &app.settings_state.saved;
+    view3d.set_theme_background((!appearance.e3d_background).then(|| {
+        let palette = appearance.theme.tokens();
+        (palette.viewport_top, palette.viewport_bottom)
+    }));
+    view3d.set_selection_appearance(appearance.selection_appearance);
     view3d.set_selection(app.vm.selection.to_vec(), app.vm.selection.primary());
     // 屏幕缩放一并下发：选中描边的宽度按逻辑点定，高分屏上要乘它。
     view3d.set_pixels_per_point(ctx.pixels_per_point());
@@ -977,7 +964,9 @@ fn show_app(
     let window_px = windows.single().ok().map(|window| window.physical_size());
     for command in app.view3d_commands.drain(..) {
         match command {
-            Cmd::PickViewport(uv) => view3d.pick(uv),
+            Cmd::PickViewport(request) => view3d.request_pick(request),
+            Cmd::PreviewViewport(target) => view3d.preview(target),
+            Cmd::AnchorViewport { world_mm, shift } => view3d.anchor_viewport(world_mm, shift),
             Cmd::HoverViewport(uv) => view3d.hover(uv),
             Cmd::Camera(gesture) => view3d.camera(gesture),
             Cmd::Model(action) => view3d.model(action),
@@ -1233,11 +1222,20 @@ impl TreeModel {
 
     /// 按展开状态 DFS 展平可见行。只在结构变化时调用，绘制层逐帧只读。
     fn flatten(&self, scopes: &HashMap<RefU64, Vec<RefU64>>) -> Vec<TreeRowVm> {
+        self.flatten_cached(scopes, false)
+    }
+
+    fn flatten_cached(
+        &self,
+        scopes: &HashMap<RefU64, Vec<RefU64>>,
+        include_collapsed: bool,
+    ) -> Vec<TreeRowVm> {
         /// `branch` 是走到这一层时头上最近的 BRAN（右键「查看尺寸标注」的靶子，计划 B2）：
         /// 顺着 DFS 往下带，比每行回头爬一遍父链便宜，也不用绘制层自己找父行。
         #[allow(clippy::too_many_arguments)]
         fn walk(
             model: &TreeModel,
+            include_collapsed: bool,
             scopes: &HashMap<RefU64, Vec<RefU64>>,
             parent: Option<RefU64>,
             nodes: &[EleTreeNode],
@@ -1282,12 +1280,13 @@ impl TreeModel {
                 });
                 // 分组让树不再是树：GPSET 的成员里可以有 GPWL / GPSET 自己。已在这条
                 // 路径上的节点再出现时只画这一行、不往下展，数据成环也转得出来。
-                if expandable == Some(true)
+                if (include_collapsed || expandable == Some(true))
                     && let Some(kids) = model.children.get(&refno)
                     && on_path.insert(refno)
                 {
                     walk(
                         model,
+                        include_collapsed,
                         scopes,
                         Some(refno),
                         kids,
@@ -1304,6 +1303,7 @@ impl TreeModel {
         let mut on_path = HashSet::new();
         walk(
             self,
+            include_collapsed,
             scopes,
             None,
             &self.roots,
@@ -1314,6 +1314,7 @@ impl TreeModel {
         );
         walk(
             self,
+            include_collapsed,
             scopes,
             None,
             &self.group_roots,
@@ -2816,7 +2817,6 @@ impl App {
     fn new(
         ctx: egui::Context,
         font_warnings: Vec<String>,
-        font_weights_pending: bool,
         tasks: &bevy_wasm_tasks::Tasks<'_>,
     ) -> Self {
         let startup = settings_store::startup();
@@ -2826,6 +2826,8 @@ impl App {
         if startup.is_none() {
             // 宿主没交底（浏览器端）：服务地址仍旧由 `base_url()` 那条链解出来；三维外观由 `start()` 按站点
             // 默认 + 地址栏覆盖算好交底，没交就是出厂位。
+            #[cfg(target_arch = "wasm32")]
+            settings_store::restore_browser_preferences(&mut adopted);
             adopted.model_api_url = model_update_api::base_url();
             adopted.data_api_url = data_publish_api::base_url();
             if let Some(look) = settings_store::browser_look() {
@@ -2860,6 +2862,7 @@ impl App {
         settings_state.tree_source_lock =
             startup.and_then(|startup| startup.tree_source.lock_notice());
         let tree_full_names = adopted.tree_full_names;
+        let tools = adopted.tools.clone();
         settings_state.adopt(adopted);
         let initial_auth_user = data_publish_api::initial_user();
         let fallback_name = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
@@ -2888,7 +2891,7 @@ impl App {
                 },
                 ..Default::default()
             },
-            state: WorkbenchState::default(),
+            state: WorkbenchState::with_tools(tools),
             model_update: ModelUpdateVm::default(),
             model_update_state: ModelUpdateState::default(),
             rooms_overview: RoomBrowserVm::default(),
@@ -2998,7 +3001,7 @@ impl App {
             checked_mesh_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
             mesh_dir_pick: None,
-            font_weights_pending,
+            font_weights_pending: true,
             sent_viewport_grid: None,
             sent_look: None,
         };
@@ -3041,6 +3044,13 @@ impl App {
                     );
                     self.logs.info(&mut self.vm.logs, msg);
                     self.vm.data_source_ok = true;
+                    if self.vm.project != info.project
+                        || self.mdb != info.mdb
+                        || self.namespace != info.ns
+                    {
+                        self.vm.jobs = Default::default();
+                        self.clear_publish_receipts();
+                    }
                     self.vm.project = info.project;
                     self.desi_dbs = info.db_nums;
                     self.vm.search.scope_dbs = self.desi_dbs.len();
@@ -3055,6 +3065,7 @@ impl App {
                         },
                     );
                     self.mdb = info.mdb;
+                    self.vm.access_point.mdb.clone_from(&self.mdb);
                     self.namespace = info.ns.clone();
                     self.queue_poll.observe_tree(Some(info.observed_at));
                     self.refresh_anchors.clear();
@@ -3395,6 +3406,13 @@ impl App {
                     self.rebuild_room_tree();
                 }
                 data::Evt::SpatialRooms { .. } => {}
+                data::Evt::SpatialRoomCounts { epoch, response } => {
+                    if self.room_tree_actions.accept_counts(epoch)
+                        && self.room_tree.apply_member_counts(response)
+                    {
+                        self.rebuild_room_tree();
+                    }
+                }
                 data::Evt::SpatialRoomTree {
                     epoch,
                     room,
@@ -4447,6 +4465,7 @@ impl App {
                             if let Some(preview) = wizard_preview.as_ref() {
                                 self.queue.remember_manual_preview(preview, &receipt);
                             }
+                            self.vm.jobs.enqueued("模型更新", &receipt);
                             self.logs.info(&mut self.vm.logs, receipt.summary());
                             for warning in &receipt.warnings {
                                 self.logs
@@ -4477,6 +4496,9 @@ impl App {
                 // 尽快出现；失败按 code 分型进日志（`not_found` = 这一档服务端没有这条路由，D9）。
                 data::Evt::ModelRebuild { dbnum, result } => match result {
                     Ok(receipt) => {
+                        self.vm
+                            .jobs
+                            .track("整库重算", receipt.dbnum, &receipt.task_id);
                         self.logs.info(&mut self.vm.logs, receipt.summary());
                         self.poll_queue_now();
                     }
@@ -4728,10 +4750,7 @@ impl App {
                     {
                         self.data_publish_state.mark_preview_stale(&request);
                     }
-                    self.data_publish_state.submitting = false;
-                    self.data_publish_state.delete_confirmation_open = false;
-                    self.data_publish_state.pending_request = None;
-                    self.data_publish_state.deletion_candidates.clear();
+                    self.data_publish_state.finish_publish(result.is_ok());
                     #[cfg(target_arch = "wasm32")]
                     let result = result.map(|mut response| {
                         // 网页端只把未能自动打开的地址带回表单，不再异步弹窗。
@@ -4769,10 +4788,11 @@ impl App {
                     .adopt_preview(epoch, result.map_err(|e| logs::error_chain(&e))),
                 data::Evt::DataHandover(evt) => self.settle_data_handover(ctx, evt),
                 data::Evt::RoomCodePublish(result) => {
-                    self.manual_data_publish_state.submitting = false;
+                    self.manual_data_publish_state
+                        .finish_publish(result.is_ok());
                     self.handle_publish_result(
                         ctx,
-                        "手动提资接口",
+                        "手动提资",
                         "/send_room_code_to_data_center",
                         result,
                     );
@@ -4867,8 +4887,14 @@ impl App {
         endpoint: &str,
         result: anyhow::Result<data_publish_api::SubmitResult>,
     ) {
+        if result.is_err() {
+            self.vm
+                .jobs
+                .receipt(label, false, "服务未确认提交成功，详见日志");
+        }
         match result {
             Ok(response) => {
+                self.vm.jobs.receipt(label, true, &response.message);
                 let mut message = format!("{label} 已提交（{endpoint}）：{}", response.message);
                 if let Some(login_url) = response.login_url.filter(|url| !url.trim().is_empty()) {
                     message.push_str(&format!("；登录地址：{login_url}"));
@@ -5146,10 +5172,26 @@ impl App {
             match cmd {
                 Cmd::SelectElement(refno) => self.select(refno),
                 Cmd::SetSelection(selection) => self.set_selection(selection),
+                Cmd::ChooseViewport { refno, append } => {
+                    if append {
+                        let mut selection = self.vm.selection.clone();
+                        selection.append(refno);
+                        self.set_selection(selection);
+                        dirty |= matches!(self.reveal_tree(refno, false, false), Locate::Ready);
+                    } else {
+                        dirty |= matches!(self.locate(refno, false), Locate::Ready);
+                    }
+                }
                 // 日志行上点元素名过来的定位。祖先链要现查时这一帧还没什么可展平的，
                 // 但选中与属性已经换过去了，界面不会看着像没反应。
                 Cmd::LocateElement(refno) => {
                     dirty |= matches!(self.locate(refno, false), Locate::Ready);
+                }
+                Cmd::FilterTree(query) => {
+                    if self.vm.tree_filter != query {
+                        self.vm.tree_filter = query;
+                        dirty |= matches!(self.vm.tree, TreeVm::Ready(_));
+                    }
                 }
                 Cmd::ToggleExpand(refno) => {
                     if self.tree.expanded.remove(&refno) {
@@ -5346,17 +5388,60 @@ impl App {
                     };
                     self.vm.search = search;
                 }
-                Cmd::OpenProjectPicker => self.project_picker_state.open = true,
-                Cmd::LoadProject(_) => self.project_picker_state.open = false,
+                Cmd::OpenProjectPicker => self.project_picker_state.open(),
+                Cmd::LoadProject(_) => {
+                    self.logs
+                        .warn(&mut self.vm.logs, "此部署由服务端指定项目，未切换数据源");
+                }
                 Cmd::OpenSettings => self.settings_state.open(),
+                Cmd::ToggleCommandSplit => self.state.toggle_command_split(),
+                Cmd::ToggleQueueHeight => self.state.toggle_queue_height(),
+                Cmd::TrackTask { task_id, dbnum } => {
+                    self.vm.jobs.track("设计库任务", dbnum, &task_id);
+                    self.state.focus(Pane::Jobs);
+                }
+                Cmd::RevealTask(id) => self.state.reveal_task(id),
+                Cmd::SaveTools(tools) => {
+                    self.settings_state.set_tools(*tools);
+                    let saved = self.settings_state.saved.clone();
+                    self.persist_settings(&saved);
+                }
+                Cmd::ToggleTheme => {
+                    let mut next = self.settings_state.saved.clone();
+                    next.theme = match next.theme {
+                        settings::Theme::Light => settings::Theme::Dark,
+                        settings::Theme::Dark => settings::Theme::Light,
+                    };
+                    theme_tokens::apply(ctx, &next.theme.tokens(), next.density);
+                    self.settings_state.set_theme(next.theme);
+                    self.persist_settings(&next);
+                    ctx.request_repaint();
+                }
                 Cmd::OpenHelp => self.help_state.open_help(),
                 Cmd::OpenAbout => {
                     self.help_state.open_about();
                     self.request_service_versions();
                 }
                 Cmd::RefreshVersions => self.request_service_versions(),
-                Cmd::OpenDataPublish => self.data_publish_state.open = true,
-                Cmd::OpenManualDataPublish => self.manual_data_publish_state.open = true,
+                Cmd::OpenDataPublish | Cmd::OpenManualDataPublish
+                    if self.data_handover_state.form.submitting
+                        || self.data_handover_state.form.delete_confirmation_open
+                        || self.data_publish_state.submitting
+                        || self.data_publish_state.delete_confirmation_open
+                        || self.manual_data_publish_state.submitting =>
+                {
+                    self.logs
+                        .warn(&mut self.vm.logs, "请先完成当前提资确认或等待提交结果");
+                }
+                Cmd::OpenDataPublish => {
+                    self.manual_data_publish_state.open = false;
+                    self.data_publish_state.open = true;
+                }
+                Cmd::OpenManualDataPublish => {
+                    self.data_handover_state.open = false;
+                    self.data_publish_state.open = false;
+                    self.manual_data_publish_state.open = true;
+                }
                 Cmd::DataHandover(action) => self.apply_data_handover(action),
                 #[cfg(target_arch = "wasm32")]
                 Cmd::SubmitDataPublish(request) if !sim::enabled() => {
@@ -5377,7 +5462,10 @@ impl App {
                         })
                         .is_err()
                     {
-                        self.data_publish_state.submitting = false;
+                        self.data_publish_state.finish_publish(false);
+                        self.vm
+                            .jobs
+                            .receipt("普通提资", false, "数据请求线程不可用");
                         self.logs.error(
                             &mut self.vm.logs,
                             "提交数据发布请求失败",
@@ -5473,7 +5561,10 @@ impl App {
                         })
                         .is_err()
                     {
-                        self.manual_data_publish_state.submitting = false;
+                        self.manual_data_publish_state.finish_publish(false);
+                        self.vm
+                            .jobs
+                            .receipt("手动提资", false, "数据请求线程不可用");
                         self.logs.error(
                             &mut self.vm.logs,
                             "手动提资请求发送失败",
@@ -5674,6 +5765,7 @@ impl App {
                     });
                 }
                 Cmd::ReconnectQueueFeed => self.reopen_queue_feed(ctx),
+                Cmd::PreviewRoom(room) => self.request_room(room, RoomTarget::Pane),
                 Cmd::FocusRoom(room) => dirty |= self.focus_room(room),
                 Cmd::ShowRoomModel(room) => {
                     self.show_room_model(room);
@@ -5705,6 +5797,8 @@ impl App {
                 Cmd::SetViewportStats(on) => self.set_viewport_stats(on),
                 Cmd::FocusPane(pane) => self.state.focus(pane),
                 Cmd::ToggleDock(side) => self.state.toggle_dock(side),
+                Cmd::ToggleFocusView => self.state.toggle_focus(),
+                Cmd::ResetWorkbenchLayout => self.state.reset_layout(),
                 Cmd::OpenRoomBrowser => {
                     self.room_browser_state.open = true;
                     // 全表在途时只开窗不重发：这查询几十秒级，叠一份是纯浪费。
@@ -5746,6 +5840,9 @@ impl App {
                         ctx.request_repaint_after(Duration::from_millis(400));
                     }
                     dirty = true;
+                }
+                Cmd::Model(plant_ui::ModelAction::ToggleMeasure) => {
+                    self.vm.measuring = !self.vm.measuring;
                 }
                 Cmd::Model(action) => {
                     match action {
@@ -5795,9 +5892,14 @@ impl App {
                         // 隔离/恢复不写树的 pending 方向账——真实可见性会沿
                         // render_dirty 那条既有链路流回眼睛（ADR-0016）。
                         plant_ui::ModelAction::ExitIsolate => {
+                            let camera = self.room_view.return_camera();
                             self.leave_room_view();
                             self.view3d_commands
                                 .push(Cmd::Model(plant_ui::ModelAction::ExitIsolate));
+                            if let Some(pose) = camera {
+                                self.supersede_camera_intents();
+                                self.view3d_commands.push(Cmd::RestoreCamera(pose));
+                            }
                         }
                         action => self.view3d_commands.push(Cmd::Model(action)),
                     }
@@ -5811,6 +5913,8 @@ impl App {
                 }
                 command @ (Cmd::PickViewport(_)
                 | Cmd::HoverViewport(_)
+                | Cmd::PreviewViewport(_)
+                | Cmd::AnchorViewport { .. }
                 | Cmd::Camera(_)
                 | Cmd::ResizeViewport(_)
                 | Cmd::SetViewportGrid(_)
@@ -6112,6 +6216,10 @@ impl App {
     /// 接着发。这时返回同样是空，调用方照旧把目标交给查询那一路——查空那一臂认得排着队的，
     /// 不标「未加载」。
     fn begin_auto_generate(&mut self, targets: Vec<RefU64>, reason: String) -> Vec<RefU64> {
+        // This gate covers empty records, a cached negative result and a late probe.
+        if !self.settings_state.saved.generate_on_display {
+            return Vec::new();
+        }
         let targets: Vec<RefU64> = targets
             .into_iter()
             .filter(|target| !self.auto_generate_attempted.contains(target))
@@ -6535,6 +6643,13 @@ impl App {
                 }
             }
         }
+        let background = outcomes
+            .iter()
+            .filter(|(_, r)| matches!(generate_outcome(r), GenerateOutcome::Background))
+            .count();
+        self.vm
+            .jobs
+            .generation(&run.label, display.len(), failures.len(), background);
         self.mutation = if failures.is_empty() {
             None
         } else {
@@ -7077,13 +7192,47 @@ impl App {
 
     /// 换一整个选择集。属性只跟主选中，主选中没变就不重新查——
     /// Ctrl 点掉一个非主选中的元素时选择集变了而主选中没变，那一下不该打库。
+    fn refresh_selection_summary(&mut self) {
+        self.vm.selection_summary = if self.vm.selection.len() > 1 {
+            // Index once for Ctrl+F → 全选 rather than walking the tree for each row.
+            let selected: HashSet<_> = self.vm.selection.iter().collect();
+            let mut nodes = HashMap::with_capacity(selected.len());
+            for node in self
+                .tree
+                .root_nodes()
+                .chain(self.tree.children.values().flatten())
+            {
+                let id = node.refno.refno();
+                if selected.contains(&id) {
+                    nodes.entry(id).or_insert(node);
+                }
+            }
+            self.vm
+                .selection
+                .iter()
+                .map(|refno| {
+                    let node = nodes.get(&refno);
+                    plant_ui::vm::SelectionSummary {
+                        refno,
+                        name: node.map_or_else(|| refno.to_string(), |n| n.name.clone()),
+                        noun: node.map(|n| n.noun.clone()).unwrap_or_default(),
+                        dbnum: self.tree.dbnum_of(refno),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // 视口右键菜单的尺寸标注靶子跟着主选中走（计划 B2）。
+    }
+
     fn set_selection(&mut self, selection: Selection) {
         if self.vm.selection == selection {
             return;
         }
         let before = self.vm.selection.primary();
         self.vm.selection = selection;
-        // 视口右键菜单的尺寸标注靶子跟着主选中走（计划 B2）。
+        self.refresh_selection_summary();
         self.sync_selection_branch();
         if before != self.vm.selection.primary() {
             self.clear_room_xray();
@@ -8138,9 +8287,14 @@ impl App {
         self.sync_update_notice();
     }
 
-    fn reset_for_reconnect(&mut self) {
+    fn clear_publish_receipts(&mut self) {
         self.data_handover_state.endpoint_changed();
         self.data_publish_state.endpoint_changed();
+        self.manual_data_publish_state.clear_receipt();
+    }
+
+    fn reset_for_reconnect(&mut self) {
+        self.clear_publish_receipts();
         self.drop_stale_handover_check();
         self.clear_room_xray();
         self.room_panel_cache.clear();
@@ -8168,10 +8322,17 @@ impl App {
         self.model_progress_until = None;
         self.pending_room_frame = None;
         self.vm.model_load = None;
+        self.vm.measuring = false;
+        self.vm.pick_result = None;
+        self.vm.selection_summary.clear();
+        self.state.end_tree_filter();
+        self.vm.tree_filter.clear();
+        self.vm.tree_matches.clear();
         self.tree = TreeModel::default();
         self.tube_visibility.clear();
         self.tube_pending.clear();
         self.vm.data_source_ok = false;
+        self.vm.jobs = Default::default();
         self.vm.project.clear();
         self.mdb.clear();
         self.namespace.clear();
@@ -8352,8 +8513,21 @@ impl App {
             &self.model_scopes,
             &self.tree.visibility,
         );
-        self.vm.tree = TreeVm::Ready(self.tree.flatten(&self.model_scopes));
+        self.vm.tree_matches.clear();
+        self.vm.tree = if self.vm.tree_filter.trim().is_empty() {
+            TreeVm::Ready(self.tree.flatten(&self.model_scopes))
+        } else {
+            let (rows, matches) = workbench::tree::filtered_rows(
+                self.tree.flatten_cached(&self.model_scopes, true),
+                &self.vm.tree_filter,
+            );
+            self.vm.tree_matches = matches;
+            TreeVm::Ready(rows)
+        };
         self.vm.element_count = self.tree.element_count();
+        if self.vm.selection.len() > 1 {
+            self.refresh_selection_summary();
+        }
         // 树变了，主选中头上的 BRAN 可能这才加载到（视口拾取 -> 定位 -> 祖先落地）。
         self.sync_selection_branch();
         // 同理，主选中那一行这才展开出来、认得出是 PANEL 的话，房间 X-Ray 补查一次。
@@ -10061,6 +10235,18 @@ mod tests {
     /// （需求口径）。钉住五处接线：显示方向才发探针与默认生成（隐藏只查不生）；库级
     /// 结论「没有模型」直接进生成不绕 records；查空先试生成、发不出去才收
     /// 「未加载」；每 refno 每会话只自动一发；自动趟尊重生成期间翻成隐藏的方向。
+    #[test]
+    fn display_is_read_only_until_automatic_generation_is_explicitly_enabled() {
+        assert!(!plant_ui::settings::Settings::default().generate_on_display);
+        let source = include_str!("main.rs");
+        let begin = source.split_once("fn begin_auto_generate(").unwrap().1;
+        let gate = begin
+            .find("if !self.settings_state.saved.generate_on_display")
+            .unwrap();
+        assert!(gate < begin.find("self.queue_auto_generate(").unwrap());
+        assert!(gate < begin.find("self.start_auto_generate(").unwrap());
+    }
+
     #[test]
     fn display_regenerates_when_dbnum_has_no_model() {
         let source = include_str!("main.rs");
@@ -12694,7 +12880,14 @@ impl App {
     fn refresh_mesh_dir_status(&mut self) {}
     fn browse_mesh_dir(&mut self) {}
     fn poll_mesh_dir_pick(&mut self, _ctx: &egui::Context) {}
-    fn persist_settings(&mut self, _saved: &settings::Settings) {}
+    fn persist_settings(&mut self, saved: &settings::Settings) {
+        if !settings_store::save_browser_preferences(saved) {
+            self.logs.warn(
+                &mut self.vm.logs,
+                "浏览器未允许保存偏好，本次设置仅在当前页面生效".to_owned(),
+            );
+        }
+    }
 }
 
 impl App {
@@ -12731,7 +12924,42 @@ impl App {
             self.sent_look = Some(look);
             self.view3d_commands.push(Cmd::SetViewportLook(look));
         }
-        let mut cmds = workbench::show(ui, &t, d, &self.vm, &self.queue, &mut self.state);
+        // Route cancellation before the canvas, otherwise the same Esc may
+        // also stop measurement, close a filter or change the active selection.
+        if (self.manual_data_publish_state.open
+            || self.data_publish_state.open
+            || self.data_handover_state.open)
+            && !self.project_picker_state.open
+            && !self.settings_state.open
+            && !self.help_state.help_open
+            && !self.help_state.about_open
+            && !self.room_browser_state.open
+            && !self.model_update_state.open
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|mem| mem.top_modal_layer().is_none())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if self.manual_data_publish_state.open {
+                self.manual_data_publish_state.cancel_requested = true;
+            } else if self.data_publish_state.open {
+                self.data_publish_state.cancel_top();
+            } else {
+                self.data_handover_state.cancel_top();
+            }
+        }
+        let picker_open = self.project_picker_state.open;
+        let picker_commands =
+            project_picker::show(ui.ctx(), &t, d, &mut self.project_picker_state, &self.vm);
+        let mut cmds = if picker_open {
+            // Keep the scene painted, but don't route background gestures or shortcuts.
+            ui.scope(|ui| {
+                ui.disable();
+                workbench::show(ui, &t, d, &self.vm, &self.queue, &mut self.state);
+            });
+            picker_commands
+        } else {
+            workbench::show(ui, &t, d, &self.vm, &self.queue, &mut self.state)
+        };
         cmds.extend(data_publish::show(
             ui.ctx(),
             &t,
@@ -12758,6 +12986,7 @@ impl App {
             ui.ctx(),
             &t,
             d,
+            &self.vm.project,
             &mut self.manual_data_publish_state,
         ));
         cmds.extend(model_update::show(
@@ -12801,12 +13030,6 @@ impl App {
             &self.rooms_overview,
             &mut self.room_browser_state,
         ));
-        cmds.extend(project_picker::show(
-            ui.ctx(),
-            &t,
-            d,
-            &mut self.project_picker_state,
-        ));
         self.refresh_mesh_dir_status();
         let saved = settings::show(ui.ctx(), &t, d, &mut self.settings_state);
         cmds.extend(plant_ui::help::show(
@@ -12831,6 +13054,9 @@ impl App {
         }
         if let Some(saved) = saved {
             theme_tokens::apply(ui.ctx(), &saved.theme.tokens(), saved.density);
+            if !saved.generate_on_display && !self.auto_generate_queue.is_empty() {
+                self.discard_auto_generate_queue("已关闭显示时自动补齐模型");
+            }
             let moved = self.model_api_url != saved.model_api_url;
             let data_moved = self.data_api_url != saved.data_api_url;
             self.model_api_url = saved.model_api_url.clone();
@@ -12874,8 +13100,8 @@ impl App {
                 self.vm.versions.data_service_error = None;
             }
             if moved || data_moved {
-                self.data_handover_state.endpoint_changed();
-                self.data_publish_state.endpoint_changed();
+                self.vm.jobs = Default::default();
+                self.clear_publish_receipts();
                 self.drop_stale_handover_check();
                 self.request_service_versions();
             }

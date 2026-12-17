@@ -605,6 +605,7 @@ pub enum Cmd {
     LocateElement(aios_core::RefU64),
     /// 展开 / 折叠模型树节点；子层未加载时由 App 侧懒加载。
     ToggleExpand(aios_core::RefU64),
+    FilterTree(String),
     /// 属性面板提交了一次改值（回车或失焦）。`attr` 是真实属性名，
     /// `value` 是已按类型校验过的显示串。
     EditAttr {
@@ -619,6 +620,8 @@ pub enum Cmd {
     Reconnect,
     RetryProps(aios_core::RefU64),
     RetryRooms(aios_core::RefU64),
+    /// 只读取房间详情，不改变主选中、相机或可见集合。
+    PreviewRoom(aios_core::RefU64),
     /// 房间视图（`CONTEXT.md`「房间视图」）：隔离这间房的成员，把房间体画成半透明，相机对准
     /// 房间体，同时把这间房的详情填进「房间」页签。
     ///
@@ -691,6 +694,8 @@ pub enum Cmd {
     /// dock 布局是界面自身的状态而非数据，所以这条不进 Vm：宿主转手交给
     /// `WorkbenchState`（与 `FocusPane` 同一路），由绘制层按可见性重建 dock。
     ToggleDock(workbench::DockSide),
+    ToggleFocusView,
+    ResetWorkbenchLayout,
     /// 清空日志缓冲。
     ClearLogs,
     /// 提交一条命令；解析与执行由宿主负责。
@@ -722,9 +727,18 @@ pub enum Cmd {
     SetBackgroundMonitoring(bool),
     /// 打开设置任务窗。
     OpenSettings,
+    ToggleTheme,
+    SaveTools(Box<workbench::ribbon::Preferences>),
+    ToggleCommandSplit,
+    ToggleQueueHeight,
+    TrackTask {
+        task_id: String,
+        dbnum: u32,
+    },
+    RevealTask(String),
     /// 打开帮助与快捷键指引窗口。
     OpenHelp,
-    /// 打开「关于 布置平台」窗口并刷新前后端版本信息。
+    /// 打开「关于 三维布置平台」窗口并刷新前后端版本信息。
     OpenAbout,
     /// 手动刷新模型后端与数据服务版本信息。
     RefreshVersions,
@@ -807,7 +821,18 @@ pub enum Cmd {
     ReconnectQueueFeed,
     /// 点击三维视口；坐标是离屏渲染纹理的归一化 UV。
     /// 测量态下宿主把它当取点，否则当模型拾取——判断哪一种归宿主。
-    PickViewport([f32; 2]),
+    PickViewport(vm::PickRequest),
+    /// A confirmed viewport choice. A preview never edits the selection.
+    ChooseViewport {
+        refno: RefU64,
+        append: bool,
+    },
+    PreviewViewport(Option<RefU64>),
+    /// Keep a selected world point under the pointer when the inspector opens.
+    AnchorViewport {
+        world_mm: [f32; 3],
+        shift: f32,
+    },
     /// 指针掠过三维视口；坐标同 [`Self::PickViewport`]。`None` = 指针离开视口或落在浮层上。
     ///
     /// 与 `PickViewport` 分开：悬停是连续动作（E3D 的 active 预选色），拾取是一次性语义动作。

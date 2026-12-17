@@ -2025,8 +2025,16 @@ pub(crate) fn urlencode(value: &str) -> String {
 
 /// 无 body 的 GET。`spatial_api` 的两条房间树路由也走它（同一台服务、同一套超时与错误包封）。
 pub(crate) async fn get<T: DeserializeOwned>(base: &str, path: &str) -> anyhow::Result<T> {
+    get_with_timeout(base, path, Duration::from_secs(15)).await
+}
+
+pub(crate) async fn get_with_timeout<T: DeserializeOwned>(
+    base: &str,
+    path: &str,
+    timeout: Duration,
+) -> anyhow::Result<T> {
     let mut req = ehttp::Request::get(format!("{base}{path}"));
-    req.timeout = Some(Duration::from_secs(15));
+    req.timeout = Some(timeout);
     let response = crate::http::fetch(req)
         .await
         .map_err(transport)
@@ -3256,6 +3264,18 @@ mod tests {
             .expect("tokio runtime");
 
         rt.block_on(async {
+            // 与应用启动一致，先读取各服务声明的能力，线框取回只查缓存。
+            for base in [&ams_url, &aps_url] {
+                let health = service_health(base)
+                    .await
+                    .unwrap_or_else(|err| panic!("读取 {base} 的服务能力失败: {err}"));
+                assert_eq!(
+                    health.capabilities.model_lines,
+                    Some(true),
+                    "{base} 未声明支持 model_lines"
+                );
+            }
+
             // 1. ams251007 (31,618 REFGLN grid lines)
             let grid_root = RefU64::from_two_nums(2013287551, 1);
             let grid_batches = model_lines(&ams_url, &[grid_root], "", "", "")

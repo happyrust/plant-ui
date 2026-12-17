@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>rs-plant</title>
+    <title>三维布置平台 V1.0</title>
     <style>
       html, body, canvas { width: 100%; height: 100%; margin: 0; overflow: hidden; }
       body { background: #111827; }
@@ -16,16 +16,20 @@
       #rs-plant-loading .bar > i { display: block; height: 100%; width: 0; background: #3b82f6; transition: width 120ms linear; }
       #rs-plant-loading.indeterminate .bar > i { width: 30%; animation: rs-plant-slide 1.2s ease-in-out infinite; }
       #rs-plant-loading.failed .bar > i { background: #ef4444; width: 100%; animation: none; }
-      #rs-plant-loading .label { font-variant-numeric: tabular-nums; }
+      #rs-plant-loading .label { max-width: min(90vw, 540px); overflow-wrap: anywhere; text-align: center; font-variant-numeric: tabular-nums; }
+      #rs-plant-loading button { padding: 7px 18px; border: 0; border-radius: 4px; background: #2563eb; color: white; font: inherit; cursor: pointer; }
       @keyframes rs-plant-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
     </style>
   </head>
   <body>
     <canvas id="rs-plant"></canvas>
-    <div id="rs-plant-loading" role="status"><div class="title">rs-plant</div><div class="bar"><i></i></div><div class="label">&#x6B63;&#x5728;&#x52A0;&#x8F7D;&hellip;</div></div>
+    <div id="rs-plant-loading" role="status">
+      <div class="title">三维布置平台 V1.0</div>
+      <div class="bar"><i></i></div>
+      <div class="label">正在加载…</div>
+      <button type="button" hidden>重新加载</button>
+    </div>
     <script type="module">
-      import init, { preload_font, start } from "./pkg/rs-plant.js";
-
       // 鼠标侧键（button 3 / 4）归应用的导航历史，不让浏览器拿去做页面后退 / 前进。
       // Chrome 是在侧键松开那一下决定翻页的，只看 pointerup / mouseup 有没有被取消；
       // winit 只取消 pointerdown（那一下顺带压掉了兼容的 mouseup），所以松开这一下要在这里补上。
@@ -43,39 +47,48 @@
       const loadingBar = loading.querySelector(".bar > i");
       const loadingLabel = loading.querySelector(".label");
       const mb = (n) => (n / 1048576).toFixed(1) + " MB";
-      addEventListener("unhandledrejection", (event) => {
-        loading.classList.remove("indeterminate", "done");
-        loading.classList.add("failed");
-        loadingLabel.textContent = "加载失败：" + (event.reason?.message ?? event.reason);
-      });
+      const retry = loading.querySelector("button");
+      retry.addEventListener("click", () => location.reload());
+      const startup = new AbortController();
 
       // 边下载边统计字节数，再把同一条流包成 Response 交给 init，保留 instantiateStreaming 的流式编译。
       async function loadWasm() {
-        const response = await fetch(new URL("./pkg/rs-plant_bg.wasm", import.meta.url));
-        if (!response.ok) throw new Error("rs-plant_bg.wasm: HTTP " + response.status);
+        const [{ default: init, start }, response] = await Promise.all([
+          import("./pkg/rs-plant.js").catch((cause) => {
+            throw new Error("启动脚本加载失败", { cause });
+          }),
+          fetch(new URL("./pkg/rs-plant_bg.wasm", import.meta.url), { signal: startup.signal }),
+        ]);
+        startup.signal.throwIfAborted();
+        if (!response.ok) throw new Error("应用模块 HTTP " + response.status);
         // 带 Content-Encoding（如 .br 预压缩）时 Content-Length 是压缩后大小，而流读出的是解压后字节，无法算百分比。
         const encoding = response.headers.get("content-encoding");
-        const total = encoding && encoding !== "identity" ? 0 : Number(response.headers.get("content-length")) || 0;
+        const compressed = encoding && encoding !== "identity";
+        const total = compressed ? 0 : Number(response.headers.get("content-length")) || 0;
         if (!total) loading.classList.add("indeterminate");
         let loaded = 0;
         const counted = response.body.pipeThrough(new TransformStream({
           transform(chunk, controller) {
+            startup.signal.throwIfAborted();
             loaded += chunk.byteLength;
             if (total) {
               const ratio = Math.min(loaded / total, 1);
               loadingBar.style.width = (ratio * 100).toFixed(1) + "%";
               loadingLabel.textContent = "正在下载 " + Math.round(ratio * 100) + "%（" + mb(loaded) + " / " + mb(total) + "）";
             } else {
-              loadingLabel.textContent = "正在下载 " + mb(loaded);
+              loadingLabel.textContent = (compressed ? "正在下载，已解压 " : "正在下载 ") + mb(loaded);
             }
             controller.enqueue(chunk);
           },
           flush() {
+            startup.signal.throwIfAborted();
+            loadingBar.style.width = "";
             loading.classList.add("indeterminate");
             loadingLabel.textContent = "正在初始化…";
           },
         }));
         await init({ module_or_path: new Response(counted, { headers: { "content-type": "application/wasm" } }) });
+        return start;
       }
 
       function dismissLoading() {
@@ -87,8 +100,8 @@
 
       async function loadConfig() {
         const [legacyResponse, currentResponse] = await Promise.all([
-          fetch("/assets/config/e3d.project.ron", { cache: "no-store" }),
-          fetch("./config.json", { cache: "no-store" }),
+          fetch("/assets/config/e3d.project.ron", { cache: "no-store", signal: startup.signal }),
+          fetch("./config.json", { cache: "no-store", signal: startup.signal }),
         ]);
         if (legacyResponse.ok) {
           if (!currentResponse.ok && currentResponse.status !== 404) {
@@ -129,61 +142,21 @@
         return current;
       }
 
-      function isValidFontBytes(bytes) {
-        if (!bytes || bytes.length < 12) return false;
-        const b0 = bytes[0], b1 = bytes[1], b2 = bytes[2], b3 = bytes[3];
-        if (b0 === 0x00 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) return true;
-        const tag = String.fromCharCode(b0, b1, b2, b3);
-        return tag === "OTTO" || tag === "true" || tag === "ttcf";
+      // 常用中文、三档字重、等宽字和图标都在 WASM 内，启动无需等待独立字体请求。
+      try {
+        const [config, start] = await Promise.all([loadConfig(), loadWasm()]);
+        loadingLabel.textContent = "正在启动…";
+        start("#rs-plant", JSON.stringify(config));
+        dismissLoading();
+      } catch (error) {
+        startup.abort();
+        loading.classList.remove("indeterminate");
+        loading.classList.add("failed");
+        loadingBar.style.width = "";
+        loadingLabel.textContent = "加载失败：" + (error?.message ?? error);
+        retry.hidden = false;
+        console.error(error);
       }
-
-      async function loadFontFrom(url) {
-        try {
-          const response = await fetch(url);
-          if (!response.ok) {
-            console.warn(`font fetch HTTP ${response.status}: ${url}`);
-            return null;
-          }
-          const contentType = (response.headers.get("content-type") || "").toLowerCase();
-          if (contentType.includes("text/html") || contentType.includes("application/json")) {
-            console.warn(`font fetch unexpected content-type (${contentType}): ${url}`);
-            return null;
-          }
-          const bytes = new Uint8Array(await response.arrayBuffer());
-          if (!isValidFontBytes(bytes)) {
-            console.warn(`font payload invalid SFNT header (${bytes.length} bytes): ${url}`);
-            return null;
-          }
-          return bytes;
-        } catch (error) {
-          console.warn(`font fetch failed (${url}):`, error);
-          return null;
-        }
-      }
-
-      const defaultFontPromise = loadFontFrom("./assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf");
-      const [config] = await Promise.all([loadConfig(), loadWasm()]);
-      const customAssetsUrl = typeof config.assets_url === "string"
-        ? config.assets_url.trim().replace(/\/+$/, "")
-        : "";
-      let fontBytes = null;
-      if (
-        customAssetsUrl &&
-        customAssetsUrl !== "assets" &&
-        customAssetsUrl !== "./assets" &&
-        customAssetsUrl !== "/assets"
-      ) {
-        fontBytes = await loadFontFrom(`${customAssetsUrl}/fonts/AlibabaPuHuiTi-2-55-Regular.ttf`);
-      }
-      if (!fontBytes) {
-        fontBytes = await defaultFontPromise;
-      }
-      if (fontBytes) {
-        preload_font(fontBytes);
-      }
-      loadingLabel.textContent = "正在启动…";
-      start("#rs-plant", JSON.stringify(config));
-      dismissLoading();
     </script>
   </body>
 </html>

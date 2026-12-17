@@ -1099,7 +1099,7 @@ mod tests {
                     line: false,
                     room_shell: false,
                 },
-                ModelPickTarget { refno },
+                ModelPickTarget { refno, noun: Default::default() },
                 ChildOf(parent),
             ))
             .id()

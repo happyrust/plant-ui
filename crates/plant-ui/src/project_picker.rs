@@ -43,91 +43,178 @@ impl State {
             selected,
         }
     }
+
+    pub fn open(&mut self) {
+        self.selected = default_index(&self.entries);
+        self.open = true;
+    }
 }
 
-pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> Vec<Cmd> {
+pub fn show(
+    ctx: &egui::Context,
+    t: &Tokens,
+    d: Density,
+    state: &mut State,
+    vm: &crate::vm::WorkbenchVm,
+) -> Vec<Cmd> {
     if !state.open {
         return Vec::new();
     }
-
-    let mut cmds = Vec::new();
-    egui::Window::new("选择项目")
-        .id(egui::Id::unique("plant-project-picker"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([860.0, 620.0])
-        .min_size([620.0, 440.0])
+    let fixed = state.entries.is_empty();
+    let mut close = false;
+    let mut confirm = false;
+    let size = ctx.content_rect().size();
+    let frame = egui::Frame::new()
+        .corner_radius(8.)
+        .fill(t.bg_panel)
+        .stroke(egui::Stroke::new(1., t.border))
+        .inner_margin(egui::Margin::same(d.px(14.) as i8));
+    let response = egui::Modal::new(egui::Id::unique("plant-project-picker"))
+        .frame(frame)
         .show(ctx, |ui| {
-            ui.label(
-                RichText::new(format!("{} 个可用项目配置", state.entries.len()))
-                    .color(t.text_muted),
+            ui.set_width(
+                (size.x - d.px(60.)).clamp(d.px(136.), d.px(if fixed { 404. } else { 620. })),
             );
+            ui.spacing_mut().item_spacing.y = d.px(8.);
+            ui.horizontal(|ui| {
+                ui.heading(if fixed {
+                    "当前项目"
+                } else {
+                    "选择项目"
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close |= ui
+                        .add(widgets::tool_btn(t, d, egui_phosphor::regular::X, false))
+                        .on_hover_text("关闭  Esc")
+                        .clicked();
+                });
+            });
             ui.separator();
-            if state.entries.is_empty() {
-                ui.colored_label(t.warn, "未找到可加载的项目配置。");
-            }
             ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .max_height(ui.available_height() - 54.0)
+                .max_height((size.y - d.px(158.)).clamp(d.px(52.), d.px(418.)))
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for (index, entry) in state.entries.iter().enumerate() {
-                        let selected = index == state.selected;
-                        let response = egui::Frame::group(ui.style())
-                            .fill(if selected { t.accent_bg } else { t.bg_elevated })
+                    if fixed {
+                        egui::Grid::new("current-project-info")
+                            .num_columns(2)
+                            .spacing(egui::vec2(d.px(18.), d.px(8.)))
+                            .max_col_width((ui.available_width() - d.px(82.)).max(d.px(60.)))
                             .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(&entry.project)
-                                                .strong()
-                                                .color(t.text_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "项目号 {} · MDB {}",
-                                                entry.code, entry.mdb
-                                            ))
-                                            .monospace()
-                                            .color(t.text_muted),
-                                        );
-                                    });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(&entry.asset_path)
-                                                    .monospace()
-                                                    .small()
-                                                    .color(t.text_muted),
-                                            );
-                                        },
+                                for (label, value) in [
+                                    ("项目", &vm.project),
+                                    ("项目号", &vm.project_code),
+                                    ("MDB", &vm.access_point.mdb),
+                                ] {
+                                    ui.colored_label(t.text_muted, label);
+                                    ui.add(
+                                        egui::Label::new(if value.is_empty() {
+                                            "暂无信息"
+                                        } else {
+                                            value.as_str()
+                                        })
+                                        .selectable(true)
+                                        .wrap(),
                                     );
-                                });
-                            })
-                            .response
-                            .interact(egui::Sense::click());
-                        if response.clicked() {
-                            state.selected = index;
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(d.px(6.));
+                        ui.label(
+                            RichText::new(
+                                "当前部署由服务端指定项目。需要切换时，请在部署配置中更改项目。",
+                            )
+                            .color(t.text_secondary),
+                        );
+                    } else {
+                        for (index, entry) in state.entries.iter().enumerate() {
+                            let row = format!(
+                                "{}    ·    {}    ·    {}",
+                                entry.project, entry.code, entry.mdb
+                            );
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), d.px(36.)],
+                                    egui::Button::selectable(state.selected == index, row),
+                                )
+                                .on_hover_text(&entry.asset_path)
+                                .clicked()
+                            {
+                                state.selected = index;
+                            }
                         }
-                        ui.add_space(6.0);
                     }
                 });
             ui.separator();
-            ui.horizontal(|ui| {
-                let continue_clicked = ui
-                    .add_enabled(
-                        state.entries.get(state.selected).is_some(),
-                        widgets::button(t, d, "继续进入项目").primary(),
-                    )
-                    .clicked();
-                if (continue_clicked || ctx.input(|input| input.key_pressed(egui::Key::Enter)))
-                    && let Some(entry) = state.entries.get(state.selected)
-                {
-                    cmds.push(Cmd::LoadProject(entry.asset_path.clone()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !fixed {
+                    confirm = ui
+                        .add_enabled(
+                            state.entries.get(state.selected).is_some(),
+                            widgets::button(t, d, "进入项目").primary(),
+                        )
+                        .clicked();
                 }
+                close |= ui
+                    .add(widgets::button(t, d, if fixed { "关闭" } else { "取消" }))
+                    .clicked();
             });
         });
-    cmds
+    if close || response.should_close() {
+        state.open = false;
+    } else if confirm && let Some(entry) = state.entries.get(state.selected) {
+        state.open = false;
+        return vec![Cmd::LoadProject(entry.asset_path.clone())];
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn escape_closes_without_dispatch_for_fixed_or_selectable_projects() {
+        let ctx = egui::Context::default();
+        for entries in [
+            vec![],
+            vec![Entry {
+                project: "test".into(),
+                asset_path: DEFAULT_ASSET_PATH.into(),
+                code: "42".into(),
+                mdb: "/ALL".into(),
+            }],
+        ] {
+            let mut state = State::new(entries, true);
+            for escape in [false, false, true] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360., 345.),
+                    )),
+                    ..Default::default()
+                };
+                if escape {
+                    input.events.push(egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                ctx.begin_pass(input);
+                assert!(
+                    show(
+                        &ctx,
+                        &Tokens::light(),
+                        Density::Standard,
+                        &mut state,
+                        &Default::default()
+                    )
+                    .is_empty()
+                );
+                ctx.end_pass().textures_delta.clear();
+                assert_eq!(state.open, !escape);
+            }
+        }
+    }
 }

@@ -17,9 +17,9 @@ use web_time::{Duration, Instant};
 
 use std::str::FromStr;
 
+use aios_core::RefU64;
 use aios_core::pdms_types::PdmsGenericType;
 use aios_core::shape::pdms_shape::PlantMesh;
-use aios_core::RefU64;
 use bevy::anti_alias::fxaa::Fxaa;
 use bevy::asset::io::Reader;
 use bevy::asset::{
@@ -79,7 +79,7 @@ const DEFAULT_MAX_TEXTURE_DIM: u32 = 8192;
 /// 模型单位（PDMS 毫米）到世界单位：1 mm = 0.01 世界单位，也就是
 /// **1 世界单位 = 100 mm**。它只挂在 `SceneRoot` 上，所以场景里任何表示
 /// 「多长」的数都要过这一层才有物理意义。
-const MODEL_SCALE: f32 = 0.01;
+pub const MODEL_SCALE: f32 = 0.01;
 /// 上一行的倒数。网格与三轴按真实长度反推世界尺寸走它，两个方向同源，
 /// 改比例只动 `MODEL_SCALE` 一处。
 const MM_PER_WORLD: f32 = 1.0 / MODEL_SCALE;
@@ -212,7 +212,12 @@ impl Plugin for View3dPlugin {
             .init_asset_loader::<MeshLoader>()
             .add_systems(
                 Startup,
-                (setup, room_clip::setup_room_clip, virtual_hole::setup_virtual_hole, model_lines::setup_model_lines),
+                (
+                    setup,
+                    room_clip::setup_room_clip,
+                    virtual_hole::setup_virtual_hole,
+                    model_lines::setup_model_lines,
+                ),
             )
             .add_systems(
                 Update,
@@ -252,7 +257,9 @@ impl Plugin for View3dPlugin {
                     // 发布的是本帧真正用于渲染的姿态，所以要等传播完。
                     publish_camera.after(TransformSystems::Propagate),
                     // 后处理的深度范围同理用本帧的相机位姿。
-                    sync_camera_look.after(TransformSystems::Propagate),
+                    sync_camera_look
+                        .after(TransformSystems::Propagate)
+                        .after(selection_outline::update_selection_outline),
                     // 空闲停画：相机姿态、显隐与外观件都定了之后才判；相机被唤醒的这一帧要赶上可见性检查。
                     render_gate::gate_viewport_render
                         .after(TransformSystems::Propagate)
@@ -363,6 +370,8 @@ pub struct View3d {
     /// 相机此刻的完整位姿（位置 / 姿态 / 转心），与 `camera_rot` 同拍发布。
     /// 宿主的导航历史每次换选中都抄一份走，回放时原样经 [`Self::restore_camera`] 送回。
     pub camera_pose: CameraPose,
+    /// World space (not model space) to homogeneous clip coordinates.
+    pub clip_from_world: Mat4,
     /// X / Y / Z 轴端标签在渲染纹理上的归一化 UV；出画或在相机身后为 None。
     pub axis_labels: [Option<[f32; 2]>; 3],
     /// 当前地面网格的格距，**真实长度（毫米）**。HUD 的比例读数用它。
@@ -410,7 +419,8 @@ pub struct View3d {
     /// 已不再展示/写入、但上一帧的 egui paint job 或 render world 仍可能引用的目标。
     /// 再等一个确认完成的渲染帧才同时注销 TextureId 与 Image asset。
     retired_resize: VecDeque<RetiredResize>,
-    picked: Option<RefU64>,
+    picked: Option<plant_ui::vm::PickResult>,
+    pub pick_revision: u64,
     selected: HashSet<RefU64>,
     /// 主选中 = 宿主 `Selection::primary()`（最后一次点中的那一个），E3D 口径的 CE：E3D 外观下
     /// 它染 CE yellow，其余选中染 highlight white；PBR 外观下两者同色。总在 `selected` 里。
@@ -465,9 +475,11 @@ pub struct View3d {
     /// （宿主 `look_background`）只在 PBR 外观、设备跑不了后处理、或管线还没编好的头几帧露出来。
     /// Bevy 侧没有背景相机：主相机清成透明（`Color::NONE`），底下露的就是绘制层那层。
     look: ViewportLook,
+    theme_background: Option<(Color, Color)>,
     /// 屏幕缩放（egui 的 `pixels_per_point`），宿主每帧经 [`Self::set_pixels_per_point`] 报。选中描边的宽度
     /// 按逻辑点定，乘它才是屏幕像素。
     pixels_per_point: f32,
+    selection_appearance: plant_ui::settings::SelectionAppearance,
     /// 渲染统计量不量（设置里那一格，宿主每帧经 [`Self::set_stats_enabled`] 报）。关着时
     /// `stats::collect_view_stats` 进门就走，下面那份读数也是空的。
     stats_enabled: bool,
@@ -575,7 +587,23 @@ impl View3d {
         self.scene_aabb
     }
 
+    pub fn is_isolated(&self) -> bool {
+        self.isolate_restore.is_some()
+    }
+
     pub fn model(&mut self, action: ModelAction) {
+        if matches!(
+            action,
+            ModelAction::SetVisible { .. }
+                | ModelAction::SetTubeSegmentsVisible { .. }
+                | ModelAction::Unload { .. }
+                | ModelAction::HideAll
+                | ModelAction::ShowAll
+                | ModelAction::Isolate { .. }
+                | ModelAction::ExitIsolate
+        ) {
+            self.pick_revision = self.pick_revision.wrapping_add(1);
+        }
         if let ModelAction::Unload { refnos } = &action {
             let removed: HashSet<_> = refnos.iter().copied().collect();
             for batch in &mut self.pending_models {
@@ -590,9 +618,11 @@ impl View3d {
     }
 
     pub fn pick(&mut self, uv: [f32; 2]) {
-        // TODO(诊断): 拾取排查完删除。
-        diag(format!("[诊断] UI 发出拾取 uv={uv:?}"));
-        self.commands.push_back(ViewCommand::Pick(uv));
+        self.request_pick(plant_ui::vm::PickRequest { id: 0, uv });
+    }
+
+    pub fn request_pick(&mut self, request: plant_ui::vm::PickRequest) {
+        self.commands.push_back(ViewCommand::Pick(request));
     }
 
     /// 指针掠过视口（E3D 的 active 预选）。`None` = 指针离开视口或落在浮层上，撤掉悬停色。
@@ -614,6 +644,17 @@ impl View3d {
             self.primary = primary;
             self.selection_dirty = true;
         }
+    }
+
+    /// 只在样式变化时刷新材质。粗细是屏幕空间参数，只需唤醒描边通道。
+    pub fn set_selection_appearance(
+        &mut self,
+        appearance: plant_ui::settings::SelectionAppearance,
+    ) {
+        if self.selection_appearance.style != appearance.style {
+            self.material_dirty = true;
+        }
+        self.selection_appearance = appearance;
     }
 
     /// 宿主每帧报一次屏幕缩放（egui 的 `pixels_per_point`）：选中描边的宽度按逻辑点定，高分屏上乘它
@@ -638,6 +679,11 @@ impl View3d {
     }
 
     /// 此刻生效的外观。
+    /// 同步工作台背景。清除覆盖后，E3D 合成恢复预设的灰色背景。
+    pub fn set_theme_background(&mut self, colors: Option<(egui::Color32, egui::Color32)>) {
+        self.theme_background = colors.map(|(top, bottom)| (srgb(top), srgb(bottom)));
+    }
+
     pub fn look(&self) -> ViewportLook {
         self.look
     }
@@ -694,7 +740,26 @@ impl View3d {
     }
 
     pub fn take_picked(&mut self) -> Option<RefU64> {
+        self.take_pick_hits()?.first().map(|hit| hit.refno)
+    }
+
+    pub fn take_pick_hits(&mut self) -> Option<Vec<plant_ui::vm::PickHit>> {
+        self.take_pick_result().map(|result| result.hits)
+    }
+
+    pub fn take_pick_result(&mut self) -> Option<plant_ui::vm::PickResult> {
         self.picked.take()
+    }
+
+    pub fn preview(&mut self, target: Option<RefU64>) {
+        self.commands.push_back(ViewCommand::Preview(target));
+    }
+
+    pub fn anchor_viewport(&mut self, world_mm: [f32; 3], shift: f32) {
+        self.commands.push_back(ViewCommand::Anchor(
+            Vec3::from_array(world_mm) * MODEL_SCALE,
+            shift,
+        ));
     }
 
     /// 挂一批尺寸标注线（计划 B3）。**整层替换**：上一批（不论哪条 BRAN 的）先撤，
@@ -1224,7 +1289,9 @@ fn diag(msg: String) {
 enum ViewCommand {
     Camera(CameraGesture),
     Model(ModelAction),
-    Pick([f32; 2]),
+    Pick(plant_ui::vm::PickRequest),
+    Preview(Option<RefU64>),
+    Anchor(Vec3, f32),
     /// 指针掠过视口：`Some(uv)` 按该位置求命中，`None` 撤掉悬停色。与 `Pick` 分开——
     /// 悬停是连续动作、拾取是一次性语义动作。
     Hover(Option<[f32; 2]>),
@@ -1289,9 +1356,11 @@ struct ModelMesh {
 }
 
 /// 拾取只依赖模型身份，不依赖它使用 StandardMaterial 还是专用虚线材质。
-#[derive(Component, Clone, Copy)]
+#[derive(Component, Clone)]
 struct ModelPickTarget {
     refno: RefU64,
+    // 子网格和剖切断面共享同一份类型，树未展开时也能识别命中对象。
+    noun: Arc<str>,
 }
 
 /// 房间面板共用的一枚半透明材质；换房间只替换目标集合。
@@ -1462,6 +1531,8 @@ fn setup(
         prepared_resize: None,
         retired_resize: VecDeque::new(),
         picked: None,
+        pick_revision: 0,
+        clip_from_world: Mat4::IDENTITY,
         selected: HashSet::new(),
         primary: None,
         selection_dirty: false,
@@ -1485,7 +1556,12 @@ fn setup(
         hole_labels: Vec::new(),
         hole_label_uvs: Vec::new(),
         look,
+        theme_background: None,
         pixels_per_point: 1.0,
+        selection_appearance: plant_ui::settings::SelectionAppearance {
+            style: plant_ui::settings::SelectionStyle::Classic,
+            ..default()
+        },
         stats_enabled: false,
         stats: Default::default(),
         gpu: adapter
@@ -1756,6 +1832,11 @@ fn publish_camera(
     ];
     // 导航历史抄走的就是这一份：位置与姿态取自全局变换、转心取自轨道相机——
     // 三者同一拍，回放时才不会「位置对了、第一下旋转绕错心」。
+    let clip = camera.clip_from_view() * transform.to_matrix().inverse();
+    if view.clip_from_world != clip {
+        view.pick_revision = view.pick_revision.wrapping_add(1);
+        view.clip_from_world = clip;
+    }
     view.camera_pose = CameraPose {
         position: transform.translation().to_array(),
         rotation: rotation.to_array(),
@@ -1787,10 +1868,8 @@ fn publish_camera(
     }
 }
 
-/// NDC → 渲染纹理上的归一化 UV（左上原点）；在相机身后或裁剪范围外回 None。
-/// 相机上的 E3D 外观件（阶段二）：E3D 外观且边线 / 伪阴影至少开一样时挂 `NormalPrepass`（线性深度与参与标记都在
-/// 法线纹理里，不要 `DepthPrepass` 那份深度拷贝；两样都关时没人读它，不挂——整库场景那一遍 prepass 就省下来，
-/// 合成的背景与超采样平均不依赖它）、`Msaa::Off`（prepass 纹理在 WebGL2 上读不了多重采样，两端统一），
+/// E3D 边线、伪阴影或选中遮挡判断需要法线纹理时挂 NormalPrepass。
+/// 线性深度与选中标记共用它，无需额外的深度拷贝。WebGL2 不支持读多重采样纹理，E3D 两端均关闭 MSAA。
 /// 并按设置与本帧场景深度范围填 `SglLookPost`（宿主插的 [`SglLookDebugView`] 也在这里带进去）；PBR 外观摘掉 prepass、
 /// MSAA 回 4×、后处理关（不提取，节点不跑）。跑在变换传播之后，深度范围用的是本帧真正渲染的相机位姿。
 fn sync_camera_look(
@@ -1806,6 +1885,7 @@ fn sync_camera_look(
             &mut SglLookPost,
             Has<NormalPrepass>,
             Has<Fxaa>,
+            Option<&selection_outline::SelectionOutline>,
         ),
         With<ViewCamera>,
     >,
@@ -1814,8 +1894,6 @@ fn sync_camera_look(
     // 边线 / 伪阴影这条链只在 E3D 外观且设备有半浮点颜色附件时才挂；不支持的设备上 E3D 外观 = 材质 + 背景，
     // prepass / 后处理 / 超采样都不起，MSAA 照旧。
     let e3d = look.mode == LookMode::E3d && view.post_effects_supported;
-    // prepass 只在有人读它时挂：两样效果都关（sglDx11 的 legacy 口径）时 ND / HBAO / HLR 一段都不跑，法线纹理没人读。
-    let prepass = e3d && !look.effects_off();
     // FXAA 是 E3D 3.1 新增的可选后处理，与超采样互斥；PBR 外观维持今天的 MSAA 4×，不挂它。
     let fxaa = e3d && look.aa == AntiAlias::Fxaa;
     // 合成按相机此刻真正画着的那张图的倍数做块平均，不按目标值：切倍数那一两帧两者不等。
@@ -1826,7 +1904,12 @@ fn sync_camera_look(
     } else {
         view.scene_aabb
     };
-    for (entity, transform, projection, mut msaa, mut post, has_prepass, has_fxaa) in &mut cameras {
+    for (entity, transform, projection, mut msaa, mut post, has_prepass, has_fxaa, outline) in
+        &mut cameras
+    {
+        let prepass = e3d
+            && (!look.effects_off()
+                || outline.is_some_and(selection_outline::SelectionOutline::needs_prepass));
         if prepass != has_prepass {
             if prepass {
                 commands.entity(entity).insert(NormalPrepass);
@@ -1854,7 +1937,10 @@ fn sync_camera_look(
             // AO / 模糊按 1/倍数 分辨率跑：超采样时正好是屏幕分辨率（E3D 的 halfRes 关）。
             // 拖动期间暂停伪阴影（HBAO + 两遍模糊是后处理的大头）；边线照画，prepass 不摘，免得管线重编。
             SglLookPost::new(look.hlr, look.ao && !view.interacting(), sharpness, scale)
-                .with_background(e3d_look::presets::e3d_background(look.gradient))
+                .with_background(
+                    view.theme_background
+                        .unwrap_or_else(|| e3d_look::presets::e3d_background(look.gradient)),
+                )
                 .with_debug(*debug_view)
         } else {
             SglLookPost::off()
@@ -1930,6 +2016,7 @@ fn scene_depth_range(
     eye_depth_range(min, max, &camera.to_matrix().inverse(), near)
 }
 
+/// NDC → 渲染纹理上的归一化 UV（左上原点）；在相机身后或裁剪范围外回 None。
 fn ndc_to_texture_uv(ndc: Vec3) -> Option<[f32; 2]> {
     (ndc.z > 0.0 && ndc.z < 1.0).then(|| [ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5])
 }
@@ -2184,6 +2271,7 @@ fn load_models(
     let Some(mut batch) = view.pending_models.pop_front() else {
         return;
     };
+    view.pick_revision = view.pick_revision.wrapping_add(1);
     let replace = batch.clears_scene();
     let stale = batch.take_stale();
     if !stale.is_empty() {
@@ -2275,6 +2363,10 @@ fn load_models(
             spawned.push((refno, visible, mesh_total, mesh_immediate));
             // 整条记录就是一段直段（e3d-model 派生行 / 服务供数的 `generic = TUBI`）。旧的
             // `tubi_relate` 路径 generic 缺省成 PIPE，那一路靠实例上的 `is_tubi`。
+            let pick = ModelPickTarget {
+                refno,
+                noun: Arc::from(model.generic.trim()),
+            };
             let tube_record = model.generic.eq_ignore_ascii_case("TUBI");
             let straight_component = room_clip::is_straight_component(&model.generic);
             let mut root = scene.spawn((model.world_trans, visibility, ModelRoot { refno, owner }));
@@ -2312,7 +2404,7 @@ fn load_models(
                                 line: true,
                                 room_shell,
                             },
-                            ModelPickTarget { refno },
+                            pick.clone(),
                             NotShadowCaster,
                             NotShadowReceiver,
                             tube,
@@ -2335,7 +2427,7 @@ fn load_models(
                                 line: false,
                                 room_shell,
                             },
-                            ModelPickTarget { refno },
+                            pick.clone(),
                         ));
                         // 直段与直管件：房间视图截断时从这里记下的原样出发（直段截断计划 M3）。
                         if inst.is_tubi || tube_record {
@@ -2428,6 +2520,9 @@ fn update_mesh_progress(mut view: ResMut<View3d>, assets: Res<AssetServer>) {
         if !was_settled && state.settled() {
             settled_now.push(refno);
         }
+    }
+    if !settled_now.is_empty() {
+        view.pick_revision = view.pick_revision.wrapping_add(1);
     }
     view.render_dirty.extend(settled_now);
     let total = view.loading_meshes.len();
@@ -2694,21 +2789,37 @@ fn apply_commands(
                     dimension_layer_spawned = Some(entity);
                 }
             }
-            ViewCommand::Pick(uv) => {
-                let hit = surface_hit(
-                    uv,
+            ViewCommand::Pick(request) => {
+                view.picked = pick_hits(
+                    request.uv,
                     camera_component,
                     camera_global,
                     &meshes,
                     &mut mesh_params.p0(),
-                    false,
-                );
-                // TODO(诊断): 拾取排查完删除。
-                diag(format!(
-                    "[诊断] 拾取结果 uv={uv:?} hit={:?}",
-                    hit.as_ref().map(|(refno, point)| (refno.0, *point))
-                ));
-                view.picked = hit.map(|(refno, _)| refno);
+                )
+                .map(|hits| plant_ui::vm::PickResult {
+                    id: request.id,
+                    hits,
+                });
+            }
+            ViewCommand::Preview(target) => {
+                if view.hovered != target {
+                    view.hovered = target;
+                    view.hover_dirty = true;
+                }
+            }
+            ViewCommand::Anchor(point, shift) => {
+                if let Projection::Perspective(perspective) = &*projection {
+                    let depth = (point - camera_transform.translation)
+                        .dot(camera_transform.rotation * Vec3::NEG_Z);
+                    if depth > 0. && depth.is_finite() && shift.is_finite() {
+                        let translation = camera_transform.rotation
+                            * Vec3::X
+                            * (2. * depth * (perspective.fov * 0.5).tan() * shift);
+                        camera_transform.translation += translation;
+                        orbit.focus += translation;
+                    }
+                }
             }
             ViewCommand::Hover(uv) => {
                 // 静默拾取：悬停是连续动作，每移动一次打两行会把日志刷满。
@@ -3084,10 +3195,14 @@ fn apply_materials(
         Option<&mut MeshMaterial3d<StandardMaterial>>,
         Option<&mut MeshMaterial3d<SglLookMaterial>>,
         Has<RenderLayers>,
+        Has<selection_outline::ThroughOutline>,
     )>,
 ) {
     // 全场刷的条件：选择集 / 外观脏了，或有新网格要补材质。悬停只脏时不走全场。
     let full = view.selection_dirty || view.material_dirty || !born.is_empty();
+    if full {
+        look_materials.set_selection_style(view.selection_appearance.style);
+    }
     if !full && !view.hover_dirty {
         return;
     }
@@ -3111,7 +3226,7 @@ fn apply_materials(
         env: env.0.clone(),
         xray: xray.0.clone(),
     };
-    for (entity, mesh, pbr, sgl_material, masked) in &mut meshes {
+    for (entity, mesh, pbr, sgl_material, masked, through) in &mut meshes {
         if !full
             && !hover_targets
                 .iter()
@@ -3132,6 +3247,22 @@ fn apply_materials(
             .attach(entity, pbr, sgl_material, &mut commands);
         // 选中描边：选中件多挂一层给遮罩相机看，不再选中就摘掉。只在要变时动，免得白触发变更检测。
         let outlined = state.outlined();
+        let needs_through = outlined
+            && (mesh.line
+                || mesh.room_shell
+                || mesh.colour[3] != 255
+                || state == MaterialState::XraySelected);
+        if needs_through != through {
+            if needs_through {
+                commands
+                    .entity(entity)
+                    .insert(selection_outline::ThroughOutline);
+            } else {
+                commands
+                    .entity(entity)
+                    .remove::<selection_outline::ThroughOutline>();
+            }
+        }
         if outlined != masked {
             if outlined {
                 commands
@@ -3268,7 +3399,10 @@ fn frame_bounds(
     if let Projection::Perspective(projection) = projection {
         projection.far = projection.far.max(radius * 4.0);
     }
-    let direction = camera.back().as_vec3().normalize_or(DEFAULT_FRAME_DIRECTION);
+    let direction = camera
+        .back()
+        .as_vec3()
+        .normalize_or(DEFAULT_FRAME_DIRECTION);
     let up = if direction.y.abs() > 0.99 {
         let current_up = camera.up().as_vec3();
         (current_up - direction * current_up.dot(direction)).normalize_or(Vec3::NEG_Z)
@@ -3281,6 +3415,50 @@ fn frame_bounds(
 
 /// 拾取：屏幕上一点 → 命中的模型 refno 与落点。`quiet` = 不打诊断日志——悬停是连续动作，
 /// 每次移动都打两行会把日志刷满；点击是一次性动作，日志留着排查。
+fn unique_hits<'a>(
+    hits: impl IntoIterator<Item = (RefU64, &'a str, Vec3, f32)>,
+) -> Vec<plant_ui::vm::PickHit> {
+    let mut seen = HashSet::new();
+    hits.into_iter()
+        .filter(|(id, _, p, distance)| p.is_finite() && distance.is_finite() && seen.insert(*id))
+        .map(|(refno, noun, p, distance)| plant_ui::vm::PickHit {
+            refno,
+            point_mm: (p * MM_PER_WORLD).to_array(),
+            distance_mm: distance * MM_PER_WORLD,
+            noun: noun.to_owned(),
+            name: String::new(),
+        })
+        .collect()
+}
+
+/// Bevy sorts by distance. Only deliberate picks traverse occluded meshes.
+/// Use the same visibility and mesh filters as hover and camera navigation.
+fn pick_hits(
+    uv: [f32; 2],
+    camera: &Camera,
+    transform: &GlobalTransform,
+    meshes: &Query<&ModelPickTarget>,
+    cast: &mut MeshRayCast,
+) -> Option<Vec<plant_ui::vm::PickHit>> {
+    let size = camera.logical_viewport_size()?;
+    let ray = camera
+        .viewport_to_world(transform, Vec2::from_array(uv) * size)
+        .ok()?;
+    let is_model = |entity| meshes.contains(entity);
+    let settings = MeshRayCastSettings::default()
+        .with_visibility(RayCastVisibility::Visible)
+        .with_filter(&is_model)
+        .never_early_exit();
+    Some(unique_hits(
+        cast.cast_ray(ray, &settings)
+            .iter()
+            .filter_map(|(entity, hit)| {
+                let target = meshes.get(*entity).ok()?;
+                Some((target.refno, target.noun.as_ref(), hit.point, hit.distance))
+            }),
+    ))
+}
+
 fn surface_hit(
     uv: [f32; 2],
     camera: &Camera,
@@ -3329,6 +3507,21 @@ fn surface_hit(
 
 /// 测试用的空视口状态：没有纹理、没有模型、没有待办。各模块的测试共用这一份，
 /// 字段一加就只改这一处。
+#[test]
+fn select_other_deduplicates_submeshes_preserving_depth_and_units() {
+    let hits = unique_hits([
+        (RefU64(8), "BRAN", Vec3::X, 1.),
+        (RefU64(8), "TUBI", Vec3::Y, 2.),
+        (RefU64(2), "ELBO", Vec3::Z, 3.),
+    ]);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].point_mm, [100., 0., 0.]);
+    assert_eq!(hits[0].noun, "BRAN");
+    assert_eq!(hits[1].noun, "ELBO");
+    assert_eq!(hits[1].refno, RefU64(2));
+    assert_eq!(hits[1].distance_mm, 300.);
+}
+
 #[cfg(test)]
 pub(crate) fn blank_view() -> View3d {
     View3d {
@@ -3368,6 +3561,8 @@ pub(crate) fn blank_view() -> View3d {
         prepared_resize: None,
         retired_resize: VecDeque::new(),
         picked: None,
+        pick_revision: 0,
+        clip_from_world: Mat4::IDENTITY,
         selected: HashSet::new(),
         primary: None,
         selection_dirty: false,
@@ -3390,7 +3585,12 @@ pub(crate) fn blank_view() -> View3d {
         hole_labels: Vec::new(),
         hole_label_uvs: Vec::new(),
         look: ViewportLook::default(),
+        theme_background: None,
         pixels_per_point: 1.0,
+        selection_appearance: plant_ui::settings::SelectionAppearance {
+            style: plant_ui::settings::SelectionStyle::Classic,
+            ..default()
+        },
         stats_enabled: false,
         stats: Default::default(),
         gpu: None,
@@ -3947,7 +4147,7 @@ mod tests {
         );
     }
 
-    /// prepass 只在 E3D 外观且边线 / 伪阴影至少开一样时挂：两样都关（legacy）没人读法线纹理，不挂，合成照跑；
+    /// 没有选中件时，只在 E3D 外观且边线 / 伪阴影至少开一样时挂 prepass。两样都关时合成照跑。
     /// PBR 摘掉、MSAA 回 4×、后处理不提取。合成的超采样倍数跟相机此刻正画的图（`rendering_scale`），不跟目标值。
     #[test]
     fn the_prepass_follows_the_effect_toggles_and_the_post_follows_the_rendering_scale() {
@@ -3973,7 +4173,10 @@ mod tests {
 
         app.update();
         let entity = app.world().entity(camera);
-        assert!(entity.contains::<NormalPrepass>(), "出厂预设两样都开，挂 prepass");
+        assert!(
+            entity.contains::<NormalPrepass>(),
+            "出厂预设两样都开，挂 prepass"
+        );
         assert_eq!(*entity.get::<Msaa>().unwrap(), Msaa::Off);
         let post = entity.get::<SglLookPost>().unwrap();
         assert!(post.active() && post.hlr_on() && post.ao_on());
@@ -3994,7 +4197,10 @@ mod tests {
             "legacy 口径没人读法线纹理，不挂 prepass"
         );
         let post = entity.get::<SglLookPost>().unwrap();
-        assert!(post.active() && post.effects_off(), "合成（背景、超采样平均）照跑");
+        assert!(
+            post.active() && post.effects_off(),
+            "合成（背景、超采样平均）照跑"
+        );
         assert_eq!(*entity.get::<Msaa>().unwrap(), Msaa::Off);
 
         look.ao = true;
@@ -4043,6 +4249,68 @@ mod tests {
             .id();
         app.update();
         (app, camera)
+    }
+
+    #[test]
+    fn selected_opaque_meshes_can_request_visibility_without_edges_or_ao() {
+        use plant_ui::settings::HiddenEdges;
+        use selection_outline::SelectionOutline;
+
+        let (mut app, camera) = interaction_app(ViewportLook {
+            hlr: false,
+            ao: false,
+            ..default()
+        });
+        assert!(!app.world().entity(camera).contains::<NormalPrepass>());
+        for (active, hidden_edges, needs_visibility) in [
+            (true, HiddenEdges::Hidden, true),
+            (true, HiddenEdges::Full, false),
+            (true, HiddenEdges::Faded, true),
+            (false, HiddenEdges::Faded, false),
+        ] {
+            app.world_mut().entity_mut(camera).insert(SelectionOutline {
+                mask: default(),
+                coverage: default(),
+                colour: Color::WHITE,
+                rim: Color::NONE,
+                width_px: 2.0,
+                hidden_edges,
+                active,
+            });
+            app.update();
+            assert_eq!(
+                app.world().entity(camera).contains::<NormalPrepass>(),
+                needs_visibility
+            );
+            assert!(post_of(&app, camera).effects_off());
+        }
+    }
+
+    #[test]
+    fn viewport_post_tracks_theme_changes_and_can_restore_e3d_gray() {
+        let (mut app, camera) = interaction_app(ViewportLook::default());
+        let initial = post_of(&app, camera);
+        for (top, bottom) in [
+            (
+                egui::Color32::from_rgb(35, 47, 58),
+                egui::Color32::from_rgb(14, 19, 24),
+            ),
+            (
+                egui::Color32::from_rgb(220, 231, 242),
+                egui::Color32::from_rgb(244, 247, 250),
+            ),
+        ] {
+            app.world_mut()
+                .resource_mut::<View3d>()
+                .set_theme_background(Some((top, bottom)));
+            app.update();
+            assert!(post_of(&app, camera) == initial.with_background((srgb(top), srgb(bottom))));
+        }
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .set_theme_background(None);
+        app.update();
+        assert!(post_of(&app, camera) == initial);
     }
 
     fn post_of(app: &App, camera: Entity) -> SglLookPost {
@@ -4241,7 +4509,11 @@ mod tests {
         view.texture = old_texture;
         view.size = size;
         view.render_scale = 2;
-        assert_eq!(view.rendering_scale(), 1, "还没开始重建，相机画的仍是 1× 的旧图");
+        assert_eq!(
+            view.rendering_scale(),
+            1,
+            "还没开始重建，相机画的仍是 1× 的旧图"
+        );
         app.insert_resource(view).add_systems(Update, apply_resize);
         app.world_mut().spawn((
             Camera::default(),
@@ -5674,6 +5946,35 @@ mod tests {
 
     /// PBR 外观：选中换成橙红填色并挂上遮罩层（选中描边），取消回到同一枚类型色材质、摘掉遮罩层。
     /// 网格出生不带材质，第一帧靠 `Added<ModelMesh>` 补上。
+    #[test]
+    fn only_selected_meshes_missing_from_the_prepass_force_full_outlines() {
+        use selection_outline::ThroughOutline;
+        let owner = RefU64::from(7);
+        let mut view = test_view();
+        view.set_selection(vec![owner], Some(owner));
+        let mut app = materials_app(view);
+        let solid = spawn_model_mesh(&mut app, RefU64::from(40), owner, "PIPE");
+        let line = spawn_model_mesh(&mut app, RefU64::from(41), owner, "PIPE");
+        let glass = spawn_model_mesh(&mut app, RefU64::from(42), owner, "PIPE");
+        app.world_mut().get_mut::<ModelMesh>(line).unwrap().line = true;
+        app.world_mut().get_mut::<ModelMesh>(glass).unwrap().colour[3] = 96;
+        app.update();
+        assert!(!app.world().entity(solid).contains::<ThroughOutline>());
+        for part in [line, glass] {
+            assert!(app.world().entity(part).contains::<ThroughOutline>());
+        }
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .set_selection(vec![RefU64::from(40)], Some(RefU64::from(40)));
+        app.update();
+        for part in [line, glass] {
+            let entity = app.world().entity(part);
+            assert!(!entity.contains::<ThroughOutline>());
+            assert!(!entity.contains::<RenderLayers>());
+        }
+        assert!(app.world().entity(solid).contains::<RenderLayers>());
+    }
+
     #[test]
     fn selection_highlight_replaces_and_restores_the_type_material() {
         let refno = RefU64::from(42);

@@ -159,7 +159,8 @@ impl Widget for Btn<'_> {
                     center + egui::Vec2::angled(angle) * (spinner_size * 0.4)
                 })
                 .collect();
-            ui.painter().add(egui::Shape::line(points, Stroke::new(d.px(2.0), fg)));
+            ui.painter()
+                .add(egui::Shape::line(points, Stroke::new(d.px(2.0), fg)));
             ui.ctx().request_repaint();
             x += lead_w;
         } else if let Some(g) = icon {
@@ -399,41 +400,57 @@ pub fn segmented<T: Copy + PartialEq>(
     current: &mut T,
     options: &[(T, &str)],
 ) -> bool {
+    let inset = 2.0;
+    let height = d.px(24.0);
+    let mut width = inset * 2.0;
+    let cells = options
+        .iter()
+        .map(|(value, label)| {
+            let selected = *current == *value;
+            let text = lay(
+                ui,
+                label,
+                if selected {
+                    Font::strong(d)
+                } else {
+                    Font::meta(d)
+                },
+            );
+            let cell = text.size().x + d.px(28.);
+            width += cell;
+            (text, cell, selected)
+        })
+        .collect::<Vec<_>>();
+    width += options.len().saturating_sub(1) as f32 * inset;
+    // 在滚动区和从右到左的表单行里，都只占用内容所需的空间。
+    let (rect, group) = ui.allocate_exact_size(vec2(width, height + inset * 2.), Sense::hover());
+    fill_rect(ui, rect, radius::MD, t.bg_input, None);
+    let mut left = rect.left() + inset;
     let mut changed = false;
-    let pad = 2.0;
-    let inner_h = d.px(24.0);
-    let frame = egui::Frame::new()
-        .fill(t.bg_input)
-        .corner_radius(CornerRadius::same(radius::MD))
-        .inner_margin(egui::Margin::same(pad as i8));
-    frame.show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = pad;
-        // 显式指定从左到右：这个控件常被放进 right_to_left 的行里，不指定就会倒序。
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            for (value, label) in options {
-                let on = *value == *current;
-                let g = lay(ui, label, if on { Font::strong(d) } else { Font::meta(d) });
-                let w = g.size().x + d.px(14.0) * 2.0;
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, inner_h), Sense::click());
-                if ui.is_rect_visible(rect) {
-                    let (bg, fg) = if on {
-                        (t.accent, t.accent_ink)
-                    } else if resp.hovered() {
-                        (t.bg_hover, t.text_primary)
-                    } else {
-                        (Color32::TRANSPARENT, t.text_secondary)
-                    };
-                    fill_rect(ui, rect, radius::SM, bg, None);
-                    let pos = rect.center() - g.size() / 2.0;
-                    draw_galley(ui, pos, g, fg);
-                }
-                if resp.clicked() {
-                    *current = *value;
-                    changed = true;
-                }
-            }
+    for (index, ((value, label), (text, width, on))) in options.iter().zip(cells).enumerate() {
+        let cell = Rect::from_min_size(pos2(left, rect.top() + inset), vec2(width, height));
+        left += width + inset;
+        let resp = ui.interact(cell, group.id.with(index), Sense::click());
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), on, *label)
         });
-    });
+        if ui.is_rect_visible(cell) {
+            let (bg, fg) = if on {
+                (t.accent, t.accent_ink)
+            } else if resp.hovered() || resp.has_focus() {
+                (t.bg_hover, t.text_primary)
+            } else {
+                (Color32::TRANSPARENT, t.text_secondary)
+            };
+            fill_rect(ui, cell, radius::SM, bg, None);
+            let pos = cell.center() - text.size() / 2.0;
+            draw_galley(ui, pos, text, fg);
+        }
+        if resp.clicked() && !on {
+            *current = *value;
+            changed = true;
+        }
+    }
     changed
 }
 

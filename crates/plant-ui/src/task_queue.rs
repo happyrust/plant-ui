@@ -1747,7 +1747,7 @@ pub enum Phase {
 }
 
 impl Phase {
-    fn tone(self, t: &Tokens) -> Color32 {
+    pub(crate) fn tone(self, t: &Tokens) -> Color32 {
         match self {
             Self::Queued => t.text_muted,
             Self::Applying | Self::Generating => t.accent,
@@ -1838,7 +1838,7 @@ impl RowVm {
         self.phase.active() || self.owed > 0 || self.phase == Phase::Failed
     }
 
-    fn state_text(&self, paused: bool) -> String {
+    pub(crate) fn state_text(&self, paused: bool) -> String {
         match self.phase {
             Phase::Queued => {
                 let head = if paused { "已暂停" } else { "排队中" };
@@ -1928,7 +1928,10 @@ fn mine(indexed: &HashMap<&str, &TaskEntry>, project: &str, task_id: &str) -> bo
 /// 任务表只补计时、单元计数与终态历史。同一个 dbnum 至多两行——一行运行中、一行排队中，
 /// 下面那行要说清自己是「上一批冻结之后新存的会话」，不能让人以为是重复项。
 pub fn rows(vm: &Vm) -> Vec<RowVm> {
-    let tasks = index_tasks(vm);
+    rows_with_index(vm, &index_tasks(vm))
+}
+
+fn rows_with_index(vm: &Vm, tasks: &HashMap<&str, &TaskEntry>) -> Vec<RowVm> {
     // 欠账与「上一批在跑」也先收成索引：逐行扫 `pending` / `queue.rows` 同样是
     // 积压态的平方项。
     let mut owed: HashMap<u32, usize> = HashMap::new();
@@ -1975,7 +1978,7 @@ pub fn rows(vm: &Vm) -> Vec<RowVm> {
     let mut position = 0usize;
 
     for row in &vm.queue.rows {
-        if !mine(&tasks, &vm.project, &row.task_id) {
+        if !mine(tasks, &vm.project, &row.task_id) {
             continue;
         }
         let entry = tasks.get(row.task_id.as_str()).copied();
@@ -2176,8 +2179,36 @@ pub fn dead_letters(vm: &Vm) -> usize {
 /// 状态栏那一格要的几个数。与面板共用同一份行推导——同一组数字两处各数各的，
 /// 迟早会对不上。
 pub fn status(vm: &Vm) -> crate::vm::QueueStatusVm {
-    let all = rows(vm);
+    let tasks = index_tasks(vm);
+    let all = rows_with_index(vm, &tasks);
+    let current = vm.loaded && !vm.monitoring_off && vm.error.is_none() && vm.tasks_error.is_none();
+    // The API can paginate by creation time. Compare actual completion times,
+    // falling back to the original order on ties and missing dates.
+    let done = all
+        .iter()
+        .filter(|r| current && r.phase.terminal())
+        .rev()
+        .map(|row| {
+            let at = tasks
+                .get(row.task_id.as_str())
+                .and_then(|entry| entry.finished_at.as_deref())
+                .and_then(parse);
+            (at, row)
+        });
+    let latest = done
+        .clone()
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, r)| (r.dbnum, r.phase));
+    let incident = done
+        .filter(|(_, r)| {
+            matches!(r.phase, Phase::Failed | Phase::Partial) && !r.task_id.trim().is_empty()
+        })
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, r)| (r.dbnum, r.task_id.clone()));
     crate::vm::QueueStatusVm {
+        latest,
+        incident,
+        unavailable: vm.error.is_some() || vm.tasks_error.is_some(),
         active: all.iter().filter(|row| row.phase.active()).count(),
         paused: vm.paused(),
         filtered_out: filtered_out(vm),
@@ -2350,6 +2381,9 @@ pub fn active_tasks(vm: &Vm) -> HashMap<u32, ActiveTask> {
 pub struct State {
     pub filter: Filter,
     pub search: String,
+    reveal_task: Option<String>,
+    // None for stand-alone inspectors. The workbench supplies its current dock controls.
+    dock: Option<(bool, bool)>,
     /// 显式点过的展开箭头。默认展开与否按行的形态定，这里只记「与默认相反」的那些。
     toggled: std::collections::HashSet<String>,
     /// 已经按下重试、还没在快照里看到结果的单元（root_refno → 提交前 attempts）。
@@ -2363,6 +2397,16 @@ pub struct State {
 impl State {
     /// 指定筛选芯片的一副新状态。宿主的「按失败筛选」入口与渲染取证测试都用它——
     /// `toggled` / `in_flight` 是私有的，外部拼不出结构体字面量。
+    pub(crate) fn reveal(&mut self, task_id: String) {
+        self.filter = Filter::All;
+        self.search.clear();
+        self.toggled.insert(task_id.clone());
+        self.reveal_task = Some(task_id);
+    }
+    pub(crate) fn set_dock(&mut self, split: bool, expanded: bool) {
+        self.dock = Some((split, expanded));
+    }
+
     pub fn new(filter: Filter) -> Self {
         Self {
             filter,
@@ -2419,8 +2463,16 @@ pub fn show(
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
         if vm.monitoring_off {
-            ui.centered_and_justified(|ui| {
-                ui.label("手动取回模式不监控任务。请在「项目」菜单中选择「后台监控」查看队列。");
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.5 - d.px(32.0)).max(0.0));
+                ui.label("手动取回模式不监控任务。");
+                ui.add_space(d.px(6.0));
+                if ui
+                    .add(widgets::button(t, d, "开启后台监控").icon(ph::PLAY))
+                    .clicked()
+                {
+                    cmds.push(Cmd::SetBackgroundMonitoring(true));
+                }
             });
             return;
         }
@@ -2431,41 +2483,21 @@ pub fn show(
         // 成功会清零 attempts；活跃欠账与死信都靠下一份快照的这个变化收口。
         state.settle_retries(&vm.pending);
 
-        service_status_banners(ui, t, d, vm);
-        if vm.paused() {
-            paused_banner(ui, t, d, vm, cmds);
-        }
-        if rebuilt(vm) {
-            rebuilt_banner(ui, t, d, vm);
-        }
-        if let Some(error) = vm.error.as_deref() {
-            hint_banner(
-                ui,
-                t,
-                d,
-                Status::Warn,
-                ph::WARNING,
-                &format!("队列状态查询暂时失败：{error}。下面这份是上一次取到的快照。"),
-            );
-        }
-        if let Some(error) = vm.tasks_error.as_deref() {
-            hint_banner(
-                ui,
-                t,
-                d,
-                Status::Warn,
-                ph::WARNING,
-                &format!(
-                    "任务表暂时读不到：{error}。队列行是新的；计时、进度分母与终态历史沿用上一份快照。"
-                ),
-            );
-        }
-
         let all = rows(vm);
-        summary_bar(ui, t, d, vm, &all, cmds);
-        feed_banner(ui, t, d, vm, &all, cmds);
-        toolbar(ui, t, d, &all, state);
+        let compact = state.dock.is_some() && ui.available_height() < d.px(310.0);
+        if state.dock.is_some() {
+            dock_controls(ui, t, d, vm, &all, state, cmds);
+        }
+        if !compact {
+            queue_notices(ui, t, d, vm, cmds);
+            summary_bar(ui, t, d, vm, &all, cmds);
+            feed_banner(ui, t, d, vm, &all, cmds);
+            if state.dock.is_none() {
+                toolbar(ui, t, d, &all, state);
+            }
+        }
         let hits = visible(&all, state.filter, &state.search);
+        let reveal = state.reveal_task.take();
         // 队列里有行要看的时候，贴底那两格放不下就让地方，列表至少留得下表头和一行（GitHub #30）。
         // 没有行就不用让，那两格照原样。
         let list_min = if hits.is_empty() {
@@ -2475,7 +2507,11 @@ pub fn show(
         };
         // 泳道与「本期不执行」贴底：它们与 dbnum 列表平级，不该跟着列表一起滚走
         // ——一个库默默阻断好几周的时候，滚出视野就等于没说。
-        let footer_top = footer(ui, t, d, vm, list_min);
+        let footer_top = if compact {
+            None
+        } else {
+            footer(ui, t, d, vm, list_min)
+        };
         // 列表区到贴底那一格为止还剩多高，以那一格实际开始画的地方为准，不问 `available_height`：
         // 那一格放不下的时候，egui 按「底边不动」把它的矩形截短，而这条底边是内容溢出之后的底，
         // 截完顶沿就比它实际开始画的地方低，溢出多少、剩余高度就多报多少（GitHub #29）。
@@ -2513,7 +2549,11 @@ pub fn show(
             .show(ui, |ui| {
                 for i in hits {
                     let row = &all[i];
-                    let open = state.open(row);
+                    let open = if state.dock.is_some() {
+                        state.toggled.contains(&row.task_id)
+                    } else {
+                        state.open(row)
+                    };
                     let gate = dbs
                         .get(&row.dbnum)
                         .map(|db| early_run(db, active.get(&row.dbnum).copied()))
@@ -2547,15 +2587,50 @@ pub fn show(
                         vm,
                         cmds,
                     );
+                    if reveal.as_deref() == Some(row.task_id.as_str()) {
+                        resp.scroll_to_me(Some(Align::Min));
+                    }
+                    resp.context_menu(|ui| {
+                        if !row.task_id.is_empty() && ui.button("跟踪此任务").clicked() {
+                            cmds.push(Cmd::TrackTask {
+                                task_id: row.task_id.clone(),
+                                dbnum: row.dbnum,
+                            });
+                            ui.close();
+                        }
+                    });
                     if resp.clicked() {
                         state.toggle(&row.task_id);
                     }
-                    if !note_fits {
+                    if !note_fits && compact && !open {
+                        resp.on_hover_text(&row.note);
+                    } else if !note_fits {
                         sub_line(ui, t, d, &row.note, row.note_tone == Status::Error);
                     }
                     if open {
                         // 明细里的控件也按 task_id 定号，理由同 `row_id`：那枚「重试」
                         // 按错行不是显示问题，服务端会真的去重跑一遍生成。
+
+                        if state.dock.is_some() && !row.task_id.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(d.px(12.));
+                                if ui.button(format!("{}  跟踪此任务", ph::STACK)).clicked() {
+                                    cmds.push(Cmd::TrackTask {
+                                        task_id: row.task_id.clone(),
+                                        dbnum: row.dbnum,
+                                    });
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&row.task_id)
+                                            .font(Font::mono_micro(d))
+                                            .color(t.text_muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&row.task_id);
+                            });
+                        }
                         let in_flight = &mut state.in_flight;
                         ui.scope_builder(
                             egui::UiBuilder::new()
@@ -3022,6 +3097,283 @@ fn count_dot(ui: &mut Ui, t: &Tokens, d: Density, color: Color32, text: &str) ->
 }
 
 /// 工具行：搜索框 + 筛选芯片 + 右侧「显示 N / 共 M」。
+fn queue_notices(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, cmds: &mut Vec<Cmd>) {
+    service_status_banners(ui, t, d, vm);
+    if vm.paused() {
+        paused_banner(ui, t, d, vm, cmds);
+    }
+    if rebuilt(vm) {
+        rebuilt_banner(ui, t, d, vm);
+    }
+    if let Some(error) = vm.error.as_deref() {
+        hint_banner(
+            ui,
+            t,
+            d,
+            Status::Warn,
+            ph::WARNING,
+            &format!("队列状态查询暂时失败：{error}。下面这份是上一次取到的快照。"),
+        );
+    }
+    if let Some(error) = vm.tasks_error.as_deref() {
+        hint_banner(
+            ui,
+            t,
+            d,
+            Status::Warn,
+            ph::WARNING,
+            &format!(
+                "任务表暂时读不到：{error}。队列行是新的；计时、进度分母与终态历史沿用上一份快照。"
+            ),
+        );
+    }
+}
+
+// Keep all controls reachable without taking a row from the task list.
+fn compact_status(vm: &Vm) -> &'static str {
+    if vm.identity_status() == IdentityStatus::Mismatch {
+        return "范围不符";
+    }
+    if vm
+        .health
+        .as_ref()
+        .is_some_and(|h| h.worker_alive == Some(false))
+    {
+        return "服务离线";
+    }
+    if vm.execution_blocked_reason().is_some() {
+        return "只读预览";
+    }
+    if vm.error.is_some() || vm.tasks_error.is_some() {
+        return "快照过期";
+    }
+    if vm.paused() {
+        return "已暂停";
+    }
+    if matches!(vm.feed, Feed::Down(_)) {
+        return "明细断开";
+    }
+    if vm
+        .health
+        .as_ref()
+        .and_then(|h| h.catalogue_reconcile.as_ref())
+        .and_then(CatalogueReconcile::degraded_line)
+        .is_some()
+    {
+        return "目录异常";
+    }
+    if dead_letters(vm) > 0 {
+        return "有失败";
+    }
+    if rebuilt(vm) {
+        return "队列已重建";
+    }
+    if vm.identity_status() == IdentityStatus::Legacy {
+        return "兼容模式";
+    }
+    ""
+}
+
+fn dock_controls(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    vm: &Vm,
+    all: &[RowVm],
+    state: &mut State,
+    cmds: &mut Vec<Cmd>,
+) {
+    let (split, expanded) = state.dock.unwrap_or_default();
+    let strip = strip_rect(ui, t, d.px(34.), t.bg_panel);
+    let mut row = child(ui, strip.shrink2(vec2(d.px(8.), 0.)), Align::Center);
+    row.spacing_mut().item_spacing.x = d.px(5.);
+    let n = all.iter().filter(|r| r.phase.running()).count();
+    let pending = all.iter().filter(|r| r.phase == Phase::Queued).count();
+    let status = compact_status(vm);
+    let width = row.available_width() / d.scale();
+    if width > 420. {
+        row.add(
+            egui::TextEdit::singleline(&mut state.search)
+                .desired_width(d.px(if width < 740. { 100. } else { 145. }))
+                .font(Font::mono_meta(d))
+                .hint_text("搜索设计库号"),
+        );
+    }
+    if width > 695. {
+        for filter in Filter::ALL {
+            if row
+                .add(widgets::chip(
+                    t,
+                    d,
+                    filter.label(),
+                    state.filter == filter && state.search.trim().is_empty(),
+                ))
+                .clicked()
+            {
+                state.filter = filter;
+                state.search.clear();
+            }
+        }
+    } else if width > 420. {
+        row.menu_button(state.filter.label(), |ui| {
+            for filter in Filter::ALL {
+                if ui
+                    .selectable_label(filter == state.filter, filter.label())
+                    .clicked()
+                {
+                    state.filter = filter;
+                    state.search.clear();
+                    ui.close();
+                }
+            }
+        });
+    }
+    if width > 935. {
+        row.add_space(d.px(8.));
+        count_dot(&mut row, t, d, t.accent, &format!("运行 {n}"));
+        count_dot(&mut row, t, d, t.text_muted, &format!("排队 {pending}"));
+    }
+    row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if ui
+            .add(widgets::tool_btn(
+                t,
+                d,
+                if expanded {
+                    ph::ARROWS_IN_SIMPLE
+                } else {
+                    ph::ARROWS_OUT_SIMPLE
+                },
+                expanded,
+            ))
+            .on_hover_text(if expanded {
+                "还原队列"
+            } else {
+                "展开队列"
+            })
+            .clicked()
+        {
+            cmds.push(Cmd::ToggleQueueHeight);
+        }
+        let label = if status.is_empty() {
+            RichText::new(format!("更多  {}", ph::CARET_DOWN)).color(t.text_secondary)
+        } else {
+            RichText::new(format!("{status}  {}", ph::CARET_DOWN)).color(t.warn)
+        };
+        ui.menu_button(label, |ui| {
+            ui.set_min_width(d.px(218.));
+            ui.spacing_mut().item_spacing.y = d.px(3.);
+            if !status.is_empty() {
+                ui.set_max_width(d.px(335.));
+                service_status_banners(ui, t, d, vm);
+                if rebuilt(vm) {
+                    rebuilt_banner(ui, t, d, vm);
+                }
+            }
+            if ui
+                .button(if split {
+                    "合并命令行"
+                } else {
+                    "并排显示命令行"
+                })
+                .clicked()
+            {
+                cmds.push(Cmd::ToggleCommandSplit);
+                ui.close();
+            }
+            if ui.button("作业跟踪").clicked() {
+                cmds.push(Cmd::FocusPane(crate::workbench::Pane::Jobs));
+                ui.close();
+            }
+            if ui.button("查看日志").clicked() {
+                cmds.push(Cmd::FocusPane(crate::workbench::Pane::Logs));
+                ui.close();
+            }
+            if ui
+                .button("切换为手动取回")
+                .on_hover_text("关闭后台监控，仍可手动取回工作")
+                .clicked()
+            {
+                cmds.push(Cmd::SetBackgroundMonitoring(false));
+                ui.close();
+            }
+            ui.separator();
+            for b in bar_buttons(vm) {
+                let resp = ui
+                    .add_enabled(
+                        b.enabled,
+                        egui::Button::new(format!("{}  {}", b.icon, b.label)),
+                    )
+                    .on_hover_text(b.hint.unwrap_or(b.label))
+                    .on_disabled_hover_text(b.disabled_hint.unwrap_or("当前服务不可操作"));
+                if resp.clicked() {
+                    cmds.push(b.cmd);
+                    ui.close();
+                }
+            }
+            if let Feed::Down(reason) = &vm.feed
+                && ui.button("重连明细").on_hover_text(reason).clicked()
+            {
+                cmds.push(Cmd::ReconnectQueueFeed);
+                ui.close();
+            }
+            ui.separator();
+            for msg in [vm.error.as_deref(), vm.tasks_error.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                ui.add(egui::Label::new(RichText::new(msg).color(t.warn)).wrap());
+            }
+            let excluded = not_running(vm);
+            if !excluded.is_empty() {
+                ui.menu_button(format!("本期不执行 · {}", excluded.len()), |ui| {
+                    ui.label(not_running_tally(&excluded));
+                    ScrollArea::vertical()
+                        .max_height(d.px(250.))
+                        .show(ui, |ui| {
+                            ui.set_min_width(d.px(335.));
+                            for db in &excluded {
+                                excluded_row(ui, t, d, db);
+                            }
+                        });
+                });
+            }
+            if let Some(lane) = lane(vm) {
+                ui.menu_button("房间归属重算", |ui| {
+                    ui.set_min_width(d.px(345.));
+                    room_lane(ui, t, d, &lane, true);
+                });
+            }
+            if width <= 420. {
+                toolbar(ui, t, d, all, state);
+            }
+            ui.label(format!("运行 {n} · 排队 {pending} · 共 {} 条", all.len()));
+            if vm.pending_unsupported {
+                ui.label(
+                    RichText::new("当前服务不提供待更新单元明细")
+                        .font(Font::micro(d))
+                        .color(t.text_muted),
+                );
+            }
+        });
+        if ui.available_width() > d.px(40.)
+            && ui
+                .add(widgets::tool_btn(t, d, ph::SPLIT_VERTICAL, split))
+                .on_hover_text(if split {
+                    "合并命令行"
+                } else {
+                    "并排显示命令行"
+                })
+                .clicked()
+        {
+            cmds.push(Cmd::ToggleCommandSplit);
+        }
+        if ui.available_width() > d.px(175.) {
+            let buttons = bar_buttons(vm).into_iter().take(2).collect();
+            paint_bar_buttons(ui, t, d, buttons, ui.available_width() >= d.px(226.), cmds);
+        }
+    });
+}
+
 fn toolbar(ui: &mut Ui, t: &Tokens, d: Density, all: &[RowVm], state: &mut State) {
     let rect = strip_rect(ui, t, d.px(34.0), t.bg_panel);
     let mut ui = child(ui, rect.shrink2(vec2(d.px(14.0), 0.0)), Align::Center);
@@ -3078,7 +3430,7 @@ fn toolbar(ui: &mut Ui, t: &Tokens, d: Density, all: &[RowVm], state: &mut State
 
 /// 列表里表头与一行的高度（逻辑像素）。
 const HEADER_H: f32 = 26.0;
-const ROW_H: f32 = 34.0;
+const ROW_H: f32 = 30.0;
 /// 队列里有行时列表至少留这么高：表头加一行。
 const LIST_MIN: f32 = HEADER_H + ROW_H;
 /// 贴底那两格的尺寸：房间那一格的标题行与它下面的一格；「本期不执行」的标题行、一行、列表框。
@@ -3536,13 +3888,13 @@ fn header(ui: &mut Ui, t: &Tokens, d: Density, actions: bool) {
     for (x, name) in [
         (c.db, "设计库"),
         (c.ty, "类型"),
-        (c.window, "保存窗口"),
+        (c.window, if c.compact { "" } else { "保存窗口" }),
         (c.state, "状态"),
         (c.note, "进度 / 说明"),
     ] {
         let g = layout(ui, name, Font::micro(d));
         // 面板窄的时候靠右的列会被挤没（行里的说明另起一行）：放不下的表头不画，不压到「计时 / 结果」上（GitHub #29）。
-        if x + g.size().x + d.px(6.0) > timer_left {
+        if name.is_empty() || x + g.size().x + d.px(6.0) > timer_left {
             continue;
         }
         ui.painter()
@@ -3553,7 +3905,7 @@ fn header(ui: &mut Ui, t: &Tokens, d: Density, actions: bool) {
         timer,
         t.text_muted,
     );
-    if actions {
+    if actions && !c.actions_below {
         let g = layout(ui, "操作", Font::micro(d));
         ui.painter().galley(
             pos2(c.action, rect.center().y - g.size().y / 2.0),
@@ -3564,6 +3916,8 @@ fn header(ui: &mut Ui, t: &Tokens, d: Density, actions: bool) {
 }
 
 struct Cols {
+    compact: bool,
+    actions_below: bool,
     dot: f32,
     db: f32,
     ty: f32,
@@ -3586,19 +3940,13 @@ struct Cols {
     right: f32,
 }
 
-/// 七个列位。
-///
-/// 左边四列按内容定宽（库号、类型、保存窗口都是定长的），「状态」与
-/// 「进度 / 说明」分掉剩下的宽度。**不能照画板那 1024 写死列位**：dock 里这块面板
-/// 可宽可窄，默认布局下它只有六百点上下，写死的话说明列会整个被挤掉——而
-/// 「上一批已冻结」那句恰恰是「同一个 dbnum 两行不是重复项」的全部依据。
-///
-/// 窄到连状态列都摆不下时，说明列让位给状态：一行先要说清它在干什么。
-/// 挤掉的说明由调用点在行下面另起一行补上，不会丢。
+/// 宽面板单行。窄面板把保存窗口和计时并排放在第二行，状态独占首行的剩余空间。
+/// 连这两行也放不下时，操作按钮下移，给文字留出整行宽度。
 fn cols(rect: Rect, d: Density, actions: bool) -> Cols {
     let pad = d.px(14.0);
     let right = rect.right() - pad;
-    let window = rect.left() + d.px(168.0);
+    // 类型标签后面还有模型来源、判决两枚图标。
+    let window = rect.left() + d.px(190.0);
     // 操作列只在 `/dbnums` 给了行的时候存在：判据全部来自那张表，没有它
     // 按钮一颗都画不出来，留一列空白只会让人以为坏了。三枚按钮：「提前执行」
     // 74 点 + 「重算模型（整库）」44 点 + 「清理模型（整库）」44 点（`Btn` 空标签 =
@@ -3615,20 +3963,30 @@ fn cols(rect: Rect, d: Density, actions: bool) -> Cols {
     } else {
         right
     };
-    let timer_right = if actions { action - d.px(10.0) } else { right };
-    // 时间对比会话号长（`08-01 09:12 → 08-07 14:33` vs `sesno 1 024 → 1 038`），
-    // 这一列随 ADR-0019 从 150 加宽到 180。
-    let after_window = window + d.px(180.0);
-    let note_end = timer_right - d.px(80.0);
-    let room = (note_end - after_window).max(0.0);
-    let state_w = d.px(168.0).min(room);
+    // 留足 28 点缩进、186 点保存窗口和 104 点长计时。
+    let actions_below = actions && action - rect.left() < d.px(28.0 + 186.0 + 104.0 + 10.0);
+    let timer_right = if actions && !actions_below {
+        action - d.px(10.0)
+    } else {
+        right
+    };
+    let after_window = window + d.px(186.0);
+    let compact = timer_right - after_window < d.px(168.0 + 104.0);
+    let state = if compact { window } else { after_window };
+    let note_end = if compact {
+        timer_right
+    } else {
+        timer_right - d.px(104.0)
+    };
     Cols {
+        compact,
+        actions_below,
         dot: rect.left() + pad,
         db: rect.left() + d.px(28.0),
         ty: rect.left() + d.px(108.0),
         window,
-        state: after_window,
-        note: after_window + state_w,
+        state,
+        note: (state + d.px(168.0)).min(note_end),
         note_end,
         timer_right,
         action,
@@ -3677,7 +4035,10 @@ fn queue_row(
     vm: &Vm,
     cmds: &mut Vec<Cmd>,
 ) -> (egui::Response, bool) {
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), d.px(ROW_H)));
+    let c = cols(ui.available_rect_before_wrap(), d, actions);
+    let row_h = d.px(if c.compact { 38.0 } else { ROW_H });
+    let height = if c.actions_below { 2.0 * row_h } else { row_h };
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
     let resp = ui.interact(rect, row_id(&row.task_id), Sense::click());
     if !ui.is_rect_visible(rect) {
         return (resp, true);
@@ -3690,16 +4051,29 @@ fn queue_row(
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, t.bg_hover);
     }
-    let c = cols(rect, d, actions);
-    let mid = rect.center().y;
+    let top = rect.top();
+    let timer_text = match &row.timer {
+        Timer::Queued(Some(elapsed)) => format!("已排 {}", clock(*elapsed)),
+        Timer::Running(Some(elapsed)) => format!("已用 {}", clock(*elapsed)),
+        Timer::Finished(Some(at)) => format!("{at} 结束"),
+        // 计时缺席就整格不画：一个从 0 开始爬的秒表比没有秒表更能骗人。
+        _ => String::new(),
+    };
+    let split = c.compact && (!row.window.is_empty() || !timer_text.is_empty());
+    let mid = top + row_h * if split { 0.25 } else { 0.5 };
+    let time_y = if split { top + row_h * 0.75 } else { mid };
+    let buttons = Rect::from_min_max(
+        pos2(rect.left(), rect.bottom() - row_h),
+        rect.right_bottom(),
+    );
     if actions && *gate != EarlyRun::Hidden {
-        early_run_button(ui, t, d, rect, &c, row.task_id.as_str(), gate, vm, cmds);
+        early_run_button(ui, t, d, buttons, &c, row.task_id.as_str(), gate, vm, cmds);
     }
     if actions && *rebuild != ModelRebuild::Hidden {
-        model_rebuild_button(ui, t, d, rect, &c, row.task_id.as_str(), rebuild, vm, cmds);
+        model_rebuild_button(ui, t, d, buttons, &c, row.task_id.as_str(), rebuild, vm, cmds);
     }
     if actions && *cleanup != ModelCleanup::Hidden {
-        model_cleanup_button(ui, t, d, rect, &c, row.task_id.as_str(), cleanup, vm, cmds);
+        model_cleanup_button(ui, t, d, buttons, &c, row.task_id.as_str(), cleanup, vm, cmds);
     }
 
     ui.painter()
@@ -3782,7 +4156,7 @@ fn queue_row(
     }
     text_at(
         ui,
-        pos2(c.window, mid),
+        pos2(if c.compact { c.db } else { c.window }, time_y),
         &row.window,
         Font::mono_meta(d),
         t.text_muted,
@@ -3797,13 +4171,6 @@ fn queue_row(
             .galley(pos2(c.state, mid - g.size().y / 2.0), g, tone);
     }
 
-    let timer_text = match &row.timer {
-        Timer::Queued(Some(elapsed)) => format!("已排 {}", clock(*elapsed)),
-        Timer::Running(Some(elapsed)) => format!("已用 {}", clock(*elapsed)),
-        Timer::Finished(Some(at)) => format!("{at} 结束"),
-        // 计时缺席就整格不画：一个从 0 开始爬的秒表比没有秒表更能骗人。
-        _ => String::new(),
-    };
     if !timer_text.is_empty() {
         let color = match &row.timer {
             Timer::Running(_) => t.text_secondary,
@@ -3811,7 +4178,7 @@ fn queue_row(
         };
         let g = layout(ui, &timer_text, Font::mono_meta(d));
         ui.painter().galley(
-            pos2(c.timer_right - g.size().x, mid - g.size().y / 2.0),
+            pos2(c.timer_right - g.size().x, time_y - g.size().y / 2.0),
             g,
             color,
         );
@@ -4927,6 +5294,51 @@ mod tests {
             start_sesno: start,
             end_sesno: end,
         }
+    }
+
+    #[test]
+    fn status_uses_finished_time_across_offsets_and_never_guesses_a_missing_task_id() {
+        let timed = |id, db, phase, stamp: &str| {
+            let mut task = entry(id, db, phase);
+            task.finished_at = Some(stamp.to_owned());
+            task
+        };
+        let mut state = vm(
+            vec![],
+            vec![
+                timed("first", 3, "failed", "2026-07-30T14:40:00+08:00"),
+                timed("later", 5, "partial", "2026-07-30T07:10:00Z"),
+                timed("last", 6, "succeeded", "2026-07-30T15:45:00+08:00"),
+            ],
+        );
+        assert_eq!(status(&state).latest, Some((6, Phase::Succeeded)));
+        assert_eq!(status(&state).incident, Some((5, "later".to_owned())));
+        state.tasks = vec![timed(" ", 7, "failed", "2026-07-30T18:15:00+08:00")];
+        assert!(status(&state).incident.is_none());
+    }
+
+    #[test]
+    fn status_incident_is_scoped_and_disappears_for_a_stale_snapshot() {
+        let mut other = entry("unrelated", 91, "failed");
+        other.project = "Other".into();
+        let mut state = vm(
+            vec![],
+            vec![
+                other,
+                entry("ok", 42, "succeeded"),
+                entry("bad", 31, "partial"),
+            ],
+        );
+        state.loaded = true;
+        let bar = status(&state);
+        assert_eq!(bar.latest, Some((42, Phase::Succeeded)));
+        assert_eq!(bar.incident, Some((31, "bad".to_owned())));
+        assert_eq!(bar.active, 0);
+        state.tasks_error = Some("offline".into());
+        assert!(status(&state).incident.is_none());
+        state.tasks_error = None;
+        state.monitoring_off = true;
+        assert!(status(&state).latest.is_none());
     }
 
     fn entry(task_id: &str, dbnum: u32, state: &str) -> TaskEntry {
@@ -7267,6 +7679,98 @@ mod tests {
             },
         ];
         model
+    }
+
+    #[test]
+    fn compact_dock_shows_three_complete_rows_at_both_workstation_sizes() {
+        let mut model = vm(
+            (1..=4)
+                .map(|i| queued(&format!("job-{i}"), 7000 + i, 1, 2))
+                .collect(),
+            Vec::new(),
+        );
+        model.health = Some(Health {
+            room_incremental: true,
+            ..Default::default()
+        });
+        model.dbnums = (1..=4)
+            .map(|i| DbnumStatus {
+                dbnum: 7000 + i,
+                ..Default::default()
+            })
+            .collect();
+        for width in [1024., 1366.] {
+            let ctx = egui::Context::default();
+            let mut state = State::new(Filter::All);
+            state.set_dock(false, false);
+            let size = vec2(width, 155.);
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                texts = painted_frame(&ctx, &mut state, &model, size);
+            }
+            let visible = texts
+                .iter()
+                .filter(|(text, r)| text.starts_with("db700") && panel_rect(size).contains_rect(*r))
+                .count();
+            assert!(visible >= 3, "{width} {visible} {texts:?}");
+        }
+    }
+
+    #[test]
+    fn web_queue_keeps_both_timestamps_clear_of_icons_and_elapsed_time() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::web_definitions(None));
+        let t = crate::style::theme_tokens::current();
+        let model = crowded();
+        let mut row = rows(&model).remove(0);
+        row.model_source = Some(ModelSource::Database);
+        row.verdict = Some(Verdict::Lagging);
+        row.verdict_label = Some("落后".into());
+        row.window = "08-01 09:12 → 08-07 14:33".into();
+        row.timer = Timer::Running(Some(Duration::from_secs(366_123)));
+        row.phase = Phase::Generating;
+        row.units_done = Some(127);
+        row.total_units = Some(512);
+        for d in Density::ALL {
+            for width in [380.0, 480.0, 550.0, 640.0, 820.0, 1024.0] {
+                for actions in [true, false] {
+                    let panel = panel_rect(vec2(width, 160.0));
+                    let mut texts = Vec::new();
+                    for _ in 0..2 {
+                        texts = painted_in(&ctx, "queue-web-fonts", panel, |ui| {
+                            header(ui, &t, d, actions);
+                            queue_row(
+                                ui,
+                                &t,
+                                d,
+                                &row,
+                                false,
+                                false,
+                                actions,
+                                &EarlyRun::Running,
+                                &ModelRebuild::NeedsInit,
+                                &ModelCleanup::NeedsInit,
+                                &model,
+                                &mut Vec::new(),
+                            );
+                        });
+                    }
+                    for label in [
+                        row.window.as_str(),
+                        "已用 101:42:03",
+                        "DESI",
+                        &row.state_text(false),
+                    ] {
+                        assert!(
+                            texts.iter().any(|(text, _)| text == label),
+                            "{label}: {texts:?}"
+                        );
+                    }
+                    let found = illegible(&texts, panel);
+                    assert!(found.is_empty(), "{d:?} {width} {actions}: {found:#?}");
+                }
+            }
+        }
     }
 
     /// 面板窄的时候不许叠字，也不许画到面板外面：通道正常、断开、不订阅三种，计数少的与多的各来一遍。

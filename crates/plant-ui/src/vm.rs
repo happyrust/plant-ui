@@ -119,6 +119,36 @@ impl ServiceVersionsVm {
 /// 外壳原则：宁可少一格，也不摆一个永远是 0 的假数字。所以 gen-model 侧口径的
 /// 已应用 sesno / 文件 sesno / 待更新批次 / 待重试单元不进这里，等 M4-4 定下
 /// 两仓库的数据边界后再补。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickHit {
+    pub noun: String,
+    pub refno: RefU64,
+    pub point_mm: [f32; 3],
+    pub distance_mm: f32,
+    pub name: String,
+}
+
+/// The same id travels through the render queue and back to the requesting viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickRequest {
+    pub id: u64,
+    pub uv: [f32; 2],
+}
+
+#[derive(Debug, Clone)]
+pub struct PickResult {
+    pub id: u64,
+    pub hits: Vec<PickHit>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectionSummary {
+    pub refno: RefU64,
+    pub name: String,
+    pub noun: String,
+    pub dbnum: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WorkbenchVm {
     /// 项目名（标题栏芯片 + 状态栏）。
@@ -167,12 +197,25 @@ pub struct WorkbenchVm {
     pub tree_reveal: Option<RefU64>,
     /// 模型树（M1-2）。
     pub tree: TreeVm,
+    /// Empty unless the user is filtering the already downloaded tree.
+    pub tree_filter: String,
+    pub tree_matches: Vec<RefU64>,
+    pub isolated: bool,
+    /// One frame of ordered, visible, distinct ray intersections. Some(empty)
+    /// is a genuine background click, distinct from not receiving a reply.
+    pub pick_result: Option<PickResult>,
+    /// Changes when the camera, geometry or visibility invalidates a ray's ordered hits.
+    pub pick_revision: u64,
+    pub measuring: bool,
+    /// Column-major world-to-clip transform of the current 3D texture.
+    pub measurement_projection: Option<[[f32; 4]; 4]>,
+    pub selection_summary: Vec<SelectionSummary>,
     /// 属性视图（M1-3）。
     pub props: PropsVm,
     /// 选中元素的房间归属（右键「查看所属房间」子菜单与「房间」页签共用），
     /// 随 `selection.primary` 与属性同拍预取。
     pub rooms: RoomVm,
-    /// 「房间」页签聚焦房间的详情，`Cmd::FocusRoom` 后由宿主填。
+    /// 「房间」页签聚焦房间的详情，预览或进入房间后由宿主填。
     pub room_detail: RoomDetailVm,
     /// 「房间树」面板（plant3d-web「房间」页签移植）：在册房间平铺一层，展开一间房是服务端聚合的
     /// 房间 → 专业 → 最小交付单元类型 → 单元 → 构件。行由宿主按展开状态展平，绘制层逐帧只读。
@@ -217,6 +260,7 @@ pub struct WorkbenchVm {
     pub search: SearchVm,
     /// 应用运行日志。
     pub logs: LogsVm,
+    pub jobs: crate::workbench::jobs::History,
     /// 三维视口的画面（M1-5 是占位纹理，M3 换成 Bevy 的渲染目标）。
     /// `None` = 还没有可画的东西。
     pub view3d: Option<View3dVm>,
@@ -340,8 +384,12 @@ impl ModelLoadVm {
 
 /// 状态栏上的队列计数。队列视图被折起时由它叫住人，**不重复面板上的明细**
 /// ——同一组数字两处渲染就是两处维护。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct QueueStatusVm {
+    /// Last finished batch and newest incident from this project's filtered snapshot.
+    pub latest: Option<(u32, crate::task_queue::Phase)>,
+    pub incident: Option<(u32, String)>,
+    pub unavailable: bool,
     /// 还没干完的行数：运行中 + 排队中。
     pub active: usize,
     pub paused: bool,
@@ -354,7 +402,7 @@ pub struct QueueStatusVm {
     /// 已达重试上限、自动路径永不再碰的交付单元数。**不并进 `active`**：
     /// 那一格是「还有活在干」，而死信恰恰是「不会再有人干它了」，非人工不动。
     pub dead_letters: usize,
-    /// 读到过队列快照没有。没有的话这一格整个不画，不摆一个假的 0。
+    /// 是否读到过队列快照。没有快照时显示等待状态。
     pub known: bool,
 }
 
@@ -378,6 +426,24 @@ pub struct Selection {
 }
 
 impl Selection {
+    pub fn from_ordered(refnos: &[RefU64]) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let items: Vec<_> = refnos.iter().copied().filter(|r| seen.insert(*r)).collect();
+        Self {
+            anchor: items.first().copied(),
+            cursor: items.last().copied(),
+            items,
+        }
+    }
+
+    pub fn append(&mut self, refno: RefU64) {
+        if !self.contains(refno) {
+            self.items.push(refno);
+        }
+        self.cursor = Some(refno);
+        self.anchor = Some(refno);
+    }
+
     pub fn single(refno: RefU64) -> Self {
         Self {
             items: vec![refno],
@@ -437,10 +503,21 @@ impl Selection {
         self.items.contains(&refno)
     }
 
-    /// 属性面板跟随的那一个 = 最后一次点中的元素。
-    ///
-    /// 多选时属性面板仍然显示它，面板头另给一枚「已选 N 项」说明属性只对应其中
-    /// 一个。比多选时整块空掉有用，也比合并显示公共属性诚实——求交集是另一件事。
+    /// 查看集合中的成员时，保留原始顺序与 Shift 区间的锚点。
+    pub fn set_primary(&mut self, refno: RefU64) {
+        if self.contains(refno) {
+            self.cursor = Some(refno);
+        }
+    }
+
+    pub(crate) fn scope_label(&self, verb: &str) -> String {
+        match (verb, self.len()) {
+            ("定位", n) if n > 1 => "定位主项".into(),
+            (_, n) if n > 1 => format!("{verb} {n} 项"),
+            _ => verb.into(),
+        }
+    }
+
     pub fn primary(&self) -> Option<RefU64> {
         self.cursor.or_else(|| self.items.last().copied())
     }
@@ -1744,4 +1821,22 @@ mod tests {
         assert_eq!(bran.visibility, RowVisibility::Shown);
         assert!(!bran.next_visible);
     }
+}
+
+#[test]
+fn inspecting_a_member_preserves_order_and_shift_anchor() {
+    let ids = [RefU64(11), RefU64(22), RefU64(33), RefU64(44)];
+    let mut s = Selection::from_ordered(&ids[..3]);
+    s.set_primary(ids[1]);
+    assert_eq!(s.to_vec(), &ids[..3]);
+    assert_eq!(s.primary(), Some(ids[1]));
+    s.set_primary(ids[3]);
+    assert_eq!(s.primary(), Some(ids[1]));
+    assert_eq!(s.scope_label("定位"), "定位主项");
+    assert_eq!(s.scope_label("隔离"), "隔离 3 项");
+    s.range(&ids, ids[3]);
+    assert_eq!(s.to_vec(), ids);
+    s.set_primary(ids[1]);
+    s.toggle(ids[1]);
+    assert_eq!(s.primary(), Some(ids[3]));
 }
