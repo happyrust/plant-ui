@@ -71,6 +71,55 @@ const GROUPS: [&[Tool]; 6] = {
 };
 
 impl Tool {
+    fn matches_query(self, vm: &WorkbenchVm, query: &str) -> bool {
+        use Tool::*;
+        let aliases = match self {
+            Browse => "tree browser 浏览器",
+            RoomTree => "room 房间",
+            Pbs => "pbs",
+            Spool => "spool",
+            Show => "show 显示",
+            Hide => "hide 隐藏",
+            Focus => "focus zoom 定位主项",
+            Properties => "props properties 属性",
+            Fit => "fit 全景 缩放",
+            Isolate => "isolate 单独显示",
+            All => "show all 全部显示 恢复",
+            HideAll => "hide all 全部隐藏",
+            Stats => "stats fps 性能",
+            Distance => "measure distance 测距 两点 距离 标尺",
+            Dimensions => "dimension 标注",
+            ClearDimensions => "clear 清除标注",
+            Rooms => "room",
+            Holes => "hole",
+            Import => "import",
+            Refresh => "refresh",
+            Update => "update",
+            Tasks => "tasks queue 队列",
+            Jobs => "jobs history 任务记录",
+            Records => "records",
+            Publish => "publish",
+            Check => "check",
+            Manual => "manual",
+            Project => "project",
+            Monitor => "monitor",
+            Console => "console",
+            Logs => "log",
+            Settings => "settings preferences 偏好 配置",
+            Theme => "theme dark light 深色 亮色 暗色 外观",
+            Help => "help",
+        };
+        let terms = format!(
+            "{} {} {} {}",
+            self.label(vm).1,
+            self.display_name(vm),
+            TABS[self.group()],
+            aliases
+        )
+        .to_lowercase();
+        query.split_whitespace().all(|word| terms.contains(word))
+    }
+
     fn group(self) -> usize {
         GROUPS
             .iter()
@@ -352,6 +401,7 @@ pub(super) struct State {
     selection_at_open: Option<crate::vm::Selection>,
     anchor: egui::Pos2,
     preview: Option<Tool>,
+    cursor: usize,
     filter: String,
     focus: bool,
     changed: bool,
@@ -402,6 +452,7 @@ impl State {
         self.selection_at_open = None;
         self.open = true;
         self.filter.clear();
+        self.cursor = 0;
         self.focus = true;
     }
     fn input_id() -> egui::Id {
@@ -1039,7 +1090,7 @@ impl State {
                     egui::TextEdit::singleline(&mut self.filter)
                         .id(Self::input_id())
                         .desired_width(f32::INFINITY)
-                        .hint_text("查找命令  ·  输入名称"),
+                        .hint_text("查找命令 · 名称、关键词或英文"),
                 );
                 if std::mem::take(&mut self.focus) {
                     r.request_focus();
@@ -1048,7 +1099,7 @@ impl State {
                 let results: Vec<_> = GROUPS
                     .iter()
                     .flat_map(|g| g.iter().copied())
-                    .filter(|tool| tool.label(vm).1.to_lowercase().contains(&needle))
+                    .filter(|tool| tool.matches_query(vm, &needle))
                     .collect();
                 let mut groups = if needle.is_empty() {
                     vec![
@@ -1074,7 +1125,35 @@ impl State {
                         ),
                     );
                 }
-                let mut first = true;
+                let available: Vec<_> = groups
+                    .iter()
+                    .flat_map(|(_, tools)| tools.iter().copied())
+                    .filter(|tool| tool.command(vm).is_ok())
+                    .collect();
+                let len = available.len();
+                let step = ui.input_mut(|i| {
+                    if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                        1
+                    } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                        -1
+                    } else {
+                        0
+                    }
+                });
+                let edited = r.changed();
+                if edited || self.cursor >= len {
+                    self.cursor = 0;
+                }
+                if len > 0 {
+                    self.cursor = (self.cursor as isize + step).rem_euclid(len as isize) as usize;
+                    self.preview = Some(available[self.cursor]);
+                }
+                ui.label(
+                    RichText::new("↑ ↓ 选择    Enter 执行    Esc 关闭")
+                        .font(Font::micro(d))
+                        .color(t.text_muted),
+                );
+                let mut index = 0;
                 egui::ScrollArea::vertical()
                     .max_height(d.px(430.).min(ui.ctx().content_rect().height() * 0.65))
                     .show(ui, |ui| {
@@ -1085,7 +1164,14 @@ impl State {
                                     .color(t.text_muted),
                             );
                             if items.is_empty() {
-                                ui.label(RichText::new("暂无命令").color(t.text_muted));
+                                ui.label(
+                                    RichText::new(if needle.is_empty() {
+                                        "暂无命令"
+                                    } else {
+                                        "未找到命令，试试「测距」或「fit」"
+                                    })
+                                    .color(t.text_muted),
+                                );
                             }
                             for tool in items {
                                 ui.horizontal(|ui| {
@@ -1093,6 +1179,7 @@ impl State {
                                     let name = tool.display_name(vm);
                                     let fav = self.prefs.favorites.contains(&tool);
                                     let enabled = tool.command(vm);
+                                    let active = enabled.is_ok() && self.cursor == index;
                                     let r = ui.add_sized(
                                         [d.px(208.), d.px(25.)],
                                         Button::new(
@@ -1104,16 +1191,26 @@ impl State {
                                                 },
                                             ),
                                         )
-                                        .frame(false),
+                                        .selected(active)
+                                        .frame(active),
                                     );
-                                    if r.hovered() {
+                                    if r.hovered()
+                                        && enabled.is_ok()
+                                        && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
+                                        && step == 0
+                                        && !enter
+                                    {
                                         self.preview = Some(tool);
+                                        self.cursor = index;
+                                    }
+                                    if active && (step != 0 || edited) {
+                                        r.scroll_to_me(None);
                                     }
                                     if enabled.is_ok() {
-                                        if r.clicked() || (enter && first) {
+                                        if r.clicked() || (enter && active) {
                                             self.invoke(tool, vm, cmds);
                                         }
-                                        first = false;
+                                        index += 1;
                                     } else if let Err(reason) = enabled {
                                         r.on_hover_text(reason);
                                     }
@@ -1249,4 +1346,12 @@ mod tests {
         p.groups[0][0] = Tab::default();
         assert_eq!(p.groups[0][0].items(0), GROUPS[0]);
     }
+}
+
+#[test]
+fn command_keywords_match_across_languages() {
+    let vm = WorkbenchVm::default();
+    assert!(Tool::Distance.matches_query(&vm, "测量 distance"));
+    assert!(Tool::Theme.matches_query(&vm, "亮色"));
+    assert!(!Tool::Hide.matches_query(&vm, "隐藏 all"));
 }
