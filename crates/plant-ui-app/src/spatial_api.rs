@@ -316,3 +316,46 @@ mod tests {
         );
     }
 }
+
+pub async fn nearby(
+    base: &str,
+    identity: &Identity,
+    q: &plant_ui::room_range::Query,
+    only: Option<&LeafSelector>,
+) -> Result<TreeResponse, String> {
+    use plant_ui::room_range::Origin;
+    q.validate()?;
+    let mut pairs = identity.query();
+    pairs.push(("tubes", "1".into()));
+    pairs.push(("radius", (q.metres * 1000.).to_string()));
+    pairs.push(("shape", if q.cube { "cube" } else { "sphere" }.into()));
+    if q.intersections {
+        pairs.push(("include_intersecting_rooms", "1".into()))
+    }
+    match q.origin {
+        Origin::Point(p) => {
+            for (k, v) in ["x", "y", "z"].into_iter().zip(p) {
+                pairs.push((k, v.to_string()))
+            }
+        }
+        Origin::Object(r, line) => {
+            pairs.push(("refno", r.to_string()));
+            if line {
+                pairs.push(("source_mode", "bran_centerline".into()))
+            }
+        }
+    }
+    match only {
+        Some(LeafSelector::Unit(r)) => pairs.push(("unit", r.to_string())),
+        Some(LeafSelector::OtherNoun(n)) => {
+            pairs.push(("other_noun", model_update_api::urlencode(n)))
+        }
+        None => {}
+    }
+    model_update_api::get::<TreeResponse>(
+        base,
+        &format!("/api/v1/spatial/nearby/tree{}", query_string(&pairs)),
+    )
+    .await
+    .map_err(|e| model_update_api::failure_of(&e).message)
+}

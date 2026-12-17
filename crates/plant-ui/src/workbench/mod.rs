@@ -13,6 +13,7 @@ mod picking;
 pub mod props;
 pub mod ribbon;
 pub mod room;
+mod room_range;
 pub mod room_tree;
 pub mod search;
 pub mod spooling;

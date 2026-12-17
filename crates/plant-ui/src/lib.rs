@@ -16,6 +16,7 @@ pub mod model_update;
 pub mod pbs_tree;
 pub mod project_picker;
 pub mod room_browser;
+pub mod room_range;
 pub mod room_tree;
 pub mod settings;
 /// Spooling 面板的动作与纯计算。数据查询在 `plant_ui_data::spooling`，
