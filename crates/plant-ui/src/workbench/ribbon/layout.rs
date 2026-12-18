@@ -9,20 +9,22 @@ pub(super) enum Mode {
     Tabs,
 }
 
-impl Mode {
-    pub(super) fn height(self) -> f32 {
-        match self {
-            Self::Expanded => 86.,
-            Self::Compact => 46.,
-            Self::Tabs => 0.,
-        }
-    }
-}
-
 impl Tool {
-    pub(super) fn section(self) -> &'static str {
+    pub(super) fn section(self, view: bool) -> &'static str {
         use Tool::*;
+        if view {
+            match self {
+                Select | Focus | Reveal => return "对象",
+                Show | Hide | Isolate | All | HideAll => return "可见性",
+                Distance | Dimensions | SpatialQuery => return "分析",
+                Browse | Properties | MorePanels => return "面板",
+                _ => {}
+            }
+        }
         match self {
+            Select | Reveal => "对象",
+            Floating | Docked | Hybrid | Classic | Reset => "布局",
+            MorePanels => "面板",
             Browse | RoomTree | Pbs | Spool => "浏览器",
             Show | Hide => "可见性",
             Focus | Properties => "所选对象",
@@ -44,7 +46,9 @@ impl Tool {
 
     pub(super) fn short_label(self, label: &'static str) -> &'static str {
         match self {
-            Self::Check => "检查提资",
+            Self::Reveal => "树定位",
+            Self::Show => "显示",
+            Self::Hide => "隐藏",
             _ => label,
         }
     }
@@ -92,17 +96,23 @@ impl<'a> Plan<'a> {
             }
     }
 
-    pub(super) fn fit(tools: &'a [Tool], available: f32, mode: Mode, large: bool) -> Self {
+    pub(super) fn fit(
+        tools: &'a [Tool],
+        view: bool,
+        available: f32,
+        mode: Mode,
+        large: bool,
+    ) -> Self {
         let panels: Vec<_> = tools
-            .chunk_by(|a, b| a.section() == b.section())
+            .chunk_by(|a, b| a.section(view) == b.section(view))
             .map(|tools| Panel {
-                title: tools[0].section(),
+                title: tools[0].section(view),
                 tools,
                 folded: false,
             })
             .collect();
         let (ideal, min) = match mode {
-            Mode::Expanded => (if large { 82. } else { 74. }, 60.),
+            Mode::Expanded => (if large { 80. } else { 66. }, 58.),
             Mode::Compact => (if large { 46. } else { 40. }, 34.),
             Mode::Tabs => (0., 0.),
         };
@@ -136,11 +146,11 @@ mod tests {
     use crate::workbench::ribbon::GROUPS;
     #[test]
     fn all_widths_keep_every_command_in_order_and_fit() {
-        for &tools in GROUPS.iter() {
+        for (i, &tools) in GROUPS.iter().enumerate() {
             for mode in [Mode::Expanded, Mode::Compact] {
                 for large in [false, true] {
                     for width in (48..1400).step_by(7) {
-                        let plan = Plan::fit(tools, width as f32, mode, large);
+                        let plan = Plan::fit(tools, i == 1, width as f32, mode, large);
                         assert!(plan.required() <= width as f32, "{width} {plan:?}");
                         let all = plan
                             .panels
@@ -148,7 +158,7 @@ mod tests {
                             .flat_map(|p| p.tools.iter().copied())
                             .collect::<Vec<_>>();
                         assert_eq!(all, tools);
-                        if width >= 800 {
+                        if width >= if i == 1 { 1100 } else { 800 } {
                             assert_eq!(plan.shown, plan.panels.len());
                             assert!(plan.panels.iter().all(|p| !p.folded));
                         }
@@ -161,12 +171,24 @@ mod tests {
     fn reordered_and_empty_tabs_are_stable() {
         use Tool::*;
         let custom = [Browse, Focus, Hide, RoomTree];
-        let plan = Plan::fit(&custom, 205., Mode::Expanded, false);
+        let plan = Plan::fit(&custom, false, 205., Mode::Expanded, false);
         assert_eq!(plan.panels.len(), 4);
         assert!(plan.shown < plan.panels.len());
-        assert!(Plan::fit(&[], 0., Mode::Expanded, false).panels.is_empty());
         assert!(
-            Plan::fit(&[Browse, RoomTree, Pbs, Spool], 90., Mode::Expanded, false).panels[0].folded
+            Plan::fit(&[], false, 0., Mode::Expanded, false)
+                .panels
+                .is_empty()
+        );
+        assert!(
+            Plan::fit(
+                &[Browse, RoomTree, Pbs, Spool],
+                false,
+                90.,
+                Mode::Expanded,
+                false
+            )
+            .panels[0]
+                .folded
         );
     }
 }

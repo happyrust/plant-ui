@@ -230,7 +230,7 @@ impl Default for Settings {
         Self {
             shortcuts: Default::default(),
             selection_toolbar: true,
-            follow_selection: false,
+            follow_selection: true,
             theme: Theme::Light,
             e3d_background: false,
             selection_appearance: SelectionAppearance::default(),

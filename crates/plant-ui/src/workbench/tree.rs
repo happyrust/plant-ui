@@ -4,6 +4,8 @@
 //! 这里用 `show_rows` 只画视口内的行；行内文字裁剪由 `tree_row_ui` 保证，
 //! 长 PDMS 名不会撑破行。
 
+mod row;
+
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Id, ScrollArea, Ui, UiBuilder};
 use egui_phosphor::regular as ph;
@@ -119,9 +121,11 @@ impl Filter {
     fn bar(&mut self, ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
         use crate::settings::shortcuts::Action;
         let filter_key = vm.shortcuts.label(Action::Filter);
+        let classic = super::current_layout(ui.ctx()).1;
         let id = Id::unique("workbench-tree-filter");
         let mut close = ui.is_enabled()
             && self.open
+            && !crate::settings::shortcuts::composing(ui.ctx())
             && (!self.other_editor || ui.memory(|m| m.had_focus_last_frame(id)))
             && ui.memory(|m| m.top_modal_layer().is_none())
             && !egui::Popup::is_any_open(ui.ctx())
@@ -129,12 +133,46 @@ impl Filter {
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         egui::Frame::new()
             .fill(t.bg_panel)
-            .inner_margin(egui::Margin::symmetric(6, 3))
+            .inner_margin(if classic {
+                egui::Margin::symmetric(6, 3)
+            } else {
+                egui::Margin::symmetric(d.px(9.) as i8, d.px(8.) as i8)
+            })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = egui::vec2(d.px(4.), d.px(2.));
                 ui.horizontal(|ui| {
-                    if !self.open {
+                    if !classic {
+                        if std::mem::take(&mut self.focus) {
+                            ui.memory_mut(|m| m.request_focus(id));
+                        }
+                        let w = (ui.available_width() - d.input_h() - ui.spacing().item_spacing.x)
+                            .max(d.px(50.));
+                        let hint = format!("{}  名称、类型或参考号", ph::MAGNIFYING_GLASS);
+                        let input = widgets::text_input(ui, t, d, id, &mut self.text, &hint, w)
+                            .on_hover_text(format!(
+                                "筛选已加载节点  {filter_key}\n项目搜索  {}",
+                                vm.shortcuts.label(Action::Search)
+                            ));
+                        if input.has_focus() || input.changed() {
+                            self.open = true;
+                        }
+                        if input.changed() {
+                            cmds.push(Cmd::FilterTree(self.text.clone(), vm.tree_scope));
+                        }
+                        if self.open {
+                            close |= ui
+                                .add_sized([d.input_h(); 2], egui::Button::new(ph::X).frame(false))
+                                .on_hover_text("清除并退出筛选  Esc")
+                                .clicked();
+                        } else if ui
+                            .add_sized([d.input_h(); 2], egui::Button::new(ph::FUNNEL).frame(false))
+                            .on_hover_text("按选择、可见性或异常筛选")
+                            .clicked()
+                        {
+                            self.summon();
+                        }
+                    } else if !self.open {
                         if ui
                             .add(
                                 egui::Button::new(
@@ -176,6 +214,8 @@ impl Filter {
                 });
                 if self.open {
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = d.px(2.);
+                        ui.spacing_mut().button_padding.x = d.px(5.);
                         for (scope, label) in [
                             (TreeScope::All, "全部"),
                             (TreeScope::Selected, "已选"),
@@ -263,6 +303,9 @@ impl Filter {
                     });
                 }
             });
+        if !classic {
+            super::chrome::hairline(ui, t);
+        }
         if close {
             ui.memory_mut(|m| m.surrender_focus(id));
             *self = Self::default();
@@ -291,16 +334,22 @@ pub(super) fn show_filtered(
 /// 只携带拖动起点。松开后由宿主从当前模型树重新核对类型、名称和库号。
 pub(super) struct SiteDrag(pub aios_core::RefU64);
 
-fn site_drag_source(out: &widgets::TreeRowOut, row: &TreeRowVm) {
+fn site_drag_source(out: &widgets::TreeRowOut, row: &TreeRowVm, d: Density, classic: bool) {
     if !row.noun.eq_ignore_ascii_case("SITE") || !row.refno.is_valid() {
         return;
     }
     let response = out.response.interact(egui::Sense::drag());
-    let on_control = |pos| {
-        [out.caret_rect, out.eye_rect]
-            .into_iter()
-            .flatten()
-            .any(|r| r.contains(pos))
+    let on_control = |pos: egui::Pos2| {
+        let left = if classic {
+            out.caret_rect.map_or(response.rect.left(), |r| r.right())
+        } else {
+            row::name_start(response.rect, d, row.depth, out.eye_rect.is_some())
+        };
+        pos.x < left
+            || [out.caret_rect, out.eye_rect]
+                .into_iter()
+                .flatten()
+                .any(|r| r.contains(pos))
     };
     if response.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = response.ctx.input(|i| i.pointer.press_origin())
@@ -340,11 +389,14 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
             );
         }
         TreeVm::Ready(rows) => {
+            let classic = super::current_layout(ui.ctx()).1;
+            let row_h = if classic { d.row_h() } else { row::height(d) };
+            let inset = if classic { space::S1 as i8 } else { 0 };
             egui::Frame::new()
                 .fill(t.bg_panel)
                 .inner_margin(egui::Margin {
-                    left: space::S1 as i8,
-                    right: space::S1 as i8,
+                    left: inset,
+                    right: inset,
                     top: space::S1 as i8,
                     bottom: 0,
                 })
@@ -359,13 +411,13 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                     let mut area = ScrollArea::vertical()
                         .id_salt(("tree-scroll", &vm.project, filtering))
                         .auto_shrink([false, false]);
-                    if let Some(y) = reveal_offset(ui, d, rows, vm.tree_reveal) {
+                    if let Some(y) = reveal_offset(ui, row_h, rows, vm.tree_reveal) {
                         area = super::jump_scroll_to(ui, area, y);
                     }
                     // 模型动作要有真的渲染器才做得成，独立壳里不摆这几项。
                     let live = vm.view3d.as_ref().is_some_and(|v| v.live);
                     let primary = vm.selection.primary();
-                    area.show_rows(ui, d.row_h(), rows.len(), |ui, range| {
+                    area.show_rows(ui, row_h, rows.len(), |ui, range| {
                         let needle = vm.tree_filter.trim().to_lowercase();
                         for row in &rows[range] {
                             let mut tone = *t;
@@ -398,6 +450,21 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                             let tags = row_tags(row, unresolved.as_deref().unwrap_or_default());
                             let out = ui
                                 .scope_builder(UiBuilder::new().scope_id(id), |ui| {
+                                    if !classic {
+                                        return row::show(
+                                            ui,
+                                            &tone,
+                                            d,
+                                            row::Row {
+                                                issue: vm.display_issues.get(&row.refno).copied(),
+                                                data: row,
+                                                tags: &tags,
+                                                selected: vm.selection.contains(row.refno),
+                                                primary: primary == Some(row.refno),
+                                                live,
+                                            },
+                                        );
+                                    }
                                     widgets::tree_row_ui(
                                         ui,
                                         &tone,
@@ -418,7 +485,7 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                                     )
                                 })
                                 .inner;
-                            site_drag_source(&out, row);
+                            site_drag_source(&out, row, d, classic);
                             // 无名元素默认只显示短名（`ZONE 4`）；整条 E3D 全名
                             // （`ZONE 4 of SITE 2`）挂在悬停上，不另占一列。有名字的两者相同，
                             // 不挂——`on_hover_text` 会让每一行都多一次布局。
@@ -457,10 +524,12 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                             if out.response.hovered() {
                                 let status = if row.loading {
                                     "加载中"
+                                } else if let Some(issue) = vm.display_issues.get(&row.refno) {
+                                    issue.message()
                                 } else if row.load_failed {
                                     "加载失败，请重新展开或显示"
                                 } else if row.visibility_unknown {
-                                    "未知"
+                                    "未加载"
                                 } else {
                                     match row.visibility {
                                         RowVisibility::Shown => "可见",
@@ -469,17 +538,31 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                                         RowVisibility::Partial => "部分可见",
                                     }
                                 };
-                                out.response.clone().on_hover_text(format!(
-                                    "{} · {} · {status}",
-                                    row.noun,
-                                    row.refno.to_e3d_id()
-                                ));
+                                let mut tip =
+                                    format!("{} · {} · {status}", row.noun, row.refno.to_e3d_id());
+                                if row.name == row.full_name {
+                                    tip.push_str(&format!("\n{}", row.name));
+                                }
+                                for tag in &tags {
+                                    tip.push_str(&format!("\n{}", tag.text));
+                                }
+                                if out.eye_rect.is_some_and(|rect| {
+                                    out.response.hover_pos().is_some_and(|p| rect.contains(p))
+                                }) {
+                                    tip.push_str(if row.next_visible {
+                                        "\n点击显示此项"
+                                    } else {
+                                        "\n点击隐藏此项"
+                                    });
+                                }
+                                out.response.clone().on_hover_text(tip);
                             }
                             let accessible_label =
                                 tree_item_accessible_label(row.refno, row.name.as_str());
                             ui.ctx().accesskit_node_builder(out.response.id, |node| {
                                 node.set_role(egui::accesskit::Role::TreeItem);
                                 node.set_label(accessible_label);
+                                node.set_selected(vm.selection.contains(row.refno));
                                 if let Some(expanded) = row.expandable {
                                     node.set_expanded(expanded);
                                 }
@@ -521,7 +604,7 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                                         && vm.tree_scope == TreeScope::All)
                                 {
                                     cmds.push(Cmd::ToggleExpand(row.refno));
-                                } else if !out.response.double_clicked() {
+                                } else if !on_caret && !out.response.double_clicked() {
                                     let mods = ui.input(|i| i.modifiers);
                                     cmds.push(click_selection(
                                         &vm.selection,
@@ -1160,10 +1243,8 @@ fn room_menu_items(
                 "\n{} · 顶点 {} · 距中心 {}",
                 rel.room_code.as_deref().unwrap_or(super::room::MISSING),
                 super::room::format_inside(rel.inside_count),
-                rel.center_dist.map_or_else(
-                    || super::room::MISSING.to_owned(),
-                    super::room::format_dist
-                ),
+                rel.center_dist
+                    .map_or_else(|| super::room::MISSING.to_owned(), super::room::format_dist),
             ),
             0.0,
             TextFormat {
@@ -1224,7 +1305,7 @@ fn room_menu_items(
 /// 每次都停在正中反而好预期。
 fn reveal_offset(
     ui: &Ui,
-    d: Density,
+    row_h: f32,
     rows: &[TreeRowVm],
     reveal: Option<aios_core::RefU64>,
 ) -> Option<f32> {
@@ -1232,7 +1313,6 @@ fn reveal_offset(
     let idx = rows
         .iter()
         .position(|r| r.refno == refno && r.group.is_none())?;
-    let row_h = d.row_h();
     let view_h = ui.available_height();
     let max = (rows.len() as f32 * row_h - view_h).max(0.0);
     Some((idx as f32 * row_h + row_h / 2.0 - view_h / 2.0).clamp(0.0, max))
@@ -1505,8 +1585,13 @@ mod tests {
             2,
             "两项共用同一个忙碌位：{group}"
         );
-        assert!(group.contains("Cmd::RegenerateModels {") && group.contains("Cmd::CleanupModels {"));
-        assert!(!group.contains("Cmd::Model("), "改模型库的动作不走 ModelAction：{group}");
+        assert!(
+            group.contains("Cmd::RegenerateModels {") && group.contains("Cmd::CleanupModels {")
+        );
+        assert!(
+            !group.contains("Cmd::Model("),
+            "改模型库的动作不走 ModelAction：{group}"
+        );
     }
 
     /// 分组节点（GPWL / GPSET）不摆「重新生成 / 清理」（分组计划 D6）：服务端对分组的强制
@@ -1525,7 +1610,9 @@ mod tests {
             .split_once("fn dimension_menu_item(")
             .expect("下一个函数")
             .0;
-        let gate = menu.find("if live && !is_group_node(noun) {").expect("分组门");
+        let gate = menu
+            .find("if live && !is_group_node(noun) {")
+            .expect("分组门");
         let regenerate = menu.find("重新生成模型{suffix}").expect("重新生成项");
         let cleanup = menu.find("清理模型{suffix}").expect("清理项");
         assert!(gate < regenerate && regenerate < cleanup, "{menu}");
