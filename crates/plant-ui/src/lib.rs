@@ -667,6 +667,7 @@ pub enum Cmd {
     /// 打开房间浏览器浮窗并（重新）拉取全表。全表是全库扫描级的重查询，
     /// 所以由这条命令按需触发，不进启动路径；查询在途时再按只开窗不重发。
     OpenRoomBrowser,
+    ExportRooms(Vec<room_browser::Row>),
     /// 「房间树」面板（plant3d-web「房间」页签移植，ADR 0068）的动作：取根清单 / 取一间房的树、
     /// 展开、过滤、点选、显隐 / 聚焦 / 隔离 / 加载。节点身份是 [`room_tree::RoomNodeId`]——分组行
     /// （专业 / 单元类型 / 其他构件）没有 refno，模型树那套按 refno 的命令套不上。宿主把节点下的
@@ -753,6 +754,7 @@ pub enum Cmd {
     /// 手动刷新模型后端与数据服务版本信息。
     RefreshVersions,
     RefreshAccount,
+    LoginAuthorization,
     /// 打开三维数据发布任务窗。
     OpenDataPublish,
     OpenManualDataPublish,

@@ -1,14 +1,5 @@
-// virtual-hole-parity.mjs — 桌面 native 与浏览器 WASM 的布尔对拍（ADR-0031）。
-//
-// 拿 crates/plant-csg/tests/fixtures/parity.json 里的固定输入，用官方 manifold-3d
-//（web/public/virtual-hole/vendor，与 worker.js 同款）跑同一套 boolean.js 算法，
-// 跟原生端黄金结果比对。口径（见 web/public/virtual-hole/VENDOR.md）：
-//   状态一致；三角数完全一致；体积相对误差 < 1e-6；包围盒误差 < 0.02mm。
-//
-// 用法：node scripts/virtual-hole-parity.mjs
-// 退出码：0 全部通过，1 有失败。夹具由 cargo test -p plant-csg --features manifold
-// --test parity 录制（缺失时自动写一份）。
-
+// 网页端虚拟孔洞布尔运算回归。保留历史参考数据，校验状态、三角数、体积和包围盒。
+// 运行 node scripts/virtual-hole-parity.mjs。
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -61,16 +52,16 @@ for (const testCase of fixture.cases) {
   const expected = testCase.expected;
   const problems = [];
   if (result.status !== expected.status) {
-    problems.push(`status: wasm=${result.status} native=${expected.status}`);
+    problems.push(`status: wasm=${result.status} reference=${expected.status}`);
   }
   if (result.triCount !== expected.triCount) {
-    problems.push(`triCount: wasm=${result.triCount} native=${expected.triCount}`);
+    problems.push(`triCount: wasm=${result.triCount} reference=${expected.triCount}`);
   }
   if (relDiff(result.volumeBefore, expected.volumeBefore) > VOLUME_REL_EPS) {
-    problems.push(`volumeBefore: wasm=${result.volumeBefore} native=${expected.volumeBefore}`);
+    problems.push(`volumeBefore: wasm=${result.volumeBefore} reference=${expected.volumeBefore}`);
   }
   if (relDiff(result.volumeAfter, expected.volumeAfter) > VOLUME_REL_EPS) {
-    problems.push(`volumeAfter: wasm=${result.volumeAfter} native=${expected.volumeAfter}`);
+    problems.push(`volumeAfter: wasm=${result.volumeAfter} reference=${expected.volumeAfter}`);
   }
   if (result.status === 'Changed' && result.positions) {
     const bbox = bboxOf(result.positions);
@@ -80,7 +71,7 @@ for (const testCase of fixture.cases) {
       if (dMin > BBOX_EPS_MM || dMax > BBOX_EPS_MM) {
         problems.push(
           `bbox axis ${axis}: wasm=[${bbox.min[axis]}, ${bbox.max[axis]}] ` +
-            `native=[${expected.bboxMin[axis]}, ${expected.bboxMax[axis]}]`
+            `reference=[${expected.bboxMin[axis]}, ${expected.bboxMax[axis]}]`
         );
       }
     }
@@ -101,4 +92,4 @@ if (failures > 0) {
   console.error(`\n${failures} case(s) failed`);
   process.exit(1);
 }
-console.log(`\nall ${fixture.cases.length} case(s) match the native golden`);
+console.log(`\n全部 ${fixture.cases.length} 个用例与历史基准一致`);

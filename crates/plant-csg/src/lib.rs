@@ -1,22 +1,8 @@
-//! 虚拟孔洞布尔预览的后端抽象（ADR-0031）。
-//!
-//! 本 crate 不依赖 Bevy。View3d 从实例实体上取下局部网格，把切削体换算到同一局部系，
-//! 整个作业在毫米 f64 口径下提交给后端；结果网格直接换回实例的渲染网格，不回宿主。
-//!
-//! - 原生端：[`native`]（feature `manifold`），专用线程跑 `manifold-csg`，是 gen-model
-//!   ADR-029 同一份转换逻辑的移植（见 [`convert`]）。
-//! - 浏览器端：[`web`]，`web/public/virtual-hole/worker.js` 里跑官方 `manifold-3d`
-//!   （npm 3.5.4，内核与原生端 C++ v3.5.2 一致），算法在同目录 `boolean.js`。
-//!
-//! 两端的焊接、退化三角形判据、段数口径必须逐行一致——改一处要改另一处，
-//! 对拍靠 `scripts/virtual-hole-parity.mjs`。
+//! 虚拟孔洞布尔预览的后端接口。网页端向 Worker 提交作业。
+//! 桌面端只支持表格导入、映射与查看，不加载原生布尔内核。
 
 use std::sync::Arc;
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "manifold"))]
-pub mod convert;
-#[cfg(all(not(target_arch = "wasm32"), feature = "manifold"))]
-pub mod native;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 
@@ -113,23 +99,13 @@ pub trait BooleanPreviewBackend: Send + Sync {
     fn forget(&mut self, mesh_key: u64);
 }
 
-/// 按平台与 feature 拣一个后端。原生端关掉 `virtual-hole-csg` 时落到兜底。
+/// Worker 启动失败或当前平台无布尔后端时，返回可报告失败的实现。
 pub fn backend() -> Box<dyn BooleanPreviewBackend> {
-    #[cfg(all(not(target_arch = "wasm32"), feature = "manifold"))]
-    {
-        return Box::new(native::NativeBackend::new());
-    }
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "manifold")))]
-    {
-        return Box::new(UnavailableBackend::default());
-    }
     #[cfg(target_arch = "wasm32")]
-    {
-        if let Some(web) = web::WebBackend::new() {
-            return Box::new(web);
-        }
-        Box::new(UnavailableBackend::default())
+    if let Some(web) = web::WebBackend::new() {
+        return Box::new(web);
     }
+    Box::new(UnavailableBackend::default())
 }
 
 /// 未启用后端时的兜底：作业立刻拍成 `Failed`，界面马上能看到原因。
@@ -154,7 +130,7 @@ impl BooleanPreviewBackend for UnavailableBackend {
                 volume_after: 0.0,
                 tri_count: 0,
                 elapsed_ms: 0,
-                error: Some("此版本未启用布尔预览（virtual-hole-csg）".into()),
+                error: Some("当前环境无法进行虚拟孔洞布尔预览".into()),
             })
             .collect()
     }
@@ -163,8 +139,7 @@ impl BooleanPreviewBackend for UnavailableBackend {
 
 // ─── 两端共享的纯函数（浏览器端在 boolean.js 里逐行镜像） ───────────────────────
 
-/// 焊接 / 退化判据的距离口径（mm）：0.1µm。与 gen-model `manifold_csg.rs` 的
-/// `WELD_EPS` 同值；判据统一在 f64 上算（f32 输入在 f64 里精确），保证两端逐位一致。
+/// 焊接和退化判定使用 0.1 µm 容差，坐标以毫米为单位。
 pub const WELD_EPS: f32 = 1e-4;
 
 /// 焊接键：f64 坐标位模式，`-0.0` 归一成 `0.0`（与 gen-model 同口径；JS 端
@@ -309,6 +284,26 @@ pub fn mesh_key(data: &MeshData) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_preview_is_unavailable_and_never_replaces_the_mesh() {
+        let mut preview = backend();
+        preview.submit(BooleanJob {
+            job_id: 7,
+            epoch: 9,
+            mesh_key: 1,
+            mesh: Some(Arc::new(cube_mesh())),
+            cutters: Vec::new(),
+        });
+        let outcomes = preview.poll();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!((outcomes[0].job_id, outcomes[0].epoch), (7, 9));
+        assert_eq!(outcomes[0].status, BooleanStatus::Failed);
+        assert!(outcomes[0].mesh.is_none());
+        assert!(outcomes[0].error.is_some());
+        assert!(preview.poll().is_empty());
+    }
 
     fn cube_mesh() -> MeshData {
         // 1×1×1 箱，原点为角点；每个面两个三角形，按面复制顶点（硬边口径）。

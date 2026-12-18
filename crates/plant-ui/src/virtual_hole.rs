@@ -132,7 +132,7 @@ pub struct CutterSpec {
 }
 
 /// libgm 的 `restol`（绝对量，mm）：负体每边向外让这么多，共壁时不碎成薄片。
-/// 与 gen-model `manifold_csg.rs` 的 `NEGATIVE_INFLATE_MM` 同值。
+/// 与模型服务负体膨胀量保持一致。
 pub const NEGATIVE_INFLATE_MM: f64 = 0.051;
 
 /// 孔洞切削体的有向包围盒（世界毫米），宽相筛选用。

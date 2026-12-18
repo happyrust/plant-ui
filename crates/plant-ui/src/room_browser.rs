@@ -11,10 +11,14 @@ use egui::{
 };
 use egui_phosphor::regular as ph;
 
+#[path = "room_browser_filter.rs"]
+mod scope;
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct List {
     pub rows: Vec<Row>,
     pub service: bool,
+    pub legacy: bool,
     pub counting: bool,
     pub degraded: bool,
     pub error: Option<String>,
@@ -56,6 +60,9 @@ impl Vm {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub room: RefU64,
+    pub site: Option<RefU64>,
+    pub site_name: String,
+    pub dbnum: Option<u32>,
     pub name: String,
     pub room_num: String,
     pub room_code: Option<String>,
@@ -75,6 +82,31 @@ enum RowState {
     NoPanels,
 }
 impl Row {
+    pub fn site_label(&self) -> String {
+        match self.site {
+            None => "未知 SITE".into(),
+            Some(site) if self.site_name.trim().is_empty() => site.to_e3d_id(),
+            Some(_) => self.site_name.clone(),
+        }
+    }
+    fn site_caption(&self) -> String {
+        match self.site {
+            Some(site) if !self.site_name.trim().is_empty() => {
+                format!("{} · {}", self.site_name, site.to_e3d_id())
+            }
+            _ => self.site_label(),
+        }
+    }
+    pub fn status_label(&self) -> &'static str {
+        match self.state() {
+            RowState::Invalid => "命名不合规",
+            RowState::Pending => "待重算",
+            RowState::Empty => "空房间",
+            RowState::NoPanels => "无面板",
+            RowState::Unknown => "成员数未知",
+            RowState::Ok => "已就绪",
+        }
+    }
     fn state(&self) -> RowState {
         if !self.valid_name {
             RowState::Invalid
@@ -160,6 +192,10 @@ enum Order {
 #[derive(Default)]
 pub struct State {
     pub open: bool,
+    sites: scope::Picker,
+    rooms: scope::Picker,
+    exporting: bool,
+    export_message: Option<String>,
     search: String,
     filter: Filter,
     order: Order,
@@ -169,9 +205,14 @@ pub struct State {
     first: bool,
 }
 impl State {
+    pub fn export_finished(&mut self, message: String) {
+        self.exporting = false;
+        self.export_message = Some(message);
+    }
     pub fn clear_query(&mut self) {
         *self = Self {
             open: self.open,
+            exporting: self.exporting,
             ..Default::default()
         }
     }
@@ -192,7 +233,12 @@ impl State {
         let needle = self.search.trim().to_lowercase();
         let mut result: Vec<_> = rows
             .iter()
-            .filter(|r| self.filter.admits(r) && r.matches(&needle))
+            .filter(|r| {
+                self.sites.admits(r.site)
+                    && self.rooms.admits(Some(r.room))
+                    && self.filter.admits(r)
+                    && r.matches(&needle)
+            })
             .collect();
         if self.order != Order::Number || self.reverse {
             result.sort_by(|a, b| {
@@ -283,9 +329,12 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, vm: &Vm, state: &mut St
         && (ctx.memory(|m| m.has_focus(search_id)) || !ctx.text_edit_focused())
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
-        if !state.search.is_empty() || state.filter != Filter::All {
-            state.search.clear();
-            state.filter = Filter::All;
+        if !state.search.is_empty()
+            || state.filter != Filter::All
+            || !state.rooms.selected.is_empty()
+            || !state.sites.selected.is_empty()
+        {
+            state.clear_query();
             state.reset_results();
         } else {
             state.open = false;
@@ -392,7 +441,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, vm: &Vm, state: &mut St
                     )
                 }
                 Vm::Ready(l) | Vm::Loading(Some(l)) => {
-                    table(ui, t, d, l, state, search_id, &mut cmds)
+                    table(ui, t, d, l, state, vm.loading(), &mut cmds)
                 }
             }
         });
@@ -466,11 +515,12 @@ fn table(
     d: Density,
     list: &List,
     state: &mut State,
-    search_id: Id,
+    refreshing: bool,
     cmds: &mut Vec<Cmd>,
 ) {
+    let search_id = Id::unique("room-browser-search");
     let compact = ui.available_width() < d.px(720.);
-    let wide = ui.available_width() >= d.px(870.) && ui.available_height() > d.px(475.);
+    let wide = ui.available_width() >= d.px(870.) && ui.available_height() > d.px(555.);
     let short = ui.available_height() < d.px(315.);
     let pad = d.px(if compact { 10. } else { 16. });
     let toolbar = block(ui, d.px(if short { 42. } else { 54. }));
@@ -486,7 +536,7 @@ fn table(
         filters.push(Filter::Invalid)
     }
     if !filters.contains(&state.filter) {
-        state.filter = Filter::All;
+        filters.push(state.filter);
     }
     let options: Vec<_> = filters
         .iter()
@@ -583,6 +633,7 @@ fn table(
     if old != state.filter {
         state.reset_results();
     }
+    let rows = scope::scope_bar(ui, state, list, d, pad, refreshing, cmds);
     if let Some(error) = &list.error {
         let row = block(ui, d.px(30.));
         ui.painter().rect_filled(row, 0, t.warn_bg);
@@ -595,7 +646,6 @@ fn table(
             t.text_primary,
         );
     }
-    let rows = state.visible(&list.rows);
     let avail = ui.available_rect_before_wrap();
     let footer_h = d.px(if wide {
         34.
@@ -683,7 +733,7 @@ fn table(
     let headers = cols(head);
     for (i, (caption, sort)) in [
         ("房号", Order::Number),
-        ("房间名称", Order::Name),
+        ("房间名称 / SITE", Order::Name),
         ("面板", Order::Panels),
         ("构件", Order::Members),
     ]
@@ -738,13 +788,7 @@ fn table(
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     child.set_clip_rect(ui.clip_rect().intersect(region));
-    let h = d.px(if tiny {
-        50.
-    } else if short {
-        32.
-    } else {
-        38.
-    });
+    let h = d.px(if short { 42. } else { 50. });
     let mut scroll = ScrollArea::vertical()
         .id_salt("room-rows")
         .auto_shrink([false, false]);
@@ -798,13 +842,11 @@ fn table(
                 format!("{}  {}", ph::DOOR_OPEN, row.number())
             };
             paint(ui, a[0], Align2::LEFT_CENTER, title, Font::strong(d), ink);
-            let (name, detail) = if tiny {
+            let (name, detail) = {
                 (
                     Rect::from_min_max(a[1].min, a[1].right_center()),
                     Rect::from_min_max(a[1].left_center(), a[1].max),
                 )
-            } else {
-                (a[1], a[1])
             };
             paint(
                 ui,
@@ -814,12 +856,16 @@ fn table(
                 Font::label(d),
                 ink,
             );
-            if tiny {
+            {
                 paint(
                     ui,
                     detail,
                     Align2::LEFT_CENTER,
-                    format!("{}  ·  构件 {}", row.room.to_e3d_id(), row.count()),
+                    if tiny {
+                        format!("{}  ·  构件 {}", row.site_label(), row.count())
+                    } else {
+                        format!("{}  ·  {}", row.site_caption(), row.status_label())
+                    },
                     Font::meta(d),
                     t.text_secondary,
                 );
@@ -853,9 +899,10 @@ fn table(
             }
             line(ui, r, t);
             response.on_hover_text(format!(
-                "{}  {}\n{}",
+                "{}  {}\n{}\n{}",
                 row.name,
                 row.room.to_e3d_id(),
+                row.site_caption(),
                 state_text(row, list.counting)
             ));
         }
@@ -903,6 +950,7 @@ fn table(
         ui.interact(name, ui.scope_id().with("room-name"), Sense::hover())
             .on_hover_text(&row.name);
         for (label, value) in [
+            ("SITE", row.site_label()),
             ("房间码", row.room_code.as_deref().unwrap_or("—").to_owned()),
             ("参考号", row.room.to_e3d_id()),
             ("边界面板", row.panel_count.to_string()),
@@ -948,6 +996,8 @@ fn table(
         }
         let msg = if list.error.is_some() {
             "刷新失败，当前保留上次的清单"
+        } else if list.legacy {
+            "旧服务只提供在册房间，升级后可按 SITE 筛选"
         } else if list.degraded {
             "部分房间数据尚未就绪"
         } else if list.counting {
@@ -1019,6 +1069,9 @@ mod tests {
     fn row(num: &str, valid: bool, members: usize, pending: bool) -> Row {
         Row {
             room: RefU64(1),
+            site: None,
+            site_name: String::new(),
+            dbnum: None,
             name: format!("/1RX-RM03-{num}"),
             room_num: num.to_owned(),
             room_code: valid.then(|| format!("1RX-{num}")),
@@ -1100,5 +1153,34 @@ mod tests {
             assert_eq!(visible[0].member_count, expected);
             assert!(visible[2].member_count.is_none());
         }
+    }
+
+    #[test]
+    fn exact_picks_are_intersected_without_expanding_stale_selections() {
+        let mut rows = vec![row("R010", true, 4, false); 4];
+        for (i, r) in rows.iter_mut().enumerate() {
+            r.room = RefU64(i as u64 + 1);
+            r.site = [Some(RefU64(21)), Some(RefU64(22)), Some(RefU64(21)), None][i];
+        }
+        let mut state = State::default();
+        state
+            .rooms
+            .selected
+            .extend([Some(RefU64(1)), Some(RefU64(2))]);
+        assert_eq!(state.visible(&rows).len(), 2);
+        state.sites.selected.insert(Some(RefU64(21)));
+        assert_eq!(state.visible(&rows), vec![&rows[0]]);
+        assert!(state.visible(&rows[1..]).is_empty());
+        state.sites.selected.insert(Some(RefU64(22)));
+        state.search = "R010".into();
+        state.filter = Filter::WithPanels;
+        assert_eq!(state.visible(&rows).len(), 2);
+        state.filter = Filter::Empty;
+        assert!(state.visible(&rows).is_empty());
+        state.clear_query();
+        state.sites.selected.insert(None);
+        assert_eq!(state.visible(&rows), vec![&rows[3]]);
+        state.clear_query();
+        assert_eq!(state.visible(&rows).len(), 4);
     }
 }

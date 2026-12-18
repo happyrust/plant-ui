@@ -36,6 +36,9 @@ mod read_face;
 mod deployment_preview;
 mod room_tree_actions;
 mod room_catalog;
+mod write_preview;
+mod site_access;
+mod room_export;
 mod room_view;
 mod search_index;
 mod settings_store;
@@ -1736,6 +1739,9 @@ struct App {
     rooms_overview: RoomBrowserVm,
     room_catalog: room_catalog::Requests,
     room_browser_state: RoomBrowserState,
+    room_export: room_export::Export,
+    pairing: site_access::Pairing,
+    write_preview: write_preview::Preview,
     /// 「房间树」面板（plant3d-web「房间」页签移植）的状态机：根清单、各房取回的树、展开 / 在途 /
     /// 失败、树内选中。不做 IO：取数走 `data::Req::Spatial*`，回包喂进来；行的 eye 读模型树那份
     /// 实际可见性账（`tree.visibility` / `model_scopes`），不另记勾选表（计划 D4）。
@@ -3079,6 +3085,9 @@ impl App {
             rooms_overview: RoomBrowserVm::default(),
             room_catalog: Default::default(),
             room_browser_state: RoomBrowserState::default(),
+            room_export: Default::default(),
+            pairing: Default::default(),
+            write_preview: Default::default(),
             spatial: spatial_actions::State::default(),
             room_tree: RoomTreeModel::default(),
             room_tree_actions: room_tree_actions::Actions::default(),
@@ -3220,6 +3229,7 @@ impl App {
     }
 
     fn request_account(&mut self) {
+        self.reset_write_preview();
         if self.vm.account_loading {
             return;
         }
@@ -3239,6 +3249,7 @@ impl App {
     }
 
     fn clear_account(&mut self) {
+        self.reset_write_preview();
         let fallback = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
         self.vm.user = fallback.clone();
         self.vm.user_profile = UserProfileVm {
@@ -5107,6 +5118,8 @@ impl App {
                         result,
                     );
                 }
+                data::Evt::WritePreview(epoch, result) => self.write_preview.settle(epoch, result),
+                data::Evt::Pair(epoch, result) => self.pair_result(epoch, result),
                 data::Evt::CurrentUser(epoch, result) => {
                     if self.vm.account_epoch != epoch {
                         continue;
@@ -5114,9 +5127,11 @@ impl App {
                     self.vm.account_loading = false;
                     self.vm.account_failed = result.is_err();
                     if matches!(result, Ok(None)) {
+                        data_publish_api::set_auth_token(None);
                         self.clear_account();
                     }
                     if let Ok(Some(user)) = result {
+                        self.reset_write_preview();
                         let auth_source = if data_publish_api::auth_token().is_some() {
                             "普华跳转 (/forward)"
                         } else {
@@ -5675,11 +5690,19 @@ impl App {
                         self.restore_hole_layer();
                         self.logs.info(
                             &mut self.vm.logs,
-                            format!(
-                                "虚拟孔洞 {hole_id} 已手动映射到 {refno}，预览已清掉请重新发起"
-                            ),
+                            if cfg!(target_arch = "wasm32") {
+                                format!("虚拟孔洞 {hole_id} 已手动映射到 {refno}，请重新预览")
+                            } else {
+                                format!("虚拟孔洞 {hole_id} 已手动映射到 {refno}")
+                            },
                         );
                     }
+                }
+                Cmd::PreviewVirtualHoles if !cfg!(target_arch = "wasm32") => {
+                    self.logs.warn(
+                        &mut self.vm.logs,
+                        "桌面端不支持虚拟孔洞布尔预览，请使用网页版",
+                    );
                 }
                 Cmd::PreviewVirtualHoles => {
                     let targets = self.hole_session.begin_preview();
@@ -5821,6 +5844,7 @@ impl App {
                     self.request_service_versions();
                 }
                 Cmd::RefreshVersions => self.request_service_versions(),
+                Cmd::LoginAuthorization => self.pairing.open = true,
                 Cmd::RefreshAccount => self.request_account(),
                 Cmd::OpenDataPublish | Cmd::OpenManualDataPublish
                     if self.data_handover_state.form.submitting
@@ -6231,6 +6255,11 @@ impl App {
                 Cmd::ToggleDock(side) => self.state.toggle_dock(side),
                 Cmd::ToggleFocusView => self.state.toggle_focus(),
                 Cmd::ResetWorkbenchLayout => self.state.reset_layout(),
+                Cmd::ExportRooms(rows) => {
+                    if let Some(message) = self.room_export.start(&self.vm.project, rows, ctx) {
+                        self.room_browser_state.export_finished(message);
+                    }
+                }
                 Cmd::OpenRoomBrowser => {
                     self.room_browser_state.open = true;
                     // 全表在途时只开窗不重发：这查询几十秒级，叠一份是纯浪费。
@@ -9043,6 +9072,7 @@ impl App {
         // PBS 树同理：旧接入点的整份丢掉。
         self.pbs_tree_reset();
         // 立即清空旧库的房间总览。窗口开着时由 Ready 发起查询。
+        self.reset_write_preview();
         self.room_catalog.reset();
         self.room_browser_state.clear_query();
         self.rooms_overview = RoomBrowserVm::Idle;
@@ -13755,6 +13785,7 @@ impl App {
         };
         #[cfg(target_arch = "wasm32")]
         web_accessibility::update(ui, &self.vm, t.dark, &mut cmds);
+        self.update_write_preview(ui.ctx());
         cmds.extend(data_publish::show(
             ui.ctx(),
             &t,
@@ -13818,6 +13849,10 @@ impl App {
             self.mutation.as_mut(),
             queued_generates,
         ));
+        self.show_pairing(ui.ctx());
+        if let Some(message) = self.room_export.poll() {
+            self.room_browser_state.export_finished(message);
+        }
         cmds.extend(room_browser::show(
             ui.ctx(),
             &t,
@@ -13877,7 +13912,9 @@ impl App {
             // 接入点面板报的必须是这一刻真正在用的地址，而不是启动时解出来那份。
             self.vm.access_point.model_api_url = self.model_api_url.clone();
             self.vm.access_point.data_api_url = self.data_api_url.clone();
-            if data_moved {
+            if data_moved || moved {
+                self.pairing.reset();
+                data_publish_api::set_auth_token(None);
                 self.vm.account_epoch = self.vm.account_epoch.wrapping_add(1);
                 self.vm.account_loading = false;
                 self.vm.account_failed = false;

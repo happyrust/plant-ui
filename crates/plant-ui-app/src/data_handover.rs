@@ -124,6 +124,20 @@ pub async fn handle(req: Req, report: impl Fn(Evt)) -> Option<Evt> {
             lagging,
             needs_init,
         } => {
+            if !lagging.is_empty() && !needs_init.is_empty() {
+                let (first, second) = model_update_api::update_batch(
+                    &base,
+                    (&project, &mdb, &namespace),
+                    &lagging,
+                    &needs_init,
+                )
+                .await;
+                return Some(Evt::Update {
+                    epoch,
+                    lagging: Some(Box::new((lagging, first))),
+                    needs_init: second.map(|reply| Box::new((needs_init, reply))),
+                });
+            }
             let first = if lagging.is_empty() {
                 None
             } else {

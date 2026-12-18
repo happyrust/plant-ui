@@ -412,6 +412,7 @@ pub enum PreviewStatus {
 
 #[derive(Debug, Default)]
 pub struct State {
+    pub write_block: Option<String>,
     pub open: bool,
     pub cancel_requested: bool,
     pub preview_open: bool,
@@ -894,7 +895,9 @@ pub fn show(
                     });
                 });
             ui.separator();
-            let hint = if state.submitting {
+            let hint = if let Some(reason) = &state.write_block {
+                reason.as_str()
+            } else if state.submitting {
                 "正在处理，请稍候"
             } else if state.delete_confirmation_open {
                 "请先完成删除确认"
@@ -919,7 +922,9 @@ pub fn show(
                 |ui| {
                     ui.spacing_mut().item_spacing.x = space::S2;
                     let blocked = state.preview_blocked(&state.request);
-                    let can_submit = blocked.is_none() && !state.submitting
+                    let can_submit = state.write_block.is_none()
+                        && blocked.is_none()
+                        && !state.submitting
                         && !state.delete_confirmation_open
                         && !state.request.elements.is_empty();
                     let submit = ui.add_enabled(
@@ -1132,7 +1137,7 @@ pub(crate) fn show_delete_confirmation(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = space::S2;
                 let confirm = ui.add_enabled(
-                    !state.submitting,
+                    !state.submitting && state.write_block.is_none(),
                     widgets::button(tokens, density, "确认")
                         .primary()
                         .loading(state.submitting),

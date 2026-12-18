@@ -78,6 +78,20 @@ pub struct SubmitResult {
 /// rs-server 数据中心接口：所有发布类别均复用 `ThreeDDatacenterRequest`。
 /// 响应按 `ThreeDDatacenterResponse` 判断业务成功，而不只依赖 HTTP 状态。
 pub async fn submit(base: &str, request: &PublishRequest) -> anyhow::Result<SubmitResult> {
+    anyhow::ensure!(
+        base.trim_end_matches('/') == base_url(),
+        "数据服务已切换，请重新提交"
+    );
+    crate::site_access::check_publish(
+        request
+            .elements
+            .iter()
+            .map(|e| e.refno.to_string())
+            .collect(),
+        &request.delete_refnos,
+        vec![],
+    )
+    .await?;
     let body = request_body(request)?.to_string();
     let url = format!("{base}{}", request.category.endpoint());
     eprintln!("[data_publish] POST {url}\n[data_publish] request: {body}");
@@ -148,6 +162,16 @@ pub async fn submit_room_codes(
     if request.room_codes.is_empty() {
         anyhow::bail!("请至少填写一条设备名称和房间号");
     }
+    anyhow::ensure!(
+        base.trim_end_matches('/') == base_url(),
+        "数据服务已切换，请重新提交"
+    );
+    crate::site_access::check_publish(
+        vec![],
+        &[],
+        request.room_codes.iter().map(|e| e.name.clone()).collect(),
+    )
+    .await?;
     let body = serde_json::to_string(request)?;
     let url = format!("{base}/send_room_code_to_data_center");
     eprintln!("[room_code_publish] POST {url}\n[room_code_publish] request: {body}");
@@ -166,7 +190,11 @@ pub async fn submit_room_codes(
 }
 
 fn http_request(url: String, body: String) -> ehttp::Request {
-    http_request_with_token(url, body, auth_token().as_deref())
+    let token = url
+        .strip_prefix(&base_url())
+        .filter(|suffix| suffix.starts_with('/'))
+        .and_then(|_| auth_token());
+    http_request_with_token(url, body, token.as_deref())
 }
 
 fn http_request_with_token(url: String, body: String, token: Option<&str>) -> ehttp::Request {
@@ -178,6 +206,7 @@ fn http_request_with_token(url: String, body: String, token: Option<&str>) -> eh
 }
 
 pub async fn fetch_current_user(base: &str) -> anyhow::Result<Option<crate::startup::AuthUser>> {
+    anyhow::ensure!(base.trim_end_matches('/') == base_url(), "数据服务已切换");
     let url = format!("{}/get_user", base.trim_end_matches('/'));
     let mut headers = ehttp::Headers::default();
     if let Some(token) = auth_token() {
@@ -380,7 +409,9 @@ async fn metadata_preview(
     let poll_url = format!("{clean_base}/api/metadata/previews/{}", created.preview_id);
     for _ in 0..200 {
         let mut headers = ehttp::Headers::default();
-        if let Some(token) = auth_token() {
+        if clean_base == base_url()
+            && let Some(token) = auth_token()
+        {
             headers.insert("authorization", format!("Bearer {token}"));
         }
         let mut poll_req = ehttp::Request::new(ehttp::Method::GET, poll_url.clone(), headers);

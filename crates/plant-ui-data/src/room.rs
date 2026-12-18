@@ -250,6 +250,9 @@ async fn route_members_of(carriers: &[RefU64]) -> Result<Vec<RefU64>> {
 /// 房间浏览器的一行（S14）。
 #[derive(Debug, Clone)]
 pub struct RoomOverviewRow {
+    pub site: Option<RefU64>,
+    pub site_name: String,
+    pub dbnum: Option<u32>,
     pub room: RefU64,
     pub name: String,
     pub room_num: String,
@@ -497,6 +500,7 @@ pub async fn rooms_overview() -> Result<Vec<RoomOverviewRow>> {
     let panel_members: Vec<(RefnoEnum, RefnoEnum, Option<String>)> = response.take(2)?;
     let pending_targets: Vec<String> = response.take(3)?;
 
+    let ancestors = overview_sites(rooms.iter().map(|(room, _)| room.refno())).await?;
     let mut panels_by_room: HashMap<RefU64, Vec<RefU64>> = HashMap::new();
     for (room, panel) in room_panels {
         panels_by_room
@@ -530,7 +534,11 @@ pub async fn rooms_overview() -> Result<Vec<RoomOverviewRow>> {
                 })
                 .count();
             let room_num = room_num_of_name(&name);
+            let (site, site_name, dbnum) = ancestors.get(&room).cloned().unwrap_or_default();
             RoomOverviewRow {
+                site,
+                site_name,
+                dbnum,
                 room,
                 valid_name: valid_room_num(&room_num),
                 room_code: room_code_of(&name, &room_num),
@@ -822,6 +830,69 @@ fn route_members_sql(carriers: &[RefU64]) -> String {
         .join(" ")
 }
 
+type SiteInfo = (Option<RefU64>, String, Option<u32>);
+
+/// 按层批取主 OWNER，房间名称与设计库号均不能唯一确定 SITE。
+async fn overview_sites(rooms: impl Iterator<Item = RefU64>) -> Result<HashMap<RefU64, SiteInfo>> {
+    type Node = (
+        RefnoEnum,
+        String,
+        Option<String>,
+        Option<RefnoEnum>,
+        Option<u32>,
+    );
+    let rooms: Vec<_> = rooms.collect();
+    let mut level: HashSet<_> = rooms.iter().copied().collect();
+    let mut nodes = HashMap::new();
+    for _ in 0..64 {
+        if level.is_empty() {
+            break;
+        }
+        let batch: Vec<_> = level.drain().collect();
+        for chunk in batch.chunks(512) {
+            let keys = chunk
+                .iter()
+                .map(|id| id.to_pe_key())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT VALUE [id, noun, name, owner, dbnum] FROM [{keys}] WHERE deleted != true;"
+            );
+            let records: Vec<Node> = SUL_DB.query(sql).await?.check()?.take(0)?;
+            for (id, noun, name, owner, dbnum) in records {
+                let parent = owner.map(|id| id.refno());
+                if !noun.eq_ignore_ascii_case("SITE")
+                    && let Some(parent) = parent
+                    && !nodes.contains_key(&parent)
+                {
+                    level.insert(parent);
+                }
+                nodes.insert(id.refno(), (noun, name.unwrap_or_default(), parent, dbnum));
+            }
+        }
+    }
+    Ok(rooms
+        .into_iter()
+        .map(|room| {
+            let mut cur = room;
+            for _ in 0..64 {
+                let Some((noun, name, parent, dbnum)) = nodes.get(&cur) else {
+                    break;
+                };
+                if noun.eq_ignore_ascii_case("SITE") {
+                    return (room, (Some(cur), name.clone(), *dbnum));
+                }
+                let Some(owner) = *parent else { break };
+                cur = owner;
+            }
+            (
+                room,
+                (None, String::new(), nodes.get(&room).and_then(|r| r.3)),
+            )
+        })
+        .collect())
+}
+
 fn overview_sql(keywords: &[String]) -> String {
     let filter = keywords
         .iter()
@@ -829,7 +900,7 @@ fn overview_sql(keywords: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(" OR ");
     format!(
-        "SELECT VALUE [id, name] FROM pe WHERE noun = 'FRMW' AND ({filter}); \
+        "SELECT VALUE [id, name] FROM pe WHERE noun = 'FRMW' AND deleted != true AND ({filter}); \
          SELECT VALUE [in, out] FROM room_panel_relate; \
          SELECT VALUE [in, out, out.noun] FROM room_relate WHERE out.deleted != true; \
          SELECT VALUE target_refno FROM model_update_pending WHERE action = 'room_recalc_panel' \

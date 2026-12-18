@@ -1199,6 +1199,15 @@ fn user_badge(ui: &mut Ui, theme: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &
     popup.show(|ui| {
         let t = theme;
         user_detail_popup(ui, t, d, vm);
+        let label = if cfg!(target_arch = "wasm32") {
+            "授权桌面端 / 退出登录"
+        } else {
+            "登录授权"
+        };
+        if ui.add(widgets::button(t, d, label).full_width()).clicked() {
+            cmds.push(Cmd::LoginAuthorization);
+            ui.close();
+        }
         if vm.account_failed {
             widgets::notice(
                 ui,
