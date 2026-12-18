@@ -1,92 +1,68 @@
-//! 房间浏览器浮窗（S14 稿）：全部房间的总览表 + 检索 + 四态筛选。
-//!
-//! 浮窗而不是 dock 页签（计划决定 3）：打开频率低，常驻会挤占 dock。全表是
-//! 全库扫描级的重查询（计划风险 5），数据只在 `Cmd::OpenRoomBrowser` 时拉，
-//! 检索与筛选全部本地过滤，不回库。
-//!
-//! 行操作只有「聚焦」一枚（`Cmd::FocusRoom`：隔离 + 取景 + 房间页签详情）。
-//! 设计稿画了定位 / 隔离两枚，但宿主的房间视图本来就是两件事一次做完，
-//! 拆成两枚按钮只是让人按两次。空房间（无面板无成员）无处取景，置灰。
-//! 命名不合规的房间不参与归属计算，红色警示，也无处取景。
-
+//! 房间浏览器只对已收到的清单做本地检索、筛选与排序。
+//! 聚焦复用房间视图，查看房间树不会隐式加载模型。
+use crate::style::{
+    theme_tokens::Font,
+    tokens::{Density, Tokens},
+    widgets,
+};
+use crate::{Cmd, RefU64};
 use egui::{
-    Align2, CornerRadius, CursorIcon, FontId, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, vec2,
+    Align2, Button, Id, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 
-use crate::style::theme_tokens::Font;
-use crate::style::tokens::{Density, Tokens, radius, space};
-use crate::style::widgets;
-use crate::{Cmd, RefU64};
-
-/// 浏览器数据状态。`Idle` = 从没拉过表（窗口没开过）；四态语义同各面板 Vm。
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct List {
+    pub rows: Vec<Row>,
+    pub service: bool,
+    pub counting: bool,
+    pub degraded: bool,
+    pub error: Option<String>,
+}
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Vm {
     #[default]
     Idle,
-    /// 查询在途。刷新时保留上一份撑住表格，状态栏标「刷新中」。
-    Loading(Option<Vec<Row>>),
-    Ready(Vec<Row>),
+    Loading(Option<List>),
+    Ready(List),
     Failed(String),
 }
-
 impl Vm {
-    /// 开始（重新）拉全表，防闪烁语义同 `PropsVm::begin_query`。
     pub fn begin_query(&mut self) {
         let previous = match std::mem::take(self) {
-            Self::Ready(rows) | Self::Loading(Some(rows)) => Some(rows),
+            Self::Ready(mut l) | Self::Loading(Some(mut l)) => {
+                l.error = None;
+                l.counting = false;
+                Some(l)
+            }
             _ => None,
         };
         *self = Self::Loading(previous);
     }
-
     pub fn loading(&self) -> bool {
         matches!(self, Self::Loading(_))
     }
+    pub fn fail(&mut self, message: String) {
+        *self = match std::mem::take(self) {
+            Self::Loading(Some(mut list)) => {
+                list.error = Some(message);
+                Self::Ready(list)
+            }
+            _ => Self::Failed(message),
+        };
+    }
 }
 
-/// 一行房间（数据层 `room::RoomOverviewRow` 的绘制层镜像）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub room: RefU64,
-    /// 房间 FRMW 全名（如 `/1RX-RM03-R301`）。
     pub name: String,
     pub room_num: String,
-    /// 如 `1RX-R301`；命名不合规时通常解不出来。
     pub room_code: Option<String>,
-    /// 房号是否通过命名校验；不合规的不参与归属计算。
     pub valid_name: bool,
     pub panel_count: usize,
-    pub member_count: usize,
+    pub member_count: Option<usize>,
     pub pending_recalc: bool,
-}
-
-impl Row {
-    /// 状态列：不合规 > 待重算 > 空房间 > 已就绪，一行只说最要紧的一件事。
-    fn state(&self) -> RowState {
-        if !self.valid_name {
-            RowState::Invalid
-        } else if self.pending_recalc {
-            RowState::Pending
-        } else if self.member_count == 0 {
-            RowState::Empty
-        } else {
-            RowState::Ok
-        }
-    }
-
-    /// 有没有东西可取景（面板或成员至少一样）。
-    fn focusable(&self) -> bool {
-        self.panel_count > 0 || self.member_count > 0
-    }
-
-    fn matches(&self, needle: &str) -> bool {
-        if needle.is_empty() {
-            return true;
-        }
-        let hit = |s: &str| s.to_lowercase().contains(needle);
-        hit(&self.room_num) || hit(&self.name) || self.room_code.as_deref().is_some_and(hit)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,604 +71,945 @@ enum RowState {
     Pending,
     Empty,
     Invalid,
+    Unknown,
+    NoPanels,
+}
+impl Row {
+    fn state(&self) -> RowState {
+        if !self.valid_name {
+            RowState::Invalid
+        } else if self.pending_recalc {
+            RowState::Pending
+        } else if self.panel_count == 0 && self.member_count.is_none() {
+            RowState::NoPanels
+        } else {
+            match self.member_count {
+                None => RowState::Unknown,
+                Some(0) => RowState::Empty,
+                Some(_) => RowState::Ok,
+            }
+        }
+    }
+    fn focusable(&self) -> bool {
+        self.panel_count > 0 || self.member_count.is_some_and(|n| n > 0)
+    }
+    fn matches(&self, needle: &str) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let hit = |v: &str| v.to_lowercase().contains(needle);
+        hit(&self.room_num)
+            || hit(&self.name)
+            || self.room_code.as_deref().is_some_and(hit)
+            || self.room.to_e3d_id().contains(needle)
+            || self.room.to_string().contains(needle)
+    }
+    fn number(&self) -> String {
+        if self.room_num.trim().is_empty() {
+            self.room.to_e3d_id()
+        } else {
+            self.room_num.clone()
+        }
+    }
+    fn count(&self) -> String {
+        self.member_count
+            .map_or_else(|| "—".into(), |n| n.to_string())
+    }
 }
 
-/// 四态筛选（S14 的控制条芯片）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Filter {
     #[default]
     All,
+    WithPanels,
+    NoPanels,
     Pending,
     Empty,
     Invalid,
 }
-
 impl Filter {
-    fn admits(self, row: &Row) -> bool {
+    fn admits(self, r: &Row) -> bool {
         match self {
-            Filter::All => true,
-            Filter::Pending => row.pending_recalc,
-            Filter::Empty => row.member_count == 0,
-            Filter::Invalid => !row.valid_name,
+            Self::All => true,
+            Self::WithPanels => r.panel_count > 0,
+            Self::NoPanels => r.panel_count == 0,
+            Self::Pending => r.pending_recalc,
+            Self::Empty => r.member_count == Some(0),
+            Self::Invalid => !r.valid_name,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::WithPanels => "有面板",
+            Self::NoPanels => "无面板",
+            Self::Pending => "待重算",
+            Self::Empty => "空房间",
+            Self::Invalid => "命名异常",
         }
     }
 }
-
-/// 窗口自身的状态（开合 / 检索串 / 筛选档），界面状态不进 Vm。
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Order {
+    #[default]
+    Number,
+    Name,
+    Panels,
+    Members,
+}
 #[derive(Default)]
 pub struct State {
     pub open: bool,
     search: String,
     filter: Filter,
+    order: Order,
+    reverse: bool,
+    selected: Option<RefU64>,
+    scroll: bool,
+    first: bool,
+}
+impl State {
+    pub fn clear_query(&mut self) {
+        *self = Self {
+            open: self.open,
+            ..Default::default()
+        }
+    }
+    fn reset_results(&mut self) {
+        self.selected = None;
+        self.scroll = true
+    }
+    fn sort_by(&mut self, sort: Order) {
+        self.reverse = if self.order == sort {
+            !self.reverse
+        } else {
+            matches!(sort, Order::Panels | Order::Members)
+        };
+        self.order = sort;
+        self.scroll = true;
+    }
+    fn visible<'a>(&self, rows: &'a [Row]) -> Vec<&'a Row> {
+        let needle = self.search.trim().to_lowercase();
+        let mut result: Vec<_> = rows
+            .iter()
+            .filter(|r| self.filter.admits(r) && r.matches(&needle))
+            .collect();
+        if self.order != Order::Number || self.reverse {
+            result.sort_by(|a, b| {
+                let cmp = match self.order {
+                    Order::Number => a.room_num.cmp(&b.room_num),
+                    Order::Name => a.name.cmp(&b.name),
+                    Order::Panels => a.panel_count.cmp(&b.panel_count),
+                    Order::Members => match (a.member_count, b.member_count) {
+                        (None, Some(_)) => return std::cmp::Ordering::Greater,
+                        (Some(_), None) => return std::cmp::Ordering::Less,
+                        (a, b) => a.cmp(&b),
+                    },
+                };
+                if self.reverse { cmp.reverse() } else { cmp }
+            });
+        }
+        result
+    }
 }
 
-// ================================================================ 窗口外壳
+fn paint(
+    ui: &Ui,
+    rect: Rect,
+    anchor: Align2,
+    label: impl ToString,
+    font: egui::FontId,
+    ink: egui::Color32,
+) {
+    if rect.is_positive() {
+        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+        let at = match anchor {
+            Align2::RIGHT_CENTER => rect.right_center(),
+            Align2::CENTER_CENTER => rect.center(),
+            _ => rect.left_center(),
+        };
+        p.text(at, anchor, label, font, ink);
+    }
+}
+fn block(ui: &mut Ui, h: f32) -> Rect {
+    ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover())
+        .0
+}
+fn span(r: Rect, x: f32, w: f32) -> Rect {
+    Rect::from_min_size(pos2(r.left() + x, r.top()), vec2(w.max(0.), r.height()))
+}
+fn line(ui: &Ui, r: Rect, t: &Tokens) {
+    ui.painter()
+        .hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1., t.border));
+}
+fn button(
+    ui: &mut Ui,
+    r: Rect,
+    t: &Tokens,
+    d: Density,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+) -> egui::Response {
+    let (bg, fg, border) = if primary {
+        (t.accent, t.accent_ink, t.accent)
+    } else {
+        (t.bg_panel, t.text_primary, t.border_strong)
+    };
+    let btn = Button::new(RichText::new(label).font(Font::label(d)).color(fg))
+        .fill(bg)
+        .stroke(Stroke::new(1., border))
+        .truncate();
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+    if !enabled {
+        child.disable();
+    }
+    child.place(r, btn)
+}
 
 pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, vm: &Vm, state: &mut State) -> Vec<Cmd> {
-    if !state.open {
-        return Vec::new();
-    }
     let mut cmds = Vec::new();
-    let mut open = state.open;
-    if widgets::close_on_escape(ctx) {
-        state.open = false;
+    if !state.open {
+        state.first = false;
         return cmds;
     }
+    let t = &t.workbench();
     let bounds = widgets::panel_bounds(ctx, d);
+    let size = vec2(d.px(1020.), d.px(650.)).min(bounds);
+    let search_id = Id::unique("room-browser-search");
+    if !egui::Popup::is_any_open(ctx)
+        && !crate::settings::shortcuts::composing(ctx)
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+        && (ctx.memory(|m| m.has_focus(search_id)) || !ctx.text_edit_focused())
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        if !state.search.is_empty() || state.filter != Filter::All {
+            state.search.clear();
+            state.filter = Filter::All;
+            state.reset_results();
+        } else {
+            state.open = false;
+            state.first = false;
+            return cmds;
+        }
+    }
     egui::Window::new("房间浏览器")
-        .id(egui::Id::unique("room-browser-window"))
+        .id(Id::unique("room-browser-window"))
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
-        .default_size(vec2(d.px(1040.), d.px(720.)).min(bounds))
-        .min_size(vec2(d.px(720.), d.px(420.)).min(bounds))
-        .default_pos(ctx.content_rect().center() - vec2(d.px(1040.), d.px(720.)).min(bounds) * 0.5)
+        .default_size(size)
+        .min_size(vec2(d.px(340.), d.px(285.)).min(bounds))
         .max_size(bounds)
+        .default_pos(ctx.content_rect().center() - size * 0.5)
         .constrain(true)
         .frame(widgets::panel_frame(t))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            header(ui, t, d, vm, &mut open, &mut cmds);
+            let short = ui.available_height() < d.px(380.);
+            let narrow = ui.available_width() < d.px(600.);
+            let header = block(ui, d.px(if short { 42. } else { 54. }));
+            let pad = d.px(if narrow { 10. } else { 16. });
+            let inner = header.shrink2(vec2(pad, 0.));
+            let title_w = d.px(143.);
+            paint(
+                ui,
+                span(inner, 0., title_w),
+                Align2::LEFT_CENTER,
+                format!("{}  房间浏览器", ph::DOOR_OPEN),
+                Font::title(d),
+                t.text_primary,
+            );
+            let close_w = d.px(32.);
+            let close = span(inner, inner.width() - close_w, close_w)
+                .shrink2(vec2(0., (inner.height() - d.px(30.)).max(0.) * 0.5));
+            if button(ui, close, t, d, ph::X, false, true)
+                .on_hover_text("关闭房间浏览器  Esc")
+                .clicked()
+            {
+                state.open = false;
+            }
+            let rw = d.px(if narrow { 56. } else { 84. });
+            let refresh = close.translate(vec2(-rw - d.px(8.), 0.));
+            let refresh = span(refresh, 0., rw);
+            if button(
+                ui,
+                refresh,
+                t,
+                d,
+                if narrow { "刷新" } else { "刷新清单" },
+                false,
+                !vm.loading(),
+            )
+            .clicked()
+            {
+                cmds.push(Cmd::OpenRoomBrowser);
+            }
+            let list = match vm {
+                Vm::Ready(list) | Vm::Loading(Some(list)) => Some(list),
+                _ => None,
+            };
+            if !narrow && let Some(list) = list {
+                let desc = if vm.loading() {
+                    "正在刷新…".into()
+                } else {
+                    format!(
+                        "{} 间房  ·  {} 块边界面板",
+                        list.rows.len(),
+                        list.rows.iter().map(|r| r.panel_count).sum::<usize>()
+                    )
+                };
+                paint(
+                    ui,
+                    span(
+                        inner,
+                        title_w,
+                        inner.width() - title_w - rw - close_w - d.px(12.),
+                    ),
+                    Align2::LEFT_CENTER,
+                    desc,
+                    Font::label(d),
+                    t.text_secondary,
+                );
+            }
+            line(ui, header, t);
             match vm {
-                Vm::Idle | Vm::Loading(None) => loading_body(ui, t, d),
-                Vm::Failed(reason) => failure_body(ui, t, d, reason, &mut cmds),
-                Vm::Ready(rows) | Vm::Loading(Some(rows)) => {
-                    table(ui, t, d, rows, vm.loading(), state, &mut cmds)
+                Vm::Idle | Vm::Loading(None) => {
+                    notice(ui, t, d, "正在读取房间清单…", None, false, &mut cmds)
+                }
+                Vm::Failed(reason) => {
+                    notice(ui, t, d, "房间清单暂不可用", Some(reason), true, &mut cmds)
+                }
+                Vm::Ready(l) | Vm::Loading(Some(l)) if l.rows.is_empty() && l.error.is_none() => {
+                    notice(
+                        ui,
+                        t,
+                        d,
+                        "当前项目还没有在册房间",
+                        Some("确认项目范围和房间定义后，再刷新清单。"),
+                        false,
+                        &mut cmds,
+                    )
+                }
+                Vm::Ready(l) | Vm::Loading(Some(l)) => {
+                    table(ui, t, d, l, state, search_id, &mut cmds)
                 }
             }
         });
-    state.open = open;
+    if !state.open {
+        state.first = false
+    }
     cmds
 }
 
-fn header(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, open: &mut bool, cmds: &mut Vec<Cmd>) {
-    let h = d.px(52.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius {
-            nw: radius::LG,
-            ne: radius::LG,
-            ..CornerRadius::ZERO
-        },
-        t.bg_chrome,
-    );
+fn notice(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    title: &str,
+    reason: Option<&str>,
+    retry: bool,
+    cmds: &mut Vec<Cmd>,
+) {
+    let r = ui.available_rect_before_wrap();
+    ui.allocate_space(r.size());
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(d.px(16.0), 0.0)))
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            .max_rect(r.shrink(d.px(12.)))
+            .layout(egui::Layout::top_down(egui::Align::Center)),
     );
-    let ui = &mut child;
-    ui.spacing_mut().item_spacing.x = d.px(12.0);
-
-    widgets::panel_title(
-        ui,
-        t,
-        d,
-        ph::DOOR_OPEN,
-        "房间浏览器",
-        "按房号、房间码或名称查找，定位后查看归属",
-        88.,
-        crate::style::tokens::Status::Info,
-    );
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if ui.add(widgets::tool_btn(t, d, ph::X, false)).clicked() {
-            *open = false;
-        }
-        let refresh = ui.add_enabled(
-            !vm.loading(),
-            widgets::tool_btn(t, d, ph::ARROWS_CLOCKWISE, false),
-        );
-        if refresh
-            .on_hover_text("重新统计全部房间（全库扫描级，几十秒）")
-            .on_disabled_hover_text("正在统计中…")
-            .clicked()
-        {
-            cmds.push(Cmd::OpenRoomBrowser);
-        }
-        if ui.available_width() > d.px(144.) && vm.loading() {
-            ui.spinner();
-            ui.label("正在统计…");
-        }
-    });
-    hairline(ui, t);
-}
-
-fn loading_body(ui: &mut Ui, t: &Tokens, d: Density) {
-    widgets::pane_note(
-        ui,
-        t,
-        d,
-        widgets::PaneNote {
-            state: widgets::PaneState::Loading,
-            icon: ph::SPINNER,
-            text: "正在统计全部房间…",
-            detail: Some("全库扫描级查询，几十秒是正常的；关闭窗口不会中断它"),
-            retry: false,
-        },
-    );
-}
-
-fn failure_body(ui: &mut Ui, t: &Tokens, d: Density, reason: &str, cmds: &mut Vec<Cmd>) {
-    if widgets::pane_note(
-        ui,
-        t,
-        d,
-        widgets::PaneNote {
-            state: widgets::PaneState::Error,
-            icon: ph::WARNING,
-            text: reason,
-            detail: None,
-            retry: true,
-        },
-    ) {
-        cmds.push(Cmd::OpenRoomBrowser);
+    child.add_space(((r.height() - d.px(162.)) * 0.32).max(0.));
+    child.spacing_mut().item_spacing.y = d.px(10.);
+    if retry {
+        child.label(RichText::new(ph::WARNING).font(Font::page(d)).color(t.warn));
+    } else if reason.is_none() {
+        child.spinner();
     }
-}
-
-// ================================================================ 表格
-
-/// 固定列宽（S14 稿）：房号 150 / 面板 70 / 成员 80 / 状态 120 / 操作 70，
-/// 名称列吃掉剩余。列头与数据行共用一套，错开就是两处一起错。
-fn layout_cells(total: f32, d: Density) -> [f32; 6] {
-    let cols = [150.0, 70.0, 80.0, 120.0, 70.0].map(|w| d.px(w));
-    let gaps = d.px(8.0) * 5.0;
-    let name = (total - cols.iter().sum::<f32>() - gaps).max(d.px(120.0));
-    [cols[0], name, cols[1], cols[2], cols[3], cols[4]]
+    child.label(
+        RichText::new(title)
+            .font(Font::strong(d))
+            .color(t.text_primary),
+    );
+    if let Some(reason) = reason {
+        child.label(
+            RichText::new(reason)
+                .font(Font::label(d))
+                .color(t.text_secondary),
+        );
+    }
+    if retry {
+        child.horizontal_centered(|ui| {
+            ui.add_space(((ui.available_width() - d.px(220.)) * 0.5).max(0.));
+            ui.spacing_mut().item_spacing.x = d.px(8.);
+            if ui
+                .add_sized(
+                    vec2(d.px(100.), d.px(34.)),
+                    Button::new(RichText::new("重新加载").color(t.accent_ink)).fill(t.accent),
+                )
+                .clicked()
+            {
+                cmds.push(Cmd::OpenRoomBrowser);
+            }
+            if ui
+                .add_sized(vec2(d.px(100.), d.px(34.)), Button::new("查看日志"))
+                .clicked()
+            {
+                cmds.push(Cmd::FocusPane(crate::workbench::Pane::Logs));
+            }
+        });
+    }
 }
 
 fn table(
     ui: &mut Ui,
     t: &Tokens,
     d: Density,
-    rows: &[Row],
-    refreshing: bool,
+    list: &List,
     state: &mut State,
+    search_id: Id,
     cmds: &mut Vec<Cmd>,
 ) {
-    if rows.is_empty() {
-        widgets::pane_note(
-            ui,
-            t,
-            d,
-            widgets::PaneNote {
-                state: widgets::PaneState::Empty,
-                icon: ph::DOOR_OPEN,
-                text: "库里没有识别到房间",
-                detail: Some("房间 = 名字含房间关键词（如 -RM）的 FRMW"),
-                retry: false,
-            },
-        );
-        return;
-    }
-    controls(ui, t, d, rows, state);
     let compact = ui.available_width() < d.px(720.);
-    if !compact {
-        column_head(ui, t, d);
+    let wide = ui.available_width() >= d.px(870.) && ui.available_height() > d.px(475.);
+    let short = ui.available_height() < d.px(315.);
+    let pad = d.px(if compact { 10. } else { 16. });
+    let toolbar = block(ui, d.px(if short { 42. } else { 54. }));
+    let inner = toolbar.shrink2(vec2(pad, 0.));
+    let mut filters = vec![Filter::All, Filter::WithPanels, Filter::NoPanels];
+    if !list.service || list.rows.iter().any(|r| r.pending_recalc) {
+        filters.push(Filter::Pending)
     }
-
-    let needle = state.search.trim().to_lowercase();
-    let visible: Vec<&Row> = rows
+    if !list.service || list.rows.iter().any(|r| r.member_count.is_some()) {
+        filters.push(Filter::Empty)
+    }
+    if !list.service || list.rows.iter().any(|r| !r.valid_name) {
+        filters.push(Filter::Invalid)
+    }
+    if !filters.contains(&state.filter) {
+        state.filter = Filter::All;
+    }
+    let options: Vec<_> = filters
         .iter()
-        .filter(|row| state.filter.admits(row) && row.matches(&needle))
+        .map(|f| {
+            (
+                *f,
+                format!(
+                    "{} {}",
+                    f.label(),
+                    list.rows.iter().filter(|r| f.admits(r)).count()
+                ),
+            )
+        })
         .collect();
-    let shown = visible.len();
-
-    let status_h = d.px(32.0);
-    let body_h = (ui.available_height() - status_h).max(1.);
-    let width = ui.available_width();
-    ui.allocate_ui(vec2(width, body_h), |ui| {
-        ui.set_min_size(vec2(width, body_h));
-        if visible.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new("没有匹配的房间")
-                        .font(Font::body(d))
-                        .color(t.text_secondary),
-                );
-                if ui.add(widgets::button(t, d, "清空筛选")).clicked() {
-                    state.search.clear();
-                    state.filter = Filter::All;
-                }
-            });
-            return;
-        }
-        let row_h = d.px(if compact { 56. } else { 34. });
-        ui.spacing_mut().item_spacing.y = 0.0;
-        // 435 间量级实测流畅（计划 M6 验收口径）；行高一致，虚拟滚动只画视野内的行。
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, visible.len(), |ui, range| {
-                for row in &visible[range] {
-                    if compact {
-                        compact_room_row(ui, t, d, row, cmds);
-                    } else {
-                        room_row(ui, t, d, row, cmds);
-                    }
-                }
-            });
+    let tabs = inner.width() > d.px(308. + options.len() as f32 * 102.);
+    let filter_w = d.px(if inner.width() < d.px(386.) {
+        106.
+    } else {
+        145.
     });
-    status_bar(ui, t, d, rows, shown, refreshing);
-}
-
-fn controls(ui: &mut Ui, t: &Tokens, d: Density, rows: &[Row], state: &mut State) {
-    let h = d.px(44.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    let mut child = ui.new_child(
+    let width = if tabs {
+        d.px(314.)
+            .min(inner.width() - d.px(108.) * options.len() as f32)
+    } else {
+        (inner.width() - filter_w - d.px(8.)).max(d.px(48.))
+    };
+    let mut controls = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(d.px(16.0), 0.0)))
+            .max_rect(inner)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    let cui = &mut child;
-    cui.spacing_mut().item_spacing.x = d.px(8.0);
-    let compact = cui.available_width() < d.px(730.);
-    let width = if compact {
-        (cui.available_width() - d.px(160.)).clamp(d.px(40.), d.px(282.))
-    } else {
-        d.px(240.)
-    };
-    widgets::text_input(
-        cui,
+    controls.spacing_mut().item_spacing.x = d.px(6.);
+    let search_width = width
+        - if state.search.is_empty() {
+            0.
+        } else {
+            d.px(32.)
+        };
+    let edit = widgets::text_input(
+        &mut controls,
         t,
         d,
-        egui::Id::unique("room-browser-search"),
+        search_id,
         &mut state.search,
-        "房号、房间码或名称",
-        width,
+        if width < d.px(235.) {
+            "搜索房间"
+        } else {
+            "房号、房间码、名称或参考号"
+        },
+        search_width.max(d.px(36.)),
     );
+    if !state.first {
+        state.first = true;
+        edit.request_focus();
+    }
+    if edit.changed() {
+        state.reset_results();
+    }
     if !state.search.is_empty()
-        && cui
+        && controls
             .add(widgets::tool_btn(t, d, ph::X, false))
             .on_hover_text("清空搜索")
             .clicked()
     {
         state.search.clear();
+        state.reset_results();
+        edit.request_focus();
     }
-    let pending = rows.iter().filter(|r| r.pending_recalc).count();
-    let empty = rows.iter().filter(|r| r.member_count == 0).count();
-    let invalid = rows.iter().filter(|r| !r.valid_name).count();
-    let chips = [
-        (Filter::All, format!("全部 {}", rows.len())),
-        (Filter::Pending, format!("待重算 {pending}")),
-        (Filter::Empty, format!("空房间 {empty}")),
-        (Filter::Invalid, format!("命名不合规 {invalid}")),
-    ];
-    if compact {
-        let active = chips.iter().find(|(f, _)| *f == state.filter).unwrap();
+    let old = state.filter;
+    if tabs {
+        controls.add_space(d.px(10.));
+        for (filter, label) in &options {
+            if controls
+                .selectable_label(
+                    *filter == state.filter,
+                    RichText::new(label).font(Font::label(d)),
+                )
+                .clicked()
+            {
+                state.filter = *filter;
+            }
+        }
+    } else {
+        let active = options.iter().find(|(f, _)| *f == state.filter).unwrap();
         egui::ComboBox::from_id_salt("room-browser-filter")
-            .width(cui.available_width().min(d.px(134.)).max(1.))
+            .width(controls.available_width().min(filter_w))
             .selected_text(&active.1)
-            .show_ui(cui, |ui| {
-                for (filter, label) in &chips {
+            .show_ui(&mut controls, |ui| {
+                for (filter, label) in &options {
                     ui.selectable_value(&mut state.filter, *filter, label);
                 }
             });
-        hairline(ui, t);
-        return;
     }
-    for (filter, label) in &chips {
-        if cui
-            .add(widgets::chip(t, d, label, state.filter == *filter))
-            .clicked()
-        {
-            state.filter = *filter;
-        }
+    if old != state.filter {
+        state.reset_results();
     }
-    hairline(ui, t);
-}
-
-fn column_head(ui: &mut Ui, t: &Tokens, d: Density) {
-    let h = d.px(28.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        p.rect_filled(rect, 0, t.bg_header);
-        let pad = d.px(space::S3);
-        let cells = layout_cells(rect.width() - pad * 2.0, d);
-        let labels = ["房号", "名称", "面板", "成员", "状态", "操作"];
-        let mut x = rect.left() + pad;
-        for (i, (w, label)) in cells.iter().zip(labels).enumerate() {
-            let last = i == labels.len() - 1;
-            let (anchor, align) = if last {
-                (x + w, Align2::RIGHT_CENTER)
-            } else {
-                (x, Align2::LEFT_CENTER)
-            };
-            p.text(
-                egui::pos2(anchor, rect.center().y),
-                align,
-                label,
-                Font::micro(d),
-                t.text_muted,
-            );
-            x += w + d.px(8.0);
-        }
-    }
-    hairline(ui, t);
-}
-
-fn compact_room_row(ui: &mut Ui, t: &Tokens, d: Density, row: &Row, cmds: &mut Vec<Cmd>) {
-    use crate::style::tokens::Status;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), d.px(56.)), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let (label, tone) = match row.state() {
-        RowState::Ok => ("已就绪", Status::Success),
-        RowState::Pending => ("待重算", Status::Warn),
-        RowState::Empty => ("空房间", Status::Neutral),
-        RowState::Invalid => ("命名不合规", Status::Error),
-    };
-    let mut line = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt(("room-item", row.room))
-            .max_rect(rect.shrink2(vec2(d.px(8.), 0.)))
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-    );
-    if line
-        .add_enabled(
-            row.focusable(),
-            widgets::tool_btn(t, d, ph::CROSSHAIR_SIMPLE, false),
-        )
-        .on_hover_text("定位房间")
-        .on_disabled_hover_text("空房间或命名不合规，无法定位")
-        .clicked()
-    {
-        cmds.push(Cmd::FocusRoom(row.room));
-    }
-    line.add(widgets::status_tag(t, d, label, tone));
-    let width = line.available_width().max(1.);
-    line.vertical(|ui| {
-        ui.set_width(width);
-        let title = format!("{}  {}", row.room_num, row.name);
-        ui.add(egui::Label::new(RichText::new(&title).font(Font::strong(d))).truncate())
-            .on_hover_text(&title);
-        let detail = format!(
-            "{}  ·  面板 {}  ·  成员 {}",
-            row.room_code.as_deref().unwrap_or("未编码"),
-            row.panel_count,
-            row.member_count
-        );
-        ui.add(
-            egui::Label::new(
-                RichText::new(&detail)
-                    .font(Font::meta(d))
-                    .color(t.text_secondary),
-            )
-            .truncate(),
-        )
-        .on_hover_text(&detail);
-    });
-    ui.painter().hline(
-        rect.x_range(),
-        rect.bottom() - 1.,
-        Stroke::new(1., t.border),
-    );
-}
-
-fn room_row(ui: &mut Ui, t: &Tokens, d: Density, row: &Row, cmds: &mut Vec<Cmd>) {
-    let h = d.px(34.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(rect, 0, t.bg_hover);
-    }
-    p.rect_filled(
-        egui::Rect::from_min_max(rect.left_bottom() - vec2(0.0, 1.0), rect.right_bottom()),
-        0,
-        t.border,
-    );
-    let pad = d.px(space::S3);
-    let cells = layout_cells(rect.width() - pad * 2.0, d);
-    let mut x = rect.left() + pad;
-    let cy = rect.center().y;
-
-    // 房号：芯片 + 房间码。不合规的芯片换 danger 配色与警示图标。
-    {
-        let (chip_bg, chip_fg, icon) = if row.valid_name {
-            (t.accent_bg, t.accent, ph::DOOR_OPEN)
-        } else {
-            (t.danger_bg, t.danger, ph::WARNING)
-        };
-        let label = format!("{icon} {}", row.room_num);
-        let g = p.layout_no_wrap(label, Font::mono_micro(d), chip_fg);
-        let chip = egui::Rect::from_min_size(
-            egui::pos2(x, cy - d.px(9.0)),
-            vec2(g.size().x + d.px(12.0), d.px(18.0)),
-        );
-        p.rect_filled(chip, CornerRadius::same(radius::SM), chip_bg);
-        p.galley(
-            egui::pos2(chip.left() + d.px(6.0), cy - g.size().y / 2.0),
-            g,
-            chip_fg,
-        );
-        if let Some(code) = &row.room_code {
-            let code_x = chip.right() + d.px(6.0);
-            if code_x < x + cells[0] {
-                let clip = p.with_clip_rect(egui::Rect::from_min_max(
-                    egui::pos2(code_x, rect.top()),
-                    egui::pos2(x + cells[0], rect.bottom()),
-                ));
-                clip.text(
-                    egui::pos2(code_x, cy),
-                    Align2::LEFT_CENTER,
-                    code,
-                    Font::mono_micro(d),
-                    t.text_muted,
-                );
-            }
-        }
-        x += cells[0] + d.px(8.0);
-    }
-    // 名称（超宽裁剪，别把后面的列挤走）。
-    {
-        let clip = p.with_clip_rect(egui::Rect::from_min_max(
-            egui::pos2(x, rect.top()),
-            egui::pos2(x + cells[1], rect.bottom()),
-        ));
-        clip.text(
-            egui::pos2(x, cy),
+    if let Some(error) = &list.error {
+        let row = block(ui, d.px(30.));
+        ui.painter().rect_filled(row, 0, t.warn_bg);
+        paint(
+            ui,
+            row.shrink2(vec2(pad, 0.)),
             Align2::LEFT_CENTER,
-            &row.name,
-            Font::mono_meta(d),
+            format!("上次结果  ·  {error}"),
+            Font::label(d),
             t.text_primary,
         );
-        x += cells[1] + d.px(8.0);
     }
-    for (value, width) in [(row.panel_count, cells[2]), (row.member_count, cells[3])] {
-        p.text(
-            egui::pos2(x, cy),
-            Align2::LEFT_CENTER,
-            value.to_string(),
-            Font::mono_meta(d),
-            t.text_secondary,
-        );
-        x += width + d.px(8.0);
-    }
-    // 状态芯片。
-    {
-        let (bg, fg, text) = match row.state() {
-            RowState::Ok => (t.success_bg, t.success, "已就绪"),
-            RowState::Pending => (t.warn_bg, t.warn, "待重算"),
-            RowState::Empty => (t.bg_input, t.text_muted, "空房间"),
-            RowState::Invalid => (t.danger_bg, t.danger, "命名不合规"),
-        };
-        let g = p.layout_no_wrap(text.to_owned(), Font::micro(d), fg);
-        let chip = egui::Rect::from_min_size(
-            egui::pos2(x, cy - d.px(9.0)),
-            vec2(g.size().x + d.px(19.0), d.px(18.0)),
-        );
-        p.rect_filled(chip, CornerRadius::same(radius::SM), bg);
-        p.circle_filled(egui::pos2(chip.left() + d.px(8.0), cy), d.px(2.5), fg);
-        p.galley(
-            egui::pos2(chip.left() + d.px(13.0), cy - g.size().y / 2.0),
-            g,
-            fg,
-        );
-        x += cells[4] + d.px(8.0);
-    }
-    // 操作：聚焦（隔离 + 取景 + 房间页签详情）。
-    {
-        let btn = egui::Rect::from_center_size(
-            egui::pos2(x + cells[5] - d.px(10.0), cy),
-            Vec2::splat(d.px(20.0)),
-        );
-        let focusable = row.focusable();
-        let resp = ui.interact(
-            btn,
-            ui.scope_id().with(("room-op", row.room)),
-            Sense::click(),
-        );
-        let fg = if !focusable {
-            t.text_muted.linear_multiply(0.5)
-        } else if resp.hovered() {
-            t.text_primary
+    let rows = state.visible(&list.rows);
+    let avail = ui.available_rect_before_wrap();
+    let footer_h = d.px(if wide {
+        34.
+    } else if short {
+        40.
+    } else {
+        54.
+    });
+    let body = Rect::from_min_max(
+        avail.min,
+        pos2(
+            avail.right(),
+            (avail.bottom() - footer_h).max(avail.top() + 1.),
+        ),
+    );
+    let table = span(
+        body,
+        0.,
+        if wide {
+            body.width() - d.px(264.)
         } else {
-            t.text_muted
-        };
-        ui.painter().text(
-            btn.center(),
-            Align2::CENTER_CENTER,
-            ph::CROSSHAIR_SIMPLE,
-            FontId::proportional(d.px(13.0)),
-            fg,
+            body.width()
+        },
+    );
+    ui.allocate_space(avail.size());
+    if rows.is_empty() {
+        let mut note = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
         );
-        let resp = if focusable {
-            resp.on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("聚焦：隔离并取景到这间房，详情进「房间」页签")
-        } else {
-            resp.on_hover_text(if row.valid_name {
-                "空房间：没有面板也没有成员，无处取景"
-            } else {
-                "命名不合规：不参与归属计算，无处取景"
-            })
-        };
-        if focusable && resp.clicked() {
-            cmds.push(Cmd::FocusRoom(row.room));
+        note.add_space(((body.height() - d.px(72.)) * 0.4).max(0.));
+        note.label(
+            RichText::new("没有匹配的房间")
+                .font(Font::strong(d))
+                .color(t.text_primary),
+        );
+        note.add_space(d.px(8.));
+        if note.add(widgets::button(t, d, "清空筛选")).clicked() {
+            state.clear_query();
         }
-    }
-}
-
-fn status_bar(ui: &mut Ui, t: &Tokens, d: Density, rows: &[Row], shown: usize, refreshing: bool) {
-    let h = d.px(32.0);
-    hairline(ui, t);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h - 1.0), Sense::hover());
-    if !ui.is_rect_visible(rect) {
         return;
     }
-    let p = ui.painter();
-    if rect.width() < d.px(600.) {
-        p.text(
-            rect.left_center() + vec2(d.px(12.), 0.),
-            Align2::LEFT_CENTER,
+    let mut index = rows
+        .iter()
+        .position(|r| Some(r.room) == state.selected)
+        .unwrap_or(0);
+    let mut activate = false;
+    if !egui::Popup::is_any_open(ui.ctx())
+        && !crate::settings::shortcuts::composing(ui.ctx())
+        && ui.memory(|m| m.top_modal_layer().is_none())
+    {
+        let keyboard = edit.has_focus() || edit.lost_focus() || !ui.ctx().text_edit_focused();
+        if keyboard {
+            let delta = ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as isize
+                    - i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as isize
+            });
+            if delta != 0 {
+                index = index.saturating_add_signed(delta).min(rows.len() - 1);
+                state.scroll = true;
+            }
+            activate = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        }
+    }
+    state.selected = Some(rows[index].room);
+    let head_h = d.px(if short { 26. } else { 34. });
+    let head = Rect::from_min_size(table.min, vec2(table.width(), head_h));
+    ui.painter().rect_filled(head, 0, t.bg_header);
+    line(ui, head, t);
+    let tiny = table.width() < d.px(460.);
+    let cols = |r: Rect| {
+        let r = r.shrink2(vec2(pad, d.px(1.)));
+        let first = d.px(if tiny { 64. } else { 94. });
+        let last = d.px(if tiny { 0. } else { 78. });
+        let nums = d.px(if tiny { 58. } else { 80. });
+        let name = (r.width() - first - last - nums).max(1.);
+        [
+            span(r, 0., first),
+            span(r, first, name),
+            span(r, first + name, nums),
+            span(r, first + name + nums, last),
+        ]
+    };
+    let headers = cols(head);
+    for (i, (caption, sort)) in [
+        ("房号", Order::Number),
+        ("房间名称", Order::Name),
+        ("面板", Order::Panels),
+        ("构件", Order::Members),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if tiny && i == 3 {
+            continue;
+        }
+        let r = headers[i];
+        let active = state.order == sort;
+        let label = if active {
             format!(
-                "显示 {shown} / {} 间{}",
-                rows.len(),
-                if refreshing { " · 刷新中" } else { "" }
-            ),
+                "{} {}",
+                caption,
+                if state.reverse {
+                    ph::CARET_DOWN
+                } else {
+                    ph::CARET_UP
+                }
+            )
+        } else {
+            caption.into()
+        };
+        let hit = ui.interact(r, ui.scope_id().with(("room-sort", i)), Sense::click());
+        hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, caption));
+        if hit.clicked() {
+            state.sort_by(sort);
+        }
+        let ink = if active || hit.hovered() || hit.has_focus() {
+            t.accent_strong
+        } else {
+            t.text_secondary
+        };
+        paint(
+            ui,
+            r,
+            if i >= 2 {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::LEFT_CENTER
+            },
+            label,
+            Font::meta_strong(d),
+            ink,
+        );
+    }
+    let region = Rect::from_min_max(head.left_bottom(), table.max);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(region)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(ui.clip_rect().intersect(region));
+    let h = d.px(if tiny {
+        50.
+    } else if short {
+        32.
+    } else {
+        38.
+    });
+    let mut scroll = ScrollArea::vertical()
+        .id_salt("room-rows")
+        .auto_shrink([false, false]);
+    if std::mem::take(&mut state.scroll) {
+        scroll = scroll.vertical_scroll_offset(
+            (index as f32 * h - (region.height() - h).max(0.) * 0.5).max(0.),
+        );
+    }
+    scroll.show_rows(&mut child, h, rows.len(), |ui, range| {
+        for row_index in range {
+            let row = rows[row_index];
+            let r = block(ui, h);
+            let response = ui.interact(
+                r,
+                ui.scope_id().with(("room-entry", row.room)),
+                Sense::click(),
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::Button,
+                    true,
+                    index == row_index,
+                    format!("{} {} {}", row.room_num, row.name, row.room.to_e3d_id()),
+                )
+            });
+            if response.clicked() {
+                index = row_index;
+                state.selected = Some(row.room);
+            }
+            if response.double_clicked() {
+                activate = true;
+            }
+            let selected = row_index == index;
+            if selected || response.hovered() || response.has_focus() {
+                ui.painter()
+                    .rect_filled(r, 0, if selected { t.accent_bg } else { t.bg_hover });
+            }
+            if response.has_focus() {
+                ui.painter()
+                    .rect_stroke(r, 0, Stroke::new(1., t.accent), StrokeKind::Inside);
+            }
+            let a = cols(r);
+            let ink = if selected {
+                t.accent_strong
+            } else {
+                t.text_primary
+            };
+            let title = if tiny {
+                row.number()
+            } else {
+                format!("{}  {}", ph::DOOR_OPEN, row.number())
+            };
+            paint(ui, a[0], Align2::LEFT_CENTER, title, Font::strong(d), ink);
+            let (name, detail) = if tiny {
+                (
+                    Rect::from_min_max(a[1].min, a[1].right_center()),
+                    Rect::from_min_max(a[1].left_center(), a[1].max),
+                )
+            } else {
+                (a[1], a[1])
+            };
+            paint(
+                ui,
+                name,
+                Align2::LEFT_CENTER,
+                &row.name,
+                Font::label(d),
+                ink,
+            );
+            if tiny {
+                paint(
+                    ui,
+                    detail,
+                    Align2::LEFT_CENTER,
+                    format!("{}  ·  构件 {}", row.room.to_e3d_id(), row.count()),
+                    Font::meta(d),
+                    t.text_secondary,
+                );
+            }
+            let panel_ink = if row.panel_count == 0 {
+                t.text_muted
+            } else {
+                ink
+            };
+            paint(
+                ui,
+                a[2],
+                Align2::RIGHT_CENTER,
+                row.panel_count,
+                Font::mono(d),
+                panel_ink,
+            );
+            if !tiny {
+                paint(
+                    ui,
+                    a[3],
+                    Align2::RIGHT_CENTER,
+                    row.count(),
+                    Font::mono(d),
+                    if row.member_count.is_some() {
+                        ink
+                    } else {
+                        t.text_muted
+                    },
+                );
+            }
+            line(ui, r, t);
+            response.on_hover_text(format!(
+                "{}  {}\n{}",
+                row.name,
+                row.room.to_e3d_id(),
+                state_text(row, list.counting)
+            ));
+        }
+    });
+    let row = rows[index];
+    let foot = Rect::from_min_max(body.left_bottom(), avail.max);
+    line(ui, body, t);
+    if wide {
+        let side = Rect::from_min_max(table.right_top(), body.max);
+        ui.painter()
+            .vline(side.left(), side.y_range(), Stroke::new(1., t.border));
+        let side = side.shrink(d.px(18.));
+        let mut y = side.top();
+        let mut part = |height: f32| {
+            let h = d.px(height);
+            let r = Rect::from_min_size(pos2(side.left(), y), vec2(side.width(), h));
+            y += h;
+            r
+        };
+        paint(
+            ui,
+            part(23.),
+            Align2::LEFT_CENTER,
+            "当前房间",
+            Font::label(d),
+            t.text_secondary,
+        );
+        paint(
+            ui,
+            part(33.),
+            Align2::LEFT_CENTER,
+            row.number(),
+            Font::page(d),
+            t.text_primary,
+        );
+        let name = part(26.);
+        paint(
+            ui,
+            name,
+            Align2::LEFT_CENTER,
+            &row.name,
+            Font::label(d),
+            t.text_secondary,
+        );
+        ui.interact(name, ui.scope_id().with("room-name"), Sense::hover())
+            .on_hover_text(&row.name);
+        for (label, value) in [
+            ("房间码", row.room_code.as_deref().unwrap_or("—").to_owned()),
+            ("参考号", row.room.to_e3d_id()),
+            ("边界面板", row.panel_count.to_string()),
+            ("构件数", row.count()),
+        ] {
+            let r = part(29.);
+            paint(
+                ui,
+                r,
+                Align2::LEFT_CENTER,
+                label,
+                Font::label(d),
+                t.text_secondary,
+            );
+            paint(
+                ui,
+                span(r, d.px(66.), r.width() - d.px(66.)),
+                Align2::RIGHT_CENTER,
+                value,
+                Font::mono(d),
+                t.text_primary,
+            );
+            line(ui, r, t);
+        }
+        paint(
+            ui,
+            part(36.),
+            Align2::LEFT_CENTER,
+            state_text(row, list.counting),
+            Font::label(d),
+            t.text_secondary,
+        );
+        let primary = part(36.);
+        part(8.);
+        let secondary = part(34.);
+        let press = button(ui, primary, t, d, "聚焦房间", true, row.focusable())
+            .on_disabled_hover_text("没有可取景的面板或构件");
+        activate |= press.clicked();
+        if list.service && button(ui, secondary, t, d, "在房间树中查看", false, true).clicked()
+        {
+            cmds.push(Cmd::RevealRoomInTree(row.room));
+            state.open = false;
+        }
+        let msg = if list.error.is_some() {
+            "刷新失败，当前保留上次的清单"
+        } else if list.degraded {
+            "部分房间数据尚未就绪"
+        } else if list.counting {
+            "正在统计构件，仍可查找和聚焦"
+        } else if list.rows.iter().any(|r| r.member_count.is_none()) {
+            "— 表示构件数暂不可用"
+        } else {
+            "双击房间可直接聚焦"
+        };
+        paint(
+            ui,
+            foot.shrink2(vec2(pad, 0.)),
+            Align2::LEFT_CENTER,
+            format!("{} / {} 间    ·    {msg}", rows.len(), list.rows.len()),
             Font::meta(d),
             t.text_secondary,
         );
-        return;
-    }
-    let pending = rows.iter().filter(|r| r.pending_recalc).count();
-    let empty = rows.iter().filter(|r| r.member_count == 0).count();
-    let invalid = rows.iter().filter(|r| !r.valid_name).count();
-    p.text(
-        egui::pos2(rect.left() + d.px(16.0), rect.center().y),
-        Align2::LEFT_CENTER,
-        format!(
-            "共 {} 间 · 待重算 {pending} · 空房间 {empty} · 命名不合规 {invalid}",
-            rows.len(),
-        ),
-        Font::mono_micro(d),
-        t.text_muted,
-    );
-    let right = if refreshing {
-        "刷新中…".to_owned()
-    } else if shown == rows.len() {
-        String::new()
     } else {
-        format!("筛得 {shown} 间")
-    };
-    if !right.is_empty() {
-        p.text(
-            egui::pos2(rect.right() - d.px(16.0), rect.center().y),
-            Align2::RIGHT_CENTER,
-            right,
-            Font::mono_micro(d),
-            t.text_muted,
+        let inner = foot.shrink2(vec2(pad, d.px(if short { 4. } else { 9. })));
+        let w = d.px(if tiny { 70. } else { 104. });
+        let primary = span(inner, inner.width() - w, w);
+        let secondary = span(inner, inner.width() - w * 2. - d.px(6.), w);
+        let info = span(
+            inner,
+            0.,
+            if list.service {
+                secondary.left()
+            } else {
+                primary.left()
+            } - inner.left()
+                - d.px(6.),
         );
+        paint(
+            ui,
+            info,
+            Align2::LEFT_CENTER,
+            format!("{} · {} 间", row.number(), rows.len()),
+            Font::label(d),
+            t.text_primary,
+        );
+        activate |= button(ui, primary, t, d, "聚焦", true, row.focusable()).clicked();
+        if list.service && button(ui, secondary, t, d, "房间树", false, true).clicked() {
+            cmds.push(Cmd::RevealRoomInTree(row.room));
+            state.open = false;
+        }
+    }
+    if activate && row.focusable() {
+        cmds.push(Cmd::FocusRoom(row.room));
+        state.open = false;
     }
 }
-
-/// 1px 分隔线（窗体内部各横栏之间）。
-fn hairline(ui: &mut Ui, t: &Tokens) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0, t.border);
+fn state_text(row: &Row, counting: bool) -> &'static str {
+    match row.state() {
+        RowState::Invalid => "房号命名不合规",
+        RowState::Pending => "等待重新计算归属",
+        RowState::Empty if row.panel_count == 0 => "没有可用的边界面板",
+        RowState::Empty => "没有归属构件，可查看边界",
+        RowState::NoPanels => "没有可用的边界面板",
+        RowState::Unknown if counting => "正在统计构件…",
+        RowState::Unknown => "构件数暂不可用",
+        RowState::Ok => "可查看房间与归属构件",
+    }
 }
 
 #[cfg(test)]
@@ -707,7 +1024,7 @@ mod tests {
             room_code: valid.then(|| format!("1RX-{num}")),
             valid_name: valid,
             panel_count: if valid { 4 } else { 0 },
-            member_count: members,
+            member_count: Some(members),
             pending_recalc: pending,
         }
     }
@@ -753,5 +1070,35 @@ mod tests {
         assert_eq!(row("R301", true, 0, false).state(), RowState::Empty);
         // 不合规压过待重算：前者是「这行根本不参与」，后者只是晚点。
         assert_eq!(row("RM12", false, 0, true).state(), RowState::Invalid);
+    }
+
+    #[test]
+    fn unavailable_counts_do_not_imply_empty_rooms() {
+        let mut r = row("R301", true, 0, false);
+        r.member_count = None;
+        assert_eq!(r.state(), RowState::Unknown);
+        assert!(!Filter::Empty.admits(&r));
+        assert!(r.focusable());
+        assert!(r.matches(&r.room.to_e3d_id()));
+        r.panel_count = 0;
+        assert_eq!(r.state(), RowState::NoPanels);
+        assert!(!r.focusable());
+    }
+    #[test]
+    fn unknown_counts_sort_last_in_both_directions() {
+        let mut state = State::default();
+        let mut unknown = row("R305", true, 1, false);
+        unknown.member_count = None;
+        let rows = [
+            unknown,
+            row("R302", true, 5, false),
+            row("R303", true, 0, false),
+        ];
+        for expected in [Some(5), Some(0)] {
+            state.sort_by(Order::Members);
+            let visible = state.visible(&rows);
+            assert_eq!(visible[0].member_count, expected);
+            assert!(visible[2].member_count.is_none());
+        }
     }
 }

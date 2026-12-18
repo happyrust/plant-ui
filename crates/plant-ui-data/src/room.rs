@@ -661,7 +661,7 @@ fn merge_edges(self_refno: RefU64, rows: Vec<EdgeRow>) -> Vec<MergedEdge> {
 
 /// 与 `fn::room_code` 同构：前缀 = 房间名去掉首 `/` 后按 `-` 分割的首段；
 /// 房号 4 位原样，5 位去掉第 2 个字符（`RM301` -> `R301`），其余长度算不出。
-fn room_code_of(room_name: &str, room_num: &str) -> Option<String> {
+pub fn room_code_of(room_name: &str, room_num: &str) -> Option<String> {
     let prefix = room_name
         .trim_start_matches('/')
         .split('-')
@@ -684,7 +684,7 @@ fn room_num_of_name(name: &str) -> String {
 }
 
 /// hd 命名规则 `^[A-Z]\d{3}$`（决定 4：一期写死，hh 项目接入时再配置化）。
-fn valid_room_num(num: &str) -> bool {
+pub fn valid_room_num(num: &str) -> bool {
     let bytes = num.as_bytes();
     bytes.len() == 4
         && bytes[0].is_ascii_uppercase()

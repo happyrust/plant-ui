@@ -203,9 +203,8 @@ pub enum Req {
         room: RefU64,
         panels: Vec<RefU64>,
     },
-    /// 房间浏览器的全表（重查询，全库扫描级；只在打开浮窗或手动刷新时发，
-    /// 不进启动路径——计划风险 5）。
-    RoomsOverview,
+    /// 清单先交付，计数慢或不可用时仍可使用检索与定位。
+    RoomsOverview { epoch: u64 },
     /// 全部在册 PANEL → 所属房间（230 行级，轻）。右键菜单靠它认出「这一行是房间」，
     /// 一次取回放进 Vm，之后纯内存判定。
     PanelRooms,
@@ -602,8 +601,14 @@ pub enum Evt {
         room: RefU64,
         result: anyhow::Result<Vec<aios_core::GeomInstQuery>>,
     },
-    /// 房间浏览器全表。
-    RoomsOverview(anyhow::Result<Vec<plant_ui_data::room::RoomOverviewRow>>),
+    RoomsOverview {
+        epoch: u64,
+        result: anyhow::Result<crate::room_catalog::Listing>,
+    },
+    RoomOverviewCounts {
+        epoch: u64,
+        response: Option<plant_ui::room_tree::RoomsResponse>,
+    },
     /// 全部在册 PANEL → 所属房间。
     PanelRooms(anyhow::Result<(std::collections::HashSet<RefU64>, Vec<(RefU64, RefU64)>)>),
     /// Spooling 六类分组统计。
@@ -1325,11 +1330,15 @@ async fn handle_read(
             let _ = evt_tx.send(Evt::RoomPanels(refno, r));
         }
         Req::RoomDetail { id, room: refno } => {
-            // 成员预览条数与「房间」页签的列表容量对齐；隔离 / 取景
-            // 用的是 member_refnos 全量，不受这个数约束。
-            let r = match require_mirror_feature("房间历史").await {
-                Ok(()) => plant_ui_data::room::room_detail(refno.into(), 8).await,
-                Err(error) => Err(error),
+            let r = if face.kind() == ReadFaceKind::Service {
+                let identity = crate::spatial_api::Identity {
+                    project: scope.project.clone(),
+                    mdb: scope.mdb.clone(),
+                    namespace: scope.ns.clone(),
+                };
+                crate::room_catalog::detail(&crate::model_update_api::base_url(), &identity, refno).await
+            } else {
+                plant_ui_data::room::room_detail(refno.into(), 8).await
             };
             let _ = evt_tx.send(Evt::RoomDetail {
                 id,
@@ -1349,12 +1358,26 @@ async fn handle_read(
                 result,
             });
         }
-        Req::RoomsOverview => {
-            let r = match require_mirror_feature("房间").await {
-                Ok(()) => plant_ui_data::room::rooms_overview().await,
-                Err(error) => Err(error),
-            };
-            let _ = evt_tx.send(Evt::RoomsOverview(r));
+        Req::RoomsOverview { epoch } => {
+            if face.kind() == ReadFaceKind::Service {
+                let identity = crate::spatial_api::Identity {
+                    project: scope.project.clone(),
+                    mdb: scope.mdb.clone(),
+                    namespace: scope.ns.clone(),
+                };
+                let base = crate::model_update_api::base_url();
+                let publish = |list: Result<_, crate::spatial_api::SpatialError>| {
+                    let result = list.map_err(anyhow::Error::new).and_then(crate::room_catalog::listing);
+                    let sent = evt_tx.send(Evt::RoomsOverview { epoch, result }).is_ok();
+                    ctx.request_repaint();
+                    sent
+                };
+                let response = crate::spatial_api::list_then_count(&base, &identity, publish).await;
+                let _ = evt_tx.send(Evt::RoomOverviewCounts { epoch, response });
+            } else {
+                let result = plant_ui_data::room::rooms_overview().await.map(crate::room_catalog::from_store);
+                let _ = evt_tx.send(Evt::RoomsOverview { epoch, result });
+            }
         }
         Req::PanelRooms => {
             let r = if face.kind() == plant_ui::settings::ReadFaceKind::Service {

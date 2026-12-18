@@ -35,6 +35,7 @@ mod queue_schedule;
 mod read_face;
 mod deployment_preview;
 mod room_tree_actions;
+mod room_catalog;
 mod room_view;
 mod search_index;
 mod settings_store;
@@ -1733,6 +1734,7 @@ struct App {
     model_update_state: ModelUpdateState,
     /// 房间浏览器的全表数据（重查询，只在打开浮窗 / 手动刷新时拉）。
     rooms_overview: RoomBrowserVm,
+    room_catalog: room_catalog::Requests,
     room_browser_state: RoomBrowserState,
     /// 「房间树」面板（plant3d-web「房间」页签移植）的状态机：根清单、各房取回的树、展开 / 在途 /
     /// 失败、树内选中。不做 IO：取数走 `data::Req::Spatial*`，回包喂进来；行的 eye 读模型树那份
@@ -3075,6 +3077,7 @@ impl App {
             model_update: ModelUpdateVm::default(),
             model_update_state: ModelUpdateState::default(),
             rooms_overview: RoomBrowserVm::default(),
+            room_catalog: Default::default(),
             room_browser_state: RoomBrowserState::default(),
             spatial: spatial_actions::State::default(),
             room_tree: RoomTreeModel::default(),
@@ -3322,8 +3325,7 @@ impl App {
                     self.panel_rooms.clear();
                     let _ = self.bridge.req.send(data::Req::PanelRooms);
                     if self.room_browser_state.open {
-                        self.rooms_overview.begin_query();
-                        let _ = self.bridge.req.send(data::Req::RoomsOverview);
+                        self.room_catalog.begin(&mut self.rooms_overview, &self.bridge.req);
                     }
                     // 换面之后的重装（ADR-0026 热切，计划 §5.3）：清场前的快照到这儿才
                     // 移进取回工作那一格，随后走取回工作那条现成路——`clear_scene_for_reload`
@@ -3701,21 +3703,22 @@ impl App {
                     result,
                 } => self.pbs_tree_on_refnos(epoch, node, result),
                 data::Evt::PbsRebuild { epoch, result } => self.pbs_tree_on_rebuild(epoch, result),
-                data::Evt::RoomsOverview(_) if !self.vm.data_source_ok => {}
-                data::Evt::RoomsOverview(result) => {
-                    self.rooms_overview = match result {
-                        Ok(rows) => {
-                            RoomBrowserVm::Ready(rows.into_iter().map(build_overview_row).collect())
+                data::Evt::RoomsOverview { epoch, result } => {
+                    if self.vm.data_source_ok && self.room_catalog.accepts(epoch) {
+                        match result {
+                            Ok(list) => self.room_catalog.publish(&mut self.rooms_overview, list),
+                            Err(error) => {
+                                let message = room_catalog::failure(&error);
+                                self.logs.error(&mut self.vm.logs, "房间总览查询失败", &error, None);
+                                self.rooms_overview.fail(message);
+                            }
                         }
-                        Err(e) => {
-                            self.logs
-                                .error(&mut self.vm.logs, "房间总览查询失败", &e, None);
-                            RoomBrowserVm::Failed(format!(
-                                "房间总览查询失败：{}",
-                                logs::error_chain(&e)
-                            ))
-                        }
-                    };
+                    }
+                }
+                data::Evt::RoomOverviewCounts { epoch, response } => {
+                    if self.vm.data_source_ok {
+                        self.room_catalog.counts(epoch, &mut self.rooms_overview, response);
+                    }
                 }
                 // 在册房间表：右键菜单靠它认出「这一行是房间」，选中时靠它认出房间面板。
                 // 取一次就够，失败只是少一项菜单，不打扰用户——房间树那条路自己会说查询失败。
@@ -6236,8 +6239,7 @@ impl App {
                             self.reconnect();
                         }
                     } else if !self.rooms_overview.loading() {
-                        self.rooms_overview.begin_query();
-                        let _ = self.bridge.req.send(data::Req::RoomsOverview);
+                        self.room_catalog.begin(&mut self.rooms_overview, &self.bridge.req);
                     }
                 }
                 Cmd::Spatial(action) => self.spatial_action(action),
@@ -9041,6 +9043,8 @@ impl App {
         // PBS 树同理：旧接入点的整份丢掉。
         self.pbs_tree_reset();
         // 立即清空旧库的房间总览。窗口开着时由 Ready 发起查询。
+        self.room_catalog.reset();
+        self.room_browser_state.clear_query();
         self.rooms_overview = RoomBrowserVm::Idle;
         if self.room_browser_state.open {
             self.rooms_overview.begin_query();
@@ -13408,20 +13412,6 @@ mod tests {
     fn clear_generation_drops_late_query_replies() {
         assert!(command_reply_is_current(7, 7));
         assert!(!command_reply_is_current(6, 7));
-    }
-}
-
-/// 数据层的总览行 -> 浏览器镜像。逐字段拷贝，排序沿用数据层（房号升序）。
-fn build_overview_row(row: plant_ui_data::room::RoomOverviewRow) -> room_browser::Row {
-    room_browser::Row {
-        room: row.room,
-        name: row.name,
-        room_num: row.room_num,
-        room_code: row.room_code,
-        valid_name: row.valid_name,
-        panel_count: row.panel_count,
-        member_count: row.member_count,
-        pending_recalc: row.pending_recalc,
     }
 }
 

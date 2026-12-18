@@ -711,3 +711,39 @@ mod tests {
         assert_eq!(parsed.auth_user, None);
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod config_compatibility {
+    use aios_core::options::DbOption;
+    #[test]
+    #[ignore = "使用本地 AMS 运行配置验证，不将项目配置复制到源码中"]
+    fn archived_ams_option() {
+        let path = std::env::var_os("PLANT_ROOM_OPTIONS").expect("需要指定工程运行配置");
+        let text = std::fs::read_to_string(path).unwrap();
+        let config: DbOption = toml::from_str(&text).unwrap_or_else(|_|panic!("本地 AMS 运行配置无法读取"));
+        assert_eq!(config.project_name, "AvevaMarineSample");
+        assert_eq!(config.mdb_name(), "/ALL");
+    }
+
+    #[test]
+    fn retired_sync_settings_are_not_required_or_rewritten() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../DbOption.toml");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut config: toml::Value = toml::from_str(&text).unwrap();
+        let current: DbOption = config.clone().try_into().unwrap_or_else(|_| panic!("当前工程配置必须能独立读取"));
+        let obsolete = ["total_sync", "incr_sync", "only_sync_sys", "sync_only_sys", "sync_live",
+            "sync_history", "sync_graph_db", "sync_tidb", "sync_versioned", "sync_chunk_size", "need_sync_refno_basic", "only_update_dbinfo", "manual_sync_refnos"];
+        for key in obsolete {
+            assert!(config.get(key).is_none(),"模板不应再写入 {key}");
+            config.as_table_mut().unwrap().insert(key.into(), toml::Value::Boolean(true));
+        }
+        let legacy: DbOption = config.clone().try_into().unwrap_or_else(|_| panic!("兼容历史同步字段"));
+        assert_eq!(legacy.project_name, current.project_name);
+        assert_eq!(legacy.surreal_ns, current.surreal_ns);
+        let saved = toml::Value::try_from(&legacy).expect("可序列化");
+        for key in obsolete {assert!(saved.get(key).is_none(),"{key} 不应被写回");}
+        config.as_table_mut().unwrap().remove("project_name");
+        let missing:Result<DbOption,_> = config.try_into();
+        assert!(missing.is_err(),"不能放松工程身份校验");
+    }
+}
