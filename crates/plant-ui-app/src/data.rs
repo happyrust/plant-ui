@@ -170,6 +170,8 @@ async fn require_mirror_feature_uncached(feature: &str) -> anyhow::Result<()> {
 }
 
 pub enum Req {
+    WritePreview(u64, crate::write_preview::Targets),
+    Pair(u64, String, crate::site_access::PairAction),
     /// 树范围聚焦（`Cmd::FocusTreeScope`）要的子树包围盒。只查：范围内没有已生成的模型
     /// 就是没有，相机不动、不悄悄生成（ADR-0030 D1）。
     SubtreeBounds { epoch: u64, target: RefU64 },
@@ -572,6 +574,8 @@ impl From<&ReadyInfo> for Scope {
 }
 
 pub enum Evt {
+    WritePreview(u64, anyhow::Result<()>),
+    Pair(u64, anyhow::Result<crate::site_access::PairReply>),
     SubtreeBounds {
         epoch: u64,
         target: RefU64,
@@ -1367,12 +1371,15 @@ async fn handle_read(
                 };
                 let base = crate::model_update_api::base_url();
                 let publish = |list: Result<_, crate::spatial_api::SpatialError>| {
-                    let result = list.map_err(anyhow::Error::new).and_then(crate::room_catalog::listing);
+                    let result = list
+                        .map_err(anyhow::Error::new)
+                        .and_then(crate::room_catalog::overview);
                     let sent = evt_tx.send(Evt::RoomsOverview { epoch, result }).is_ok();
                     ctx.request_repaint();
                     sent
                 };
-                let response = crate::spatial_api::list_then_count(&base, &identity, publish).await;
+                let response =
+                    crate::spatial_api::overview_then_count(&base, &identity, publish).await;
                 let _ = evt_tx.send(Evt::RoomOverviewCounts { epoch, response });
             } else {
                 let result = plant_ui_data::room::rooms_overview().await.map(crate::room_catalog::from_store);
@@ -1500,22 +1507,43 @@ async fn handle_read(
             // `await_scope_generated`：以 force = false 逐轮补齐——凭证当前的根直接命中，
             // 只有缺口根真跑。这堵的是「服务端后台任务被重启 / 单根失败中断整片」留下的
             // 半截生成（2026-10-20 不全修复）。
+            let mut batch =
+                if refnos.len() > 1 && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    Some(
+                        crate::model_update_api::generate_batch(
+                            &base,
+                            &refnos,
+                            force,
+                            (&project, &mdb, &namespace),
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                };
             let mut outcomes = Vec::with_capacity(refnos.len());
             for refno in refnos {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     outcomes.push((
                         refno,
                         Err(anyhow::anyhow!(
-                            "已放弃等待（取回工作 / 换面），这个目标没有发出生成"
+                            "已放弃等待（取回工作 / 换面），已受理的作业仍可能完成"
                         )),
                     ));
                     continue;
                 }
                 let slash = refno.to_slash_string();
-                let mut result = crate::model_update_api::generate_model(
-                    &base, &slash, force, &project, &mdb, &namespace,
-                )
-                .await;
+                let mut result = if let Some(items) = &mut batch {
+                    items
+                        .pop_front()
+                        .ok_or_else(|| anyhow::anyhow!("缺少目标回执"))
+                        .and_then(|result| result)
+                } else {
+                    crate::model_update_api::generate_model(
+                        &base, &slash, force, &project, &mdb, &namespace,
+                    )
+                    .await
+                };
                 if scope_generation_unsettled(&result) {
                     result = await_scope_generated(
                         result,
@@ -1579,17 +1607,37 @@ async fn handle_read(
         } => {
             // 清理只有这一个入口。顺序做，理由同生成：一个目标可能就是整个 ZONE，并发只会让
             // 服务端的 per-dbnum 锁互相撞。线上一律斜杠形。
+            let mut batch = if refnos.len() > 1 {
+                Some(
+                    crate::model_update_api::cleanup_batch(
+                        &base,
+                        &refnos,
+                        purge_meshes,
+                        (&project, &mdb, &namespace),
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
             let mut outcomes = Vec::with_capacity(refnos.len());
             for refno in refnos {
-                let result = crate::model_update_api::delete_model_subtree(
-                    &base,
-                    &refno.to_slash_string(),
-                    purge_meshes,
-                    &project,
-                    &mdb,
-                    &namespace,
-                )
-                .await;
+                let result = if let Some(items) = &mut batch {
+                    items
+                        .pop_front()
+                        .ok_or_else(|| anyhow::anyhow!("缺少目标回执"))
+                        .and_then(|result| result)
+                } else {
+                    crate::model_update_api::delete_model_subtree(
+                        &base,
+                        &refno.to_slash_string(),
+                        purge_meshes,
+                        &project,
+                        &mdb,
+                        &namespace,
+                    )
+                    .await
+                };
                 outcomes.push((refno, result));
             }
             let _ = evt_tx.send(Evt::ModelsCleaned { epoch, outcomes });
@@ -1779,6 +1827,13 @@ async fn handle_read(
             if let Some(evt) = crate::data_handover::handle(req, report).await {
                 let _ = evt_tx.send(Evt::DataHandover(evt));
             }
+        }
+        Req::WritePreview(epoch, targets) => {
+            let _ = evt_tx.send(Evt::WritePreview(epoch, targets.check().await));
+        }
+        Req::Pair(epoch, base, action) => {
+            let result = crate::site_access::pair(&base, action).await;
+            let _ = evt_tx.send(Evt::Pair(epoch, result));
         }
         Req::FetchCurrentUser { base, epoch } => {
             let result = crate::data_publish_api::fetch_current_user(&base).await;

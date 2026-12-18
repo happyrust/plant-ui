@@ -700,7 +700,9 @@ impl State {
     }
 
     fn submit(&mut self, view: &View, cmds: &mut Vec<Cmd>) {
-        if self.require_check && (self.check.pending.is_some() || self.footer(view).submit.is_err())
+        if self.form.write_block.is_some()
+            || (self.require_check
+                && (self.check.pending.is_some() || self.footer(view).submit.is_err()))
         {
             return;
         }
@@ -989,6 +991,15 @@ impl State {
     }
 
     fn footer(&self, view: &View) -> Footer {
+        let mut footer = self.checked_footer(view);
+        if let Some(reason) = &self.form.write_block {
+            footer.submit = Err(reason.clone());
+            footer.hint.clone_from(reason);
+        }
+        footer
+    }
+
+    fn checked_footer(&self, view: &View) -> Footer {
         let plain =
             |submit: Result<(), String>, tone: Status, icon: &'static str, hint: &str| Footer {
                 submit,

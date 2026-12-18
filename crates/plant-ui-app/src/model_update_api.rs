@@ -1691,15 +1691,21 @@ pub async fn delete_model_subtree(
 ) -> anyhow::Result<CleanupReply> {
     let path = cleanup_path(refno, purge_meshes, project, mdb, namespace);
     let reply: CleanupBody = delete(base, &path, Duration::from_secs(125)).await?;
-    Ok(CleanupReply {
-        scope: reply.scope,
-        status: reply.status,
-        model_source: reply.model_source.as_deref().and_then(ModelSource::parse),
-        model_source_reason: reply.model_source_reason,
-        meshes_removed: reply.mesh_files_removed,
-        meshes_absent: reply.mesh_files_absent,
-        meshes_failed: reply.mesh_files_failed,
-    })
+    Ok(reply.into_reply())
+}
+
+impl CleanupBody {
+    fn into_reply(self) -> CleanupReply {
+        CleanupReply {
+            scope: self.scope,
+            status: self.status,
+            model_source: self.model_source.as_deref().and_then(ModelSource::parse),
+            model_source_reason: self.model_source_reason,
+            meshes_removed: self.mesh_files_removed,
+            meshes_absent: self.mesh_files_absent,
+            meshes_failed: self.mesh_files_failed,
+        }
+    }
 }
 
 /// `DELETE /model/subtree` 的请求行。抽出来是为了让测试不必起网络就能钉住三件事：
@@ -2072,6 +2078,7 @@ async fn post_text(base: &str, path: &str, body: String, timeout: Duration) -> a
         ("Accept", "*/*"),
         ("Content-Type", "application/json; charset=utf-8"),
     ]);
+    crate::site_access::attach(base, path, &mut req).await?;
     req.timeout = Some(timeout);
     let response = crate::http::fetch(req)
         .await
@@ -2108,6 +2115,7 @@ async fn delete<T: DeserializeOwned>(
 ) -> anyhow::Result<T> {
     let mut req = ehttp::Request::get(format!("{base}{path}"));
     req.method = ehttp::Method::DELETE;
+    crate::site_access::attach(base, path, &mut req).await?;
     req.timeout = Some(timeout);
     let response = crate::http::fetch(req)
         .await
@@ -2172,6 +2180,118 @@ struct ErrorResponse {
     code: Option<String>,
     message: Option<String>,
     detail: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct BatchReply {
+    items: Vec<BatchItem>,
+}
+#[derive(serde::Deserialize)]
+struct BatchItem {
+    ok: bool,
+    #[serde(default)]
+    status: u16,
+    body: serde_json::Value,
+}
+impl BatchItem {
+    fn decode<T: DeserializeOwned>(self) -> anyhow::Result<T> {
+        if self.ok {
+            return serde_json::from_value(self.body).context("批量回执格式有误");
+        }
+        Err(anyhow::Error::new(ApiError(error_packet(
+            self.status,
+            &self.body.to_string(),
+        ))))
+    }
+}
+async fn model_batch<T: DeserializeOwned>(
+    base: &str,
+    refs: &[aios_core::RefU64],
+    action: &str,
+    force: bool,
+    purge: bool,
+    identity: (&str, &str, &str),
+) -> std::collections::VecDeque<anyhow::Result<T>> {
+    let body = serde_json::json!({"action":action, "refnos":refs.iter().map(|r|r.to_slash_string()).collect::<Vec<_>>(),
+        "force":force,"purge_meshes":purge,"project":identity.0,"mdb":identity.1,"namespace":identity.2});
+    let reply = post::<BatchReply>(
+        base,
+        "/api/v1/model/write-batch",
+        body.to_string(),
+        Duration::from_secs(60 + 135 * refs.len() as u64),
+    )
+    .await;
+    match reply {
+        Ok(r) if r.items.len() == refs.len() => {
+            r.items.into_iter().map(BatchItem::decode).collect()
+        }
+        Ok(_) => refs
+            .iter()
+            .map(|_| Err(anyhow::anyhow!("批量操作回执不完整，请检查任务状态")))
+            .collect(),
+        Err(e) => refs.iter().map(|_| Err(anyhow::anyhow!("{e:#}"))).collect(),
+    }
+}
+pub(crate) async fn update_batch(
+    base: &str,
+    identity: (&str, &str, &str),
+    lagging: &[u32],
+    needs_init: &[u32],
+) -> (anyhow::Result<Enqueued>, Option<anyhow::Result<Enqueued>>) {
+    let body = serde_json::json!({"lagging":lagging,"needs_init":needs_init,"project":identity.0,"mdb":identity.1,"namespace":identity.2});
+    let reply = post::<BatchReply>(
+        base,
+        "/api/v1/update/execute-batch",
+        body.to_string(),
+        Duration::from_secs(160),
+    )
+    .await;
+    match reply {
+        Ok(r) => {
+            let mut entries = r.items.into_iter();
+            let first = entries
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("更新回执不完整"))
+                .and_then(BatchItem::decode);
+            let second = if first.is_ok() {
+                Some(
+                    entries
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("缺少初始化回执"))
+                        .and_then(BatchItem::decode),
+                )
+            } else {
+                None
+            };
+            (first, second)
+        }
+        Err(e) => (Err(e), None),
+    }
+}
+
+pub(crate) async fn generate_batch(
+    base: &str,
+    refs: &[aios_core::RefU64],
+    force: bool,
+    identity: (&str, &str, &str),
+) -> std::collections::VecDeque<anyhow::Result<GenerateReply>> {
+    model_batch::<GenerateBody>(base, refs, "generate", force, false, identity)
+        .await
+        .into_iter()
+        .map(|result| result.map(|body| body.into_reply(false)))
+        .collect()
+}
+pub(crate) async fn cleanup_batch(
+    base: &str,
+    refs: &[aios_core::RefU64],
+    purge: bool,
+    identity: (&str, &str, &str),
+) -> std::collections::VecDeque<anyhow::Result<CleanupReply>> {
+    model_batch::<CleanupBody>(base, refs, "cleanup", false, purge, identity)
+        .await
+        .into_iter()
+        .map(|result| result.map(CleanupBody::into_reply))
+        .collect()
 }
 
 #[cfg(test)]

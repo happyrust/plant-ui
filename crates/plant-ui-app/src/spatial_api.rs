@@ -141,6 +141,47 @@ pub async fn list_then_count(
     .ok()
 }
 
+pub async fn overview_then_count(
+    base: &str,
+    identity: &Identity,
+    publish: impl FnOnce(Result<crate::room_catalog::Overview, SpatialError>) -> bool,
+) -> Option<RoomsResponse> {
+    use crate::room_catalog::Overview;
+    let path = format!("/api/v1/rooms/overview{}", query_string(&identity.query()));
+    let list = model_update_api::get_with_timeout::<Overview>(
+        base,
+        &path,
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .map_err(|e| classify(&e, true));
+    if matches!(&list, Err(SpatialError::Unsupported(_))) {
+        return list_then_count(base, identity, |r| {
+            publish(r.map(|registry| Overview {
+                registry,
+                details: Default::default(),
+            }))
+        })
+        .await;
+    }
+    let count = list.as_ref().is_ok_and(|r| {
+        r.registry
+            .rooms
+            .iter()
+            .any(|item| item.panel_count > 0 && item.member_count.is_none())
+    });
+    if !publish(list) || !count {
+        return None;
+    }
+    model_update_api::get_with_timeout(
+        base,
+        &counts_path(identity),
+        std::time::Duration::from_secs(20),
+    )
+    .await
+    .ok()
+}
+
 /// 一间房的层级树；`only` 给了就是补一组叶子（响应同形，`inlined` 说是哪组）。
 pub async fn room_tree(
     base: &str,

@@ -1,6 +1,6 @@
 // worker.js — 虚拟孔洞布尔预览的 Web Worker（ADR-0031）。
 //
-// 加载官方 manifold-3d（vendor/manifold.js，内核与原生端 C++ v3.5.2 一致），
+// 加载官方 manifold-3d（vendor/manifold.js），
 // 按 meshKey 缓存焊接实体（LRU 64）。主线程只管界面和渲染，布尔运算不占帧线程。
 //
 // 协议见 crates/plant-csg/src/web.rs 的模块文档。

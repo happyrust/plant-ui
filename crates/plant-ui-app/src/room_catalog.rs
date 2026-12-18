@@ -92,7 +92,31 @@ fn parse(raw: &str) -> Option<RefU64> {
     (value != RefU64(0)).then_some(value)
 }
 
-pub(crate) fn listing(mut data: RoomsResponse) -> anyhow::Result<Listing> {
+#[derive(serde::Deserialize)]
+pub(crate) struct Overview {
+    #[serde(flatten)]
+    pub registry: RoomsResponse,
+    #[serde(default)]
+    pub details: HashMap<String, OverviewDetail>,
+}
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct OverviewDetail {
+    site_refno: Option<String>,
+    site_name: Option<String>,
+    valid_name: Option<bool>,
+    pending_recalc: Option<bool>,
+}
+#[cfg(test)]
+fn listing(data: RoomsResponse) -> anyhow::Result<Listing> {
+    overview(Overview {
+        registry: data,
+        details: Default::default(),
+    })
+}
+pub(crate) fn overview(response: Overview) -> anyhow::Result<Listing> {
+    let mut data = response.registry;
+    // 缺任意候选的明确归属结果都不能冒充完整的 SITE 列表。
+    let legacy = data.rooms.iter().any(|r| !response.details.contains_key(&r.refno));
     anyhow::ensure!(
         matches!(
             data.status.as_str(),
@@ -108,15 +132,21 @@ pub(crate) fn listing(mut data: RoomsResponse) -> anyhow::Result<Listing> {
         anyhow::ensure!(seen.insert(room), "房间参考号重复");
         let name = item.name.unwrap_or_default();
         let room_num = item.room_num;
+        let detail = response.details.get(&item.refno);
         rows.push(Row {
             room,
-            valid_name: valid_room_num(&room_num),
+            dbnum: item.dbnum,
+            site: detail.and_then(|d| d.site_refno.as_deref()).and_then(parse),
+            site_name: detail.and_then(|d| d.site_name.clone()).unwrap_or_default(),
+            valid_name: detail
+                .and_then(|d| d.valid_name)
+                .unwrap_or_else(|| valid_room_num(&room_num)),
             room_code: room_code_of(&name, &room_num),
             room_num,
             name,
             member_count: item.member_count.and_then(|v| usize::try_from(v).ok()),
             panel_count: item.panel_count,
-            pending_recalc: false,
+            pending_recalc: detail.and_then(|d| d.pending_recalc).unwrap_or(false),
         });
     }
     let counting = rows
@@ -128,6 +158,7 @@ pub(crate) fn listing(mut data: RoomsResponse) -> anyhow::Result<Listing> {
             rows,
             counting,
             service: true,
+            legacy,
             degraded: data.status == room_tree::STATUS_DEGRADED,
             ..Default::default()
         },
@@ -138,6 +169,9 @@ pub(crate) fn from_store(rows: Vec<RoomOverviewRow>) -> Listing {
         .into_iter()
         .map(|r| Row {
             room: r.room,
+            site: r.site,
+            site_name: r.site_name,
+            dbnum: r.dbnum,
             name: r.name,
             room_num: r.room_num,
             room_code: r.room_code,
@@ -359,6 +393,29 @@ mod tests {
     use super::*;
     fn sample(version: &str, count: Option<usize>) -> RoomsResponse {
         serde_json::from_value(serde_json::json!({"status":"ready","definition_version":version,"rooms":[{"refno":"24381_5062","name":"/1LR-RM05-L505","room_num":"L505","panel_count":1,"member_count":count}]})).unwrap()
+    }
+    #[test]
+    fn overview_maps_exact_sites_and_preserves_rejected_candidates() {
+        let input:Overview=serde_json::from_value(serde_json::json!({
+            "status":"ready","definition_version":"rev1",
+            "rooms":[{"refno":"24381_3","name":"/S1-RM-A001","room_num":"A001","panel_count":1,"dbnum":7997},
+                     {"refno":"24381_4","name":"/S2-RM-A001","room_num":"A001","panel_count":0}],
+            "details":{"24381_3":{"site_refno":"24381_1","site_name":"/S1","valid_name":true,"pending_recalc":true},
+                       "24381_4":{"valid_name":false}}
+        })).unwrap();
+        let list = overview(input).unwrap().list;
+        assert_eq!(list.rows.len(), 2);
+        let row = list
+            .rows
+            .iter()
+            .find(|r| r.room == parse("24381_3").unwrap())
+            .unwrap();
+        assert_eq!(row.site, parse("24381_1"));
+        assert_eq!(row.dbnum, Some(7997));
+        assert_eq!(row.status_label(), "待重算");
+        let other = list.rows.iter().find(|r| r.room != row.room).unwrap();
+        assert_eq!(other.status_label(), "命名不合规");
+        assert_eq!(other.site_label(), "未知 SITE");
     }
     #[test]
     fn optional_counts_must_match_both_request_and_definition() {

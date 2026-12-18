@@ -26,6 +26,7 @@ pub fn default_room_code_publish_title() -> String {
 
 #[derive(Debug)]
 pub struct State {
+    pub write_block: Option<String>,
     pub open: bool,
     pub cancel_requested: bool,
     pub submitting: bool,
@@ -41,6 +42,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            write_block: None,
             open: false,
             cancel_requested: false,
             submitting: false,
@@ -356,7 +358,9 @@ fn show_contents(
         .cells
         .iter()
         .position(|r| r[0].trim().is_empty() != r[1].trim().is_empty());
-    let hint = if state.submitting {
+    let hint = if let Some(reason) = &state.write_block {
+        reason.clone()
+    } else if state.submitting {
         "正在提交，请稍候".to_owned()
     } else if let Some(index) = incomplete {
         format!("第 {} 行不完整，请补全或清空该行", index + 1)
@@ -404,7 +408,10 @@ fn show_contents(
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let submit = ui.add_enabled(
-                !state.submitting && incomplete.is_none() && state.has_entries(),
+                state.write_block.is_none()
+                    && !state.submitting
+                    && incomplete.is_none()
+                    && state.has_entries(),
                 widgets::button(tokens, density, "提交")
                     .primary()
                     .loading(state.submitting),
@@ -576,6 +583,14 @@ impl State {
         self.cells
             .iter()
             .any(|row| row.iter().all(|value| !value.trim().is_empty()))
+    }
+
+    pub fn device_names(&self) -> Vec<String> {
+        self.cells
+            .iter()
+            .map(|r| r[0].trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
     }
 
     fn request(&self) -> RoomCodePublishRequest {

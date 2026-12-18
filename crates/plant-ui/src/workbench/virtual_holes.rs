@@ -49,7 +49,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                                     d,
                                     Status::Info,
                                     "支持 xlsx 和 csv",
-                                    "选择 AMS 提资表。通过 RelyItemREF 匹配实体后可预览开孔效果。",
+                                    if cfg!(target_arch = "wasm32") {
+                                        "选择 AMS 提资表。通过 RelyItemREF 匹配实体后可预览开孔效果。"
+                                    } else {
+                                        "导入 AMS 提资表后可匹配和定位实体，开孔预览请使用网页版。"
+                                    },
                                 );
                             }
                             let label = if vm.hole_import_error.is_some() {
@@ -76,7 +80,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
                             }
                             ui.label(
                                 RichText::new(if vm.data_source_ok {
-                                    "清除预览会恢复原始网格，导入记录会保留。"
+                                    if cfg!(target_arch = "wasm32") {
+                                        "清除预览会恢复原始网格，导入记录会保留。"
+                                    } else {
+                                        "导入记录仅保存在当前会话中。"
+                                    }
                                 } else {
                                     "请先连接数据源。"
                                 })
@@ -154,6 +162,14 @@ fn toolbar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                         .font(Font::meta(d))
                         .color(t.text_secondary),
                 );
+                if !cfg!(target_arch = "wasm32") {
+                    ui.label(
+                        RichText::new("开孔预览请使用网页版")
+                            .font(Font::meta(d))
+                            .color(t.text_secondary),
+                    );
+                    return;
+                }
                 let preview = ui.add_enabled(
                     mapped > 0 && vh.calculating == 0,
                     button(t, d, "全部预览").icon(ph::PLAY),

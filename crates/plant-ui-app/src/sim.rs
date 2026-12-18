@@ -2302,6 +2302,8 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             epoch,
             result: Ok(None),
         },
+        Req::WritePreview(epoch, _) => Evt::WritePreview(epoch, Ok(())),
+        Req::Pair(epoch, _, _) => Evt::Pair(epoch, Err(anyhow::anyhow!("演示环境不支持登录"))),
         Req::FetchCurrentUser { epoch, .. } => Evt::CurrentUser(epoch, Ok(None)),
         Req::FetchServiceVersions { .. } => Evt::ServiceVersions {
             backend_health: Ok(Health {
