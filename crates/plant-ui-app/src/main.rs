@@ -44,6 +44,8 @@ mod update_notice;
 mod spatial_api;
 mod spatial_actions;
 mod startup;
+#[cfg(not(target_arch = "wasm32"))]
+mod startup_scope;
 mod virtual_hole;
 mod virtual_hole_pick;
 mod virtual_hole_session;
@@ -632,8 +634,7 @@ fn stats_flag_from(value: Option<&str>) -> Option<bool> {
     }
 }
 
-/// 解析 URL 查询参数里的 `room` refno（如 `24381_5062` 或 `24381/5062`）。
-#[cfg(any(test, target_arch = "wasm32"))]
+/// 解析网页房间或桌面启动范围的参考号，支持斜杠和下划线。
 fn parse_url_refno(raw: &str) -> Option<RefU64> {
     let s = raw.trim().trim_start_matches('=');
     let (a, b) = s.split_once('_').or_else(|| s.split_once('/'))?;
@@ -1748,6 +1749,8 @@ struct App {
     /// URL 查询参数（`?tab=room_tree&room=<refno>`）带进来的首次跳转目标；连接就绪后消费一次。
     url_initial_tab_room_tree: bool,
     url_initial_room: Option<RefU64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    startup_scope: Option<startup_scope::StartupScope>,
     deployment_preview: deployment_preview::Preview,
     /// 「加载模型」落地后要取景的目标：全部目标的范围查询都回来了才 `FocusGroup`（理由同
     /// `pending_room_frame`：范围没回来前视口手上没有它们的包围盒）。
@@ -3081,6 +3084,8 @@ impl App {
             room_tree_reveal_room: None,
             url_initial_tab_room_tree: tab_room,
             url_initial_room: initial_room,
+            #[cfg(not(target_arch = "wasm32"))]
+            startup_scope: startup_scope::StartupScope::from_env(),
             deployment_preview: deployment_preview::Preview::initial(initial_room),
             room_tree_frame: None,
             room_tree_internal_selection: false,
@@ -3344,6 +3349,17 @@ impl App {
                         }
                     }
                     self.spatial_ready();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(scope) = self.startup_scope.take()
+                        && self.read_face == settings::ReadFaceKind::Service
+                        && self.vm.selection.is_empty()
+                        && let Some(target) = scope.target(&self.vm.project, &self.namespace, &self.mdb)
+                    {
+                        // 和部署预览一样只读。镜头跟随实际范围回执，手动操作可中断。
+                        self.deployment_preview.readonly.insert(target);
+                        self.locate(target, false);
+                        self.show_and_frame_scope(target);
+                    }
                     if let Some(room) = self.url_initial_room.take() {
                         self.url_initial_tab_room_tree = false;
                         self.reveal_room_in_tree(room);
@@ -8326,17 +8342,21 @@ impl App {
     /// `Evt::ModelScope` 回包，包围盒此刻就在视口手上，当场下发；否则记下这间房，
     /// 等范围落地那一刻再补取景。
     fn show_room_model(&mut self, room: RefU64) {
-        // 「显示房间模型」以取景收尾，所以先撤掉更早挂着的账。
+        self.show_and_frame_scope(room);
+    }
+
+    /// 初始范围和房间共用显示及取景逻辑，查询在途时保留目标。
+    fn show_and_frame_scope(&mut self, target: RefU64) {
         self.supersede_camera_intents();
-        self.set_model_visible(vec![room], true);
-        match self.model_scopes.get(&room) {
+        self.set_model_visible(vec![target], true);
+        match self.model_scopes.get(&target) {
             Some(refnos) => {
                 let refnos = refnos.clone();
                 self.pending_room_frame = None;
                 self.view3d_commands
                     .push(Cmd::Model(plant_ui::ModelAction::FocusGroup { refnos }));
             }
-            None => self.pending_room_frame = Some(room),
+            None => self.pending_room_frame = Some(target),
         }
     }
 
@@ -13043,10 +13063,10 @@ mod tests {
                 "frame: true",
             ),
             (
-                "显示房间模型",
-                "fn show_room_model(&mut self, room: RefU64) {",
-                "fn set_model_visible(&mut self, refnos: Vec<RefU64>, visible: bool) {",
-                "self.set_model_visible(vec![room], true)",
+                "房间与启动范围取景",
+                "fn show_and_frame_scope(&mut self, target: RefU64) {",
+                "fn hide_room_model(&mut self, room: RefU64) {",
+                "self.set_model_visible(vec![target], true)",
             ),
             (
                 // 隐藏方向同样是意图点：先撕更早的取景账，再下发。切片终点与上面那组同锚，
