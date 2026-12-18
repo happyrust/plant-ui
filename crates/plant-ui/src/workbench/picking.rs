@@ -13,6 +13,7 @@ use egui_phosphor::regular as ph;
 use std::{sync::Arc, time::Duration};
 
 mod measure;
+pub(super) mod navigation;
 use measure::Measurement;
 
 impl PickHit {
@@ -313,6 +314,7 @@ impl Choices {
 #[derive(Clone, Default)]
 pub(super) struct State {
     context: Option<ContextPick>,
+    pub(super) mode: navigation::Mode,
     hold: Option<(Pos2, f64)>,
     suppress_release: bool,
     pending: Option<Pending>,
@@ -454,6 +456,7 @@ impl State {
             self.context = None;
             self.cycle = None;
             if new_session {
+                self.mode = navigation::Mode::Select;
                 self.project.clone_from(&vm.project);
                 self.spatial_pick = vm.room_range.picking;
                 self.measuring = vm.measuring;
@@ -775,18 +778,54 @@ impl State {
         Some(wait)
     }
 
-    pub fn navigation(
+    pub(super) fn reset_input(&mut self, cmds: &mut Vec<Cmd>) {
+        self.hold = None;
+        self.pending = None;
+        self.choices = None;
+        self.context = None;
+        self.reset_cycle();
+        if self.preview.take().is_some() {
+            cmds.push(Cmd::PreviewViewport(None));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn navigation(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
         t: &Tokens,
         d: Density,
         vm: &WorkbenchVm,
+        viewport: Id,
+        avoid: &[Rect],
         cmds: &mut Vec<Cmd>,
     ) -> Rect {
-        let Some(bar) = nav_bounds(rect, d, vm.measuring) else {
+        let classic = super::current_layout(ui.ctx()).1;
+        if super::take_selection_mode(ui.ctx())
+            || classic
+            || vm.measuring
+            || vm.room_range.picking.is_some()
+        {
+            self.mode = navigation::Mode::Select;
+        }
+        let bounds = if classic {
+            nav_bounds(rect, d, vm.measuring)
+        } else {
+            navigation::bounds(rect, d, vm.measuring, vm.isolated, avoid)
+        };
+        let Some(bar) = bounds else {
+            self.mode = navigation::Mode::Select;
             return Rect::NOTHING;
         };
+        if !classic && !vm.measuring {
+            let old = self.mode;
+            navigation::show(ui, t, d, vm, bar, viewport, &mut self.mode, cmds);
+            if old != self.mode {
+                self.reset_input(cmds);
+            }
+            return bar;
+        }
         let wide = bar.width() >= d.px(378.);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -960,10 +999,19 @@ impl State {
         if let Some(wait) = self.poll_pick(now, rect, vm, cmds) {
             ui.ctx().request_repaint_after(wait);
         }
-        let esc = !ui.ctx().text_edit_focused()
+        let esc = !vm.shortcuts_blocked
+            && !crate::settings::shortcuts::composing(ui.ctx())
+            && !ui.ctx().text_edit_focused()
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.memory(|m| m.top_modal_layer().is_none())
             && ui.input(|i| i.key_pressed(Key::Escape));
+        if esc && self.mode != navigation::Mode::Select && self.choices.is_none() {
+            ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            self.mode = navigation::Mode::Select;
+            self.reset_input(cmds);
+            self.suppress_release = down;
+            return true;
+        }
         if esc
             && (self.choices.is_some()
                 || self.pending.is_some()
@@ -1033,6 +1081,10 @@ impl State {
         if self.measure.popover.is_some() {
             return true;
         }
+        if self.mode != navigation::Mode::Select {
+            self.hold = None;
+            return false;
+        }
         if pressed
             && !egui::Popup::is_any_open(ui.ctx())
             && response.contains_pointer()
@@ -1041,7 +1093,7 @@ impl State {
             self.hold = Some((p, now));
         }
         if let Some((p, start)) = self.hold {
-            if !down || pos.is_none_or(|at| at.distance(p) > TOLERANCE) {
+            if !down || !free(p) || pos.is_none_or(|at| at.distance(p) > TOLERANCE || !free(at)) {
                 self.hold = None;
             } else if now - start >= HOLD {
                 self.hold = None;
@@ -1332,16 +1384,31 @@ mod tests {
         let mut vm = WorkbenchVm::default();
         let mut state = State::default();
         let mut out = Vec::new();
-        let req = Pending { id: 1, at: Pos2::ZERO, other: false, append: false };
+        let req = Pending {
+            id: 1,
+            at: Pos2::ZERO,
+            other: false,
+            append: false,
+        };
         for object in [false, true] {
             vm.room_range.picking = Some(object);
             let mut front = hit(2);
             front.point_mm = [1., -3., 4.];
             state.receive(req.clone(), &[], Rect::EVERYTHING, &vm, &mut out);
-            state.receive(req.clone(), &[front, hit(3)], Rect::EVERYTHING, &vm, &mut out);
-            assert_eq!(out, vec![Cmd::Spatial(crate::room_range::Action::Picked(
-                RefU64(2), [1., -3., 4.],
-            ))]);
+            state.receive(
+                req.clone(),
+                &[front, hit(3)],
+                Rect::EVERYTHING,
+                &vm,
+                &mut out,
+            );
+            assert_eq!(
+                out,
+                vec![Cmd::Spatial(crate::room_range::Action::Picked(
+                    RefU64(2),
+                    [1., -3., 4.],
+                ))]
+            );
             out.clear();
         }
     }

@@ -124,13 +124,23 @@ fn action(
     d: Density,
     cmds: &mut Vec<Cmd>,
 ) {
-    let command = tool.command(vm);
+    let command = if tool == Tool::Show && vm.display.pending > 0 {
+        Err("正在加载所选模型")
+    } else if tool == Tool::Show && vm.selected_issue().is_some() {
+        vm.retry_selection().ok_or("请先连接数据源")
+    } else {
+        tool.command(vm)
+    };
     let button = egui::Button::new(RichText::new(label).font(Font::label(d)))
         .min_size(size)
         .frame(false);
-    let hit = ui
-        .add_enabled(command.is_ok(), button)
-        .on_hover_text(tool.display_name(vm));
+    let hit = ui.add_enabled(command.is_ok(), button).on_hover_text(
+        if tool == Tool::Show && vm.selected_issue().is_some() {
+            "仅重试选中项中失败的模型或网格".to_owned()
+        } else {
+            tool.display_name(vm)
+        },
+    );
     match command {
         Ok(cmd) if hit.clicked() => {
             cmds.push(cmd);
@@ -203,14 +213,37 @@ pub(super) fn show(
     }
     let old = ui.data(|m| m.get_temp::<Placement>(key));
     let frozen = open || held || old.is_some_and(|p| pointer.is_some_and(|x| p.rect.contains(x)));
-    let tools = [Tool::Focus, Tool::Isolate, Tool::Hide, Tool::Distance];
-    let count = if n > 1 { 3 } else { 4 };
-    let summary = if n > 1 {
-        format!("已选 {n} 项")
+    let show = vm.show_first() || vm.display.pending > 0 || vm.selected_issue().is_some();
+    let tools = if show {
+        [Tool::Show, Tool::Focus, Tool::Isolate, Tool::Distance]
     } else {
-        String::new()
+        [Tool::Focus, Tool::Isolate, Tool::Hide, Tool::Distance]
     };
+    let count = if n > 1 { 3 } else { 4 };
+    let summary =
+        if n > 1 && (vm.display.shown > 0 || vm.display.partial > 0) && vm.display.shown < n {
+            format!("已完整显示 {} / {n} 项", vm.display.shown)
+        } else if n > 1 {
+            format!("已选 {n} 项")
+        } else {
+            String::new()
+        };
     let label = |tool: Tool| match tool {
+        Tool::Show if vm.display.pending > 0 => "加载中…".to_owned(),
+        Tool::Show if n == 1 && vm.selected_issue().is_some() => {
+            if matches!(
+                vm.selected_issue(),
+                Some((_, crate::vm::DisplayIssue::Empty))
+            ) {
+                "重新查询".into()
+            } else {
+                "重试".into()
+            }
+        }
+        Tool::Show if vm.selected_issue().is_some() => {
+            format!("重试 {} 项", vm.display.failed.max(1))
+        }
+        Tool::Show if n == 1 => "显示所选".to_owned(),
         Tool::Hide if n == 1 => "隐藏".to_owned(),
         Tool::Distance => "测距".to_owned(),
         _ => tool.display_name(vm),
@@ -229,9 +262,10 @@ pub(super) fn show(
         0.
     };
     let widths = tools.map(|tool| text_width(label(tool)).max(d.px(26.)));
-    let icon_w = d.px(29.);
-    let h = d.px(28.);
-    let more_w = text_width("更多".into());
+    let touch = rect.width() < d.px(700.);
+    let icon_w = d.px(if touch { 40. } else { 29. });
+    let h = d.px(if touch { 40. } else { 28. });
+    let more_w = text_width("更多".into()).max(icon_w);
     let sizes = [
         summary_w + widths[..count].iter().sum::<f32>() + more_w,
         icon_w * (count + 1) as f32,
@@ -309,10 +343,20 @@ pub(super) fn show(
     Popup::menu(&more).id(popup_id).show(|ui| {
         if placement.variant == 2 {
             for &tool in &tools[..count] {
-                action(ui, tool, vm, tool.display_name(vm), Vec2::ZERO, d, cmds);
+                action(ui, tool, vm, label(tool), Vec2::ZERO, d, cmds);
             }
             ui.separator();
         }
+        let alternate = if show { Tool::Hide } else { Tool::Show };
+        action(
+            ui,
+            alternate,
+            vm,
+            alternate.display_name(vm),
+            Vec2::ZERO,
+            d,
+            cmds,
+        );
         action(ui, Tool::Properties, vm, "属性".into(), Vec2::ZERO, d, cmds);
         if ui.button("在模型树中显示主项").clicked() {
             cmds.push(Cmd::RevealTree(primary));

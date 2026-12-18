@@ -1,6 +1,6 @@
 //! 设计令牌：颜色、密度、圆角、间距。
 //!
-//! 唯一真实来源是 `design/rs-plant3d-ui.pen` 里的变量表，改这里之前先改设计文件。
+//! 工作台使用独立色板。业务任务窗口继续使用原始主题和原有语义色。
 
 use egui::Color32;
 
@@ -109,6 +109,73 @@ impl Tokens {
         }
     }
 
+    /// 保留视口背景和业务状态色。工作台面板只替换控件、文字与边界。
+    pub const fn workbench(self) -> Self {
+        if self.dark {
+            Self {
+                bg_app: rgb(0x19, 0x21, 0x2b),
+                bg_panel: rgb(0x20, 0x2b, 0x38),
+                bg_elevated: rgb(0x26, 0x33, 0x42),
+                bg_header: rgb(0x25, 0x32, 0x42),
+                bg_input: rgb(0x17, 0x23, 0x32),
+                bg_hover: rgb(0x2e, 0x42, 0x59),
+                text_primary: rgb(0xe9, 0xf1, 0xfb),
+                text_secondary: rgb(0xc1, 0xd1, 0xe3),
+                text_muted: rgb(0xaa, 0xbd, 0xd2),
+                accent: rgb(0x96, 0xcb, 0xff),
+                accent_strong: rgb(0xbd, 0xdf, 0xff),
+                accent_bg: rgb(0x22, 0x47, 0x69),
+                border: rgb(0x3c, 0x4e, 0x63),
+                border_strong: rgb(0x60, 0x78, 0x94),
+                ..self
+            }
+        } else {
+            Self {
+                bg_app: rgb(0xed, 0xf2, 0xf8),
+                bg_panel: rgb(0xfe, 0xfe, 0xff),
+                bg_header: rgb(0xf1, 0xf5, 0xfa),
+                bg_input: rgb(0xfa, 0xfc, 0xff),
+                bg_hover: rgb(0xed, 0xf5, 0xff),
+                text_primary: rgb(0x26, 0x39, 0x51),
+                text_secondary: rgb(0x4a, 0x5f, 0x76),
+                text_muted: rgb(0x59, 0x70, 0x89),
+                accent: rgb(0x10, 0x66, 0xbc),
+                accent_strong: rgb(0x0a, 0x50, 0x94),
+                accent_bg: rgb(0xd9, 0xeb, 0xff),
+                border: rgb(0xce, 0xd8, 0xe3),
+                border_strong: rgb(0x97, 0xb1, 0xcf),
+                ..self
+            }
+        }
+    }
+
+    /// 顶栏在两种主题下都使用深底。弹出的菜单仍取当前工作台主题。
+    pub const fn app_bar(self) -> Self {
+        Self {
+            bg_chrome: if self.dark {
+                rgb(0x13, 0x1b, 0x25)
+            } else {
+                rgb(0x2c, 0x34, 0x3f)
+            },
+            bg_header: rgb(0x3d, 0x47, 0x56),
+            bg_hover: rgb(0x49, 0x5d, 0x73),
+            text_primary: rgb(0xfa, 0xfc, 0xff),
+            text_secondary: rgb(0xdd, 0xe8, 0xf5),
+            text_muted: rgb(0xab, 0xbd, 0xd2),
+            border: rgb(0x54, 0x65, 0x78),
+            accent: rgb(0x9c, 0xd4, 0xff),
+            accent_bg: rgb(0x33, 0x51, 0x6f),
+            accent_ink: rgb(0x18, 0x39, 0x5e),
+            ..self
+        }
+    }
+
+    /// 图层图例沿用模型的工程色，保持勾选前后与场景一致。
+    pub(crate) fn layer_swatch(kind: crate::LineKind) -> Color32 {
+        let [red, green, blue, _] = kind.rgba();
+        rgb(red, green, blue)
+    }
+
     pub const fn of(dark: bool) -> Self {
         if dark { Self::dark() } else { Self::light() }
     }
@@ -196,11 +263,12 @@ impl Density {
     pub fn tab_h(self) -> f32 {
         self.px(32.0)
     }
+    /// 顶栏和底栏另由宿主各分配 1 点分隔线。
     pub fn title_bar_h(self) -> f32 {
-        self.px(38.0)
+        self.px(36.0) - 1.
     }
     pub fn status_bar_h(self) -> f32 {
-        self.px(26.0)
+        self.px(28.0) - 1.
     }
     pub fn btn_h(self) -> f32 {
         self.px(30.0)

@@ -4,7 +4,7 @@
 //! 矩形等比裁切铺一张占位纹理（0.92 不透明）。等比裁切而不是拉伸：视口的宽高比
 //! 跟着 dock 分隔条走，拉伸的话管子会随手一拖就变成椭圆。
 //!
-//! 视口里的浮层：左上角 HUD、实时渲染时的左侧工具栏、右上角视图立方体
+//! 视口里的浮层：左上角 HUD、底部导航、经典模式左侧工具栏、右上角视图立方体
 //! （[`super::viewcube`]，S1-B 稿）、立方体下面的渲染统计（[`crate::viewport_stats`]，HUD 上的「统计」
 //! 拨开才有），以及三根世界轴的轴端标签。HUD 末尾带一段
 //! 格距读数——网格与三轴是视口里唯一的长度参照，不把一格多长说出来，它们就
@@ -19,15 +19,14 @@ use egui::{
 };
 use egui_phosphor::regular as ph;
 
+use super::picking::navigation::{Mode, clear_strip};
 use super::viewcube;
 use crate::settings::shortcuts::Action;
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Tokens, radius};
 use crate::style::widgets;
 use crate::viewport_stats::ViewportStats;
-use crate::vm::{
-    DimensionLabelVm, RoomViewVm, Selection, TruncationVm, View3dVm, WorkbenchVm,
-};
+use crate::vm::{DimensionLabelVm, RoomViewVm, Selection, TruncationVm, View3dVm, WorkbenchVm};
 use crate::{CameraGesture, CameraMotion, Cmd, ModelAction, RefU64};
 
 /// 占位纹理的不透明度，取自 S1 的「模型场景」矩形。压这么一点让渐变底透上来，
@@ -112,6 +111,21 @@ fn non_empty(selection: &Selection) -> Option<Vec<RefU64>> {
 }
 
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    let panels = super::panel_obstacles(ui.ctx());
+    show_with_panels(ui, t, d, vm, cmds, panels);
+}
+
+fn show_with_panels(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    vm: &WorkbenchVm,
+    cmds: &mut Vec<Cmd>,
+    mut occupied: Vec<Rect>,
+) {
+    let classic = super::current_layout(ui.ctx()).1;
+    let dragging = super::panel_dragging(ui.ctx());
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     // 底色：渲染纹理的空白处是透明的，这层渐变就是视口的背景。E3D 外观有自己的配色（grey→白），
     // 宿主算好放在 `background` 里；没有就跟主题。
@@ -143,20 +157,41 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
         .painter()
         .with_clip_rect(rect.intersect(ui.clip_rect()))
         .add(Shape::Noop);
+    occupied.retain(|r| r.is_finite() && r.is_positive() && r.intersects(rect));
+    let top = clear_strip(
+        rect,
+        Rect::from_min_size(rect.min, vec2(rect.width(), viewcube::reserved_bottom(d))),
+        &occupied,
+        d.px(4.),
+        rect.width(),
+        rect.right(),
+    )
+    .unwrap_or(Rect::NOTHING);
     let compact = view.live
-        && (rect.width() < d.px(520.)
+        && (top.width() < d.px(520.)
             || rect.height() < d.px(300.)
-            || (vm.measuring && vm.room_view.is_some() && rect.width() < d.px(960.)));
-    let cube_visible = !compact || (rect.width() >= d.px(420.) && rect.height() >= d.px(245.));
-    let hud = if compact && vm.measuring && vm.room_view.is_none() && rect.height() < d.px(150.) {
+            || (vm.measuring && vm.room_view.is_some() && top.width() < d.px(960.)));
+    let cube_visible = top.is_positive()
+        && (!compact || (top.width() >= d.px(420.) && rect.height() >= d.px(245.)));
+    let short_guide = view.live
+        && !classic
+        && !dragging
+        && ui.is_enabled()
+        && rect.height() < d.px(192.)
+        && vm.dimensions.refno().is_none()
+        && super::display_guide::needed(vm);
+    let hud = if short_guide
+        || !top.is_positive()
+        || compact && vm.measuring && vm.room_view.is_none() && rect.height() < d.px(150.)
+    {
         [Rect::NOTHING; 2]
-    } else if compact {
+    } else if compact || (!classic && !occupied.is_empty() && vm.room_view.is_none()) {
         [
-            compact_hud(ui, t, d, rect, vm, cube_visible, cmds),
+            compact_hud(ui, t, d, top, vm, cube_visible, cmds),
             Rect::NOTHING,
         ]
     } else {
-        hud(ui, t, d, rect, view, vm.room_view.as_ref(), cmds)
+        hud(ui, t, d, top, view, vm.room_view.as_ref(), cmds)
     };
     if !view.live {
         return;
@@ -166,7 +201,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     // 头几帧 egui 可能还没拿到真窗口尺寸（浏览器里 bevy_egui 的相机还没算好，egui 按 10000×10000 的缺省布局），
     // 这里要出去的尺寸就是虚的；绘制层分不出来，由宿主按「视口不可能比窗口大」挡掉（见 `show_app` 的分发）。
     let wanted = wanted_texture_size(rect.size(), ui.ctx().pixels_per_point());
-    if wanted != [view.size.x as u32, view.size.y as u32] {
+    if !dragging && wanted != [view.size.x as u32, view.size.y as u32] {
         cmds.push(Cmd::ResizeViewport(wanted));
     }
 
@@ -175,7 +210,15 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     axis_labels(ui, t, d, rect, view);
     // 净距与虚拟孔洞保留各自的投影锚点；管道文字避开它们。
     let mut label_bounds = Vec::new();
-    dimension_labels(ui, t, d, rect, view, &view.dimension_labels, &mut label_bounds);
+    dimension_labels(
+        ui,
+        t,
+        d,
+        rect,
+        view,
+        &view.dimension_labels,
+        &mut label_bounds,
+    );
     dimension_labels(ui, t, d, rect, view, &view.hole_labels, &mut label_bounds);
     // 浮层先画完再判拾取：工具栏、立方体、HUD、底部导航、渲染统计盖住的这几片是控件与读数，不是模型。
     let hud_bottom = if hud[1].is_positive() {
@@ -189,74 +232,51 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
     if vm.measuring && rect.width() < d.px(245.) {
         tools_rect.max.y -= d.px(45.);
     }
-    let bar = if rect.width() < d.px(165.) {
+    let bar = if !classic || rect.width() < d.px(165.) {
         Rect::NOTHING
     } else {
         toolbar(ui, t, d, tools_rect, hud_bottom, vm, response.id, cmds)
     };
-    let nav = pick.navigation(ui, rect, t, d, vm, cmds);
+
     let cube = if cube_visible {
-        viewcube::show(ui, t, d, view, rect, response.id, cmds)
+        viewcube::show(ui, t, d, view, top, response.id, cmds)
     } else {
         Rect::NOTHING
     };
+    let control_area = if !occupied.is_empty() && vm.dimensions.refno().is_some() {
+        clear_strip(rect, rect, &occupied, d.px(4.), rect.width(), rect.left())
+            .unwrap_or(Rect::NOTHING)
+    } else {
+        rect
+    };
+    occupied.extend([bar, cube, hud[0], hud[1]]);
+    let nav = if short_guide && rect.height() < d.px(106.) {
+        Rect::NOTHING
+    } else {
+        pick.navigation(ui, rect, t, d, vm, response.id, &occupied, cmds)
+    };
+    occupied.push(nav);
     // 渲染统计贴在立方体下面，所以排在它后面画；放不下就整块不画（`Rect::NOTHING`，谁也挡不住）。
     let stats = view.stats.as_ref().map_or(Rect::NOTHING, |stats| {
-        stats_panel(ui, t, d, rect, stats, cube, [hud[0], hud[1], bar, nav])
+        stats_panel(ui, t, d, rect, stats, cube, &occupied)
     });
+    occupied.push(stats);
     let fixed = [bar, cube, hud[0], hud[1], stats, nav];
-    let panel = crate::mbd::panel(ui, &response, rect, &vm.dimensions, fixed, d);
-    let controls = panel.as_ref().map_or(Rect::NOTHING, |p| p.bounds);
-    let occupied = [bar, cube, hud[0], hud[1], stats, nav, controls];
+    let panel = crate::mbd::panel(ui, &response, control_area, &vm.dimensions, fixed, d);
+    occupied.push(panel.as_ref().map_or(Rect::NOTHING, |p| p.bounds));
     let card = if vm.measuring {
         let points = pick.paint_measure(ui, rect, uv, vm, t, d, &occupied);
         pick.measure_card(ui, rect, t, d, &occupied, points)
     } else {
         Rect::NOTHING
     };
-    let mut guide = Rect::NOTHING;
-    if vm.scene_empty
-        && panel.is_none()
-        && vm.selection.is_empty()
-        && !vm.measuring
-        && vm.room_view.is_none()
-        && vm.model_load.is_none()
-        && vm.data_source_ok
-        && !vm.isolated
-    {
-        let bounds = Rect::from_center_size(rect.center(), vec2(d.px(260.), d.px(96.)));
-        if rect.contains_rect(bounds) && !occupied.iter().any(|r| r.intersects(bounds)) {
-            guide = bounds;
-            ui.painter().rect_filled(bounds, 8., t.viewport_bottom);
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bounds.shrink(d.px(6.))));
-            child.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new("开始浏览模型")
-                        .font(Font::strong(d))
-                        .color(t.text_primary),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "在模型树选择构件，按 {} 显示",
-                        vm.shortcuts.label(Action::Show)
-                    ))
-                    .font(Font::meta(d))
-                    .color(t.text_muted),
-                );
-                if ui
-                    .button(format!(
-                        "搜索名称或参考号  {}",
-                        vm.shortcuts.label(Action::Search)
-                    ))
-                    .clicked()
-                {
-                    ui.ctx()
-                        .data_mut(|data| data.insert_temp(egui::Id::unique("guide-search"), true));
-                    ui.ctx().request_repaint();
-                }
-            });
-        }
-    }
+    occupied.push(card);
+    let guide = if panel.is_none() && !dragging && pick.mode == Mode::Select && !pick.choosing() {
+        super::display_guide::show(ui, rect, &occupied, vm, t, d, cmds)
+    } else {
+        Rect::NOTHING
+    };
+    occupied.push(guide);
     let anchor = pick.selection_anchor(vm, rect, uv);
     let selection_bar = super::selection_toolbar::show(
         ui,
@@ -267,52 +287,121 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
         &occupied,
         anchor,
         &response,
-        pick.choosing(),
+        pick.choosing() || pick.mode != Mode::Select || vm.room_range.picking.is_some() || dragging,
         cmds,
     );
-    let overlays = [
-        selection_bar.bounds,
-        controls,
-        bar,
-        cube,
-        hud[0],
-        hud[1],
-        stats,
-        nav,
-        if guide.is_positive() { guide } else { card },
-    ];
+    occupied.push(selection_bar.bounds);
+    occupied.retain(|r| r.is_positive());
+    // The guide disappears as the model becomes visible. It blocks gestures
+    // but is not a permanent obstruction for the initial camera fit.
+    if guide.is_positive() {
+        let persistent: Vec<_> = occupied.iter().copied().filter(|r| *r != guide).collect();
+        super::publish_view_region(ui.ctx(), rect, &persistent);
+    } else {
+        super::publish_view_region(ui.ctx(), rect, &occupied);
+    }
+    let free = |p: egui::Pos2| rect.contains(p) && !occupied.iter().any(|r| r.contains(p));
     let over_label = panel.is_some_and(|panel| {
-        label_bounds.extend_from_slice(&overlays);
+        label_bounds.extend_from_slice(&occupied);
         crate::mbd::overlay(
-            ui, &response, vm.measuring || selection_bar.captured || pick.choosing(),
-            mark_slot, rect, uv, view.dimension_projection.as_ref(), &vm.dimensions,
-            panel, &label_bounds, t, d, cmds,
+            ui,
+            &response,
+            vm.measuring
+                || selection_bar.captured
+                || pick.choosing()
+                || dragging
+                || pick.mode != Mode::Select
+                || vm.room_range.picking.is_some()
+                || popup_was_open,
+            mark_slot,
+            rect,
+            uv,
+            view.dimension_projection.as_ref(),
+            &vm.dimensions,
+            panel,
+            &label_bounds,
+            t,
+            d,
+            cmds,
         )
     });
-    let free = |p: egui::Pos2| rect.contains(p) && !overlays.iter().any(|r| r.contains(p));
+    let pickable = |pos| !over_label && free(pos);
     let to_uv = |pos: egui::Pos2| pointer_texture_uv(rect.size(), view.size, pos - rect.min);
-    // 标注只接管点选，拖动和滚轮仍由视口处理，测量时允许拾点。
-    let pickable = |p| !over_label && free(p);
-    let blocked = selection_bar.captured
+    // Press ownership outlives the surface that was pressed, even if the panel
+    // moves, folds, or disappears before the release.
+    let capture = response.id.with("overlay-press");
+    let (start, down, released) = ui.input(|i| {
+        let p = &i.pointer;
+        let start = p.any_pressed()
+            && p.press_origin()
+                .or_else(|| p.interact_pos())
+                .is_some_and(|at| !free(at));
+        (start, p.any_down(), p.any_released())
+    });
+    let modal = ui.memory(|m| m.top_modal_layer().is_some());
+    let busy = dragging || !ui.is_enabled() || modal;
+    let captured = ui.data_mut(|memory| {
+        let held = memory.get_temp::<bool>(capture).unwrap_or(false);
+        let now = held || start || busy || selection_bar.captured || popup_was_open;
+        if !down {
+            memory.remove::<bool>(capture);
+        } else if now {
+            memory.insert_temp(capture, true);
+        }
+        now && (down || released)
+    });
+    if dragging {
+        pick.reset_input(cmds);
+    }
+    let blocked = busy
+        || captured
+        || selection_bar.captured
+        || popup_was_open
+        || egui::Popup::is_any_open(ui.ctx())
         || pick.interact(ui, &response, rect, vm, t, d, &pickable, &to_uv, cmds);
+    let zooming = ui.input(|i| i.smooth_scroll_delta.y) != 0.0
+        && response.hovered()
+        && ui.ctx().pointer_hover_pos().is_some_and(free);
+    hover_pick(
+        ui,
+        &response,
+        rect,
+        view,
+        &occupied,
+        blocked || over_label || zooming || pick.mode != Mode::Select,
+        cmds,
+    );
     if !blocked {
-        let zooming = ui.input(|i| i.smooth_scroll_delta.y) != 0.0
+        if pick.mode != Mode::Select
             && response.hovered()
-            && ui.ctx().pointer_hover_pos().is_some_and(free);
-        hover_pick(ui, &response, rect, view, &overlays, zooming || over_label, cmds);
-        camera(ui, rect, view.size, &overlays, &response, cmds);
+            && ui.ctx().pointer_hover_pos().is_some_and(free)
+        {
+            ui.ctx()
+                .set_cursor_icon(pick.mode.cursor(down, ui.input(|i| i.modifiers.shift)));
+        }
+        camera(ui, rect, view.size, &occupied, &response, pick.mode, cmds);
         if zooming || response.dragged() {
             pick.reset_cycle();
         }
+    } else if ui
+        .data_mut(|m| m.remove_temp::<ActiveDrag>(response.id.with("camera-drag")))
+        .is_some_and(|drag| drag != ActiveDrag::Zoom)
+    {
+        cmds.push(Cmd::Camera(CameraGesture::End));
     }
     let context_click = (!blocked && response.secondary_clicked())
         .then(|| response.interact_pointer_pos().filter(|p| free(*p)))
         .flatten()
         .map(|p| (p, to_uv(p)));
     pick.context_menu(ui, &response, context_click, vm, t, d, cmds);
+    let navigation_active = pick.mode != Mode::Select;
+    ui.data_mut(|memory| {
+        memory.insert_temp(egui::Id::unique("wb-navigation-active"), navigation_active)
+    });
     pick.store(ui, response.id);
     if !blocked
         && !vm.shortcuts_blocked
+        && !crate::settings::shortcuts::composing(ui.ctx())
         && !ui.ctx().text_edit_focused()
         && !egui::Popup::is_any_open(ui.ctx())
         && ui.memory(|memory| memory.top_modal_layer().is_none())
@@ -335,6 +424,13 @@ const CAMERA_BUTTONS: [(egui::PointerButton, CameraMotion); 3] = [
     (egui::PointerButton::Secondary, CameraMotion::Orbit),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ActiveDrag {
+    #[default]
+    Camera,
+    Zoom,
+}
+
 /// 把 egui 的拖拽与滚轮翻成相机手势：左键 / 中键平移、右键旋转、滚轮缩放。
 /// 左键未越过 egui 的拖拽门槛时仍是一次普通拾取。
 ///
@@ -347,6 +443,7 @@ fn camera(
     texture: Vec2,
     blocked: &[Rect],
     response: &egui::Response,
+    mode: Mode,
     cmds: &mut Vec<Cmd>,
 ) {
     let uv = |pointer: egui::Pos2| pointer_texture_uv(view.size(), texture, pointer - view.min);
@@ -357,35 +454,70 @@ fn camera(
     let started = CAMERA_BUTTONS
         .into_iter()
         .find(|(button, _)| response.drag_started_by(*button));
-    if let Some((_, motion)) = started
+    let drag_id = response.id.with("camera-drag");
+    if let Some((button, motion)) = started
         && let Some(pointer) = ui.input(|i| i.pointer.press_origin())
         && !on_overlay(pointer)
     {
-        // 操作过视口，键盘就归视口——转完直接敲 H 隐藏，不必再补一下点击。
         ui.memory_mut(|m| m.request_focus(response.id));
-        cmds.push(Cmd::Camera(CameraGesture::Begin {
-            motion,
-            anchor: uv(pointer),
-        }));
+        let primary = button == egui::PointerButton::Primary;
+        let drag = if primary && mode == Mode::Zoom {
+            ActiveDrag::Zoom
+        } else {
+            cmds.push(Cmd::Camera(CameraGesture::Begin {
+                motion: if primary && mode == Mode::Orbit {
+                    CameraMotion::Orbit
+                } else {
+                    motion
+                },
+                anchor: uv(pointer),
+            }));
+            ActiveDrag::Camera
+        };
+        ui.data_mut(|m| m.insert_temp(drag_id, drag));
     }
 
-    // 只有按着相机键的那段拖拽才算数。
-    let holding_camera_button = CAMERA_BUTTONS
-        .into_iter()
-        .any(|(button, _)| response.dragged_by(button));
-    let drag = response.drag_delta();
-    if holding_camera_button && drag != Vec2::ZERO {
-        cmds.push(Cmd::Camera(CameraGesture::Drag(texture_delta(
-            view.size(),
-            texture,
-            drag,
-        ))));
+    if let Some(active) = ui.data(|m| m.get_temp::<ActiveDrag>(drag_id)) {
+        let drag = response.drag_delta();
+        if response.dragged() && drag != Vec2::ZERO {
+            match active {
+                ActiveDrag::Camera => cmds.push(Cmd::Camera(CameraGesture::Drag(texture_delta(
+                    view.size(),
+                    texture,
+                    drag,
+                )))),
+                ActiveDrag::Zoom => {
+                    if drag.y != 0.
+                        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+                    {
+                        cmds.push(Cmd::Camera(CameraGesture::Zoom {
+                            amount: -drag.y * 2.,
+                            anchor: uv(origin),
+                        }));
+                    }
+                }
+            }
+        }
+        if response.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
+            ui.data_mut(|m| m.remove::<ActiveDrag>(drag_id));
+            if active == ActiveDrag::Camera {
+                cmds.push(Cmd::Camera(CameraGesture::End));
+            }
+        }
     }
-    if CAMERA_BUTTONS
-        .into_iter()
-        .any(|(button, _)| response.drag_stopped_by(button))
+    if mode == Mode::Zoom
+        && response.clicked_by(egui::PointerButton::Primary)
+        && let Some(at) = response.interact_pointer_pos().filter(|p| !on_overlay(*p))
     {
-        cmds.push(Cmd::Camera(CameraGesture::End));
+        let amount = if ui.input(|i| i.modifiers.shift) {
+            -100.
+        } else {
+            100.
+        };
+        cmds.push(Cmd::Camera(CameraGesture::Zoom {
+            amount,
+            anchor: uv(at),
+        }));
     }
 
     // `smooth_scroll_delta` 是 egui 给自定义滚动控件留的那个口子：滚动区读它、
@@ -593,25 +725,28 @@ pub(super) fn layer_menu(
         ph::STACK.to_owned()
     };
     ui.menu_button(RichText::new(label).font(Font::meta(d)), |ui| {
-        ui.set_min_width(d.px(138.));
-        ui.label(RichText::new("线框图层").font(Font::meta_strong(d)));
-        ui.separator();
-        for kind in crate::LineKind::ALL {
-            let mut active = view.line_layers.is_visible(kind);
-            let [red, green, blue, _] = kind.rgba();
-            ui.horizontal(|ui| {
-                ui.colored_label(Color32::from_rgb(red, green, blue), "●");
-                if ui.checkbox(&mut active, kind.label()).changed() {
-                    cmds.push(Cmd::SetLineKindVisible {
-                        kind,
-                        visible: active,
-                    });
-                }
-            });
-        }
+        layer_controls(ui, d, view, cmds);
     })
     .response
     .on_hover_text("轴网、辅助线、等高线、节点和中心线");
+}
+
+pub(super) fn layer_controls(ui: &mut Ui, d: Density, view: &View3dVm, cmds: &mut Vec<Cmd>) {
+    ui.set_min_width(d.px(138.));
+    ui.label(RichText::new("线框图层").font(Font::meta_strong(d)));
+    ui.separator();
+    for kind in crate::LineKind::ALL {
+        let mut active = view.line_layers.is_visible(kind);
+        ui.horizontal(|ui| {
+            ui.colored_label(Tokens::layer_swatch(kind), "●");
+            if ui.checkbox(&mut active, kind.label()).changed() {
+                cmds.push(Cmd::SetLineKindVisible {
+                    kind,
+                    visible: active,
+                });
+            }
+        });
+    }
 }
 
 const STATS_MAX_W: f32 = 340.0;
@@ -632,7 +767,7 @@ fn stats_panel(
     view: Rect,
     stats: &ViewportStats,
     cube: Rect,
-    avoid: [Rect; 4],
+    avoid: &[Rect],
 ) -> Rect {
     if view.height() < d.px(245.) || view.width() < d.px(280.) {
         return Rect::NOTHING;
@@ -672,13 +807,13 @@ fn stats_panel(
     } else {
         view.top() + inset
     };
-    let rect = Rect::from_min_size(pos2(view.right() - inset - size.x, top), size);
-    let clear = d.px(8.0);
-    if !view.shrink(inset).contains_rect(rect)
-        || avoid
-            .iter()
-            .any(|other| other.is_positive() && rect.intersects(other.expand(clear)))
-    {
+    let bounds = view.shrink(inset);
+    let strip = Rect::from_min_size(pos2(bounds.left(), top), vec2(bounds.width(), size.y));
+    let Some(free) = clear_strip(bounds, strip, avoid, d.px(8.), size.x, bounds.right()) else {
+        return Rect::NOTHING;
+    };
+    let rect = Rect::from_min_size(pos2(free.right() - size.x, top), size);
+    if !free.contains_rect(rect) {
         return Rect::NOTHING;
     }
 
@@ -1281,11 +1416,7 @@ fn truncation_chip(room: &RoomViewVm) -> TruncationChip {
             },
             true,
         ) => {
-            let state = if *carriers == 0
-                && *components == 0
-                && *found == 0
-                && *parts_hidden == 0
-            {
+            let state = if *carriers == 0 && *components == 0 && *found == 0 && *parts_hidden == 0 {
                 "这间房的成员里既没有挂直段的分支，也没有直管件，没有可截的直段。".to_owned()
             } else if *found == 0 && *parts_hidden > 0 {
                 format!(
@@ -1358,9 +1489,9 @@ fn note(ui: &mut Ui, t: &Tokens, d: Density, view: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use egui::Modifiers;
     use super::*;
     use crate::vm::View3dVm;
+    use egui::Modifiers;
 
     /// 在一个真的 `egui::Context` 上跑视口，把合成输入喂进去、收命令出来。
     ///
@@ -1536,7 +1667,10 @@ mod tests {
         });
         let record = Record {
             id: "caption".into(),
-            label: Some(Label { anchor: [0., 0., 0.5], text: "1000".into() }),
+            label: Some(Label {
+                anchor: [0., 0., 0.5],
+                text: "1000".into(),
+            }),
             kind: Kind::Text,
             category: Kind::Text,
             presentation: Presentation::Plain,
@@ -1552,7 +1686,11 @@ mod tests {
         };
         vm.dimensions = DimensionsVm::Ready(DimensionsDataVm {
             refno: RefU64(42),
-            drawing: Drawing { records: vec![record], ..Default::default() }.into(),
+            drawing: Drawing {
+                records: vec![record],
+                ..Default::default()
+            }
+            .into(),
             ..Default::default()
         });
         vm
@@ -1563,10 +1701,18 @@ mod tests {
         let mut vm = vm_with_pipe_caption();
         let at = pos2(600., 350.);
         let normal = viewport_cmds_on(vm.clone(), click_at(at));
-        assert!(!normal.iter().any(|c| matches!(c, Cmd::PickViewport(_) | Cmd::HoverViewport(Some(_)))), "{normal:?}");
+        assert!(
+            !normal
+                .iter()
+                .any(|c| matches!(c, Cmd::PickViewport(_) | Cmd::HoverViewport(Some(_)))),
+            "{normal:?}"
+        );
         vm.measuring = true;
         let measuring = viewport_cmds_on(vm, click_at(at));
-        assert!(measuring.iter().any(|c| matches!(c, Cmd::PickViewport(_))), "{measuring:?}");
+        assert!(
+            measuring.iter().any(|c| matches!(c, Cmd::PickViewport(_))),
+            "{measuring:?}"
+        );
     }
 
     #[test]
@@ -1609,15 +1755,25 @@ mod tests {
             labels
         };
         let mut vm = vm_with_pipe_caption();
-        vm.view3d.as_mut().unwrap().dimension_labels.push(DimensionLabelVm {
-            uv: [0.75, 0.5],
-            text: "91.24 mm".into(),
-        });
+        vm.view3d
+            .as_mut()
+            .unwrap()
+            .dimension_labels
+            .push(DimensionLabelVm {
+                uv: [0.75, 0.5],
+                text: "91.24 mm".into(),
+            });
         paint(&vm, Tokens::light());
         for t in [Tokens::light(), Tokens::dark()] {
             let labels = paint(&vm, t);
-            assert!(labels.iter().any(|(text, _)| text == "91.24 mm"), "{labels:?}");
-            assert!(labels.contains(&("1000".into(), t.text_primary)), "{labels:?}");
+            assert!(
+                labels.iter().any(|(text, _)| text == "91.24 mm"),
+                "{labels:?}"
+            );
+            assert!(
+                labels.contains(&("1000".into(), t.text_primary)),
+                "{labels:?}"
+            );
         }
         vm.dimensions = crate::vm::DimensionsVm::Off;
         let labels = paint(&vm, Tokens::dark());
@@ -1626,17 +1782,115 @@ mod tests {
     }
 
     #[test]
+    fn dimensions_and_navigation_do_not_pick_through_floating_panels() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 700.));
+        let tree = Rect::from_min_size(pos2(12., 12.), vec2(272., 480.));
+        let props = Rect::from_min_size(pos2(908., 114.), vec2(280., 380.));
+        let mut vm = live_vm(rect.size());
+        vm.dimensions = crate::vm::DimensionsVm::Loading(RefU64(1));
+        let mut frame = |events| {
+            let mut cmds = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    show_with_panels(
+                        ui,
+                        &Tokens::light(),
+                        Density::Standard,
+                        &vm,
+                        &mut cmds,
+                        vec![tree, props],
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            cmds
+        };
+        for _ in 0..3 {
+            frame(vec![]);
+        }
+        for point in [tree.center(), props.center(), pos2(330., 60.)] {
+            let commands: Vec<_> = click_at(point).into_iter().flat_map(&mut frame).collect();
+            assert!(
+                !commands
+                    .iter()
+                    .any(|c| matches!(c, Cmd::PickViewport(_) | Cmd::Camera(_))),
+                "{point:?}: {commands:?}"
+            );
+        }
+        let commands: Vec<_> = click_at(pos2(697., 390.))
+            .into_iter()
+            .flat_map(&mut frame)
+            .collect();
+        assert!(commands.iter().any(|c| matches!(c, Cmd::PickViewport(_))));
+    }
+
+    #[test]
+    fn navigation_returns_to_selection_without_picking_on_release() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 700.));
+        let vm = live_vm(rect.size());
+        let frame = |events| {
+            let mut cmds = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    show(ui, &Tokens::light(), Density::Standard, &vm, &mut cmds);
+                },
+            );
+            out.textures_delta.clear();
+            assert!(
+                !cmds.iter().any(|c| matches!(c, Cmd::PickViewport(_))),
+                "{cmds:?}"
+            );
+        };
+        frame(vec![]);
+        for events in click_at(pos2(480., 662.)) {
+            frame(events);
+        }
+        let active = || {
+            ctx.data(|m| m.get_temp::<bool>(egui::Id::unique("wb-navigation-active")))
+                .unwrap_or_default()
+        };
+        assert!(active());
+        ctx.data_mut(|m| m.insert_temp(egui::Id::unique("wb-select"), true));
+        frame(vec![]);
+        assert!(!active());
+    }
+
+    #[test]
     fn pipe_controls_consume_pointer_and_wheel_inside_the_panel() {
         let mut vm = live_vm(vec2(1200.0, 700.0));
         vm.dimensions = crate::vm::DimensionsVm::Loading(RefU64(123));
         let spot = pos2(124., 70.);
         let mut events = click_at(spot);
-        events.push(vec![egui::Event::PointerMoved(spot), egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point, delta: vec2(0.,40.), modifiers: Modifiers::NONE,
-            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
-        }]);
+        events.push(vec![
+            egui::Event::PointerMoved(spot),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., 40.),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            },
+        ]);
         let cmds = viewport_cmds_on(vm, events);
-        assert!(!cmds.iter().any(|c|matches!(c, Cmd::PickViewport(_) | Cmd::Camera(_) | Cmd::HoverViewport(Some(_)))), "{cmds:?}");
+        assert!(
+            !cmds.iter().any(|c| matches!(
+                c,
+                Cmd::PickViewport(_) | Cmd::Camera(_) | Cmd::HoverViewport(Some(_))
+            )),
+            "{cmds:?}"
+        );
     }
 
     /// 放不下就整块不画，不压到别的浮层上：视口矮到面板会伸出底边（或压上底部导航）时，那一片照常是视口，
@@ -1997,19 +2251,72 @@ mod tests {
     /// 点在工具栏上不该穿成一次拾取——「按显示按钮的同时选中了背后的管子」。
     #[test]
     fn clicking_the_toolbar_does_not_pick_through_it() {
-        // 工具栏贴着视口左缘，距左 12、宽 30 加两侧 4 的内边距。
-        let cmds = viewport_cmds(click_at(pos2(30.0, 350.0)));
+        // 新版底部居中导航的适应按钮既要发出命令，也必须挡住同一位置的拾取。
+        let cmds = viewport_cmds(click_at(pos2(592.0, 662.0)));
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| matches!(c, Cmd::Model(crate::ModelAction::FitAll)))
+                .count(),
+            1,
+            "{cmds:?}"
+        );
         assert!(
             !cmds.iter().any(|cmd| matches!(cmd, Cmd::PickViewport(_))),
             "点在工具栏上却穿成了拾取：{cmds:?}"
         );
     }
 
-    /// 房间视图徽章带着「退出」按钮，HUD 从此是控件不是模型——点在它上面
-    /// 不该穿成拾取（与工具栏、立方体同一条规矩）。
+    /// 显示按钮只能触发一次显示，不能把点击传给模型。
+    #[test]
+    fn click_on_show_guide_emits_one_display_action_without_picking() {
+        let mut vm = live_vm(vec2(1200., 700.));
+        vm.data_source_ok = true;
+        vm.scene_empty = true;
+        vm.selection = Selection::single(RefU64(1));
+        let p = pos2(600., 380.);
+        let actions = viewport_cmds_on(vm.clone(), click_at(p));
+        assert_eq!(actions.iter().filter(|a| matches!(a, Cmd::Model(ModelAction::SetVisible {refnos,visible:true}) if refnos == &[RefU64(1)])).count(),1,"{actions:?}");
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Cmd::PickViewport(_) | Cmd::Camera(_)))
+        );
+        vm.display.pending = 1;
+        let actions = viewport_cmds_on(vm, click_at(p));
+        assert!(!actions.iter().any(|a| matches!(
+            a,
+            Cmd::Model(ModelAction::SetVisible { .. }) | Cmd::PickViewport(_)
+        )));
+    }
+
+    #[test]
+    fn small_empty_view_keeps_the_display_button_above_navigation() {
+        for (height, y) in [(115., 35.), (160., 62.), (84., 42.)] {
+            let size = vec2(350., height);
+            let mut vm = live_vm(size);
+            vm.data_source_ok = true;
+            vm.scene_empty = true;
+            vm.selection = Selection::single(RefU64(8));
+            let actions = viewport_cmds_sized(size, vm, click_at(pos2(175., y)));
+            assert!(
+                actions.iter().any(|a| matches!(
+                    a,
+                    Cmd::Model(ModelAction::SetVisible { visible: true, .. })
+                )),
+                "{height}: {actions:?}"
+            );
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, Cmd::PickViewport(_) | Cmd::Camera(_)))
+            );
+        }
+    }
+
     #[test]
     fn selection_toolbar_uses_primary_and_consumes_quick_press_drag_and_wheel() {
         let mut vm = live_vm(vec2(1200., 700.));
+        vm.display.shown = 2;
         vm.selection = Selection::from_ordered(&[RefU64(1), RefU64(2)]);
         vm.measurement_projection = Some(glam::Mat4::IDENTITY.to_cols_array_2d());
         vm.selection_bounds_mm = Some((RefU64(2), [[0., 0., 0.5]; 2]));
@@ -2096,7 +2403,11 @@ mod tests {
             on.hint
         );
         assert!(!on.hint.contains("未能截断"), "{}", on.hint);
-        assert!(on.hint.contains("候选分支 2 根、直管件 1 件"), "{}", on.hint);
+        assert!(
+            on.hint.contains("候选分支 2 根、直管件 1 件"),
+            "{}",
+            on.hint
+        );
         let skipped = truncation_chip(&room_view(true, ready(1, 0, 0, 2)));
         assert!(skipped.hint.contains("未能截断 2 段"), "{}", skipped.hint);
 
@@ -2141,7 +2452,11 @@ mod tests {
             (broken.label.as_str(), broken.active),
             ("截断直段 不可用", false)
         );
-        assert!(broken.hint.contains("房间体缺 2 块面板网格"), "{}", broken.hint);
+        assert!(
+            broken.hint.contains("房间体缺 2 块面板网格"),
+            "{}",
+            broken.hint
+        );
         assert!(broken.hint.contains("「开」"), "{}", broken.hint);
     }
 
@@ -2405,7 +2720,10 @@ mod tests {
     fn the_room_scope_chip_says_its_state_in_words() {
         let (off, off_hint) = room_scope_chip(false);
         assert_eq!(off, "只显示本房间 关");
-        assert!(off_hint.contains("不属于这间房的模型照常显示"), "{off_hint}");
+        assert!(
+            off_hint.contains("不属于这间房的模型照常显示"),
+            "{off_hint}"
+        );
         let (on, on_hint) = room_scope_chip(true);
         assert_eq!(on, "只显示本房间 开");
         assert!(on_hint.contains("只留这间房的成员"), "{on_hint}");
@@ -2416,14 +2734,31 @@ mod tests {
     fn the_truncation_chip_counts_the_parts_hidden_outside_the_room() {
         let quiet = truncation_chip(&room_view(true, ready(3, 5, 7, 0)));
         assert!(!quiet.hint.contains("房间外管件"), "{}", quiet.hint);
-        let TruncationVm::Ready { cut, hidden, whole, skipped, carriers, components, found, .. } =
-            ready(3, 5, 7, 0)
+        let TruncationVm::Ready {
+            cut,
+            hidden,
+            whole,
+            skipped,
+            carriers,
+            components,
+            found,
+            ..
+        } = ready(3, 5, 7, 0)
         else {
             unreachable!()
         };
         let counted = truncation_chip(&room_view(
             true,
-            TruncationVm::Ready { cut, hidden, whole, skipped, carriers, components, found, parts_hidden: 4 },
+            TruncationVm::Ready {
+                cut,
+                hidden,
+                whole,
+                skipped,
+                carriers,
+                components,
+                found,
+                parts_hidden: 4,
+            },
         ));
         assert!(
             counted.hint.contains("整段在内 7 段 · 房间外管件 4 件不画"),
@@ -2444,7 +2779,9 @@ mod tests {
             },
         ));
         assert!(
-            parts_only.hint.contains("房间外管件 3 件不画；场景里没有找到直段或直管件"),
+            parts_only
+                .hint
+                .contains("房间外管件 3 件不画；场景里没有找到直段或直管件"),
             "{}",
             parts_only.hint
         );
@@ -2475,15 +2812,8 @@ mod tests {
                     let mut cmds = Vec::new();
                     let v3 = vm.view3d.as_ref().unwrap();
                     hud_rects = hud(ui, &t, d, screen, v3, vm.room_view.as_ref(), &mut cmds);
-                    cube_rect = viewcube::show(
-                        ui,
-                        &t,
-                        d,
-                        v3,
-                        screen,
-                        egui::Id::unique("vp"),
-                        &mut cmds,
-                    );
+                    cube_rect =
+                        viewcube::show(ui, &t, d, v3, screen, egui::Id::unique("vp"), &mut cmds);
                 });
             ctx.end_pass().textures_delta.clear();
         }
@@ -2492,7 +2822,10 @@ mod tests {
         assert!(cube_rect.is_positive());
         for rect in hud_rects {
             assert!(rect.right() <= screen.right(), "HUD 超出视口右缘：{rect:?}");
-            assert!(!rect.intersects(cube_rect), "HUD 与立方体重叠：{rect:?} vs {cube_rect:?}");
+            assert!(
+                !rect.intersects(cube_rect),
+                "HUD 与立方体重叠：{rect:?} vs {cube_rect:?}"
+            );
         }
 
         let mut hit_truncation = false;
@@ -2554,10 +2887,25 @@ mod tests {
                         } else {
                             hud_rects[0].bottom()
                         };
-                        bar_rect =
-                            toolbar(ui, &t, d, screen, hud_bottom, &vm, egui::Id::unique("tb"), &mut cmds);
-                        cube_rect =
-                            viewcube::show(ui, &t, d, v3, screen, egui::Id::unique("vc"), &mut cmds);
+                        bar_rect = toolbar(
+                            ui,
+                            &t,
+                            d,
+                            screen,
+                            hud_bottom,
+                            &vm,
+                            egui::Id::unique("tb"),
+                            &mut cmds,
+                        );
+                        cube_rect = viewcube::show(
+                            ui,
+                            &t,
+                            d,
+                            v3,
+                            screen,
+                            egui::Id::unique("vc"),
+                            &mut cmds,
+                        );
                     });
                 ctx.end_pass().textures_delta.clear();
             }
@@ -2565,12 +2913,14 @@ mod tests {
         };
 
         // 1. 矮视口：toolbar 不得压到第二行 HUD。
-        let (_, short_hud, short_bar, _) =
-            measure(600.0, 310.0, "R420", ready(2, 4, 6, 0));
+        let (_, short_hud, short_bar, _) = measure(600.0, 310.0, "R420", ready(2, 4, 6, 0));
         assert!(short_hud[1].is_positive());
         if short_bar.is_positive() {
             for r in short_hud {
-                assert!(!short_bar.intersects(r), "矮视口 toolbar 与 HUD 重叠：{short_bar:?} vs {r:?}");
+                assert!(
+                    !short_bar.intersects(r),
+                    "矮视口 toolbar 与 HUD 重叠：{short_bar:?} vs {r:?}"
+                );
             }
         }
 
@@ -2584,7 +2934,10 @@ mod tests {
         assert!(crit_hud[1].is_positive(), "临界宽视口应自动拆行");
         for r in crit_hud {
             assert!(r.right() <= crit_screen.right());
-            assert!(!r.intersects(crit_cube), "临界宽视口 HUD 撞到 ViewCube：{r:?} vs {crit_cube:?}");
+            assert!(
+                !r.intersects(crit_cube),
+                "临界宽视口 HUD 撞到 ViewCube：{r:?} vs {crit_cube:?}"
+            );
         }
 
         // 3. 极窄视口：260x500 两枚 HUD 均不碰 ViewCube 且不越出视口右缘；180x500（不足 100px 净宽）整体让位不撞 ViewCube。
@@ -2592,7 +2945,10 @@ mod tests {
             measure(260.0, 500.0, "R420", ready(2, 4, 6, 0));
         assert!(ultra_hud[0].is_positive() && ultra_hud[1].is_positive());
         for r in ultra_hud {
-            assert!(r.right() <= ultra_screen.right(), "极窄视口 260 HUD 超出右缘：{r:?}");
+            assert!(
+                r.right() <= ultra_screen.right(),
+                "极窄视口 260 HUD 超出右缘：{r:?}"
+            );
             assert!(
                 !r.intersects(ultra_cube),
                 "极窄视口 260 HUD 撞到 ViewCube：{r:?} vs {ultra_cube:?}"

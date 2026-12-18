@@ -19,10 +19,229 @@
       #rs-plant-loading .label { max-width: min(90vw, 540px); overflow-wrap: anywhere; text-align: center; font-variant-numeric: tabular-nums; }
       #rs-plant-loading button { padding: 7px 18px; border: 0; border-radius: 4px; background: #2563eb; color: white; font: inherit; cursor: pointer; }
       @keyframes rs-plant-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+      #wb-access, #wb-skip {position:fixed;z-index:8;top:8px;left:8px;box-sizing:border-box;overflow:auto;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);background:#fefeff;color:#263951;border:1px solid #97b1cf;border-radius:8px;padding:14px;font:15px/1.5 system-ui,sans-serif}
+      #wb-access {width:380px}
+      #wb-access:not(.open):not(:focus-within), #wb-skip:not(:focus) {clip-path:inset(50%);width:1px;height:1px;overflow:hidden;padding:0;border:0;white-space:nowrap}
+      #wb-access [hidden] {display:none}
+      #wb-access :focus-visible,#wb-skip:focus-visible {outline:3px solid #1066bc;outline-offset:-3px}
+      #wb-access h2 {font-size:16px;margin:12px 0 4px}
+      #wb-help,#wb-status {font-size:14px;overflow-wrap:anywhere;margin:8px 0}
+      #wb-tree {max-height:34vh;overflow:auto}
+      #wb-tree [role=treeitem] {display:flex;align-items:center;min-height:38px;cursor:pointer;overflow-wrap:anywhere}
+      #wb-tree [aria-selected=true] {background:#d9ebff;color:#0a5094}
+      .wb-arrow {text-align:center;padding:6px 0;width:32px;flex:none;font-size:18px}
+      #wb-access button {font:inherit;color:inherit;min-height:38px;background:transparent;cursor:pointer;border:1px solid #97b1cf;border-radius:4px;padding:6px 10px}
+      #wb-access button:disabled {color:#52667d;cursor:default}
+      #wb-access button:hover:enabled,#wb-tree [role=treeitem]:hover {background:#edf5ff;color:#0a5094}
+      .wb-buttons,.wb-head {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+      .wb-buttons {margin-top:10px}
+      .wb-head {justify-content:space-between}
+      #wb-attrs {display:grid;grid-template-columns:2fr 3fr;gap:4px 12px;margin:8px 0 0;padding:4px;overflow-wrap:anywhere}
+      #wb-attrs dd {margin:0}
+      #wb-access.dark,#wb-skip.dark {background:#202b38;color:#e9f1fb;border-color:#607894;color-scheme:dark}
+      #wb-access.dark :focus-visible,#wb-skip.dark:focus-visible {outline-color:#96cbff}
+      #wb-access.dark button {border-color:#607894}
+      #wb-access.dark button:disabled {color:#aabdd2}
+      #wb-access.dark button:hover:enabled,#wb-access.dark [role=treeitem]:hover {background:#2e4259;color:#e9f1fb}
+      #wb-access.dark [aria-selected=true] {background:#224769;color:#bddfff}
+      @media (prefers-reduced-motion: reduce) {
+        #rs-plant-loading.indeterminate .bar > i {animation:none}
+        #rs-plant-loading,#rs-plant-loading .bar > i {transition:none}
+      }
+      @media (prefers-reduced-motion:reduce) {#rs-plant-loading.indeterminate .bar > i {animation:none} #rs-plant-loading {transition:none}}
     </style>
   </head>
   <body>
-    <canvas id="rs-plant"></canvas>
+    <button id="wb-skip" type="button" aria-controls="wb-access" aria-keyshortcuts="F6">打开键盘操作区（F6）</button>
+    <section id="wb-access" aria-label="工作台键盘操作">
+      <div class="wb-head"><strong>键盘操作</strong><button type="button" id="wb-back">返回画布 Esc</button></div>
+      <p id="wb-status" role="status" aria-live="polite" aria-atomic="true">正在连接工作台</p>
+      <div id="wb-actions">
+        <h2>模型树</h2>
+        <p id="wb-help">上下键浏览，左右键展开或折叠，回车选中，空格多选，Tab 前往操作。</p>
+        <div id="wb-tree" role="tree" aria-label="模型树" aria-describedby="wb-help" aria-multiselectable="true"></div>
+        <div class="wb-buttons" id="wb-pages">
+          <button type="button" data-op="prev">上一页</button><span id="wb-page"></span><button type="button" data-op="next">下一页</button>
+        </div>
+        <div class="wb-buttons">
+          <button type="button" data-op="show">显示所选</button>
+          <button type="button" data-op="hide">隐藏所选</button>
+          <button type="button" data-op="focus">定位主项</button>
+          <button type="button" data-op="retry">重试</button>
+          <button type="button" data-op="logs">查看日志</button>
+        </div>
+        <h2 id="wb-attr-title">主项属性</h2>
+        <dl id="wb-attrs" tabindex="0" aria-labelledby="wb-attr-title"></dl>
+      </div>
+    </section>
+    <canvas id="rs-plant" tabindex="0" aria-label="三维模型视口，按 F6 打开键盘操作区" aria-keyshortcuts="F6"></canvas>
+    <script type="module">
+      const host = document.getElementById("wb-access");
+      const tree = document.getElementById("wb-tree");
+      const skip = document.getElementById("wb-skip");
+      const canvas = document.getElementById("rs-plant");
+      const back = document.getElementById("wb-back");
+      const status = document.getElementById("wb-status");
+      const attributes = document.getElementById("wb-attrs");
+      let version = 0, active = "", lastRows = "", lastProps = "";
+      function openTools() {
+        host.classList.add("open");
+        const current = tree.querySelector('[tabindex="0"]');
+        if (current) focusRow(current); else back.focus();
+      }
+      function closeTools() {
+        host.classList.remove("open");
+        canvas.focus({preventScroll:true});
+      }
+      function send(op) {
+        if (version && !host.dataset.intent) host.dataset.intent = version + "|" + op;
+      }
+      skip.addEventListener("click", openTools);
+      back.addEventListener("click", closeTools);
+      host.addEventListener("focusin", () => host.classList.add("open"));
+      host.addEventListener("focusout", () => requestAnimationFrame(() => {
+        if (!host.contains(document.activeElement)) host.classList.remove("open");
+      }));
+      window.addEventListener("keydown", event => {
+        if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.key === "F6" || (event.key === "Tab" && event.shiftKey && event.target === canvas)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          if (host.contains(document.activeElement)) closeTools(); else openTools();
+        }
+      }, true);
+      host.addEventListener("keydown", e => {
+        e.stopPropagation();
+        if (e.key === "Escape") { e.preventDefault(); closeTools(); }
+      });
+      host.addEventListener("click", e => {
+        const op = e.target.closest("button")?.dataset.op;
+        if (op) { send(op); if (op === "logs" || op === "focus") closeTools(); }
+      });
+      function focusRow(row) {
+        if (!row) return;
+        const old = tree.querySelector('[tabindex="0"]');
+        if (old) old.tabIndex = -1;
+        row.tabIndex = 0;
+        active = row.dataset.key;
+        row.focus({preventScroll:true});
+        row.scrollIntoView({block:"nearest"});
+      }
+      function expand(row) {
+        if (row.hasAttribute("aria-expanded") && row.dataset.expand === "yes") send("expand:" + row.dataset.key);
+      }
+      tree.addEventListener("click", e => {
+        const row = e.target.closest('[role="treeitem"]');
+        if (!row) return;
+        focusRow(row);
+        if (e.target.classList.contains("wb-arrow") && row.hasAttribute("aria-expanded")) expand(row);
+        else if (e.metaKey || e.ctrlKey) send("toggle:" + active);
+        else send("select:" + active);
+      });
+      tree.addEventListener("keydown", e => {
+        const row = e.target.closest('[role="treeitem"]');
+        if (!row) return;
+        const level = row.getAttribute("aria-level");
+        switch (e.key) {
+          case "ArrowDown": focusRow(row.nextElementSibling); break;
+          case "ArrowUp": focusRow(row.previousElementSibling); break;
+          case "Home": focusRow(tree.firstElementChild); break;
+          case "End": focusRow(tree.lastElementChild); break;
+          case "ArrowRight":
+            if (row.getAttribute("aria-expanded") === "false") expand(row);
+            else if (Number(row.nextElementSibling?.getAttribute("aria-level")) > Number(level)) focusRow(row.nextElementSibling);
+            break;
+          case "ArrowLeft": {
+            if (row.getAttribute("aria-expanded") === "true") expand(row);
+            else {
+              let parent = row.previousElementSibling;
+              while (parent && Number(parent.getAttribute("aria-level")) >= Number(level)) parent = parent.previousElementSibling;
+              focusRow(parent);
+            }
+            break;
+          }
+          case "Enter": send("select:" + row.dataset.key); break;
+          case " ": if (!e.repeat) send("toggle:" + row.dataset.key); break;
+          default: return;
+        }
+        e.preventDefault();
+      });
+      host.addEventListener("workbench-update", e => {
+        const snapshot = JSON.parse(e.detail);
+        const data = snapshot.data;
+        version = snapshot.version;
+        host.classList.toggle("dark",snapshot.dark);
+        skip.classList.toggle("dark",snapshot.dark);
+        if (snapshot.reset) { active = lastRows = lastProps = ""; tree.scrollTop = 0; }
+        const focusedButton = document.activeElement.closest("#wb-actions button");
+        if (status.textContent !== data.status) status.textContent = data.status;
+        document.getElementById("wb-actions").hidden = data.blocked;
+        if (data.blocked) {
+          if (host.contains(document.activeElement)) back.focus();
+          tree.replaceChildren();
+          attributes.replaceChildren();
+          lastRows = lastProps = active = "";
+          return;
+        }
+        const rows = JSON.stringify([data.start,data.canExpand,data.rows]);
+        tree.setAttribute("aria-busy", String(data.rows.some(item => item.loading)));
+        if (lastRows !== rows) {
+          const focused = tree.contains(document.activeElement);
+          const oldTop = tree.scrollTop;
+          const nodes = data.rows.map(item => {
+            const node = document.createElement("div");
+            node.setAttribute("role","treeitem");
+            node.setAttribute("aria-level",item.level);
+            if (item.loading) node.setAttribute("aria-busy","true");
+            node.setAttribute("aria-selected",item.selected);
+            if (item.expanded !== null) node.setAttribute("aria-expanded",item.expanded);
+            node.setAttribute("aria-label",item.name + "，" + (item.loading ? "加载中" : item.state));
+            node.dataset.key = item.id;
+            node.dataset.expand = data.canExpand && !item.loading ? "yes" : "no";
+            node.style.paddingInlineStart = Math.min(item.level-1,6)*12 + "px";
+            node.tabIndex = -1;
+            const arrow = document.createElement("span");
+            arrow.className = "wb-arrow";
+            arrow.setAttribute("aria-hidden","true");
+            arrow.textContent = item.expanded === null ? "" : item.expanded ? "−" : "+";
+            node.append(arrow,document.createTextNode(item.name));
+            return node;
+          });
+          tree.replaceChildren(...nodes);
+          tree.scrollTop = oldTop;
+          const current = nodes.find(row => row.dataset.key === active) || nodes.find(row => row.getAttribute("aria-selected") === "true") || nodes[0];
+          if (current) {current.tabIndex = 0;active = current.dataset.key;}
+          if (focused) (current || back).focus({preventScroll:true});
+          lastRows = rows;
+        }
+        document.getElementById("wb-pages").hidden = data.total <= data.pageSize;
+        document.getElementById("wb-page").textContent = (data.start+1)+"–"+(data.start+data.rows.length)+" / "+data.total;
+        for (const b of host.querySelectorAll("button[data-op]")) {
+          const op = b.dataset.op;
+          if (op === "retry") b.hidden = !data.retry;
+          else if (op === "prev") b.disabled = !data.start;
+          else if (op === "next") b.disabled = data.start+data.rows.length >= data.total;
+          else if (op !== "logs") b.disabled = !data.canAct;
+        }
+        if (focusedButton && (focusedButton.disabled || focusedButton.hidden || focusedButton.closest("[hidden]"))) {
+          const current = tree.querySelector('[tabindex="0"]');
+          if (current) focusRow(current); else back.focus();
+        }
+        const props = JSON.stringify(data.props);
+        document.getElementById("wb-attr-title").textContent = data.attrStatus;
+        if (lastProps !== props) {
+          attributes.replaceChildren();
+          for (const [label,value] of data.props) {
+            const key = document.createElement("dt"), detail = document.createElement("dd");
+            key.textContent = label;
+            detail.textContent = value;
+            attributes.append(key,detail);
+          }
+          lastProps = props;
+        }
+      });
+    </script>
+
     <div id="rs-plant-loading" role="status">
       <div class="title">三维布置平台 V1.0</div>
       <div class="bar"><i></i></div>

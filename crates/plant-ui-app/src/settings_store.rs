@@ -295,11 +295,14 @@ struct BrowserPreferences {
     tree_full_names: bool,
     #[serde(default)]
     selection_toolbar: Option<bool>,
-    #[serde(default)]
+    #[serde(default = "default_tree_follow")]
     follow_selection: bool,
     #[serde(default)]
     tools: plant_ui::workbench::ribbon::Preferences,
 }
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn default_tree_follow() -> bool { Settings::default().follow_selection }
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl From<&Settings> for BrowserPreferences {
@@ -426,7 +429,7 @@ mod tests {
         assert_eq!(previous.theme, plant_ui::settings::Theme::Dark);
         assert_eq!(previous.density, plant_ui::style::tokens::Density::Compact);
         assert!(previous.selection_toolbar.unwrap_or(true));
-        assert!(!previous.follow_selection);
+        assert!(previous.follow_selection);
         let settings = Settings {
             selection_appearance: SelectionAppearance {
                 style: SelectionStyle::OutlineOnly,

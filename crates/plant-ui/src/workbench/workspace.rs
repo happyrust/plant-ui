@@ -1,10 +1,13 @@
 //! Only deliberate user preferences are persisted. Transient narrow docks and selection stay local.
-use super::{WorkbenchState, DockVisibility, Pane, DockSide, build_dock, tab_active, normal_splits};
-use crate::vm::WorkbenchVm;
+use super::placement::{Panels, Session};
+use super::{
+    DockSide, DockVisibility, Pane, WorkbenchState, build_dock, normal_splits, tab_active,
+};
 use crate::style::widgets::prop_ratio_id;
-use serde::{Serialize, Deserialize};
-use egui::{Ui, Id};
+use crate::vm::WorkbenchVm;
+use egui::{Id, Ui};
 use egui_dock::{DockState, Node, NodeIndex, Surface, Tree};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Profile {
@@ -28,6 +31,8 @@ struct Layout {
     order: Vec<Pane>,
     #[serde(default)]
     surfaces: Vec<SavedSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panels: Option<Panels>,
 }
 
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -46,6 +51,12 @@ impl Default for Inspector {
     }
 }
 
+impl Profile {
+    pub(super) fn initialized(&self) -> bool {
+        !self.layout.is_empty()
+    }
+}
+
 fn account(vm: &WorkbenchVm) -> &str {
     if vm.user_profile.user_name.is_empty() {
         &vm.user
@@ -54,12 +65,16 @@ fn account(vm: &WorkbenchVm) -> &str {
     }
 }
 fn layout_key(vm: &WorkbenchVm, workspace: usize) -> String {
+    version_key(vm, workspace, 1)
+}
+
+fn version_key(vm: &WorkbenchVm, workspace: usize, version: u8) -> String {
     let device = if cfg!(target_arch = "wasm32") {
         "web"
     } else {
         "desktop"
     };
-    serde_json::to_string(&(account(vm), workspace, device, 1)).unwrap_or_default()
+    serde_json::to_string(&(account(vm), workspace, device, version)).unwrap_or_default()
 }
 pub(super) fn project_key(vm: &WorkbenchVm) -> String {
     serde_json::to_string(&(
@@ -281,7 +296,8 @@ impl WorkbenchState {
         }
         Layout {
             surfaces,
-            version: 1,
+            version: if self.panels.is_some() { 2 } else { 1 },
+            panels: self.panels.clone(),
             visibility,
             order,
             active,
@@ -296,10 +312,16 @@ impl WorkbenchState {
     }
 
     fn apply_layout(&mut self, saved: Layout) {
-        if saved.version != 1 || saved.order.len() > 16 || saved.active.len() > 16 {
+        if !matches!(saved.version, 1 | 2) || saved.order.len() > 16 || saved.active.len() > 16 {
             return;
         }
+        self.panels = saved.panels.and_then(Panels::checked);
+        self.panel_session = Session::default();
         self.vis = saved.visibility;
+        if self.panels.is_some() {
+            self.vis.left = false;
+            self.vis.right = false;
+        }
         self.manual_splits = saved
             .splits
             .map(|s| s.map(|x| (x as f32 / 10000.).clamp(0.08, 0.92)));
@@ -351,29 +373,91 @@ impl WorkbenchState {
         self.transient = None;
     }
 
-    pub(super) fn restore_workspace(&mut self, ui: &Ui, vm: &WorkbenchVm) {
-        let key = layout_key(vm, self.ribbon.prefs.workspace);
-        let project = project_key(vm);
-        if self.profile.layout != key {
-            let initial = self.profile.layout.is_empty();
-            self.profile.layout = key.clone();
-            let raw = self.ribbon.prefs.layouts.get(&key);
-            self.profile.preserve_layout = newer(raw);
-            let saved = raw.and_then(|s| serde_json::from_str::<Layout>(s).ok());
-            if !initial {
-                self.last_selection = None;
-                self.reset_layout();
-            }
-            if let Some(layout) = saved {
-                if self.dock_size == egui::Vec2::ZERO {
-                    self.dock_size = ui.available_size().max(egui::vec2(900., 390.));
-                }
-                self.apply_layout(layout);
-            } else if !initial {
-                self.rebuild();
-            }
-            self.profile.last_layout = Some(self.snapshot());
+    pub(super) fn switch_mode(&mut self, ctx: &egui::Context) {
+        let key = format!("mode:{}", self.profile.layout);
+        self.classic = !self.classic;
+        self.ribbon
+            .prefs
+            .layouts
+            .insert(key, self.classic.to_string());
+        self.ribbon.changed = true;
+        self.profile.layout.clear();
+        ctx.request_repaint();
+    }
+
+    pub(super) fn restore_layout(&mut self, vm: &WorkbenchVm, size: egui::Vec2) {
+        let space = self.ribbon.prefs.workspace;
+        let key = version_key(vm, space, 2);
+        let mode_key = format!("mode:{key}");
+        let classic = self
+            .ribbon
+            .prefs
+            .layouts
+            .get(&mode_key)
+            .is_some_and(|v| v == "true");
+        if self.profile.layout == key && self.classic == classic {
+            return;
         }
+        self.classic = classic;
+        self.profile.layout = key.clone();
+        let old = self.ribbon.prefs.layouts.get(&layout_key(vm, space));
+        let legacy = old
+            .and_then(|s| serde_json::from_str::<Layout>(s).ok())
+            .filter(|l| {
+                l.version == 1 && l.panels.is_none() && l.order.len() <= 16 && l.active.len() <= 16
+            });
+        let raw = self.ribbon.prefs.layouts.get(&key);
+        self.profile.preserve_layout = if classic {
+            newer(old)
+        } else {
+            raw.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.get("version").and_then(|v| v.as_u64()))
+                .is_some_and(|v| v > 2)
+        };
+        let modern = raw
+            .and_then(|s| serde_json::from_str::<Layout>(s).ok())
+            .filter(|l| {
+                l.version == 2
+                    && l.order.len() <= 16
+                    && l.active.len() <= 16
+                    && l.panels.clone().is_none_or(|p| p.checked().is_some())
+            });
+        self.last_selection = None;
+        self.panels = None;
+        self.panel_session = Session::default();
+        self.dock_size = size.max(egui::vec2(900., 390.));
+        self.reset_layout();
+        let mut migrate = false;
+        if classic {
+            if let Some(legacy) = legacy {
+                self.apply_layout(legacy);
+            }
+        } else if let Some(saved) = modern {
+            self.apply_layout(saved);
+        } else {
+            migrate = true;
+            let standard = self.snapshot();
+            if let Some(old) = legacy.filter(|old| {
+                old.visibility != standard.visibility
+                    || old.splits != standard.splits
+                    || !old.follow_queue
+                    || old.command_split
+                    || old.expanded
+                    || !old.surfaces.is_empty()
+                    || old.order != standard.order
+                    || old.active != standard.active
+            }) {
+                self.apply_layout(old);
+            } else {
+                self.use_preset(super::LayoutPreset::Floating, true);
+            }
+        }
+        self.profile.last_layout = (!migrate).then(|| self.snapshot());
+    }
+
+    pub(super) fn restore_workspace(&mut self, ui: &Ui, vm: &WorkbenchVm) {
+        let project = project_key(vm);
+        self.restore_layout(vm, ui.available_size());
         if self.profile.project != project {
             self.ribbon.user_changed();
             self.profile.project = project.clone();
@@ -398,15 +482,22 @@ impl WorkbenchState {
         if !ui.is_enabled() || ui.input(|i| i.pointer.any_down()) {
             return;
         }
-        if !self.profile.preserve_layout && !self.ribbon.focused() && self.transient.is_none() {
-            let current = self.snapshot();
+        if !self.profile.preserve_layout
+            && !self.ribbon.focused()
+            && self.transient.is_none()
+            && self.profile.layout == version_key(vm, self.ribbon.prefs.workspace, 2)
+        {
+            let mut current = self.snapshot();
+            let key = if self.classic {
+                layout_key(vm, self.ribbon.prefs.workspace)
+            } else {
+                current.version = 2;
+                self.profile.layout.clone()
+            };
             if self.profile.last_layout.as_ref() != Some(&current)
                 && let Ok(text) = serde_json::to_string(&current)
             {
-                self.ribbon
-                    .prefs
-                    .layouts
-                    .insert(self.profile.layout.clone(), text);
+                self.ribbon.prefs.layouts.insert(key, text);
                 self.profile.last_layout = Some(current);
                 self.ribbon.changed = true;
             }
@@ -490,4 +581,87 @@ fn floating_panels_restore_safe_bounds_and_reject_duplicate_panes() {
     state.apply_layout(layout);
     assert_eq!(state.dock.surfaces_count(), 1);
     assert!(state.dock.find_main_surface_tab(&Pane::RoomTree).is_some());
+}
+
+#[test]
+fn standard_layouts_upgrade_on_each_workspace_and_custom_splits_are_preserved() {
+    let vm = WorkbenchVm::default();
+    let size = egui::vec2(1440., 900.);
+    for space in 0..3 {
+        let mut state = WorkbenchState::default();
+        state.ribbon.prefs.workspace = space;
+        let key = layout_key(&vm, space);
+        let mut old = state.snapshot();
+        let original = serde_json::to_string(&old).unwrap();
+        state
+            .ribbon
+            .prefs
+            .layouts
+            .insert(key.clone(), original.clone());
+        state.restore_layout(&vm, size);
+        assert!(state.panels.is_some());
+        assert_eq!(state.ribbon.prefs.layouts[&key], original);
+        old.splits[0] = Some(3150);
+        old.active = vec![Pane::RoomTree, Pane::View3d];
+        state
+            .ribbon
+            .prefs
+            .layouts
+            .insert(key, serde_json::to_string(&old).unwrap());
+        state.profile = Profile::default();
+        state.restore_layout(&vm, size);
+        assert!(state.panels.is_none());
+        assert!(state.is_pane_active(Pane::RoomTree));
+        assert_eq!(state.snapshot().splits[0], Some(3150));
+    }
+}
+
+#[test]
+fn classic_and_modern_preferences_round_trip_without_mutating_unknown_versions() {
+    let vm = WorkbenchVm::default();
+    let size = egui::vec2(1440., 900.);
+    let ctx = egui::Context::default();
+    let mut state = WorkbenchState::default();
+    let update = |state: &mut WorkbenchState| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| {
+                state.restore_workspace(ui, &vm);
+                state.save_workspace(ui, &vm);
+            },
+        );
+        output.textures_delta.clear();
+    };
+    update(&mut state);
+    state.use_preset(super::LayoutPreset::Hybrid, false);
+    state.focus(Pane::PbsTree);
+    update(&mut state);
+    let hybrid = state.panels.clone();
+    state.switch_mode(&ctx);
+    update(&mut state);
+    assert!(state.classic && state.panels.is_none());
+    state.focus(Pane::Logs);
+    update(&mut state);
+    state.switch_mode(&ctx);
+    update(&mut state);
+    assert!(!state.classic);
+    assert_eq!(state.panels, hybrid);
+    let mut loaded = WorkbenchState::with_tools(state.ribbon.prefs.clone());
+    update(&mut loaded);
+    assert_eq!(loaded.panels, hybrid);
+    let key = version_key(&vm, 0, 2);
+    let future = r#"{"version":72,"custom":"unrecognized"}"#;
+    loaded
+        .ribbon
+        .prefs
+        .layouts
+        .insert(key.clone(), future.into());
+    loaded.profile = Profile::default();
+    update(&mut loaded);
+    loaded.reset_layout();
+    update(&mut loaded);
+    assert_eq!(loaded.ribbon.prefs.layouts[&key], future);
 }

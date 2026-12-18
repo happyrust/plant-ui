@@ -349,6 +349,7 @@ fn acknowledge_viewport_render(sync: Res<ViewportResizeSync>) {
 
 #[derive(Resource)]
 pub struct View3d {
+    work_area: [f32; 4],
     pub texture: egui::TextureId,
     /// 视口的逻辑像素尺寸（绘制层要的那个）。离屏图的物理尺寸 = `size × render_scale`。
     pub size: UVec2,
@@ -390,6 +391,8 @@ pub struct View3d {
     retrying_meshes: Vec<RetryingMesh>,
     /// 宿主要求重试，以及重来哪些；`retry_meshes` 下一帧照办。
     retry_requested: Option<RetryScope>,
+    // 选中范围的显式重试按文件归并，同一网格的所有实例共用一次请求和回执。
+    retry_paths: HashSet<String>,
     /// 正在进行的这一轮重试的账。
     retry_round: RetryRound,
     /// 重试那条线上发生了什么，等宿主来取。
@@ -490,6 +493,8 @@ pub struct View3d {
     /// 渲染器跑在哪块卡、哪条后端上。进程内不变，`setup` 问一次；没有渲染设备（单元测试）时为 `None`。
     gpu: Option<plant_ui::viewport_stats::GpuInfo>,
 }
+
+mod framing;
 
 impl View3d {
     pub fn load(&mut self, models: Vec<ModelRecord>) {
@@ -861,6 +866,18 @@ impl View3d {
         }
         self.retry_requested = Some(RetryScope::All);
         self.failed_meshes.len()
+    }
+
+    /// 仅显式重取指定模型用到的失败文件。其余模型不会触发额外请求。
+    pub fn retry_meshes_for(&mut self, models: &HashSet<RefU64>) -> bool {
+        let mut found = false;
+        for mesh in &self.failed_meshes {
+            if models.contains(&mesh.refno) {
+                self.retry_paths.insert(mesh.path.clone());
+                found = true;
+            }
+        }
+        found || self.retrying_meshes.iter().any(|entry| models.contains(&entry.mesh.refno))
     }
 
     /// 重来一遍失败的网格里**再试可能就成**的那些：连接断了、服务报错、文件读坏了。
@@ -1559,6 +1576,7 @@ fn setup(
     )));
     let texture = egui_textures.add_image(EguiTextureHandle::Strong(image.clone()));
     commands.insert_resource(View3d {
+        work_area: framing::FULL,
         texture,
         size: INITIAL_SIZE,
         render_scale,
@@ -1581,6 +1599,7 @@ fn setup(
         failed_meshes: Vec::new(),
         retrying_meshes: Vec::new(),
         retry_requested: None,
+        retry_paths: HashSet::new(),
         retry_round: RetryRound::default(),
         mesh_retry_events: Vec::new(),
         mesh_progress: None,
@@ -2361,6 +2380,7 @@ fn load_models(
         view.loading_meshes.clear();
         // 整场换掉，上一场的失败连同它指向的实体一起作废。
         view.failed_meshes.clear();
+        view.retry_paths.clear();
         view.retrying_meshes.clear();
         view.mesh_progress = None;
         view.render_states.clear();
@@ -2387,6 +2407,7 @@ fn load_models(
         && let Ok((mut camera, mut projection)) = camera.single_mut()
     {
         frame_initial_scene_bounds(all_min, all_max, &mut orbit, &mut camera, &mut projection);
+        view.fit_region(&mut orbit.focus, &mut camera, &mut projection, (all_max - all_min).length().max(0.1) * 0.5);
     }
     if replace {
         for entity in &roots {
@@ -2642,12 +2663,16 @@ fn update_mesh_progress(mut view: ResMut<View3d>, assets: Res<AssetServer>) {
 /// 与 [`update_mesh_progress`] 分开走：那一份每帧从 `loading_meshes` 从头重算整批
 /// 计数，而重试只补个别网格——混进同一份账里会把同一个模型早先成功的那些数抹掉。
 fn retry_meshes(mut view: ResMut<View3d>, assets: Res<AssetServer>) {
-    if let Some(scope) = view.retry_requested {
-        view.retry_requested = None;
+    if view.retry_requested.is_some() || !view.retry_paths.is_empty() {
+        let scope = view.retry_requested.take();
+        let paths = std::mem::take(&mut view.retry_paths);
         let (again, left): (Vec<LoadingMesh>, Vec<LoadingMesh>) =
             std::mem::take(&mut view.failed_meshes)
                 .into_iter()
-                .partition(|mesh| scope.covers(assets.get_load_state(&mesh.handle).as_ref()));
+                .partition(|mesh| {
+                    paths.contains(&mesh.path)
+                        || scope.is_some_and(|s| s.covers(assets.get_load_state(&mesh.handle).as_ref()))
+                });
         view.failed_meshes = left;
         // 一个网格文件可以被许多实例共用，重发一次就够。
         let files: HashSet<String> = again.iter().map(|mesh| mesh.path.clone()).collect();
@@ -2938,6 +2963,7 @@ fn apply_commands(
             ViewCommand::Snap { forward, up, fit } => {
                 let mut focus = orbit.focus;
                 let mut dist = camera_transform.translation.distance(focus).max(0.1);
+                let mut fit_radius = None;
                 if fit {
                     // Home 键的「拉回全景」：与 FitAll 同一套可见包围盒；房间视图里是房间体。
                     let mut min = Vec3::splat(f32::INFINITY);
@@ -2963,11 +2989,18 @@ fn apply_commands(
                             projection.far = projection.far.max(radius * 4.0);
                         }
                         dist = radius * 2.8;
+                        fit_radius = Some(radius);
                         frame_orthographic(&mut projection, radius);
                     }
                 }
                 orbit.focus = focus;
-                orbit.anim = Some(snap_anim(&camera_transform, focus, forward, up, dist));
+                let mut anim = snap_anim(&camera_transform, focus, forward, up, dist);
+                if let Some(radius) = fit_radius {
+                    let mut target = Transform::from_translation(anim.to_pos).with_rotation(anim.to_rot);
+                    view.fit_region(&mut orbit.focus, &mut target, &mut projection, radius);
+                    anim.to_pos = target.translation;
+                }
+                orbit.anim = Some(anim);
             }
             // 导航历史回放：终点就是记下的那份位姿，不再按焦点 / 距离重算——
             // 重算出来的是「朝着同一个转心的另一个机位」，不是人离开时看到的那一幅。
@@ -3081,13 +3114,13 @@ fn apply_commands(
                 ModelAction::Focus(refno) => {
                     if let Some(&(min, max)) = view.bounds.get(&refno) {
                         orbit.anim = None;
-                        frame_bounds(min, max, &mut orbit, &mut camera_transform, &mut projection);
+                        view.frame_visible(min, max, &mut orbit, &mut camera_transform, &mut projection);
                     }
                 }
                 ModelAction::FocusBounds { min_mm, max_mm } => {
                     if let Some((min, max)) = scene_bounds_from_mm(min_mm, max_mm) {
                         orbit.anim = None;
-                        frame_bounds(min, max, &mut orbit, &mut camera_transform, &mut projection);
+                        view.frame_visible(min, max, &mut orbit, &mut camera_transform, &mut projection);
                     }
                 }
                 ModelAction::FocusGroup { refnos } => {
@@ -3102,7 +3135,7 @@ fn apply_commands(
                     // 一个都没加载就不动相机：飞到原点比不动更糟。
                     if min.is_finite() && max.is_finite() {
                         orbit.anim = None;
-                        frame_bounds(min, max, &mut orbit, &mut camera_transform, &mut projection);
+                        view.frame_visible(min, max, &mut orbit, &mut camera_transform, &mut projection);
                     }
                 }
                 ModelAction::Isolate { refnos, matching } => {
@@ -3164,7 +3197,7 @@ fn apply_commands(
                     // 截断关着时一根分支能伸出好几间房。
                     if let Some((min, max)) = view.room_frame_bounds {
                         orbit.anim = None;
-                        frame_bounds(min, max, &mut orbit, &mut camera_transform, &mut projection);
+                        view.frame_visible(min, max, &mut orbit, &mut camera_transform, &mut projection);
                         continue;
                     }
                     let mut min = Vec3::splat(f32::INFINITY);
@@ -3180,7 +3213,7 @@ fn apply_commands(
                     }
                     if min.is_finite() && max.is_finite() {
                         orbit.anim = None;
-                        frame_bounds(min, max, &mut orbit, &mut camera_transform, &mut projection);
+                        view.frame_visible(min, max, &mut orbit, &mut camera_transform, &mut projection);
                     }
                 }
                 ModelAction::ToggleMeasure => {}
@@ -3676,6 +3709,7 @@ fn select_other_deduplicates_submeshes_preserving_depth_and_units() {
 #[cfg(test)]
 pub(crate) fn blank_view() -> View3d {
     View3d {
+        work_area: framing::FULL,
         texture: egui::TextureId::Managed(0),
         size: UVec2::new(16, 16),
         render_scale: 1,
@@ -3699,6 +3733,7 @@ pub(crate) fn blank_view() -> View3d {
         failed_meshes: Vec::new(),
         retrying_meshes: Vec::new(),
         retry_requested: None,
+        retry_paths: HashSet::new(),
         retry_round: RetryRound::default(),
         mesh_retry_events: Vec::new(),
         mesh_progress: None,
@@ -5526,6 +5561,22 @@ mod tests {
             ..entry
         };
         assert!(stale.settling());
+    }
+
+    #[test]
+    fn selected_mesh_retry_deduplicates_shared_files_and_leaves_other_failures_alone() {
+        let mut view = test_view();
+        for (id, name) in [(1, "a"), (2, "a"), (3, "b")] {
+            view.failed_meshes.push(LoadingMesh {
+                refno: RefU64(id),
+                path: format!("meshes://{name}.mesh"),
+                handle: Handle::default(),
+            });
+        }
+        assert!(!view.retry_meshes_for(&HashSet::from([RefU64(4)])));
+        assert!(view.retry_meshes_for(&HashSet::from([RefU64(1), RefU64(2)])));
+        assert_eq!(view.retry_paths, HashSet::from(["meshes://a.mesh".to_owned()]));
+        assert_eq!(view.retry_requested, None);
     }
 
     #[test]

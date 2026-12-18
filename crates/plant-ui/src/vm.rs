@@ -267,6 +267,10 @@ pub struct WorkbenchVm {
     /// 与 `selection_noun` 同源，都由宿主在 `sync_selection_branch` 里算好；无选中时默认
     /// `true`（出「查看」）。
     pub selection_next_visible: bool,
+    /// 实际渲染回执的选集摘要，仅在选择或可见性变化时重算。
+    pub display: SelectionDisplay,
+    /// 当前项目已查询失败或明确查空的范围。消息只含安全的用户文案。
+    pub display_issues: std::collections::HashMap<RefU64, DisplayIssue>,
     /// 命令交互视图。
     pub command: CommandVm,
     /// 标题栏搜索框的查询结果。
@@ -369,6 +373,7 @@ pub enum ModelLoadVm {
         total: usize,
     },
     Success(String),
+    Empty(String),
     Failed(String),
 }
 
@@ -378,6 +383,7 @@ impl ModelLoadVm {
             Self::Resolving(label)
             | Self::Loading { label, .. }
             | Self::Success(label)
+            | Self::Empty(label)
             | Self::Failed(label) => label,
         }
     }
@@ -389,7 +395,7 @@ impl ModelLoadVm {
                 Some((*done as f32 / *total as f32).clamp(0.0, 1.0))
             }
             Self::Loading { .. } => None,
-            Self::Success(_) => Some(1.0),
+            Self::Success(_) | Self::Empty(_) => Some(1.0),
             Self::Failed(_) => Some(1.0),
         }
     }
@@ -1887,4 +1893,182 @@ fn inspecting_a_member_preserves_order_and_shift_anchor() {
     s.set_primary(ids[1]);
     s.toggle(ids[1]);
     assert_eq!(s.primary(), Some(ids[3]));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayIssue {
+    Empty,
+    Offline,
+    Timeout,
+    Unsupported,
+    Denied,
+    Missing,
+    Query,
+    Mesh,
+}
+impl DisplayIssue {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Empty => "此范围没有已生成的模型",
+            Self::Offline => "查询通道已断开，请检查连接",
+            Self::Timeout => "模型查询超时，请检查连接",
+            Self::Unsupported => "当前服务不支持模型查询",
+            Self::Denied => "没有读取此模型的权限",
+            Self::Missing => "找不到此构件，请核对项目和版本",
+            Self::Query => "模型查询失败，请查看日志",
+            Self::Mesh => "模型网格未能完整加载",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Empty => "暂无模型",
+            Self::Mesh => "网格异常",
+            _ => "加载失败",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionDisplay {
+    pub shown: usize,
+    pub hidden: usize,
+    pub partial: usize,
+    pub pending: usize,
+    pub failed: usize,
+    pub first_issue: Option<RefU64>,
+}
+
+impl WorkbenchVm {
+    pub fn selected_issue(&self) -> Option<(RefU64, DisplayIssue)> {
+        let id = self
+            .selection
+            .primary()
+            .filter(|r| self.display_issues.contains_key(r))
+            .or_else(|| {
+                self.display
+                    .first_issue
+                    .filter(|r| self.selection.contains(*r))
+            })?;
+        self.display_issues.get(&id).map(|issue| (id, *issue))
+    }
+    pub fn selected_name(&self) -> String {
+        let Some(id) = self.selection.primary() else {
+            return String::new();
+        };
+        if let PropsVm::Ready(data) | PropsVm::Loading(Some(data)) = &self.props
+            && data.refno == id
+            && !data.name.is_empty()
+        {
+            return data.name.clone();
+        }
+        self.selection_summary
+            .iter()
+            .find(|item| item.refno == id)
+            .map(|item| item.name.clone())
+            .unwrap_or_else(|| id.to_e3d_id())
+    }
+    /// 显隐操作只看实际渲染回执。选择状态、场景里有无其他物体都不能替代它。
+    pub fn show_first(&self) -> bool {
+        self.display.shown < self.selection.len()
+    }
+
+    pub fn selection_status(&self) -> String {
+        let n = self.selection.len();
+        if n == 0 {
+            return "未选中".into();
+        }
+        if self.display.pending > 0 {
+            return "正在加载模型…".into();
+        }
+        if let Some((_, issue)) = self.selected_issue() {
+            return issue.message().into();
+        }
+        if self.display.shown == n {
+            return "已显示".into();
+        }
+        if self.display.hidden == n {
+            return "已隐藏".into();
+        }
+        if self.display.partial > 0 && n == 1 {
+            return "部分可见".into();
+        }
+        if self.display.partial > 0 || self.display.shown > 0 || self.display.hidden > 0 {
+            return format!("已完整显示 {} / {n} 项", self.display.shown);
+        }
+        "未加载".into()
+    }
+
+    pub fn retry_selection(&self) -> Option<crate::Cmd> {
+        self.selected_issue()?;
+        if !self.data_source_ok || self.display.pending > 0 {
+            return None;
+        }
+        let targets = self
+            .selection
+            .iter()
+            .filter(|r| self.display_issues.contains_key(r))
+            .collect::<Vec<_>>();
+        (!targets.is_empty()).then_some(crate::Cmd::RetrySelection(targets))
+    }
+}
+
+#[cfg(test)]
+mod selection_display_tests {
+    use super::*;
+
+    #[test]
+    fn visibility_is_per_selection_even_with_an_existing_scene() {
+        let mut vm = WorkbenchVm::default();
+        assert!(!vm.show_first());
+        vm.selection = Selection::single(RefU64(1));
+        assert!(vm.show_first());
+        assert_eq!(vm.selection_status(), "未加载");
+        vm.display.partial = 1;
+        assert_eq!(vm.selection_status(), "部分可见");
+        vm.display = SelectionDisplay {
+            hidden: 1,
+            ..Default::default()
+        };
+        assert!(vm.show_first());
+        assert_eq!(vm.selection_status(), "已隐藏");
+        vm.display = SelectionDisplay {
+            shown: 1,
+            ..Default::default()
+        };
+        assert!(!vm.show_first());
+        assert_eq!(vm.selection_status(), "已显示");
+        vm.selection.append(RefU64(2));
+        assert!(vm.show_first());
+        assert_eq!(vm.selection_status(), "已完整显示 1 / 2 项");
+        vm.display.shown = 2;
+        assert!(!vm.show_first());
+    }
+
+    #[test]
+    fn retry_uses_only_failed_selected_scopes_and_never_stale_targets() {
+        let mut vm = WorkbenchVm {
+            data_source_ok: true,
+            ..Default::default()
+        };
+        let [a, b, c, d] = [1, 2, 3, 4].map(RefU64);
+        vm.selection = Selection::from_ordered(&[a, b, c]);
+        vm.display_issues.extend([
+            (b, DisplayIssue::Mesh),
+            (c, DisplayIssue::Empty),
+            (d, DisplayIssue::Timeout),
+        ]);
+        vm.display.first_issue = Some(b);
+        assert_eq!(vm.selected_issue(), Some((c, DisplayIssue::Empty)));
+        assert!(matches!(vm.retry_selection(),Some(crate::Cmd::RetrySelection(ids)) if ids==[b,c]));
+        vm.display.pending = 1;
+        assert!(vm.retry_selection().is_none());
+        assert_eq!(vm.selection_status(), "正在加载模型…");
+        vm.display.pending = 0;
+        vm.selection = Selection::single(a);
+        assert!(vm.selected_issue().is_none() && vm.retry_selection().is_none());
+        vm.selection = Selection::single(d);
+        vm.data_source_ok = false;
+        assert!(vm.retry_selection().is_none());
+    }
 }

@@ -1,7 +1,9 @@
 //! Workspaces share the command catalogue. Tabs, order, size and visibility
 //! are independent. Previewing a command never changes the stored tab.
+mod icons;
 mod layout;
-use super::Pane;
+use super::{LayoutAction, LayoutPreset, Pane, current_layout, layout_action};
+use crate::settings::shortcuts::{Action, Bindings};
 use crate::{
     Cmd, IsolateMatching, ModelAction,
     style::{
@@ -11,16 +13,23 @@ use crate::{
     vm::WorkbenchVm,
 };
 use egui::{
-    Align, Align2, Button, FontId, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke,
-    StrokeKind, Ui, pos2, vec2,
+    Align, Align2, Button, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 use layout::{Mode, Plan};
-use crate::settings::shortcuts::{Action, Bindings};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) enum Tool {
+    Select,
+    Reveal,
+    MorePanels,
+    Floating,
+    Docked,
+    Hybrid,
+    Classic,
+    Reset,
     Browse,
     RoomTree,
     SpatialQuery,
@@ -59,13 +68,35 @@ pub(super) enum Tool {
     Help,
 }
 
+// 已持久化的页签下标与顺序不变。视图页是跨页工具的组合。
+const VIEW: usize = 1;
+const VIEW_MENU: &[Tool] = &[Tool::Fit, Tool::Projection, Tool::Stats, Tool::Classic];
 const TABS: [&str; 6] = ["模型", "视图", "测量", "数据", "提资", "管理"];
 const SPACES: [&str; 3] = ["三维设计", "模型审查", "数据管理"];
 const GROUPS: [&[Tool]; 6] = {
     use Tool::*;
     [
         &[Browse, RoomTree, Pbs, Spool, Show, Hide, Focus, Properties],
-        &[Fit, Projection, SpatialQuery, Isolate, All, HideAll, Stats],
+        &[
+            Select,
+            Focus,
+            Reveal,
+            Show,
+            Hide,
+            Isolate,
+            All,
+            HideAll,
+            Distance,
+            SpatialQuery,
+            Dimensions,
+            Browse,
+            Properties,
+            MorePanels,
+            Floating,
+            Hybrid,
+            Docked,
+            Reset,
+        ],
         &[Distance, Dimensions, ClearDimensions, Rooms],
         &[Refresh, Update, Tasks, Jobs, Records, Holes, Import],
         &[Publish, Check, Manual],
@@ -73,10 +104,51 @@ const GROUPS: [&[Tool]; 6] = {
     ]
 };
 
+enum Intent {
+    App(Cmd),
+    Layout(LayoutAction),
+    MorePanels,
+}
+
+fn catalogue() -> impl Iterator<Item = Tool> {
+    GROUPS
+        .iter()
+        .enumerate()
+        .flat_map(|(group, tools)| {
+            tools
+                .iter()
+                .copied()
+                .filter(move |tool| *tool != Tool::MorePanels && tool.group() == group)
+        })
+        .chain(VIEW_MENU.iter().copied())
+}
+
 impl Tool {
+    fn intent(self, vm: &WorkbenchVm) -> Result<Intent, &'static str> {
+        let action = match self {
+            Self::Select => LayoutAction::Select,
+            Self::Floating => LayoutAction::Apply(LayoutPreset::Floating),
+            Self::Hybrid => LayoutAction::Apply(LayoutPreset::Hybrid),
+            Self::Docked => LayoutAction::Apply(LayoutPreset::Docked),
+            Self::Reset => LayoutAction::Reset,
+            Self::Classic => LayoutAction::ToggleClassic,
+            Self::MorePanels => return Ok(Intent::MorePanels),
+            _ => return self.command(vm).map(Intent::App),
+        };
+        Ok(Intent::Layout(action))
+    }
+
     fn matches_query(self, vm: &WorkbenchVm, query: &str) -> bool {
         use Tool::*;
         let aliases = match self {
+            Select => "select 普通选择 结束测距",
+            Reveal => "reveal tree 树定位",
+            MorePanels => "panels 工具",
+            Floating => "floating 布局 双悬浮",
+            Docked => "dock 布局 紧凑双停靠",
+            Hybrid => "hybrid 布局 混合",
+            Classic => "经典 旧版 新版 工作台 经典布局 返回新版 切换 classic legacy",
+            Reset => "reset 布局 恢复默认",
             Browse => "tree browser 浏览器",
             RoomTree => "room 房间",
             SpatialQuery => "spatial nearby 空间查询 范围 周边物项 相交房间 净距",
@@ -126,14 +198,25 @@ impl Tool {
     }
 
     fn group(self) -> usize {
-        GROUPS
-            .iter()
-            .position(|items| items.contains(&self))
-            .unwrap_or(0)
+        match self {
+            Self::Distance | Self::Dimensions => 2,
+            _ => GROUPS
+                .iter()
+                .position(|items| items.contains(&self))
+                .unwrap_or(VIEW),
+        }
     }
     pub(super) fn label(self, vm: &WorkbenchVm) -> (&'static str, &'static str) {
         use Tool::*;
         match self {
+            Select => (ph::CURSOR, "选择"),
+            Reveal => (ph::TREE_VIEW, "在树中显示"),
+            MorePanels => (ph::SQUARES_FOUR, "更多"),
+            Floating => (ph::LAYOUT, "悬浮"),
+            Hybrid => (ph::SIDEBAR_SIMPLE, "混合"),
+            Classic => (ph::LAYOUT, "经典布局"),
+            Docked => (ph::SPLIT_VERTICAL, "停靠"),
+            Reset => (ph::ARROW_COUNTER_CLOCKWISE, "重置"),
             Browse => (ph::TREE_STRUCTURE, "模型树"),
             RoomTree => (ph::TREE_VIEW, "房间树"),
             SpatialQuery => (ph::BOUNDING_BOX, "空间查询"),
@@ -212,8 +295,30 @@ impl Tool {
         }
         self.label(vm).1.to_owned()
     }
-    fn pressed(self, vm: &WorkbenchVm) -> bool {
+    fn action_label(self, vm: &WorkbenchVm, ctx: &egui::Context) -> String {
         match self {
+            Self::Classic if current_layout(ctx).1 => "返回新版布局".into(),
+            Self::Classic => "切换到经典布局".into(),
+            Self::Hybrid => "混合布局".into(),
+            _ => self.display_name(vm),
+        }
+    }
+
+    fn pressed(self, vm: &WorkbenchVm, ctx: &egui::Context) -> bool {
+        let (layout, classic) = current_layout(ctx);
+        match self {
+            Self::Select => {
+                !vm.measuring
+                    && !vm.hole_picking
+                    && vm.room_range.picking.is_none()
+                    && !ctx
+                        .data(|m| m.get_temp::<bool>(egui::Id::unique("wb-navigation-active")))
+                        .unwrap_or_default()
+            }
+            Self::Floating => !classic && layout == LayoutPreset::Floating,
+            Self::Hybrid => !classic && layout == LayoutPreset::Hybrid,
+            Self::Classic => classic,
+            Self::Docked => !classic && layout == LayoutPreset::Docked,
             Self::Isolate => vm.isolated,
             Self::Distance => vm.measuring,
             Self::Stats => vm.view3d.as_ref().is_some_and(|v| v.stats.is_some()),
@@ -245,6 +350,14 @@ impl Tool {
     fn hint(self) -> &'static str {
         use Tool::*;
         match self {
+            Select => "回到普通选择模式",
+            Reveal => "展开主选对象的祖先并滚动到目标，保留当前镜头",
+            MorePanels => "打开浏览、测量或任务面板",
+            Floating => "模型树与属性在画布上悬浮",
+            Docked => "左右停靠模型树与属性，显示紧凑功能区",
+            Hybrid => "左侧模型树悬浮，右侧属性停靠",
+            Classic => "按工作空间分别保存新版和经典布局，保留顶部功能区",
+            Reset => "恢复当前工作空间的默认布局",
             Browse => "切换到模型树，可筛选已加载节点",
             RoomTree => "按房间浏览构件与空间",
             SpatialQuery => "按坐标、构件或管道中心线查询周边物项",
@@ -252,7 +365,7 @@ impl Tool {
             Spool => "按管段浏览",
             Show => "显示选中对象的模型",
             Hide => "隐藏所有选中的构件",
-            Focus => "在模型树中定位主选对象",
+            Focus => "调整相机，定位主选对象",
             Properties => "查看选中对象的属性",
             Isolate => "切换隔离状态，Esc 不会退出隔离",
             Fit => "调整相机以容纳当前模型",
@@ -318,6 +431,10 @@ impl Tool {
             return Err("请先连接数据源");
         }
         Ok(match self {
+            Reveal => Cmd::RevealTree(target.ok_or("请先选择对象")?),
+            Select | MorePanels | Floating | Docked | Hybrid | Classic | Reset => {
+                return Err("请从工作台执行");
+            }
             Browse => Cmd::FocusPane(Pane::ModelTree),
             RoomTree => Cmd::FocusPane(Pane::RoomTree),
             SpatialQuery => Cmd::FocusPane(Pane::SpatialQuery),
@@ -418,7 +535,7 @@ impl Default for Preferences {
             mode: Mode::Expanded,
             expanded_mode: Mode::Expanded,
             workspace: 0,
-            tabs: [0, 1, 3],
+            tabs: [VIEW; 3],
             groups: Default::default(),
             favorites: vec![
                 Tool::Fit,
@@ -530,6 +647,7 @@ pub(super) struct State {
     views_shown: bool,
     // F8 changes only the live presentation, even when other preferences are saved.
     focus_mode: Option<Mode>,
+    docked: bool,
     // Temporary overrides never replace the saved desktop Ribbon mode.
     short_mode: Option<Mode>,
     open: bool,
@@ -577,7 +695,9 @@ impl State {
                 if let Some(order) = tab.order.as_mut() {
                     let mut seen = Vec::new();
                     order.retain(|tool| {
-                        if tool.group() != i || seen.contains(tool) {
+                        if !(GROUPS[i].contains(tool) || i == VIEW && VIEW_MENU.contains(tool))
+                            || seen.contains(tool)
+                        {
                             return false;
                         }
                         seen.push(*tool);
@@ -754,8 +874,27 @@ impl State {
             );
         }
     }
+    pub(super) fn sync_layout(&mut self, ctx: &egui::Context) {
+        let (preset, classic) = current_layout(ctx);
+        self.docked = !classic && preset == LayoutPreset::Docked;
+    }
+
     pub(super) fn height(&self, d: Density) -> f32 {
-        d.px(30.) + d.px(self.mode().height())
+        let total = match self.mode() {
+            Mode::Tabs => 30.,
+            Mode::Compact => 76.,
+            Mode::Expanded if self.docked => 92.,
+            Mode::Expanded => 118.,
+        };
+        d.px(total) - 1.
+    }
+
+    pub(super) fn inset(&self, d: Density) -> f32 {
+        if self.mode() == Mode::Expanded && !self.docked {
+            d.px(6.)
+        } else {
+            0.
+        }
     }
 
     pub(super) fn focused(&self) -> bool {
@@ -825,13 +964,175 @@ impl State {
         self.changed = true;
     }
 
+    pub(super) fn workspace_button(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        t: &Tokens,
+        d: Density,
+        vm: &WorkbenchVm,
+        cmds: &mut Vec<Cmd>,
+    ) {
+        let current = self.prefs.workspace;
+        let resp = ui.interact(rect, ui.scope_id().with("workspace"), Sense::click());
+        let menu = egui::Popup::menu(&resp);
+        let hover = resp.hovered() || menu.is_open();
+        let tall = rect.height() > d.px(60.);
+        let named = rect.width() > d.px(75.);
+        let p = ui.painter();
+        let radius = if self.inset(d) > 0. { 8. } else { 0. };
+        p.rect(
+            rect,
+            radius,
+            if hover { t.bg_hover } else { t.bg_panel },
+            Stroke::new(1., if resp.has_focus() { t.accent } else { t.border }),
+            StrokeKind::Inside,
+        );
+        if tall {
+            p.rect_filled(
+                Rect::from_min_size(
+                    rect.left_top() + vec2(d.px(9.), 1.),
+                    vec2(rect.width() - 2. * d.px(9.), d.px(3.)),
+                ),
+                2.,
+                t.accent,
+            );
+            icons::paint(
+                p,
+                Tool::Isolate,
+                ph::CUBE,
+                rect.center() - vec2(0., if named { d.px(13.) } else { 0. }),
+                d,
+                if named { 31. } else { 22. },
+                t,
+                true,
+                false,
+            );
+        }
+        if named || !tall {
+            let label = if named {
+                format!("{} {}", SPACES[current], ph::CARET_DOWN)
+            } else {
+                ph::CUBE.to_owned()
+            };
+            p.text(
+                rect.center() + vec2(0., if tall { d.px(19.) } else { 0. }),
+                Align2::CENTER_CENTER,
+                label,
+                Font::strong(d),
+                t.text_primary,
+            );
+        }
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                ui.is_enabled(),
+                format!("{} · 工作空间与布局", SPACES[current]),
+            )
+        });
+        resp.on_hover_text(format!("{} · 工作空间、命名视图与布局", SPACES[current]));
+        menu.show(|ui| {
+            for (i, title) in SPACES.iter().enumerate() {
+                if ui.selectable_label(current == i, *title).clicked() {
+                    self.context_tab = None;
+                    self.prefs.workspace = i;
+                    self.changed = true;
+                    ui.close();
+                }
+            }
+            ui.separator();
+            egui::containers::menu::SubMenuButton::new("命名视图")
+                .config(
+                    egui::containers::menu::MenuConfig::new()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                )
+                .ui(ui, |ui| self.named_views(ui, vm, cmds));
+            self.layout_menu(ui, vm, cmds);
+        });
+    }
+
+    fn layout_menu(&mut self, ui: &mut Ui, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+        ui.separator();
+        self.section_menu(
+            ui,
+            &[Tool::Floating, Tool::Hybrid, Tool::Docked, Tool::Reset],
+            vm,
+            cmds,
+        );
+        ui.separator();
+        self.section_menu(ui, &[Tool::Classic], vm, cmds);
+    }
+
+    fn compact_menu(&mut self, ui: &mut Ui, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+        use Tool::*;
+        ui.set_min_width(140.);
+        ui.spacing_mut().interact_size.y = 32.;
+        self.section_menu(ui, &[Browse, Properties, Distance, SpatialQuery], vm, cmds);
+        ui.separator();
+        for (name, tools) in [
+            (
+                "对象与可见性",
+                &[Select, Focus, Reveal, Show, Hide, Isolate, All, HideAll][..],
+            ),
+            ("浏览与空间", &[RoomTree, Pbs, Spool, Rooms, Holes][..]),
+            (
+                "视图与尺寸",
+                &[Fit, Projection, Stats, Dimensions, ClearDimensions][..],
+            ),
+            ("任务与诊断", &[Tasks, Jobs, Records, Console, Logs][..]),
+        ] {
+            ui.menu_button(name, |ui| self.section_menu(ui, tools, vm, cmds));
+        }
+        ui.menu_button("布局", |ui| self.layout_menu(ui, vm, cmds));
+    }
+
+    fn more_panels(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        d: Density,
+        vm: &WorkbenchVm,
+        cmds: &mut Vec<Cmd>,
+    ) {
+        use Tool::*;
+        let groups: &[(&str, &[Tool])] = &[
+            (
+                "浏览与空间",
+                &[RoomTree, Pbs, Spool, Rooms, SpatialQuery, Holes],
+            ),
+            (
+                "视图与尺寸",
+                &[Fit, Projection, Stats, Dimensions, ClearDimensions],
+            ),
+            ("任务与诊断", &[Tasks, Jobs, Records, Console, Logs]),
+        ];
+        ui.set_min_width(d.px(178.));
+        egui::ScrollArea::vertical()
+            .max_height(
+                (ui.ctx().content_rect().height() - d.px(48.)).clamp(d.px(104.), d.px(560.)),
+            )
+            .show(ui, |ui| {
+                for (i, &(label, tools)) in groups.iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    ui.label(
+                        RichText::new(label)
+                            .font(Font::meta_strong(d))
+                            .color(t.text_secondary),
+                    );
+                    self.section_menu(ui, tools, vm, cmds);
+                }
+            });
+    }
+
     pub(super) fn tabs(
         &mut self,
         ui: &mut Ui,
         t: &Tokens,
         d: Density,
         vm: &WorkbenchVm,
-        _cmds: &mut Vec<Cmd>,
+        cmds: &mut Vec<Cmd>,
     ) {
         if !std::mem::take(&mut self.views_shown) {
             self.delete_view = None;
@@ -840,49 +1141,19 @@ impl State {
         if self.context_tab != contextual {
             self.context_tab = None;
         }
-        let space = self.prefs.workspace;
-        let narrow = ui.available_width() < d.px(503.);
+        let narrow = ui.available_width() < d.px(590.);
         ui.spacing_mut().item_spacing.x = d.px(3.);
-        let ws = if narrow {
-            ph::CUBE.to_string()
-        } else {
-            format!("{}  {}", ph::CUBE, SPACES[space])
-        };
-        ui.menu_button(
-            RichText::new(ws)
-                .font(Font::strong(d))
-                .color(t.text_primary),
-            |ui| {
-                for (i, title) in SPACES.iter().enumerate() {
-                    if ui.selectable_label(space == i, *title).clicked() {
-                        self.context_tab = None;
-                        self.prefs.workspace = i;
-                        self.changed = true;
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                egui::containers::menu::SubMenuButton::new("命名视图")
-                    .config(
-                        egui::containers::menu::MenuConfig::new()
-                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
-                    )
-                    .ui(ui, |ui| self.named_views(ui, vm, _cmds));
-                if ui.button("恢复当前空间布局").clicked() {
-                    _cmds.push(Cmd::ResetWorkbenchLayout);
-                    ui.close();
-                }
-            },
-        )
-        .response
-        .on_hover_text("工作空间、命名视图与布局");
         let tab_w = d.px(if narrow { 39. } else { 56. });
         if ui.available_width()
-            >= 6. * (tab_w + d.px(3.)) + d.px(if contextual.is_some() { 160. } else { 87. })
+            >= 6. * (tab_w + d.px(3.)) + d.px(if contextual.is_some() { 256. } else { 192. })
         {
-            for (i, title) in TABS.iter().enumerate() {
+            for i in [VIEW, 0, 2, 3, 4, 5] {
+                let title = TABS[i];
                 let on = self.active() == i && self.context_tab.is_none();
                 let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, d.px(28.)), Sense::click());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), on, title)
+                });
                 let painter = ui.painter();
                 if on || resp.hovered() {
                     painter.rect_filled(
@@ -894,7 +1165,7 @@ impl State {
                 painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
-                    *title,
+                    title,
                     if on { Font::strong(d) } else { Font::label(d) },
                     if on { t.accent } else { t.text_secondary },
                 );
@@ -911,6 +1182,22 @@ impl State {
                     self.switch_tab(i);
                 }
                 resp.on_hover_text("单击切换工具，双击折叠或展开功能区");
+                if i == 2
+                    && ui
+                        .add_sized(
+                            [d.px(80.), d.px(26.)],
+                            Button::new(
+                                RichText::new("空间查询")
+                                    .font(Font::label(d))
+                                    .color(t.text_secondary),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("打开空间查询面板")
+                        .clicked()
+                {
+                    self.invoke(ui.ctx(), Tool::SpatialQuery, vm, cmds);
+                }
             }
         } else {
             let title = self
@@ -927,6 +1214,8 @@ impl State {
                     }
                     ui.separator();
                 }
+                self.section_menu(ui, &[Tool::SpatialQuery], vm, cmds);
+                ui.separator();
                 for (i, title) in TABS.iter().enumerate() {
                     if ui
                         .selectable_label(self.context_tab.is_none() && self.active() == i, *title)
@@ -939,7 +1228,7 @@ impl State {
             });
         }
         if let Some(tab) = contextual
-            && ui.available_width() > d.px(131.)
+            && ui.available_width() > d.px(167.)
         {
             let label = RichText::new(tab.title())
                 .font(Font::strong(d))
@@ -966,12 +1255,23 @@ impl State {
                 self.toggle_fold();
             }
             let hint = vm.shortcuts.label(Action::Commands);
+            let button = if ui.available_width() > d.px(166.) {
+                Button::new(
+                    RichText::new(format!("{}   搜索命令", ph::MAGNIFYING_GLASS))
+                        .color(t.text_secondary)
+                        .font(Font::body(d)),
+                )
+                .shortcut_text(&hint)
+                .fill(t.bg_input)
+                .stroke(Stroke::new(1., t.border))
+                .min_size(vec2(d.px(154.), d.px(23.)))
+            } else if ui.available_width() > d.px(55.) {
+                Button::new("命令").frame(false)
+            } else {
+                Button::new(ph::MAGNIFYING_GLASS).frame(false)
+            };
             let r = ui
-                .button(if ui.available_width() > d.px(110.) && hint.len() < 5 {
-                    format!("命令   {hint}")
-                } else {
-                    "命令".to_owned()
-                })
+                .add(button)
                 .on_hover_text(format!("收藏与最近命令  {hint}"));
             if r.clicked() {
                 self.summon(r.rect.left_bottom());
@@ -979,9 +1279,13 @@ impl State {
         });
     }
 
-    fn invoke(&mut self, tool: Tool, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
-        if let Ok(cmd) = tool.command(vm) {
-            cmds.push(cmd);
+    fn invoke(&mut self, ctx: &egui::Context, tool: Tool, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+        if let Ok(intent) = tool.intent(vm) {
+            match intent {
+                Intent::App(cmd) => cmds.push(cmd),
+                Intent::Layout(action) => layout_action(ctx, action),
+                Intent::MorePanels => return,
+            }
             self.prefs.record(tool);
             self.changed = true;
             self.open = false;
@@ -991,17 +1295,43 @@ impl State {
 
     fn section_menu(&mut self, ui: &mut Ui, tools: &[Tool], vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
         for &tool in tools {
+            if tool == Tool::MorePanels {
+                self.section_menu(
+                    ui,
+                    &[
+                        Tool::RoomTree,
+                        Tool::Pbs,
+                        Tool::Spool,
+                        Tool::Rooms,
+                        Tool::Holes,
+                        Tool::Tasks,
+                        Tool::Jobs,
+                        Tool::Records,
+                        Tool::Console,
+                        Tool::Logs,
+                    ],
+                    vm,
+                    cmds,
+                );
+                continue;
+            }
             let icon = tool.label(vm).0;
-            let label = tool.display_name(vm);
-            let check = tool.command(vm);
-            let btn = Button::new(format!("{icon}   {label}")).selected(tool.pressed(vm));
+            let label = tool.action_label(vm, ui.ctx());
+            let check = tool.intent(vm);
+            let mut btn =
+                Button::new(format!("{icon}   {label}")).selected(tool.pressed(vm, ui.ctx()));
+            if let Some(key) = tool.binding() {
+                btn = btn.shortcut_text(vm.shortcuts.label(key));
+            }
             let resp = ui.add_enabled(check.is_ok(), btn);
             if resp.clicked() {
-                self.invoke(tool, vm, cmds);
+                self.invoke(ui.ctx(), tool, vm, cmds);
                 ui.close();
             }
             if let Err(reason) = check {
                 resp.on_disabled_hover_text(reason);
+            } else {
+                resp.on_hover_text(tool.hint());
             }
         }
     }
@@ -1022,7 +1352,10 @@ impl State {
         ui.separator();
         ui.label("拖动排序，右键收藏");
         let tab = &mut self.prefs.groups[space][group];
-        for &tool in GROUPS[group] {
+        for &tool in GROUPS[group]
+            .iter()
+            .chain(if group == VIEW { VIEW_MENU } else { &[] })
+        {
             let mut visible = tab.items(group).contains(&tool);
             if ui.checkbox(&mut visible, tool.label(vm).1).changed() {
                 let mut order = tab.items(group).to_vec();
@@ -1046,13 +1379,14 @@ impl State {
 
     fn context(&mut self, ui: &mut Ui, group: usize, tool: Tool) {
         let fav = self.prefs.favorites.contains(&tool);
-        if ui
-            .button(if fav {
-                "取消收藏"
-            } else {
-                "添加到收藏"
-            })
-            .clicked()
+        if tool != Tool::MorePanels
+            && ui
+                .button(if fav {
+                    "取消收藏"
+                } else {
+                    "添加到收藏"
+                })
+                .clicked()
         {
             self.prefs.favorite(tool);
             self.changed = true;
@@ -1105,15 +1439,21 @@ impl State {
         let large = tab.large;
         let mode = self.mode();
         let compact = mode == Mode::Compact;
-        let size = vec2(ui.available_width(), d.px(mode.height()));
+        let size = ui.available_size();
         let (row, _) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter().clone();
         let scale = d.scale();
         let available = (row.width() / scale - 48.).max(0.);
-        let plan = Plan::fit(&items, available, mode, large);
+        let plan = Plan::fit(
+            &items,
+            contextual.is_none() && group == VIEW,
+            available,
+            mode,
+            large,
+        );
         let mut left = row.left();
         let gap = layout::GAP * scale;
-        let button_h = d.px(if compact { 36. } else { 60. });
+        let button_h = row.height() - d.px(if compact { 10. } else { 22. });
         let top = row.top() + d.px(if compact { 5. } else { 3. });
         let hot = self.preview;
         for (ix, panel) in plan.panels[..plan.shown].iter().enumerate() {
@@ -1137,10 +1477,18 @@ impl State {
                         ui.scope_id().with(("ribbon-tool", group, tool)),
                         Sense::click_and_drag(),
                     );
-                    let cmd = tool.command(vm);
+                    let cmd = tool.intent(vm);
                     let icon = tool.label(vm).0;
-                    let name = tool.display_name(vm);
-                    let active = hot == Some(tool) || tool.pressed(vm);
+                    let name = tool.action_label(vm, ui.ctx());
+                    let active = hot == Some(tool) || tool.pressed(vm, ui.ctx());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            ui.is_enabled() && cmd.is_ok(),
+                            active,
+                            &name,
+                        )
+                    });
                     let hover = resp.hovered() && cmd.is_ok();
                     let fg = if cmd.is_err() {
                         t.text_muted
@@ -1170,37 +1518,46 @@ impl State {
                     let icon_at = if compact {
                         rect.center()
                     } else {
-                        pos2(rect.center().x, rect.top() + d.px(18.))
+                        pos2(rect.center().x, rect.top() + rect.height() * 0.32)
                     };
-                    let icon_size = match (compact, large) {
-                        (true, true) => 25.,
-                        (true, false) => 20.,
-                        (false, true) => 30.,
-                        (false, false) => 25.,
-                    };
-                    let icon_color = if cmd.is_err() {
-                        t.text_muted
-                    } else if active || hover {
-                        t.accent
+                    let icon_size = if compact || self.docked {
+                        if large { 23. } else { 20. }
+                    } else if large {
+                        28.
                     } else {
-                        tool.ink(t)
+                        24.
                     };
-                    p.text(
-                        icon_at,
-                        Align2::CENTER_CENTER,
+                    icons::paint(
+                        &p,
+                        tool,
                         icon,
-                        FontId::proportional(d.px(icon_size)),
-                        icon_color,
+                        icon_at,
+                        d,
+                        icon_size,
+                        t,
+                        cmd.is_ok(),
+                        active || hover,
                     );
                     if !compact {
                         let full = panel_width_fits(&p, &name, rect.width() - 4., d);
-                        let label = if full {
+                        let label = if tool == Tool::Classic && current_layout(ui.ctx()).1 {
+                            "返回新版"
+                        } else if tool == Tool::Distance && !vm.measuring {
+                            "测量"
+                        } else if matches!(tool, Tool::Show | Tool::Hide) && vm.selection.len() <= 1
+                        {
+                            tool.short_label(tool.label(vm).1)
+                        } else if full {
                             &name
                         } else {
                             tool.short_label(tool.label(vm).1)
                         };
-                        p.text(
-                            pos2(rect.center().x, rect.bottom() - d.px(14.)),
+                        let label_painter = p.with_clip_rect(rect.intersect(p.clip_rect()));
+                        label_painter.text(
+                            pos2(
+                                rect.center().x,
+                                rect.bottom() - d.px(if self.docked { 9. } else { 11. }),
+                            ),
                             Align2::CENTER_CENTER,
                             label,
                             Font::body(d),
@@ -1238,24 +1595,26 @@ impl State {
                             rect.right_top() + vec2(-3., 3.),
                             Align2::RIGHT_TOP,
                             ph::STAR,
-                            FontId::proportional(d.px(10.)),
+                            Font::icon(d, 10.),
                             t.text_secondary,
                         );
                     }
-                    if resp.clicked() && cmd.is_ok() {
-                        self.invoke(tool, vm, cmds);
+                    if tool == Tool::MorePanels {
+                        egui::Popup::menu(&resp).show(|ui| self.more_panels(ui, t, d, vm, cmds));
+                    } else if resp.clicked() && cmd.is_ok() {
+                        self.invoke(ui.ctx(), tool, vm, cmds);
                     }
                     if contextual.is_none() {
                         resp.dnd_set_drag_payload(tool);
                         if resp
                             .dnd_hover_payload::<Tool>()
-                            .is_some_and(|src| *src != tool && src.group() == group)
+                            .is_some_and(|src| *src != tool && items.contains(src.as_ref()))
                         {
                             p.vline(rect.left(), rect.y_range(), Stroke::new(2., t.accent));
                         }
                         if let Some(src) = resp.dnd_release_payload::<Tool>()
                             && *src != tool
-                            && src.group() == group
+                            && items.contains(src.as_ref())
                         {
                             self.prefs.groups[self.prefs.workspace][group]
                                 .reorder(group, *src, tool);
@@ -1313,42 +1672,83 @@ impl State {
                 {
                     p.rect_filled(label_rect, 4., t.bg_hover);
                 }
-                if panel.folded && !compact {
+                let stacked = panel.folded && !compact && bounds.height() >= d.px(48.);
+                if stacked {
                     p.text(
                         pos2(bounds.center().x, bounds.top() + d.px(19.)),
                         Align2::CENTER_CENTER,
                         panel.tools[0].label(vm).0,
-                        FontId::proportional(d.px(23.)),
+                        Font::icon(d, 23.),
                         t.accent,
                     );
                 }
-                let y = if panel.folded && !compact {
+                let y = if stacked {
                     bounds.bottom() - d.px(12.)
                 } else {
                     label_rect.center().y
                 };
-                let show_arrow = width > d.px(11. * panel.title.chars().count() as f32 + 19.);
+                let title = if panel.title == "布局" {
+                    match (current_layout(ui.ctx()), width < d.px(90.)) {
+                        ((_, true), _) => "经典布局",
+                        ((LayoutPreset::Floating, _), true) => "悬浮布局",
+                        ((LayoutPreset::Docked, _), true) => "停靠布局",
+                        ((LayoutPreset::Hybrid, _), true) => "混合布局",
+                        ((LayoutPreset::Floating, _), _) => "布局 · 悬浮",
+                        ((LayoutPreset::Docked, _), _) => "布局 · 停靠",
+                        ((LayoutPreset::Hybrid, _), _) => "布局 · 混合",
+                    }
+                } else {
+                    panel.title
+                };
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title)
+                });
+                let show_arrow = width > d.px(11. * title.chars().count() as f32 + 19.);
                 p.text(
                     pos2(
                         label_rect.center().x - if show_arrow { d.px(6.) } else { 0. },
                         y,
                     ),
                     Align2::CENTER_CENTER,
-                    panel.title,
+                    title,
                     Font::meta(d),
                     t.text_secondary,
                 );
                 if show_arrow {
-                    let half = d.px(5.5 * panel.title.chars().count() as f32);
+                    let half = d.px(5.5 * title.chars().count() as f32);
                     p.text(
                         pos2(label_rect.center().x + half + d.px(2.), y),
                         Align2::CENTER_CENTER,
                         ph::CARET_DOWN,
-                        FontId::proportional(d.px(10.)),
+                        Font::icon(d, 10.),
                         t.text_secondary,
                     );
                 }
-                popup.show(|ui| self.section_menu(ui, panel.tools, vm, cmds));
+                popup.show(|ui| match panel.title {
+                    "布局" => self.layout_menu(ui, vm, cmds),
+                    "分析" => self.section_menu(
+                        ui,
+                        &[
+                            Tool::Distance,
+                            Tool::SpatialQuery,
+                            Tool::Dimensions,
+                            Tool::ClearDimensions,
+                        ],
+                        vm,
+                        cmds,
+                    ),
+                    "对象" => self.section_menu(
+                        ui,
+                        &[Tool::Select, Tool::Focus, Tool::Reveal, Tool::Fit],
+                        vm,
+                        cmds,
+                    ),
+                    "面板" => {
+                        self.section_menu(ui, &[Tool::Browse, Tool::Properties], vm, cmds);
+                        self.more_panels(ui, t, d, vm, cmds);
+                    }
+                    _ => self.section_menu(ui, panel.tools, vm, cmds),
+                });
             }
             left += width + gap;
         }
@@ -1360,13 +1760,25 @@ impl State {
             let response = ui
                 .put(
                     rect,
-                    Button::new(RichText::new("»").size(d.px(20.))).frame(false),
+                    Button::new(RichText::new("更多").font(Font::label(d))).frame(false),
                 )
                 .on_hover_text("更多工具组");
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "更多工具组")
+            });
+            let compact_view = group == VIEW && contextual.is_none() && row.width() < d.px(590.);
             egui::Popup::menu(&response).show(|ui| {
+                if compact_view {
+                    self.compact_menu(ui, vm, cmds);
+                    return;
+                }
                 for panel in &plan.panels[plan.shown..] {
                     ui.label(RichText::new(panel.title).color(t.text_secondary));
-                    self.section_menu(ui, panel.tools, vm, cmds);
+                    if panel.title == "布局" {
+                        self.layout_menu(ui, vm, cmds);
+                    } else {
+                        self.section_menu(ui, panel.tools, vm, cmds);
+                    }
                 }
             });
             left += layout::MORE * scale;
@@ -1388,7 +1800,8 @@ impl State {
         let button = ui
             .put(
                 customize,
-                Button::new(RichText::new(ph::SLIDERS_HORIZONTAL).size(d.px(18.))).frame(false),
+                Button::new(RichText::new(ph::SLIDERS_HORIZONTAL).font(Font::icon(d, 18.)))
+                    .frame(false),
             )
             .on_hover_text("自定义功能区");
         egui::Popup::menu(&button).show(|ui| self.customize(ui, group, vm));
@@ -1423,7 +1836,7 @@ impl State {
                 )
                 .clicked()
             {
-                self.invoke(Tool::Update, vm, cmds);
+                self.invoke(ui.ctx(), Tool::Update, vm, cmds);
             }
         }
     }
@@ -1473,9 +1886,7 @@ impl State {
                     r.request_focus();
                 }
                 let needle = self.filter.trim().to_lowercase();
-                let results: Vec<_> = GROUPS
-                    .iter()
-                    .flat_map(|g| g.iter().copied())
+                let results: Vec<_> = catalogue()
                     .filter(|tool| tool.matches_query(vm, &needle))
                     .collect();
                 let mut groups = if needle.is_empty() {
@@ -1505,7 +1916,7 @@ impl State {
                 let available: Vec<_> = groups
                     .iter()
                     .flat_map(|(_, tools)| tools.iter().copied())
-                    .filter(|tool| tool.command(vm).is_ok())
+                    .filter(|tool| tool.intent(vm).is_ok())
                     .collect();
                 let len = available.len();
                 let step = ui.input_mut(|i| {
@@ -1553,9 +1964,9 @@ impl State {
                             for tool in items {
                                 ui.horizontal(|ui| {
                                     let icon = tool.label(vm).0;
-                                    let name = tool.display_name(vm);
+                                    let name = tool.action_label(vm, ui.ctx());
                                     let fav = self.prefs.favorites.contains(&tool);
-                                    let enabled = tool.command(vm);
+                                    let enabled = tool.intent(vm);
                                     let active = enabled.is_ok() && self.cursor == index;
                                     let r = ui.add_sized(
                                         [d.px(208.), d.px(25.)],
@@ -1585,7 +1996,7 @@ impl State {
                                     }
                                     if enabled.is_ok() {
                                         if r.clicked() || (enter && active) {
-                                            self.invoke(tool, vm, cmds);
+                                            self.invoke(ui.ctx(), tool, vm, cmds);
                                         }
                                         index += 1;
                                     } else if let Err(reason) = enabled {
@@ -1773,11 +2184,11 @@ mod tests {
     fn ribbon_mode_round_trips_and_folded_tabs_reopen_in_the_previous_mode() {
         let mut s = State::new(Preferences::default());
         let d = Density::Standard;
-        assert_eq!(s.height(d), 116.);
+        assert_eq!(d.title_bar_h() + s.height(d) + 2., 154.);
         s.set_mode(Mode::Compact);
-        assert_eq!(s.height(d), 76.);
+        assert_eq!(s.height(d) + 1., 76.);
         s.toggle_fold();
-        assert_eq!(s.height(d), 30.);
+        assert_eq!(d.title_bar_h() + s.height(d) + 2., 66.);
         let mut loaded = State::new(s.prefs);
         loaded.switch_tab(1);
         assert_eq!(loaded.active(), 1);
@@ -1818,7 +2229,7 @@ mod tests {
         state.preview = Some(Tool::Check);
         assert_eq!(state.active(), 4);
         state.preview = None;
-        assert_eq!(state.active(), 0);
+        assert_eq!(state.active(), VIEW);
     }
     #[test]
     fn tab_customization_is_local_and_resettable() {
@@ -1837,4 +2248,24 @@ fn command_keywords_match_across_languages() {
     assert!(Tool::Distance.matches_query(&vm, "测量 distance"));
     assert!(Tool::Theme.matches_query(&vm, "亮色"));
     assert!(!Tool::Hide.matches_query(&vm, "隐藏 all"));
+}
+
+#[test]
+fn layout_switch_is_searchable_in_both_directions_and_presets_are_unique() {
+    let ctx = egui::Context::default();
+    let vm = WorkbenchVm::default();
+    for word in ["经典", "旧版", "新版", "classic"] {
+        assert!(catalogue().any(|t| t == Tool::Classic && t.matches_query(&vm, word)));
+    }
+    assert_eq!(Tool::Classic.action_label(&vm, &ctx), "切换到经典布局");
+    ctx.data_mut(|m| {
+        m.insert_temp(
+            egui::Id::unique("wb-layout-mode"),
+            (LayoutPreset::Docked, true),
+        )
+    });
+    assert_eq!(Tool::Classic.action_label(&vm, &ctx), "返回新版布局");
+    for tool in [Tool::Hybrid, Tool::Floating, Tool::Docked, Tool::Classic] {
+        assert_eq!(catalogue().filter(|t| *t == tool).count(), 1);
+    }
 }

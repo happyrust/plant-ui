@@ -55,7 +55,7 @@ pub fn pdms_to_world(v: [f32; 3]) -> [f32; 3] {
 }
 
 /// 六个面：PDMS 法向与中文单字面标（拷问定案第 4 题，全中文 UI 配单字最清晰）。
-const FACES: [([i8; 3], &str); 6] = [
+pub(super) const FACES: [([i8; 3], &str); 6] = [
     ([1, 0, 0], "右"),
     ([-1, 0, 0], "左"),
     ([0, 1, 0], "后"),
@@ -94,6 +94,15 @@ impl Region {
 /// 与 [`Region::target_pdms`] 同一条 up 规则。
 pub fn home_target_pdms() -> ([f32; 3], [f32; 3]) {
     Region([1, -1, 1]).target_pdms()
+}
+
+pub(super) fn snap(region: Option<Region>) -> Cmd {
+    let (forward, up) = region.map_or_else(home_target_pdms, Region::target_pdms);
+    Cmd::SnapView {
+        forward: pdms_to_world(forward),
+        up: pdms_to_world(up),
+        fit: region.is_none(),
+    }
 }
 
 /// 画立方体并处理交互，返回占掉的矩形（调用点拿去把拾取与相机手势挡在外面）。
@@ -159,7 +168,7 @@ pub fn show(
         ];
         ui.painter().add(egui::Shape::convex_polygon(
             outline.clone(),
-            face_fill(t, normal, facing).gamma_multiply(alpha),
+            face_fill(t, normal, facing).gamma_multiply(if active { 1. } else { 0.94 }),
             Stroke::NONE,
         ));
         // 悬停区盖在所属的每一个面上：棱与角横跨多面，只亮一半会看歪。
@@ -168,22 +177,22 @@ pub fn show(
                 let cell = cell_polygon(normal, i, j, &corner);
                 ui.painter().add(egui::Shape::convex_polygon(
                     cell,
-                    t.accent.gamma_multiply(0.45 * alpha),
+                    t.accent.gamma_multiply(0.18 * alpha),
                     Stroke::NONE,
                 ));
             }
         }
         ui.painter().add(egui::Shape::closed_line(
             outline,
-            Stroke::new(1.0, t.border.gamma_multiply(alpha)),
+            Stroke::new(1.0, t.border_strong.gamma_multiply(alpha)),
         ));
         if facing > LABEL_MIN_FACING {
             ui.painter().text(
                 project(n),
                 Align2::CENTER_CENTER,
                 label,
-                Font::body(d),
-                t.text_secondary.gamma_multiply(alpha),
+                Font::strong(d),
+                t.text_primary,
             );
         }
     }
@@ -199,29 +208,19 @@ pub fn show(
         if home_resp.hovered() {
             t.accent
         } else {
-            t.text_secondary.gamma_multiply(alpha)
+            t.text_primary
         },
     );
     if home_resp.clicked() {
         ui.memory_mut(|m| m.request_focus(viewport));
-        let (forward, up) = home_target_pdms();
-        cmds.push(Cmd::SnapView {
-            forward: pdms_to_world(forward),
-            up: pdms_to_world(up),
-            fit: true,
-        });
+        cmds.push(snap(None));
     } else if response.clicked()
         && let Some(pointer) = response.interact_pointer_pos()
         && !home.contains(pointer)
         && let Some(region) = region_at(pointer, &project, back)
     {
         ui.memory_mut(|m| m.request_focus(viewport));
-        let (forward, up) = region.target_pdms();
-        cmds.push(Cmd::SnapView {
-            forward: pdms_to_world(forward),
-            up: pdms_to_world(up),
-            fit: false,
-        });
+        cmds.push(snap(Some(region)));
     }
     rect
 }

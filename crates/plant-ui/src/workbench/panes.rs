@@ -115,6 +115,9 @@ pub fn dock_style(ui: &Ui, t: &Tokens, d: Density) -> DockStyle {
 }
 
 pub struct Viewer<'a> {
+    pub(super) panels: &'a mut Option<super::placement::Panels>,
+    pub(super) panel_session: &'a mut super::placement::Session,
+    pub(super) focus_mode: bool,
     pub t: &'a Tokens,
     pub d: Density,
     pub vm: &'a WorkbenchVm,
@@ -257,7 +260,7 @@ impl TabViewer for Viewer<'_> {
                 super::command_line::show(ui, self.t, self.d, self.vm, self.command, self.cmds)
             }
             Pane::Logs => super::logs::show(ui, self.t, self.d, self.vm, self.cmds),
-            Pane::View3d => super::view3d::show(ui, self.t, self.d, self.vm, self.cmds),
+            Pane::View3d => self.work_area(ui),
             Pane::Jobs => super::jobs::show(ui, self.t, self.d, self.vm, self.queue, self.cmds),
             Pane::TaskQueue => crate::task_queue::show(
                 ui,

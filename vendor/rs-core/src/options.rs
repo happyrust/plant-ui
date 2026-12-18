@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::{RefU64, RefnoEnum};
+use crate::RefnoEnum;
 use serde::{Deserialize, Serialize};
 
 fn de_string_or_scalar<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -132,29 +132,8 @@ fn version_db_conn_str(host: &str, port: u16) -> String {
 pub struct DbOption {
     /// 是否启用日志
     pub enable_log: bool,
-    /// 是否全量同步
-    pub total_sync: bool,
     /// 是否启用索引
     pub enable_index: Option<bool>,
-    /// 是否同步图数据库
-    pub sync_graph_db: Option<bool>,
-    /// 是否同步TiDB
-    pub sync_tidb: Option<bool>,
-    /// 是否同步版本化数据,默认为true
-    pub sync_versioned: Option<bool>,
-    /// 是否同步实时数据
-    pub sync_live: Option<bool>,
-    /// 是否同步历史数据
-    pub sync_history: Option<bool>,
-    /// 是否增量同步
-    pub incr_sync: bool,
-    /// 是否只同步系统数据
-    pub sync_only_sys: Option<bool>,
-    // #[clap(long)]
-    // pub replace_insert: Option<bool>,
-    /// 同步的chunk size
-    pub sync_chunk_size: Option<u32>,
-
     /// 是否使用tidb
     pub use_tidb: Option<bool>,
 
@@ -229,8 +208,6 @@ pub struct DbOption {
     pub test_refno: Option<String>,
     /// 使用特定引用号生成模型
     pub gen_using_spref_refnos: Option<Vec<String>>,
-    /// 手动同步的引用号列表
-    pub manual_sync_refnos: Option<Vec<String>>,
     /// 房间根节点引用号列表
     pub room_root_refnos: Option<Vec<String>>,
     /// 调试用的引用号类型列表
@@ -243,10 +220,6 @@ pub struct DbOption {
     pub gen_material: Option<bool>,
     /// 是否保存到数据库
     pub save_db: Option<bool>,
-    /// 是否需要同步基础引用号
-    pub need_sync_refno_basic: bool,
-    /// 是否仅更新数据库信息
-    pub only_update_dbinfo: bool,
     /// 数据库IP地址
     pub ip: String,
     /// 数据库用户名
@@ -286,8 +259,6 @@ pub struct DbOption {
     pub save_spatial_tree_to_db: bool,
     /// 是否启用多线程
     pub multi_threads: bool,
-    /// 是否仅同步系统
-    pub only_sync_sys: bool,
     /// 平台URL地址
     pub plat_url: String,
     /// 普华数据库IP地址
@@ -326,11 +297,6 @@ impl DbOption {
     #[inline]
     pub fn is_gen_mesh_or_model(&self) -> bool {
         self.gen_mesh || self.gen_model
-    }
-
-    #[inline]
-    pub fn is_sync_history(&self) -> bool {
-        self.sync_history.unwrap_or(false)
     }
 
     #[inline]
@@ -424,14 +390,6 @@ impl DbOption {
         );
 
         refnos
-    }
-
-    #[inline]
-    pub fn get_manual_sync_refnos(&self) -> Vec<RefU64> {
-        self.manual_sync_refnos
-            .as_ref()
-            .map(|x| x.iter().map(|x| x.as_str().into()).collect::<Vec<_>>())
-            .unwrap_or_default()
     }
 
     #[inline]

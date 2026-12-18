@@ -1,9 +1,4 @@
-//! 外壳三条横栏：标题栏 38 / 命令栏 40 / 状态栏 26（S1 画板规格）。
-//!
-//! 状态栏只摆应用确实持有的数据（数据源状态、项目 / 库、选中元素、元素计数）；
-//! 设计稿上的已应用 sesno / 文件 sesno / 待更新批次 / 待重试单元属于 gen-model
-//! 侧，等 M4-4 定下数据边界后再补，宁可少一格。
-
+//! 工作台标题栏、分组工具区与项目状态栏。
 use egui::{
     Align, Color32, CornerRadius, Layout, Margin, PointerButton, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, pos2, vec2,
@@ -11,16 +6,20 @@ use egui::{
 use egui_phosphor::regular as ph;
 
 use super::{DockSide, DockVisibility};
+use crate::settings::shortcuts::{Action, Bindings};
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Status, Tokens, radius, space};
 use crate::style::widgets;
 use crate::vm::{ModelLoadVm, NavEntryVm, NavHistoryVm, WorkbenchVm};
 use crate::{Cmd, NavStep};
-use crate::settings::shortcuts::{Action, Bindings};
 
 /// 右键列表最多列几条。栈上限 50，全摆出来是一屏菜单；围着游标取最近的十来条，
 /// 再远的多按几次箭头也到得了。
 const NAV_MENU_ROWS: usize = 12;
+
+pub(super) fn workbench_tokens(t: &Tokens) -> Tokens {
+    t.workbench()
+}
 
 pub fn title_bar(
     ui: &mut Ui,
@@ -34,70 +33,90 @@ pub fn title_bar(
     retries: &mut crate::task_queue::State,
     cmds: &mut Vec<Cmd>,
 ) {
-    // 栏体(Frame)与 hairline 必须严丝合缝：全局 item_spacing.y=6 会把
-    // hairline 推出面板裁剪区（Panel 只比栏体高 1px）。
-    ui.spacing_mut().item_spacing.y = 0.0;
+    let app = t.app_bar();
+    ui.spacing_mut().item_spacing.y = 0.;
     egui::Frame::new()
-        .fill(t.bg_chrome)
-        .inner_margin(Margin::symmetric(space::S3 as i8, 0))
+        .fill(app.bg_chrome)
+        .inner_margin(Margin::symmetric(d.px(10.) as i8, 0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_height(d.title_bar_h());
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S2;
-                let compact = ui.available_width() < d.px(680.);
-                if ui.available_width() > d.px(415.) {
-                    logo(ui, t, d);
+                ui.spacing_mut().item_spacing.x = d.px(5.);
+                let width = ui.available_width() / d.scale();
+                let tight = width < 680.;
+                if width > 415. {
+                    logo(ui, &app, d);
                 }
-                if ui.available_width() > d.px(340.) {
+                if width > 340. {
                     ui.label(
                         RichText::new(crate::help::PRODUCT_NAME)
-                            .font(Font::strong(d))
-                            .color(t.text_primary),
+                            .font(Font::title(d))
+                            .color(app.text_primary),
                     );
-                    version_badge(ui, t, d, vm, cmds);
+                    version_badge(ui, &app, d, vm, cmds);
+                }
+                if !tight {
+                    divider(ui, &app, d);
+                    let name = if vm.project.is_empty() {
+                        "当前项目".into()
+                    } else {
+                        format!("项目名 {}", vm.project)
+                    };
+                    let name_width = ui
+                        .painter()
+                        .layout_no_wrap(name.clone(), Font::body(d), app.text_primary)
+                        .size()
+                        .x;
+                    let w = (name_width + d.px(27.))
+                        .clamp(d.px(85.), d.px(if width > 900. { 186. } else { 114. }));
+                    let button = ui.add_sized(
+                        [w, d.px(27.)],
+                        egui::Button::new(
+                            RichText::new(&name)
+                                .font(Font::body(d))
+                                .color(app.text_primary),
+                        )
+                        .truncate()
+                        .fill(app.bg_header)
+                        .stroke(Stroke::new(1., app.border)),
+                    );
+                    if button
+                        .on_hover_text(format!("{name} · 查看或切换项目"))
+                        .clicked()
+                    {
+                        cmds.push(Cmd::OpenProjectPicker);
+                    }
+                    if !vm.project_code.is_empty() && width > 1120. {
+                        let code = format!("项目代号 {}", vm.project_code);
+                        let label =
+                            ui.painter()
+                                .layout_no_wrap(code, Font::mono_meta(d), app.text_muted);
+                        if label.size().x <= d.px(154.) {
+                            ui.label(label);
+                        }
+                    }
+                    if width > 870. {
+                        nav_buttons(ui, &app, d, &vm.nav, &vm.shortcuts, cmds);
+                    }
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // 空间管理摆在最右上角（对齐设计稿）：right_to_left 里最先添加 = 最靠角。
-                    // 逆序添加，落到屏上从左到右读作 铃铛 · 左 · 下 · 右。激活（accent）= 该侧此刻展开着。
-                    if dock_toggle(ui, t, d, DockSide::Right, vis.right).clicked() {
-                        cmds.push(Cmd::ToggleDock(DockSide::Right));
+                    if !tight {
+                        user_badge(ui, t, d, vm, cmds);
+                        divider(ui, &app, d);
                     }
-                    if dock_toggle(ui, t, d, DockSide::Bottom, vis.bottom).clicked() {
-                        cmds.push(Cmd::ToggleDock(DockSide::Bottom));
+                    if width > 585. {
+                        notification_bell(ui, t, d, vm, queue, retries, cmds);
                     }
-                    if dock_toggle(ui, t, d, DockSide::Left, vis.left).clicked() {
-                        cmds.push(Cmd::ToggleDock(DockSide::Left));
-                    }
-                    if ui
-                        .add(widgets::tool_btn(
-                            t,
-                            d,
-                            if t.dark { ph::SUN } else { ph::MOON },
-                            false,
-                        ))
-                        .on_hover_text(if t.dark {
-                            "切换到亮色主题"
+                    if width > 840. || focused {
+                        let icon = if focused {
+                            ph::CORNERS_IN
                         } else {
-                            "切换到深色主题"
-                        })
-                        .clicked()
-                    {
-                        cmds.push(Cmd::ToggleTheme);
-                    }
-                    if !compact || focused {
+                            ph::CORNERS_OUT
+                        };
                         if ui
-                            .add(widgets::tool_btn(
-                                t,
-                                d,
-                                if focused {
-                                    ph::CORNERS_IN
-                                } else {
-                                    ph::CORNERS_OUT
-                                },
-                                focused,
-                            ))
+                            .add(widgets::tool_btn(&app, d, icon, focused))
                             .on_hover_text(format!(
                                 "{}专注视图  {}",
                                 if focused { "退出" } else { "" },
@@ -108,41 +127,37 @@ pub fn title_bar(
                             cmds.push(Cmd::ToggleFocusView);
                         }
                     }
-                    if !compact || ui.available_width() > d.px(148.) {
-                        notification_bell(ui, t, d, vm, queue, retries, cmds);
+                    if width > 520. {
+                        if ui
+                            .add(widgets::tool_btn(
+                                &app,
+                                d,
+                                if t.dark { ph::SUN } else { ph::MOON },
+                                false,
+                            ))
+                            .on_hover_text(if t.dark {
+                                "切换到亮色主题"
+                            } else {
+                                "切换到深色主题"
+                            })
+                            .clicked()
+                        {
+                            cmds.push(Cmd::ToggleTheme);
+                        }
                     }
-                    if !compact {
-                        divider(ui, t, d);
-                        user_badge(ui, t, d, vm, cmds);
+                    if width > 420. || width < 340. {
+                        for (side, on) in [
+                            (DockSide::Right, vis.right),
+                            (DockSide::Bottom, vis.bottom),
+                            (DockSide::Left, vis.left),
+                        ] {
+                            if dock_toggle(ui, &app, d, side, on).clicked() {
+                                cmds.push(Cmd::ToggleDock(side));
+                            }
+                        }
                     }
-                    divider(ui, t, d);
+                    divider(ui, &app, d);
                     super::search::search_box(ui, t, d, vm, search, cmds);
-
-                    // 标题和搜索先占位，工程信息从左填入余下的空隙。窄屏仍可在头像悬浮层查看。
-                    if !vm.project.is_empty() {
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let name = format!("项目名 {}", vm.project);
-                            let tag = ui.painter().layout_no_wrap(
-                                name.clone(),
-                                Font::mono_micro(d),
-                                t.text_primary,
-                            );
-                            let tag_width = tag.size().x + 2.0 * d.px(7.0);
-                            if ui.available_width() < 1.0 + space::S2 + tag_width {
-                                return;
-                            }
-                            divider(ui, t, d);
-                            ui.add(widgets::status_tag(t, d, &name, Status::Info));
-                            let code = format!("项目代号 {}", vm.project_code);
-                            let label =
-                                ui.painter()
-                                    .layout_no_wrap(code, Font::mono_meta(d), t.text_muted);
-                            if !vm.project_code.is_empty() && label.size().x <= ui.available_width()
-                            {
-                                ui.label(label);
-                            }
-                        });
-                    }
                 });
             });
         });
@@ -157,385 +172,547 @@ pub(super) fn command_bar(
     ribbon: &mut super::ribbon::State,
     cmds: &mut Vec<Cmd>,
 ) {
-    ui.spacing_mut().item_spacing.y = 0.0;
-    egui::Frame::new()
-        .fill(t.bg_panel)
-        .inner_margin(Margin::symmetric(space::S2 as i8, 0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let bar_height = ribbon.height(d);
-            ui.set_height(bar_height);
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), d.px(30.)),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = space::S1;
-                    nav_shortcuts(ui, vm, cmds);
-                    let tight = ui.available_width() < d.px(548.);
-                    if !tight {
-                        nav_buttons(ui, t, d, &vm.nav, &vm.shortcuts, cmds);
-                        divider(ui, t, d);
-                    }
-                    let project = ui.add(command_menu_button(d, "项目", true));
-                    let project_popup = egui::Popup::menu(&project);
-                    open_menu_marker(ui, t, d, &project, project_popup.is_open());
-                    project_popup.show(|ui| {
-                        ui.set_min_width(d.px(236.0));
-                        if ui
-                            .add(command_menu_action(
-                                d,
-                                ph::FOLDER_OPEN,
-                                "当前项目…",
-                                "查看配置",
-                            ))
-                            .clicked()
-                        {
-                            cmds.push(Cmd::OpenProjectPicker);
-                            ui.close();
-                        }
-                        ui.separator();
-                        // 没连上库时取回工作无从谈起：没有树可重查，也没有
-                        // 模型可重载。禁用而不是隐藏——菜单项换位置比灰着更难找。
-                        //
-                        // 重新生成 / 清理跑着的时候也灰。那一趟正在逐个删掉（并重做）库里的产物，
-                        // 中间插一次清场重装，重装的是一份删了一半的模型。
-                        if tight {
-                            ui.horizontal(|ui| {
-                                nav_buttons(ui, t, d, &vm.nav, &vm.shortcuts, cmds);
-                                ui.label("视图历史");
-                            });
-                            ui.separator();
-                        }
-                        let focused = ribbon.focused();
-                        if ui
-                            .add(command_menu_action(
-                                d,
-                                if focused {
-                                    ph::CORNERS_IN
-                                } else {
-                                    ph::CORNERS_OUT
-                                },
-                                if focused {
-                                    "退出专注视图"
-                                } else {
-                                    "专注视图"
-                                },
-                                &vm.shortcuts.label(Action::FocusMode),
-                            ))
-                            .clicked()
-                        {
-                            cmds.push(Cmd::ToggleFocusView);
-                            ui.close();
-                        }
-                        if ui
-                            .add(command_menu_action(
-                                d,
-                                ph::ARROW_COUNTER_CLOCKWISE,
-                                "恢复默认布局",
-                                "重置分栏",
-                            ))
-                            .on_hover_text("恢复默认栏宽、面板和页签，保留工具收藏与主题")
-                            .clicked()
-                        {
-                            cmds.push(Cmd::ResetWorkbenchLayout);
-                            ui.close();
-                        }
-                        ui.separator();
-                        let busy = vm.get_work_busy;
-                        let regen = vm.regen_busy;
-                        let label = if busy {
-                            "正在取回工作…"
+    nav_shortcuts(ui, vm, cmds);
+    let width = ui.available_width();
+    let height = ribbon.height(d);
+    let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let inset = ribbon.inset(d);
+    let narrow = width < d.px(680.);
+    let tight = width < d.px(896.);
+    let panel = area.shrink2(vec2(if inset > 0. { d.px(9.) } else { 0. }, inset));
+    let ws = if narrow { d.px(36.) } else { d.px(94.) };
+    let workspace = Rect::from_min_size(panel.min, vec2(ws, panel.height()));
+    let heading = Rect::from_min_max(pos2(workspace.right() + inset, panel.top()), panel.max);
+    ui.painter().rect_filled(area, 0., t.bg_app);
+    ribbon.workspace_button(ui, workspace, t, d, vm, cmds);
+    ui.painter().rect(
+        heading,
+        if inset > 0. { 8. } else { 0. },
+        t.bg_panel,
+        Stroke::new(1., t.border),
+        StrokeKind::Inside,
+    );
+    let content = heading.shrink2(vec2(d.px(if narrow { 3. } else { 9. }), 0.));
+    let tabs_height = d.px(30.).min(heading.height());
+    let tabs = Rect::from_min_size(content.min, vec2(content.width(), tabs_height));
+    let mut top = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("wb-tabs")
+            .max_rect(tabs)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    top.spacing_mut().item_spacing.x = d.px(3.);
+    let menu_width = if narrow { d.px(48.) } else { d.px(228.) };
+    let mut menu = top.new_child(
+        egui::UiBuilder::new()
+            .id_salt("wb-menu")
+            .max_rect(Rect::from_min_max(
+                pos2(tabs.right() - menu_width, tabs.top()),
+                tabs.max,
+            ))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    let mut tab_area = top.new_child(
+        egui::UiBuilder::new()
+            .id_salt("wb-group-tabs")
+            .max_rect(Rect::from_min_max(
+                tabs.min,
+                pos2(tabs.right() - menu_width - d.px(4.), tabs.bottom()),
+            ))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    ribbon.tabs(&mut tab_area, t, d, vm, cmds);
+    {
+        let ui = &mut menu;
+        ui.spacing_mut().button_padding.x = d.px(4.);
+        let project = ui.add(command_menu_button(
+            d,
+            if narrow { ph::DOTS_THREE } else { "项目" },
+            !narrow,
+        ));
+        let project_popup = egui::Popup::menu(&project);
+        open_menu_marker(ui, t, d, &project, project_popup.is_open());
+        project_popup.show(|ui| {
+            ui.set_min_width(d.px(236.0));
+            if ui
+                .add(command_menu_action(
+                    d,
+                    ph::FOLDER_OPEN,
+                    "当前项目…",
+                    "查看配置",
+                ))
+                .clicked()
+            {
+                cmds.push(Cmd::OpenProjectPicker);
+                ui.close();
+            }
+            ui.separator();
+            // 没连上库时取回工作无从谈起：没有树可重查，也没有
+            // 模型可重载。禁用而不是隐藏——菜单项换位置比灰着更难找。
+            //
+            // 重新生成 / 清理跑着的时候也灰。那一趟正在逐个删掉（并重做）库里的产物，
+            // 中间插一次清场重装，重装的是一份删了一半的模型。
+            if tight {
+                ui.horizontal(|ui| {
+                    nav_buttons(ui, t, d, &vm.nav, &vm.shortcuts, cmds);
+                    ui.label("视图历史");
+                });
+                ui.separator();
+            }
+            let focused = ribbon.focused();
+            if ui
+                .add(command_menu_action(
+                    d,
+                    if focused {
+                        ph::CORNERS_IN
+                    } else {
+                        ph::CORNERS_OUT
+                    },
+                    if focused {
+                        "退出专注视图"
+                    } else {
+                        "专注视图"
+                    },
+                    &vm.shortcuts.label(Action::FocusMode),
+                ))
+                .clicked()
+            {
+                cmds.push(Cmd::ToggleFocusView);
+                ui.close();
+            }
+            if ui
+                .add(command_menu_action(
+                    d,
+                    ph::ARROW_COUNTER_CLOCKWISE,
+                    "恢复默认布局",
+                    "重置分栏",
+                ))
+                .on_hover_text("恢复默认栏宽、面板和页签，保留工具收藏与主题")
+                .clicked()
+            {
+                cmds.push(Cmd::ResetWorkbenchLayout);
+                ui.close();
+            }
+            ui.separator();
+            let busy = vm.get_work_busy;
+            let regen = vm.regen_busy;
+            let label = if busy {
+                "正在取回工作…"
+            } else {
+                "取回工作"
+            };
+            let get_work = ui
+                .add_enabled(
+                    vm.data_source_ok && !busy && !regen,
+                    command_menu_action(
+                        d,
+                        ph::ARROW_CLOCKWISE,
+                        label,
+                        if busy || regen {
+                            "请稍候"
                         } else {
-                            "取回工作"
-                        };
-                        let get_work = ui
-                            .add_enabled(
-                                vm.data_source_ok && !busy && !regen,
-                                command_menu_action(
-                                    d,
-                                    ph::ARROW_CLOCKWISE,
-                                    label,
-                                    if busy || regen {
-                                        "请稍候"
-                                    } else {
-                                        "GET WORK"
-                                    },
-                                ),
-                            )
-                            .on_disabled_hover_text(if busy {
-                                "取回工作正在进行"
-                            } else if regen {
-                                "重新生成 / 清理模型正在进行"
-                            } else {
-                                "连接数据源后可用"
-                            });
-                        if get_work.clicked() {
-                            cmds.push(Cmd::GetWork);
-                            ui.close();
-                        }
-                        for (enabled, label, tip) in [
-                            (
-                                false,
-                                "手动取回",
-                                "不轮询后台。点击「取回工作」刷新树和已加载的模型。",
-                            ),
-                            (
-                                true,
-                                "后台监控",
-                                "定期查看任务和库版本，有变化时提示，仍需手动取回。",
-                            ),
-                        ] {
-                            if ui
-                                .radio(vm.background_monitoring == enabled, label)
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                if vm.background_monitoring != enabled {
-                                    cmds.push(Cmd::SetBackgroundMonitoring(enabled));
-                                }
-                                ui.close();
-                            }
-                        }
-                        if let Some(detail) = vm.update_notice.as_deref() {
-                            ui.label(
-                                RichText::new(update_notice_text(vm.update_processing, false))
-                                    .font(Font::micro(d))
-                                    .color(t.text_muted),
-                            )
-                            .on_hover_text(detail);
-                        }
-                        // 取回工作只取界面。哪一枚水位落后于文件时，
-                        // 这一行是唯一告诉人「该去的是另一个入口」的地方。
-                        if let Some(lag) = vm.watermark_lag.filter(|l| !l.is_empty()) {
-                            ui.label(
-                                RichText::new(watermark_hint(lag))
-                                    .font(Font::micro(d))
-                                    .color(t.text_muted),
-                            );
-                        }
-                        ui.separator();
-                        // 虚拟孔洞预览（ADR-0031）：导入 AMS 提资表，布尔结果只改画面、
-                        // 不写回正式模型。与取回工作同理，连不上库时没得映射，灰掉。
-                        if ui
-                            .add_enabled(
-                                vm.data_source_ok,
-                                command_menu_action(
-                                    d,
-                                    ph::CIRCLE_DASHED,
-                                    "导入虚拟孔洞…",
-                                    "AMS 提资表",
-                                ),
-                            )
-                            .on_disabled_hover_text("连接数据源后可用")
-                            .clicked()
-                        {
-                            cmds.push(Cmd::ImportVirtualHoles);
-                            ui.close();
-                        }
-                    });
-                    if !tight {
-                        update_notice_chip(ui, t, d, vm);
+                            "GET WORK"
+                        },
+                    ),
+                )
+                .on_disabled_hover_text(if busy {
+                    "取回工作正在进行"
+                } else if regen {
+                    "重新生成 / 清理模型正在进行"
+                } else {
+                    "连接数据源后可用"
+                });
+            if get_work.clicked() {
+                cmds.push(Cmd::GetWork);
+                ui.close();
+            }
+            for (enabled, label, tip) in [
+                (
+                    false,
+                    "手动取回",
+                    "不轮询后台。点击「取回工作」刷新树和已加载的模型。",
+                ),
+                (
+                    true,
+                    "后台监控",
+                    "定期查看任务和库版本，有变化时提示，仍需手动取回。",
+                ),
+            ] {
+                if ui
+                    .radio(vm.background_monitoring == enabled, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    if vm.background_monitoring != enabled {
+                        cmds.push(Cmd::SetBackgroundMonitoring(enabled));
                     }
-
-                    let create = ui.add(command_menu_button(d, "创建", true));
-                    let create_popup = egui::Popup::menu(&create);
-                    open_menu_marker(ui, t, d, &create, create_popup.is_open());
-                    create_popup.show(|ui| {
-                        ui.set_min_width(d.px(236.0));
-                        if ui
-                            .add(command_menu_action(
-                                d,
-                                ph::SHARE_NETWORK,
-                                "普通提资",
-                                "创建提资任务",
-                            ))
-                            .clicked()
-                        {
-                            cmds.push(Cmd::OpenDataPublish);
-                            ui.close();
-                        }
-                        // 新入口，与上面那一项并排：同一组提资接口，多一道提资前检查（数据不是最新就先更新，
-                        // 追平了才让提交）。旧的那一项原样保留。
-                        if ui
-                            .add(command_menu_action(
-                                d,
-                                ph::SHIELD_CHECK,
-                                "检查提资",
-                                "先检查再提资",
-                            ))
-                            .clicked()
-                        {
-                            cmds.push(Cmd::DataHandover(crate::data_handover::Action::OpenChecked));
-                            ui.close();
-                        }
-                        if ui
-                            .add(command_menu_action(
-                                d,
-                                ph::HAND_POINTING,
-                                "手动提资",
-                                "手动创建提资任务",
-                            ))
-                            .clicked()
-                        {
-                            cmds.push(Cmd::OpenManualDataPublish);
-                            ui.close();
-                        }
-                    });
-
-                    if ui.add(command_menu_button(d, "设置", false)).clicked() {
-                        cmds.push(Cmd::OpenSettings);
-                    }
-                    let help = ui.add(command_menu_button(d, "帮助", true));
-                    let help_popup = egui::Popup::menu(&help);
-                    open_menu_marker(ui, t, d, &help, help_popup.is_open());
-                    help_popup.show(|ui| {
-                        ui.set_min_width(d.px(236.0));
-                        if ui
-                            .add(command_menu_action(
-                                d,
-                                ph::QUESTION,
-                                "使用指引与快捷键",
-                                "操作与视图",
-                            ))
-                            .clicked()
-                        {
-                            cmds.push(Cmd::OpenHelp);
-                            ui.close();
-                        }
-                        if ui
-                            .add(command_menu_action(
-                                d,
-                                ph::TERMINAL_WINDOW,
-                                "命令行参考",
-                                "运行 help",
-                            ))
-                            .clicked()
-                        {
-                            cmds.push(Cmd::FocusPane(super::Pane::CommandLine));
-                            cmds.push(Cmd::SubmitCommand("help".to_owned()));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui
-                            .add(command_menu_action(
-                                d,
-                                ph::INFO,
-                                crate::help::ABOUT_TITLE,
-                                crate::help::PRODUCT_VERSION,
-                            ))
-                            .clicked()
-                        {
-                            cmds.push(Cmd::OpenAbout);
-                            ui.close();
-                        }
-                    });
-
-                    divider(ui, t, d);
-                    ribbon.tabs(ui, t, d, vm, cmds);
-                },
-            );
-            let tools_h = bar_height - d.px(30.);
-            if tools_h > 0. && ribbon.height(d) == bar_height {
-                let top = ui.cursor().top();
-                ui.painter()
-                    .hline(ui.max_rect().x_range(), top, Stroke::new(1., t.border));
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), tools_h),
-                    Layout::left_to_right(Align::Center),
-                    |ui| ribbon.tools(ui, t, d, vm, cmds),
+                    ui.close();
+                }
+            }
+            if let Some(detail) = vm.update_notice.as_deref() {
+                ui.label(
+                    RichText::new(update_notice_text(vm.update_processing, false))
+                        .font(Font::micro(d))
+                        .color(t.text_muted),
+                )
+                .on_hover_text(detail);
+            }
+            // 取回工作只取界面。哪一枚水位落后于文件时，
+            // 这一行是唯一告诉人「该去的是另一个入口」的地方。
+            if let Some(lag) = vm.watermark_lag.filter(|l| !l.is_empty()) {
+                ui.label(
+                    RichText::new(watermark_hint(lag))
+                        .font(Font::micro(d))
+                        .color(t.text_muted),
                 );
             }
+            ui.separator();
+            // 虚拟孔洞预览（ADR-0031）：导入 AMS 提资表，布尔结果只改画面、
+            // 不写回正式模型。与取回工作同理，连不上库时没得映射，灰掉。
+            if ui
+                .add_enabled(
+                    vm.data_source_ok,
+                    command_menu_action(d, ph::CIRCLE_DASHED, "导入虚拟孔洞…", "AMS 提资表"),
+                )
+                .on_disabled_hover_text("连接数据源后可用")
+                .clicked()
+            {
+                cmds.push(Cmd::ImportVirtualHoles);
+                ui.close();
+            }
+            if narrow {
+                ui.separator();
+                if ui.button("设置").clicked() {
+                    cmds.push(Cmd::OpenSettings);
+                    ui.close();
+                }
+                if ui.button("帮助").clicked() {
+                    cmds.push(Cmd::OpenHelp);
+                    ui.close();
+                }
+                if ui.button("关于").clicked() {
+                    cmds.push(Cmd::OpenAbout);
+                    ui.close();
+                }
+                if ui.button("切换主题").clicked() {
+                    cmds.push(Cmd::ToggleTheme);
+                    ui.close();
+                }
+            }
         });
-    hairline(ui, t);
+        if !narrow {
+            let create = ui.add(command_menu_button(d, "创建", true));
+            let create_popup = egui::Popup::menu(&create);
+            open_menu_marker(ui, t, d, &create, create_popup.is_open());
+            create_popup.show(|ui| {
+                ui.set_min_width(d.px(236.0));
+                if ui
+                    .add(command_menu_action(
+                        d,
+                        ph::SHARE_NETWORK,
+                        "普通提资",
+                        "创建提资任务",
+                    ))
+                    .clicked()
+                {
+                    cmds.push(Cmd::OpenDataPublish);
+                    ui.close();
+                }
+                // 新入口，与上面那一项并排：同一组提资接口，多一道提资前检查（数据不是最新就先更新，
+                // 追平了才让提交）。旧的那一项原样保留。
+                if ui
+                    .add(command_menu_action(
+                        d,
+                        ph::SHIELD_CHECK,
+                        "检查提资",
+                        "先检查再提资",
+                    ))
+                    .clicked()
+                {
+                    cmds.push(Cmd::DataHandover(crate::data_handover::Action::OpenChecked));
+                    ui.close();
+                }
+                if ui
+                    .add(command_menu_action(
+                        d,
+                        ph::HAND_POINTING,
+                        "手动提资",
+                        "手动创建提资任务",
+                    ))
+                    .clicked()
+                {
+                    cmds.push(Cmd::OpenManualDataPublish);
+                    ui.close();
+                }
+            });
+
+            if ui.add(command_menu_button(d, "设置", false)).clicked() {
+                cmds.push(Cmd::OpenSettings);
+            }
+            let help = ui.add(command_menu_button(d, "帮助", true));
+            let help_popup = egui::Popup::menu(&help);
+            open_menu_marker(ui, t, d, &help, help_popup.is_open());
+            help_popup.show(|ui| {
+                ui.set_min_width(d.px(236.0));
+                if ui
+                    .add(command_menu_action(
+                        d,
+                        ph::QUESTION,
+                        "使用指引与快捷键",
+                        "操作与视图",
+                    ))
+                    .clicked()
+                {
+                    cmds.push(Cmd::OpenHelp);
+                    ui.close();
+                }
+                if ui
+                    .add(command_menu_action(
+                        d,
+                        ph::TERMINAL_WINDOW,
+                        "命令行参考",
+                        "运行 help",
+                    ))
+                    .clicked()
+                {
+                    cmds.push(Cmd::FocusPane(super::Pane::CommandLine));
+                    cmds.push(Cmd::SubmitCommand("help".to_owned()));
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add(command_menu_action(
+                        d,
+                        ph::INFO,
+                        crate::help::ABOUT_TITLE,
+                        crate::help::PRODUCT_VERSION,
+                    ))
+                    .clicked()
+                {
+                    cmds.push(Cmd::OpenAbout);
+                    ui.close();
+                }
+            });
+        }
+    }
+    if height == ribbon.height(d) && heading.bottom() > tabs.bottom() + 1. {
+        ui.painter()
+            .hline(heading.x_range(), tabs.bottom(), Stroke::new(1., t.border));
+        let commands = Rect::from_min_max(pos2(content.left(), tabs.bottom() + 1.), content.max);
+        let mut row = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("wb-group-tools")
+                .max_rect(commands)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        row.set_clip_rect(row.clip_rect().intersect(heading));
+        ribbon.tools(&mut row, t, d, vm, cmds);
+    }
+    ui.painter()
+        .hline(area.x_range(), area.bottom(), Stroke::new(1., t.border));
+}
+
+/// 只展示当前选择的真实名称和参考号，保留完整名称供悬停查看。
+fn selected_path(vm: &WorkbenchVm) -> Option<String> {
+    let id = vm.selection.primary()?;
+    let name = vm
+        .selection_summary
+        .iter()
+        .find(|s| s.refno == id)
+        .map(|s| s.name.as_str())
+        .or_else(|| match &vm.props {
+            crate::vm::PropsVm::Ready(data) if data.refno == id => Some(data.name.as_str()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let path = name
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ›  ");
+    if path.is_empty() {
+        Some(id.to_e3d_id())
+    } else {
+        Some(format!("{path}   {}", id.to_e3d_id()))
+    }
 }
 
 pub fn status_bar(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
-    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.spacing_mut().item_spacing.y = 0.;
     hairline(ui, t);
     egui::Frame::new()
-        .fill(t.bg_chrome)
-        .inner_margin(Margin::symmetric(space::S3 as i8, 0))
+        .fill(t.bg_panel)
+        .inner_margin(Margin::symmetric(d.px(10.) as i8, 0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_height(d.status_bar_h());
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S2;
-                let (source_color, source_text) = if vm.data_source_ok {
-                    (t.success, "数据源 就绪")
+                ui.spacing_mut().item_spacing.x = d.px(5.);
+                ui.spacing_mut().button_padding = vec2(d.px(4.), d.px(2.));
+                let width = ui.available_width() / d.scale();
+                let (color, label) = if vm.data_source_ok {
+                    (t.success, "已连接")
                 } else {
-                    (t.warn, "数据源 未连接")
+                    (t.warn, "未连接")
                 };
-                dot(ui, d, source_color);
+                dot(ui, d, color);
                 ui.label(
-                    RichText::new(source_text)
-                        .font(Font::micro(d))
-                        .color(t.text_muted),
+                    RichText::new(label)
+                        .font(Font::body(d))
+                        .color(t.text_secondary),
                 );
-                if ui.available_width() > d.px(880.) {
+                if width >= 870. {
                     access_point_chip(ui, t, d, vm);
                 }
-                if ui.available_width() > d.px(410.) {
-                    divider(ui, t, d);
-                    meta_icon(ui, d, ph::CURSOR, t.text_secondary);
-                    // 多选时报主选中加余量：状态栏这一格只有一行，列不下整批，
-                    // 而「属性面板在说哪一个」比「一共选了几个」更常被问到。
-                    match vm.selection.primary() {
-                        Some(refno) => {
-                            let rest = vm.selection.len() - 1;
-                            let text = if rest > 0 {
-                                format!("{} +{rest}", refno.to_e3d_id())
-                            } else {
-                                refno.to_e3d_id()
-                            };
-                            ui.label(
-                                RichText::new(text)
-                                    .font(Font::mono_micro(d))
-                                    .color(t.text_secondary),
-                            )
-                        }
-                        None => ui.label(
-                            RichText::new("未选中")
-                                .font(Font::micro(d))
-                                .color(t.text_muted),
-                        ),
-                    };
-                }
-                queue_count(ui, t, d, vm, cmds);
-                if ui.available_width() < d.px(170.) {
-                    return;
-                }
-
                 divider(ui, t, d);
+                if width > 390. {
+                    meta_icon(ui, d, ph::CURSOR, t.text_secondary);
+                }
+                let summary = if vm.selection.is_empty() {
+                    "未选中".into()
+                } else {
+                    format!("已选 {} 项", vm.selection.len())
+                };
                 ui.label(
-                    RichText::new(format!("刷新 {}", vm.refresh_generation))
-                        .font(Font::mono_micro(d))
-                        .color(t.text_muted),
-                );
-
+                    RichText::new(summary)
+                        .font(Font::body(d))
+                        .color(t.text_secondary),
+                )
+                .on_hover_text(selected_path(vm).unwrap_or_else(|| "当前没有选择".into()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(vm.element_count.to_string())
-                            .font(Font::mono_micro(d))
-                            .color(t.text_secondary),
-                    );
-                    ui.label(
-                        RichText::new("元素")
-                            .font(Font::micro(d))
-                            .color(t.text_muted),
-                    );
-                    if vm.model_load.is_some() {
-                        ui.add_space(space::S3);
-                        model_load_progress(ui, t, d, vm);
+                    let refresh = super::ribbon::Tool::Refresh.command(vm);
+                    let label = if vm.get_work_busy {
+                        "取回中"
+                    } else if width < 425. {
+                        "取回"
+                    } else {
+                        "取回工作"
+                    };
+                    if ui
+                        .add_enabled(
+                            refresh.is_ok(),
+                            egui::Button::new(
+                                RichText::new(format!("{}  {label}", ph::ARROW_CLOCKWISE))
+                                    .font(Font::strong(d))
+                                    .color(t.accent_strong),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("从服务端取回最新工作")
+                        .on_disabled_hover_text(refresh.as_ref().err().copied().unwrap_or_default())
+                        .clicked()
+                        && let Ok(cmd) = refresh
+                    {
+                        cmds.push(cmd);
                     }
+                    if width > 530. {
+                        divider(ui, t, d);
+                        ui.label(
+                            RichText::new("mm")
+                                .font(Font::body(d))
+                                .color(t.text_secondary),
+                        );
+                        if let Some(pose) = vm.camera_pose {
+                            let label = if pose.ortho_height.is_some() {
+                                "正交投影"
+                            } else {
+                                "透视投影"
+                            };
+                            let cmd = super::ribbon::Tool::Projection.command(vm);
+                            if ui
+                                .add_enabled(
+                                    cmd.is_ok(),
+                                    egui::Button::new(
+                                        RichText::new(format!("{} {label}", ph::CUBE))
+                                            .font(Font::body(d))
+                                            .color(t.text_secondary),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("切换正交与透视投影")
+                                .clicked()
+                                && let Ok(cmd) = cmd
+                            {
+                                cmds.push(cmd);
+                            }
+                        }
+                    }
+                    if ui.available_width() > d.px(148.) && vm.model_load.is_some() {
+                        model_load_progress(ui, t, d, vm, cmds);
+                    } else if ui.available_width() > d.px(140.) && vm.update_notice.is_some() {
+                        update_notice_chip(ui, t, d, vm);
+                    }
+                    if ui.available_width() > d.px(520.) {
+                        ui.label(
+                            RichText::new(format!("元素 {}", vm.element_count))
+                                .font(Font::body(d))
+                                .color(t.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(format!("刷新 {}", vm.refresh_generation))
+                                .font(Font::mono_meta(d))
+                                .color(t.text_muted),
+                        );
+                    }
+                    if ui.available_width() < d.px(30.) {
+                        return;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if ui.available_width() > d.px(142.) {
+                            queue_count(ui, t, d, vm, cmds);
+                        }
+                        if ui.available_width() >= d.px(84.)
+                            && let Some(path) = selected_path(vm)
+                        {
+                            divider(ui, t, d);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&path)
+                                        .font(Font::strong(d))
+                                        .color(t.accent_strong),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(path);
+                        }
+                    });
                 });
             });
         });
 }
 
-fn model_load_progress(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
+fn model_load_progress(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
     let Some(state) = &vm.model_load else {
         return;
     };
+    if let ModelLoadVm::Failed(label) | ModelLoadVm::Empty(label) = state {
+        let (icon, short, fill, edge) = if matches!(state, ModelLoadVm::Empty(_)) {
+            (ph::INFO, "暂无模型", t.bg_header, t.border_strong)
+        } else {
+            (ph::WARNING, "加载异常", t.danger_bg, t.danger)
+        };
+        let label = if ui.available_width() < d.px(211.) {
+            short
+        } else {
+            label.as_str()
+        };
+        let text = RichText::new(format!("{icon}  {label}  ·  日志"))
+            .font(Font::label(d))
+            .color(t.text_primary);
+        if ui
+            .add(
+                egui::Button::new(text)
+                    .fill(fill)
+                    .stroke(Stroke::new(1., edge))
+                    .truncate(),
+            )
+            .on_hover_text("查看模型加载日志")
+            .clicked()
+        {
+            cmds.push(Cmd::FocusPane(super::Pane::Logs));
+        }
+        return;
+    }
     let fraction = state.fraction();
     let text = match state {
         ModelLoadVm::Loading {
@@ -552,7 +729,7 @@ fn model_load_progress(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
     };
     ui.add(
         egui::ProgressBar::new(fraction.unwrap_or(0.0))
-            .desired_width(d.px(320.0))
+            .desired_width(ui.available_width().min(d.px(240.)))
             .desired_height(d.px(14.0))
             .fill(fill)
             .animate(fraction.is_none())
@@ -571,42 +748,32 @@ fn access_point_chip(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
         return;
     }
     divider(ui, t, d);
-    let icon = ui.label(
-        RichText::new(ph::DATABASE)
-            .font(egui::FontId::new(
-                d.px(12.0),
-                egui::FontFamily::Proportional,
-            ))
-            .color(if connected { t.accent } else { t.text_muted }),
-    );
-    let response = if connected {
-        let name = ui.label(
-            RichText::new(format!("项目名 {}", vm.project))
-                .font(Font::micro(d))
-                .color(t.text_secondary),
-        );
-        let code = ui.label(
-            RichText::new(format!("项目代号 {}", vm.project_code))
-                .font(Font::mono_micro(d))
-                .color(t.text_muted),
-        );
-        icon.union(name).union(code)
+    let text = if connected && !vm.project_code.trim().is_empty() {
+        vm.project_code.as_str()
+    } else if connected {
+        vm.project.as_str()
+    } else if ap.database.trim().is_empty() {
+        "接入点"
     } else {
-        let label = if ap.database.trim().is_empty() {
-            "接入点".to_owned()
-        } else {
-            format!("接入点 {}", ap.database)
-        };
-        let name = ui.label(
-            RichText::new(label)
-                .font(Font::micro(d))
-                .color(t.text_muted),
-        );
-        icon.union(name)
+        ap.database.as_str()
     };
-    let response = response
-        .interact(Sense::click())
-        .on_hover_text("点击查看当前接入点");
+    let width = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), Font::body(d), t.text_secondary)
+        .size()
+        .x;
+    let response = ui
+        .add_sized(
+            [width.min(d.px(115.)) + d.px(12.), d.px(22.)],
+            egui::Button::new(
+                RichText::new(text)
+                    .font(Font::body(d))
+                    .color(t.text_secondary),
+            )
+            .truncate()
+            .frame(false),
+        )
+        .on_hover_text(format!("{text} · 点击查看当前接入点"));
     egui::Popup::menu(&response).show(|ui| access_point_detail(ui, t, d, ap));
 }
 
@@ -679,7 +846,8 @@ fn queue_count(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut
     divider(ui, t, d);
     let button = |ui: &mut Ui, label: String, color| {
         ui.add(
-            egui::Button::new(RichText::new(label).font(Font::meta(d)).color(color))
+            egui::Button::new(RichText::new(label).font(Font::body(d)).color(color))
+                .truncate()
                 .frame(false)
                 .small(),
         )
@@ -697,7 +865,10 @@ fn queue_count(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut
     {
         cmds.push(Cmd::FocusPane(Pane::TaskQueue));
     }
-    if current && let Some((db, id)) = &q.incident {
+    if current
+        && ui.available_width() >= d.px(114.)
+        && let Some((db, id)) = &q.incident
+    {
         if button(ui, format!("db{db} 异常"), t.danger)
             .on_hover_text(format!("定位出错任务 {id}"))
             .clicked()
@@ -735,7 +906,7 @@ fn queue_count(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut
     {
         cmds.push(Cmd::FocusPane(Pane::TaskQueue));
     }
-    if ui.available_width() >= d.px(98.) {
+    if ui.available_width() >= d.px(136.) {
         let label = vm.jobs.latest_receipt().unwrap_or("作业跟踪");
         if button(ui, format!("{}  {label}", ph::STACK), t.text_secondary)
             .on_hover_text("打开作业跟踪与提资回执")
@@ -772,7 +943,8 @@ fn nav_buttons(
         }
         // 禁用的那枚接不到右键；栈非空时至少有一枚是亮的，列表从它那儿开。
         if !nav.is_empty() {
-            egui::Popup::context_menu(&response).show(|ui| nav_menu(ui, t, d, nav, keys, cmds));
+            egui::Popup::context_menu(&response)
+                .show(|ui| nav_menu(ui, &Tokens::of(t.dark).workbench(), d, nav, keys, cmds));
         }
     }
     ui.spacing_mut().item_spacing.x = space::S1;
@@ -901,11 +1073,9 @@ fn logo(ui: &mut Ui, t: &Tokens, d: Density) {
     let (rect, _) = ui.allocate_exact_size(vec2(s, s), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(radius::MD), t.accent);
-    let g = ui.painter().layout_no_wrap(
-        ph::CUBE_FOCUS.to_owned(),
-        egui::FontId::new(d.px(14.0), egui::FontFamily::Proportional),
-        t.accent_ink,
-    );
+    let g =
+        ui.painter()
+            .layout_no_wrap(ph::CUBE_FOCUS.to_owned(), Font::icon(d, 14.), t.accent_ink);
     let pos = rect.center() - g.size() / 2.0;
     ui.painter().galley(pos, g, t.accent_ink);
 }
@@ -964,7 +1134,8 @@ fn version_badge_tooltip(vm: &WorkbenchVm) -> String {
     lines.join("\n")
 }
 
-fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+fn user_badge(ui: &mut Ui, theme: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    let t = &theme.app_bar();
     let profile = &vm.user_profile;
     let label_text = profile.badge_label(&vm.user);
     let initial = profile.avatar_initial(&vm.user);
@@ -981,7 +1152,7 @@ fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut 
     let gap = d.px(6.0);
     // 长账号也要给搜索框留出一段可输入的宽度。
     let full_width = 2.0 * pad_x + avatar_size + gap + label_galley.size().x;
-    let show_label = full_width <= d.px(240.0) && full_width + d.px(150.0) <= ui.available_width();
+    let show_label = full_width <= d.px(240.0) && full_width + d.px(346.0) <= ui.available_width();
     let pill_w = if show_label {
         full_width
     } else {
@@ -1026,6 +1197,7 @@ fn user_badge(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut 
         resp.clone().on_hover_text("查看账号与登录状态");
     }
     popup.show(|ui| {
+        let t = theme;
         user_detail_popup(ui, t, d, vm);
         if vm.account_failed {
             widgets::notice(
@@ -1274,14 +1446,7 @@ fn dot(ui: &mut Ui, d: Density, color: Color32) {
 }
 
 fn meta_icon(ui: &mut Ui, d: Density, icon: &str, color: Color32) {
-    ui.label(
-        RichText::new(icon)
-            .font(egui::FontId::new(
-                d.px(12.0),
-                egui::FontFamily::Proportional,
-            ))
-            .color(color),
-    );
+    ui.label(RichText::new(icon).font(Font::icon(d, 12.)).color(color));
 }
 
 /// 空间管理用的一枚 dock 开关：方形按钮里画一个「窗口」轮廓，某一侧填实表示那一侧的
@@ -1352,7 +1517,7 @@ fn notification_bell(
     cmds: &mut Vec<Cmd>,
 ) {
     let bell = ui
-        .add(widgets::tool_btn(t, d, ph::BELL, false))
+        .add(widgets::tool_btn(&t.app_bar(), d, ph::BELL, false))
         .on_hover_text("任务通知");
     egui::Popup::menu(&bell)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -1597,7 +1762,7 @@ fn update_notice_chip(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm) {
     let Some(detail) = vm.update_notice.as_deref() else {
         return;
     };
-    let compact = ui.available_width() < d.px(480.0);
+    let compact = ui.available_width() < d.px(680.0);
     ui.add_space(space::S1);
     ui.add(widgets::status_tag(
         t,
@@ -1921,6 +2086,9 @@ mod tests {
         });
         assert!(rendered.contains("三维布置平台"), "{rendered}");
         assert!(rendered.contains("V1.0"), "{rendered}");
-        assert!(rendered.contains("帮助"), "{rendered}");
+        assert!(
+            rendered.contains(egui_phosphor::regular::DOTS_THREE),
+            "{rendered}"
+        );
     }
 }

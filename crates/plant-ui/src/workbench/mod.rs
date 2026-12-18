@@ -5,11 +5,13 @@
 
 pub mod chrome;
 pub mod command_line;
+mod display_guide;
 pub mod jobs;
 pub mod logs;
 pub mod panes;
 pub mod pbs_tree;
 mod picking;
+mod placement;
 pub mod props;
 pub mod ribbon;
 pub mod room;
@@ -22,6 +24,11 @@ pub mod tree;
 pub mod view3d;
 pub mod viewcube;
 mod workspace;
+pub use placement::{LayoutAction, LayoutPreset, view_region};
+use placement::{
+    current_layout, floating_pane, layout_action, panel_dragging, panel_obstacles,
+    publish_view_region, take_selection_mode,
+};
 pub mod virtual_holes;
 
 pub use panes::Pane;
@@ -73,7 +80,9 @@ impl DockVisibility {
 /// 常驻视图归在哪一侧 dock；三维视图在中央，不归任何一侧。
 fn dock_side_of(pane: Pane) -> Option<DockSide> {
     match pane {
-        Pane::ModelTree | Pane::SpatialQuery | Pane::RoomTree | Pane::PbsTree | Pane::Spooling => Some(DockSide::Left),
+        Pane::ModelTree | Pane::SpatialQuery | Pane::RoomTree | Pane::PbsTree | Pane::Spooling => {
+            Some(DockSide::Left)
+        }
         // 虚拟孔洞与属性 / 房间同一格页签：都是「选中一条记录看详情」的右侧面板。
         Pane::Properties | Pane::Room | Pane::VirtualHoles => Some(DockSide::Right),
         Pane::CommandLine | Pane::Logs | Pane::TaskQueue | Pane::Jobs | Pane::IncrementRecords => {
@@ -148,6 +157,10 @@ pub(crate) fn jump_scroll_to(
 /// 外壳持久状态（dock 布局 + 各视图自己的绘制状态）。属于界面本身而非数据，
 /// 所以不进 Vm。
 pub struct WorkbenchState {
+    initial_focus: Option<Pane>,
+    panels: Option<placement::Panels>,
+    panel_session: placement::Session,
+    classic: bool,
     dock: DockState<Pane>,
     // Narrow windows and focus mode draw a temporary layout. The normal tree keeps
     // its split ratios, dragged tabs and floating windows throughout the round trip.
@@ -182,6 +195,10 @@ impl Default for WorkbenchState {
     fn default() -> Self {
         let vis = DockVisibility::default();
         Self {
+            initial_focus: None,
+            panels: None,
+            panel_session: placement::Session::default(),
+            classic: false,
             dock: build_dock(vis, false, false, egui::vec2(1366., 660.)),
             transient: None,
             narrow_side: DockSide::Left,
@@ -453,6 +470,10 @@ impl WorkbenchState {
             visible.left = self.narrow_side == DockSide::Left;
             visible.right = !visible.left;
         }
+        if self.panels.is_some() {
+            visible.left = false;
+            visible.right = false;
+        }
         if self.ribbon.focused() || (!self.ribbon.short() && size.y < 390. && self.follow_queue) {
             visible.bottom = false;
         }
@@ -512,7 +533,7 @@ impl WorkbenchState {
     }
 
     fn sync_properties(&mut self, primary: Option<aios_core::RefU64>) {
-        if self.last_selection == primary {
+        if self.panels.is_some() || self.last_selection == primary {
             return;
         }
         self.last_selection = primary;
@@ -569,6 +590,10 @@ impl WorkbenchState {
     }
 
     pub fn reset_layout(&mut self) {
+        if self.panels.is_some() {
+            self.use_preset(LayoutPreset::Floating, true);
+            return;
+        }
         self.vis = DockVisibility {
             right: self.last_selection.is_some(),
             ..Default::default()
@@ -665,6 +690,13 @@ impl WorkbenchState {
     /// 去找页签，等于没说清进度在哪看（ADR-0011）。找不到那个视图就什么也不做：
     /// 用户可以把页签拖走，那是他的布局。
     pub fn focus(&mut self, pane: Pane) {
+        if !self.profile.initialized() {
+            self.initial_focus = Some(pane);
+        }
+        if self.focus_panel(pane) {
+            return;
+        }
+        self.panel_session.clear_focus();
         if self.ribbon.short() {
             self.ribbon.set_focused(false);
             self.short_panel = dock_side_of(pane);
@@ -698,6 +730,9 @@ impl WorkbenchState {
     /// 没有任何一格拿过焦点（刚启动、还没点过 dock）时为 `None`；回放时 `None`
     /// 就不动页签。
     pub fn active_pane(&mut self) -> Option<Pane> {
+        if let Some(pane) = self.focused_panel() {
+            return Some(pane);
+        }
         let dock = self
             .transient
             .as_mut()
@@ -706,7 +741,8 @@ impl WorkbenchState {
     }
 
     pub fn is_pane_active(&self, pane: Pane) -> bool {
-        tab_active(self.displayed_dock(), pane)
+        self.panel_active(pane)
+            .unwrap_or_else(|| tab_active(self.displayed_dock(), pane))
     }
 
     fn reveal_side(&mut self, side: DockSide) {
@@ -730,6 +766,9 @@ impl WorkbenchState {
     }
 
     pub fn toggle_dock(&mut self, side: DockSide) {
+        if self.toggle_panel(side) {
+            return;
+        }
         let on = !self.visible().get(side);
         if self.ribbon.short() {
             self.ribbon.set_focused(false);
@@ -780,6 +819,28 @@ pub fn show(
     let mut cmds = Vec::new();
     state.restore_workspace(ui, vm);
     state.fit_window(ui.available_size() / d.scale());
+    state.prepare_panels(ui.ctx(), ui.available_width() / d.scale(), vm);
+    if let Some(pane) = state.initial_focus.take() {
+        state.focus(pane);
+    }
+    state.ribbon.sync_layout(ui.ctx());
+    let palette = if state.classic {
+        *t
+    } else {
+        chrome::workbench_tokens(t)
+    };
+    let t = &palette;
+    if ui.data(|m| {
+        m.get_temp::<bool>(egui::Id::unique("wb-select"))
+            .unwrap_or(false)
+    }) {
+        if vm.measuring {
+            cmds.push(Cmd::Model(crate::ModelAction::ToggleMeasure));
+        }
+        if vm.room_range.picking.is_some() {
+            cmds.push(Cmd::Spatial(crate::room_range::Action::Pick(None)));
+        }
+    }
     use crate::settings::shortcuts::{Action, composing};
     let keys = &vm.shortcuts;
     let shortcuts = ui.is_enabled()
@@ -832,16 +893,21 @@ pub fn show(
         state.search.summon(from_tree);
         state.tree_filter.search_project = false;
     }
-    if shortcuts && !editing && keys.consume(ui.ctx(), Action::Filter) {
+    let open_tree = ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<bool>(egui::Id::unique("guide-tree")))
+        .unwrap_or_default();
+    if shortcuts && !editing && (open_tree || keys.consume(ui.ctx(), Action::Filter)) {
         state.focus(Pane::ModelTree);
         state.tree_filter.summon();
     }
     state.prepare_layout(size);
-    if state.tree_filter.open && !state.is_pane_active(Pane::ModelTree) {
+    if state.panels.is_none() && state.tree_filter.open && !state.is_pane_active(Pane::ModelTree) {
         state.end_tree_filter();
         cmds.push(Cmd::FilterTree(String::new(), tree::TreeScope::All));
     }
     let vis = state.visible();
+    let chrome_vis = state.chrome_visibility();
 
     // 外壳高度都 +1，给栏边的 1px hairline 留位。
     egui::Panel::top("wb-title")
@@ -854,7 +920,7 @@ pub fn show(
                 t,
                 d,
                 vm,
-                vis,
+                chrome_vis,
                 state.ribbon.focused(),
                 &mut state.search,
                 queue,
@@ -891,7 +957,11 @@ pub fn show(
                 records: records_state,
                 ..
             } = state;
+            let modern = state.panels.is_some();
             let mut viewer = panes::Viewer {
+                panels: &mut state.panels,
+                panel_session: &mut state.panel_session,
+                focus_mode: state.ribbon.focused(),
                 t,
                 d,
                 vm,
@@ -909,7 +979,13 @@ pub fn show(
             let shown = transient.as_mut().map_or(&mut *dock, |(_, dock, _)| dock);
             let mut before = [0.; 3];
             normal_splits(shown, vis, |i, fraction| before[i] = *fraction);
+            if modern {
+                for (_, leaf) in shown.iter_leaves_mut() {
+                    leaf.tab_bar_hidden = leaf.tabs.as_slice() == [Pane::View3d];
+                }
+            }
             DockArea::new(shown)
+                .hidable_tab_bars(modern)
                 .draggable_tabs(!temporary)
                 .style(style)
                 .show_close_buttons(false)
@@ -935,12 +1011,13 @@ pub fn show(
             }
         });
     // 房间树「加载模型」超过阈值的确认框是窗口级的：页签切走了它也得在，不能跟着面板画。
+    ui.data_mut(|m| m.remove::<bool>(egui::Id::unique("wb-select")));
     state.save_workspace(ui, vm);
     state.ribbon.palette(ui, t, d, vm, &mut cmds);
     state.tree_filter.other_editor =
         ui.ctx().text_edit_focused() && state.tree_filter.project_query(ui).is_none();
     room_tree::confirm_dialog(ui.ctx(), t, d, vm, &mut cmds);
-    room_range::confirm(ui.ctx(),vm,&mut cmds);
+    room_range::confirm(ui.ctx(), vm, &mut cmds);
     pbs_tree::confirm_dialog(ui.ctx(), t, d, vm, &mut cmds);
 
     cmds

@@ -4,6 +4,7 @@
 
 规则用于新增和修改的界面。尺寸和性能指标为待验证目标。修改规范时同步更新示例、调用方和回归清单。
 
+- [三维工作台与布局恢复](workbench.md)
 - [基础视觉](foundations.md)
 - [组件和模板](components.md)
 - [页面清册、SolidCraft 对照和画廊复跑](inventory.md)

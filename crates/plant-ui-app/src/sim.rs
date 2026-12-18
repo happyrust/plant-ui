@@ -2040,7 +2040,7 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             result: Ok(Vec::new()),
         },
         // 剧本里没有房间：浏览器打开就是一张空表。
-        Req::RoomsOverview => Evt::RoomsOverview(Ok(Vec::new())),
+        Req::RoomsOverview { epoch } => Evt::RoomsOverview { epoch, result: Ok(crate::room_catalog::from_store(Vec::new())) },
         Req::ResolveName(name) => {
             let result = engine.resolve_name(&name);
             Evt::ResolvedName(name, Ok(result))
