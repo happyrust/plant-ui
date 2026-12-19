@@ -958,3 +958,41 @@ mod range_tests {
         );
     }
 }
+
+pub async fn along(
+    base: &str,
+    identity: &Identity,
+    job: plant_ui::branch_structure::Job,
+) -> Result<plant_ui::branch_structure::Page, String> {
+    if job.snapshot.is_none()
+        && model_update_api::model_capabilities(base).branch_structure_clearance != Some(true)
+    {
+        let health = model_update_api::service_health(base)
+            .await
+            .map_err(|e| format!("无法核对模型服务能力。{e:#}"))?;
+        if health.capabilities.branch_structure_clearance != Some(true) {
+            return Err("当前服务不支持沿线自动测量，请升级后端".into());
+        }
+    }
+    let mut body = serde_json::json!({
+        "source_refno":job.source.to_slash_string(),"radius_mm":job.radius,"angle_deg":job.angle,
+        "phase":if job.snapshot.is_some(){"exact"}else{"preview"},"snapshot":job.snapshot,"offset":job.offset
+    });
+    for (key, value) in [
+        ("mdb", &identity.mdb),
+        ("project", &identity.project),
+        ("namespace", &identity.namespace),
+    ] {
+        if !value.is_empty() {
+            body[key] = serde_json::Value::String(value.clone());
+        }
+    }
+    model_update_api::post(
+        base,
+        "/api/v1/spatial/branch-structure-clearance",
+        body.to_string(),
+        std::time::Duration::from_secs(90),
+    )
+    .await
+    .map_err(|e| format!("沿线测量失败，请确认模型服务支持该功能。{e:#}"))
+}

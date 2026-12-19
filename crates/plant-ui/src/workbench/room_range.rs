@@ -8,7 +8,9 @@ use crate::{
 use egui::{RichText, Ui};
 use std::collections::{BTreeMap, HashSet};
 
+mod along;
 pub(super) struct Form {
+    along: along::Panel,
     draft: Query,
     point: [String; 3],
     id: String,
@@ -30,6 +32,7 @@ pub(super) struct Form {
 impl Default for Form {
     fn default() -> Self {
         Self {
+            along: Default::default(),
             draft: Query::default(),
             point: Default::default(),
             id: String::new(),
@@ -467,6 +470,7 @@ impl Form {
                         }
                         return;
                     }
+                    if self.along.show(ui,vm,cmds,t) { return; }
                     if r.query.is_none() {
                         self.compact = false;
                     }

@@ -3686,6 +3686,7 @@ impl App {
                         self.rebuild_room_tree();
                     }
                 }
+                data::Evt::SpatialAlong { epoch, result } => self.accept_along(epoch,result),
                 data::Evt::SpatialMeasure { epoch, result } => self.accept_measurement(epoch, result),
                 data::Evt::SpatialRange { serial, result } => {
                     self.vm.room_range.receive(serial, result);

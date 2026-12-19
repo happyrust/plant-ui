@@ -581,9 +581,18 @@ fn dimension_labels(
         let Some(center) = texture_uv_to_view(view, uv_rect, label.uv) else {
             continue;
         };
-        let galley =
-            ui.painter()
-                .layout_no_wrap(label.text.clone(), Font::mono_micro(d), t.text_primary);
+        let color = if label.text.starts_with("▶ ") {
+            t.accent
+        } else if label.text.contains("相交") {
+            t.danger
+        } else if label.text.contains("待核实") {
+            t.warn
+        } else {
+            t.text_primary
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.text.clone(), Font::mono_micro(d), color);
         let text_rect = Align2::CENTER_CENTER.anchor_size(center, galley.size());
         label_bounds.push(text_rect.expand2(pad));
         ui.painter().rect_filled(
@@ -591,7 +600,7 @@ fn dimension_labels(
             radius::SM,
             t.bg_elevated.gamma_multiply(0.85),
         );
-        ui.painter().galley(text_rect.min, galley, t.text_primary);
+        ui.painter().galley(text_rect.min, galley, color);
     }
 }
 

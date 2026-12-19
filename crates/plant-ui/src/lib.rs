@@ -17,6 +17,7 @@ pub mod model_update;
 pub mod pbs_tree;
 pub mod project_picker;
 pub mod room_browser;
+pub mod branch_structure;
 pub mod room_range;
 pub mod room_tree;
 pub mod settings;

@@ -496,6 +496,7 @@ pub enum Req {
         serial: u64,
         job: Box<plant_ui::room_range::Search>,
     },
+    SpatialAlong { epoch: u64, job: plant_ui::branch_structure::Job },
     SpatialMeasure {
         epoch: u64,
         source: RefU64,
@@ -803,6 +804,7 @@ pub enum Evt {
         serial: u64,
         result: Result<plant_ui::room_range::Response, String>,
     },
+    SpatialAlong { epoch: u64, result: Result<plant_ui::branch_structure::Page, String> },
     SpatialMeasure {
         epoch: u64,
         result: Result<plant_ui::room_range::Measurement, String>,
@@ -1912,6 +1914,11 @@ async fn handle_read(
             )
             .await;
             let _ = evt_tx.send(Evt::DeploymentRoom { room, result });
+        }
+        Req::SpatialAlong { epoch, job } => {
+            let identity = crate::spatial_api::Identity { project:scope.project, mdb:scope.mdb, namespace:scope.ns };
+            let result = crate::spatial_api::along(&crate::model_update_api::base_url(), &identity, job).await;
+            let _ = evt_tx.send(Evt::SpatialAlong { epoch, result });
         }
         Req::SpatialMeasure { epoch, source, target } => {
             let identity = crate::spatial_api::Identity {
