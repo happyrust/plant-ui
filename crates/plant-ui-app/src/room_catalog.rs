@@ -55,31 +55,57 @@ impl Requests {
             return;
         }
         list.counting = false;
-        let Some(response) = response else { return };
-        if !matches!(
-            response.status.as_str(),
-            room_tree::STATUS_READY | room_tree::STATUS_DEGRADED
-        ) || self.version != response.definition_version
-        {
+        let Some(response) = response else {
+            list.error = Some("成员统计失败，请刷新重试".into());
+            return;
+        };
+        if self.version != response.definition_version {
+            list.error = Some("房间清单已变更，请刷新重试".into());
             return;
         }
-        let counts: HashMap<_, _> = response
-            .rooms
-            .iter()
-            .filter_map(|r| {
-                Some((
-                    parse(&r.refno)?,
-                    (r, usize::try_from(r.member_count?).ok()?),
-                ))
-            })
-            .collect();
-        for row in &mut list.rows {
-            if let Some((item, count)) = counts.get(&row.room)
-                && item.room_num == row.room_num
+        if response.status != room_tree::STATUS_READY {
+            list.error = Some("成员统计不完整，请刷新重试".into());
+            return;
+        }
+        let status = response.member_counts.as_ref().map(|c| c.status.as_str());
+        match status {
+            Some("unknown") => return,
+            Some("ready") | None => {}
+            Some(_) => {
+                list.error = Some("成员统计失败，请刷新重试".into());
+                return;
+            }
+        }
+        let mut counts = HashMap::new();
+        for item in &response.rooms {
+            let Some(id) = parse(&item.refno) else {
+                list.error = Some("统计返回的房间参考号无效，请刷新重试".into());
+                return;
+            };
+            if counts.insert(id, item).is_some() {
+                list.error = Some("统计返回的房间重复，请刷新重试".into());
+                return;
+            }
+        }
+        // 完整校对后再合并。命名不合规的候选房间可能不在登记集中。
+        let count_for = |row: &Row| {
+            let item = counts.get(&row.room)?;
+            (item.room_num == row.room_num
                 && item.panel_count == row.panel_count
-                && (self.version.is_some() || item.name.as_deref().unwrap_or_default() == row.name)
-            {
-                row.member_count = Some(*count);
+                && (self.version.is_some() || item.name.as_deref().unwrap_or_default() == row.name))
+                .then_some(())?;
+            usize::try_from(item.member_count?).ok()
+        };
+        if list.rows.iter().any(|row| {
+            row.valid_name && row.panel_count > 0 && row.member_count.is_none()
+                && count_for(row).is_none()
+        }) {
+            list.error = Some("成员统计不完整，请刷新重试".into());
+            return;
+        }
+        for row in &mut list.rows {
+            if let Some(count) = count_for(row) {
+                row.member_count = Some(count);
             }
         }
     }
@@ -149,18 +175,23 @@ pub(crate) fn overview(response: Overview) -> anyhow::Result<Listing> {
             pending_recalc: detail.and_then(|d| d.pending_recalc).unwrap_or(false),
         });
     }
-    let counting = rows
-        .iter()
-        .any(|row| row.panel_count > 0 && row.member_count.is_none());
+    let initial_status = data.member_counts.as_ref().map(|c| c.status.as_str());
+    let counting = initial_status.is_none()
+        && rows.iter().any(|row| row.panel_count > 0 && row.member_count.is_none());
+    let error = match initial_status {
+        None | Some("unknown") => None,
+        Some("ready") if rows.iter().all(|row| !row.valid_name || row.panel_count == 0 || row.member_count.is_some()) => None,
+        _ => Some("成员统计失败，请刷新重试".into()),
+    };
     Ok(Listing {
         version: data.definition_version,
         list: List {
             rows,
             counting,
+            error,
             service: true,
             legacy,
             degraded: data.status == room_tree::STATUS_DEGRADED,
-            ..Default::default()
         },
     })
 }
@@ -442,6 +473,41 @@ mod tests {
         vm.begin_query();
         vm.fail("刷新失败".into());
         assert!(matches!(vm,Vm::Ready(l) if l.rows.len()==1 && l.error.is_some() && !l.counting));
+    }
+    #[test]
+    fn failed_counts_block_export_but_read_through_unknown_is_allowed() {
+        let mut req = Requests::default();
+        let mut vm = Vm::Idle;
+        for (state, blocked) in [("failed", true), ("unknown", false), ("ready", true)] {
+            req.publish(&mut vm, listing(sample("a", None)).unwrap());
+            let mut reply = sample("a", None);
+            reply.member_counts = Some(room_tree::MemberCountsStatus { status: state.into() });
+            req.counts(0, &mut vm, Some(reply));
+            assert!(matches!(&vm, Vm::Ready(l) if !l.counting && l.error.is_some()==blocked && l.rows[0].member_count.is_none()));
+        }
+        req.publish(&mut vm, listing(sample("a", None)).unwrap());
+        req.counts(0, &mut vm, None);
+        assert!(matches!(&vm,Vm::Ready(l) if l.error.is_some()));
+        req.publish(&mut vm, listing(sample("a", None)).unwrap());
+        req.counts(0, &mut vm, Some(sample("a", Some(7))));
+        assert!(matches!(&vm,Vm::Ready(l) if l.error.is_none() && l.rows[0].member_count==Some(7)));
+    }
+    #[test]
+    fn invalid_count_batches_do_not_partially_update_rooms() {
+        let mut req = Requests::default();
+        let mut vm = Vm::Idle;
+        for kind in ["version", "duplicate", "degraded", "wrong-room"] {
+            let mut reply = sample("a", Some(3));
+            match kind {
+                "version" => reply.definition_version = Some("b".into()),
+                "duplicate" => reply.rooms.push(reply.rooms[0].clone()),
+                "degraded" => reply.status = "degraded".into(),
+                _ => reply.rooms[0].panel_count = 2,
+            }
+            req.publish(&mut vm, listing(sample("a", None)).unwrap());
+            req.counts(0, &mut vm, Some(reply));
+            assert!(matches!(&vm,Vm::Ready(l) if l.error.is_some() && l.rows[0].member_count.is_none()), "{kind}");
+        }
     }
     #[test]
     fn detached_query_never_waits_forever() {

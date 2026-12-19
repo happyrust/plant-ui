@@ -49,7 +49,7 @@ impl Vm {
     pub fn fail(&mut self, message: String) {
         *self = match std::mem::take(self) {
             Self::Loading(Some(mut list)) => {
-                list.error = Some(message);
+                list.error = Some(format!("刷新失败，保留上次结果 · {message}"));
                 Self::Ready(list)
             }
             _ => Self::Failed(message),
@@ -112,7 +112,7 @@ impl Row {
             RowState::Invalid
         } else if self.pending_recalc {
             RowState::Pending
-        } else if self.panel_count == 0 && self.member_count.is_none() {
+        } else if self.panel_count == 0 {
             RowState::NoPanels
         } else {
             match self.member_count {
@@ -166,7 +166,7 @@ impl Filter {
             Self::WithPanels => r.panel_count > 0,
             Self::NoPanels => r.panel_count == 0,
             Self::Pending => r.pending_recalc,
-            Self::Empty => r.member_count == Some(0),
+            Self::Empty => r.state() == RowState::Empty,
             Self::Invalid => !r.valid_name,
         }
     }
@@ -641,7 +641,7 @@ fn table(
             ui,
             row.shrink2(vec2(pad, 0.)),
             Align2::LEFT_CENTER,
-            format!("上次结果  ·  {error}"),
+            error,
             Font::label(d),
             t.text_primary,
         );
@@ -1053,7 +1053,6 @@ fn state_text(row: &Row, counting: bool) -> &'static str {
     match row.state() {
         RowState::Invalid => "房号命名不合规",
         RowState::Pending => "等待重新计算归属",
-        RowState::Empty if row.panel_count == 0 => "没有可用的边界面板",
         RowState::Empty => "没有归属构件，可查看边界",
         RowState::NoPanels => "没有可用的边界面板",
         RowState::Unknown if counting => "正在统计构件…",
@@ -1082,7 +1081,7 @@ mod tests {
         }
     }
 
-    /// 四档筛选各认各的行，口径钉死：待重算看队列标记、空房间看成员数、
+    /// 四档筛选各认各的行，口径钉死：待重算看队列标记、空房间只含可确认的空房、
     /// 不合规看命名校验，互不越界。
     #[test]
     fn filters_admit_the_right_rows() {
@@ -1100,7 +1099,7 @@ mod tests {
         };
         assert_eq!(admitted(Filter::All).len(), 4);
         assert_eq!(admitted(Filter::Pending), ["R302"]);
-        assert_eq!(admitted(Filter::Empty), ["R305", "RM12"]);
+        assert_eq!(admitted(Filter::Empty), ["R305"]);
         assert_eq!(admitted(Filter::Invalid), ["RM12"]);
     }
 
@@ -1136,6 +1135,19 @@ mod tests {
         r.panel_count = 0;
         assert_eq!(r.state(), RowState::NoPanels);
         assert!(!r.focusable());
+    }
+    #[test]
+    fn zero_members_do_not_override_unavailable_geometry_or_pending_counts() {
+        let mut r = row("R111", true, 0, false);
+        assert!(Filter::Empty.admits(&r));
+        r.panel_count = 0;
+        for count in [Some(0), None] {
+            r.member_count = count;
+            assert_eq!(r.status_label(), "无面板");
+            assert!(Filter::NoPanels.admits(&r));
+            assert!(!Filter::Empty.admits(&r));
+        }
+        assert!(!Filter::Empty.admits(&row("R301", true, 0, true)));
     }
     #[test]
     fn unknown_counts_sort_last_in_both_directions() {

@@ -31,7 +31,8 @@ impl Picker {
             .selected_text(format!("{label} {summary}"))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(165., 390.));
+                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(165., 460.));
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 ui.spacing_mut().item_spacing = vec2(6., 4.);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.query)
@@ -103,10 +104,20 @@ pub(super) fn scope_bar<'a>(
 ) -> Vec<&'a Row> {
     let tight = ui.available_width() < d.px(510.);
     let bar = block(ui, d.px(if tight { 70. } else { 38. })).shrink2(vec2(pad, 0.));
+    // 换行布局会把控件居中在整条工具栏内，第二行会被表头遮住。
+    let row = |bottom: bool| {
+        if !tight {
+            bar
+        } else if bottom {
+            Rect::from_min_max(pos2(bar.left(), bar.center().y), bar.max)
+        } else {
+            Rect::from_min_max(bar.min, pos2(bar.right(), bar.center().y))
+        }
+    };
     let mut controls = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(bar)
-            .layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true)),
+            .max_rect(row(false))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     controls.spacing_mut().item_spacing = vec2(d.px(6.), d.px(3.));
     controls.spacing_mut().interact_size = vec2(d.px(30.), d.px(28.));
@@ -164,7 +175,9 @@ pub(super) fn scope_bar<'a>(
         "正在刷新或统计，请稍候"
     } else if list.legacy {
         "旧版模型服务的清单可能漏掉命名异常房间，请升级后导出"
-    } else if list.error.is_some() || list.degraded {
+    } else if let Some(error) = list.error.as_deref() {
+        error
+    } else if list.degraded {
         "清单不完整，请刷新后重试"
     } else if count == 0 {
         "没有匹配的房间"
@@ -172,7 +185,13 @@ pub(super) fn scope_bar<'a>(
         ""
     };
     if tight {
-        controls.end_row();
+        controls = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row(true))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        controls.spacing_mut().item_spacing.x = d.px(6.);
+        controls.spacing_mut().interact_size.y = d.px(28.);
     }
     let text = if state.exporting {
         "导出中…".into()
@@ -190,10 +209,10 @@ pub(super) fn scope_bar<'a>(
     }
     if hidden > 0 {
         controls
-            .label(format!("{hidden} 间已选房间不在范围内"))
+            .add(egui::Label::new(format!("{hidden} 间已选房间不在范围内")).truncate())
             .on_hover_text("选择已保留，可清空筛选");
     }
-    if let Some(msg) = &state.export_message {
+    if hidden == 0 && reason.is_empty() && let Some(msg) = &state.export_message {
         controls
             .add(egui::Label::new(msg).truncate())
             .on_hover_text(msg);
