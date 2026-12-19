@@ -58,11 +58,19 @@ pub struct RoomListItem {
 pub struct RoomsResponse {
     pub status: String,
     #[serde(default)]
+    pub member_counts: Option<MemberCountsStatus>,
+    #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
     pub definition_version: Option<String>,
     #[serde(default)]
     pub rooms: Vec<RoomListItem>,
+}
+
+/// 统计有独立的业务状态，HTTP 200 和清单 ready 不能代替统计成功。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MemberCountsStatus {
+    pub status: String,
 }
 
 /// 从 `GET /api/v1/spatial/rooms` 抽出在册房间登记集与 `(面板, 房间)` 映射（与库供数 `room_panel_relate` 同口径）：
@@ -1276,6 +1284,7 @@ impl RoomTreeModel {
     /// 只给同一版清单补构件数。树已展开或正在取树时，以该房自己的树为准。
     pub fn apply_member_counts(&mut self, response: RoomsResponse) -> bool {
         if !matches!(self.status, RootsStatus::Ready { .. })
+            || response.member_counts.as_ref().is_some_and(|c| c.status != "ready")
             || !matches!(response.status.as_str(), STATUS_READY | STATUS_DEGRADED)
             || self.definition_version != response.definition_version
         {
@@ -2300,6 +2309,7 @@ mod tests {
 
     fn sample_roots() -> RoomsResponse {
         RoomsResponse {
+            member_counts: None,
             status: "ready".into(),
             reason: None,
             definition_version: Some("v1".into()),
@@ -2567,6 +2577,7 @@ mod tests {
     fn late_counts_only_fill_unknown_roots_from_the_same_definition() {
         let mut model = RoomTreeModel::default();
         let list = RoomsResponse {
+            member_counts: None,
             status: STATUS_READY.into(),
             reason: None,
             definition_version: Some("current".into()),
@@ -2622,6 +2633,7 @@ mod tests {
 
         let mut model = RoomTreeModel::default();
         model.set_roots(RoomsResponse {
+            member_counts: None,
             status: STATUS_READY.into(),
             reason: None,
             definition_version: None,
@@ -2856,6 +2868,7 @@ mod tests {
     fn a_non_ready_status_becomes_an_unavailable_note() {
         let mut model = RoomTreeModel::default();
         model.set_roots(RoomsResponse {
+            member_counts: None,
             status: "initializing".into(),
             reason: None,
             definition_version: None,
@@ -2866,6 +2879,7 @@ mod tests {
             RootsStatus::Unavailable("房间模型正在就绪，稍后再试".into())
         );
         model.set_roots(RoomsResponse {
+            member_counts: None,
             status: "degraded".into(),
             reason: Some("部分库未对齐".into()),
             definition_version: None,
@@ -2909,6 +2923,7 @@ mod tests {
     #[test]
     fn panel_room_registry_extracts_registered_rooms_and_panel_pairs_without_empty_shells() {
         let resp = RoomsResponse {
+            member_counts: None,
             status: "ready".into(),
             reason: None,
             definition_version: None,
@@ -3046,6 +3061,7 @@ mod tests {
     fn building_and_floor_rows_group_sort_filter_and_reveal() {
         let mut model = RoomTreeModel::default();
         model.set_roots(RoomsResponse {
+            member_counts: None,
             status: STATUS_READY.into(),
             reason: None,
             definition_version: None,
@@ -3144,6 +3160,7 @@ mod tests {
         // reveal_room 与 reveal_refno 对带点号房间自动展开厂房、楼层与房间
         let mut model2 = RoomTreeModel::default();
         model2.set_roots(RoomsResponse {
+            member_counts: None,
             status: STATUS_READY.into(),
             reason: None,
             definition_version: None,
@@ -3226,6 +3243,7 @@ mod tests {
         // natural_cmp 平手（大小写或前导零不同）时多次 rows() 保持确定顺序
         let mut tie_model = RoomTreeModel::default();
         tie_model.set_roots(RoomsResponse {
+            member_counts: None,
             status: STATUS_READY.into(),
             reason: None,
             definition_version: None,
@@ -3256,6 +3274,7 @@ mod tests {
 
         let mut model = RoomTreeModel::default();
         model.set_roots(RoomsResponse {
+            member_counts: None,
             status: STATUS_READY.into(),
             reason: None,
             definition_version: None,
@@ -3393,6 +3412,7 @@ mod tests {
         model.set_building_filter(Some("UJA10".into()));
         model.set_floor_filter(Some("40".into()));
         model.set_roots(RoomsResponse {
+            member_counts: None,
             status: STATUS_READY.into(),
             reason: None,
             definition_version: None,

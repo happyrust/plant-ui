@@ -2357,6 +2357,7 @@ fn spatial_rooms_fixture() -> plant_ui::room_tree::RoomsResponse {
         member_count: None,
     };
     RoomsResponse {
+        member_counts: None,
         status: "ready".into(),
         reason: None,
         definition_version: Some("sim-1".into()),
