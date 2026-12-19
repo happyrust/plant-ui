@@ -135,7 +135,7 @@ const XRAY_COLOR: Color = Color::srgba_u8(89, 169, 255, 64);
 const INVALID_TUBI_DASH_MM: f32 = 100.0;
 const INVALID_TUBI_GAP_MM: f32 = 80.0;
 /// 尺寸标注层的线色（计划 B3）。不参与光照（`fallback_line_material`），免得随视角变暗；
-/// 取近白而不取管道黄 / 结构蓝那几档类型色，标注得一眼分得出不是构件。
+/// 取近白而不取管道绿 / 结构蓝那几档类型色，标注得一眼分得出不是构件。
 const DIMENSION_COLOR: Color = Color::srgb_u8(240, 240, 240);
 /// 开机默认网格线色（深色主题的 viewport token #46586A）。首帧 App 就会按当前主题发
 /// `SetViewportGrid` 盖掉，这里只求「主题命令到达前别闪一下别的颜色」。视口底色不归 Bevy 侧：
@@ -2128,22 +2128,28 @@ fn project_dimension_labels(
         .collect()
 }
 
-/// 构件类型 -> 基色。原样搬 rs-plant3-d 的 `default_color_rules`：
-/// 管道亮黄、结构天蓝、设备金黄、墙灰、房间/楼板米色……CE（当前元素）本是
-/// 半透明蓝。查不到的类型落到 UNKOWN 的米色。
+/// 模型记录给出的是叶子类型（如 PCLA、HROD），其中有些不在 PdmsGenericType 里。
+/// 与网页端 E3D 专业色共用 PDMS 色值。状态色和房间透明度由 LookMaterials 处理。
 fn type_color(generic: &str) -> Color {
-    let ty = PdmsGenericType::from_str(generic).unwrap_or(PdmsGenericType::UNKOWN);
-    match ty {
-        PdmsGenericType::PIPE => Color::srgb_u8(250, 250, 30),
-        PdmsGenericType::STRU => Color::srgb_u8(25, 184, 241),
-        PdmsGenericType::EQUI => Color::srgb_u8(255, 190, 0),
-        PdmsGenericType::CE => Color::srgba_u8(44, 84, 220, 200),
-        PdmsGenericType::SCTN | PdmsGenericType::GENSEC => Color::srgb_u8(188, 141, 125),
-        PdmsGenericType::HANG => Color::srgb_u8(255, 126, 0),
-        PdmsGenericType::WALL | PdmsGenericType::STWALL | PdmsGenericType::GWALL => {
-            Color::srgb_u8(150, 150, 150)
-        }
-        // ROOM / PANE / FLOOR / HVAC 及其余一律米色（rs-plant3-d 的 UNKOWN 取值）。
+    let noun = generic.trim();
+    // 规范记录已经大写，直接匹配，避免每个实例都分配字符串。
+    let uppercase = noun
+        .bytes()
+        .any(|b| b.is_ascii_lowercase())
+        .then(|| noun.to_ascii_uppercase());
+    let noun = uppercase.as_deref().unwrap_or(noun);
+    match noun {
+        "PIPE" | "BRAN" | "TUBI" | "ELBO" | "BEND" | "TEE" | "CROS" | "REDU" | "CAP" | "COUP"
+        | "OLET" | "WELD" | "PCOM" | "FTUB" | "CTRAY" | "TRAY" => Color::srgb_u8(0, 188, 0),
+        "SCTN" | "GENSEC" | "SUPPO" | "SUPP" => Color::srgb_u8(188, 141, 125),
+        "HROD" | "HELE" => Color::srgb_u8(0, 62, 255),
+        "PCLA" => Color::srgb_u8(188, 0, 188),
+        "PANE" | "PANEL" => Color::srgb_u8(170, 211, 255),
+        "HANG" | "PFIT" => Color::srgb_u8(255, 126, 0),
+        "STRU" => Color::srgb_u8(25, 184, 241),
+        "EQUI" => Color::srgb_u8(255, 190, 0),
+        "CE" => Color::srgba_u8(44, 84, 220, 200),
+        "WALL" | "STWALL" | "GWALL" => Color::srgb_u8(150, 150, 150),
         _ => Color::srgb_u8(213, 191, 169),
     }
 }
@@ -6220,6 +6226,30 @@ mod tests {
     }
 
     #[test]
+    fn model_record_types_match_the_pdms_palette() {
+        use crate::e3d_look::colour_table::{pdms_colour_hex, rgb_bytes};
+
+        for (colour, types) in [
+            ("green", "PIPE BRAN TUBI ELBO BEND TEE CROS REDU CAP COUP OLET WELD PCOM FTUB CTRAY TRAY"),
+            ("tan", "SCTN GENSEC SUPPO SUPP"),
+            ("royalblue", "HELE HROD"),
+            ("229", "PCLA"),
+            ("lightblue", "PANE PANEL"),
+            ("orangered", "HANG PFIT"),
+        ] {
+            let [r, g, b] = rgb_bytes(pdms_colour_hex(colour).unwrap());
+            for noun in types.split_whitespace() {
+                let rgba = type_color(noun).to_srgba().to_u8_array();
+                assert_eq!(rgba, [r, g, b, 255], "{noun}");
+            }
+        }
+        assert_eq!(type_color(" pCla "), type_color("PCLA"));
+        assert_eq!(type_color("STRU").to_srgba().to_u8_array(), [25, 184, 241, 255]);
+        assert_eq!(type_color("ROOM"), type_color("UNKNOWN"));
+        assert_ne!(type_color("ROOM"), type_color("PANE"));
+    }
+
+    #[test]
     fn selection_highlight_replaces_and_restores_the_type_material() {
         let refno = RefU64::from(42);
         let owner = RefU64::from(7);
@@ -6348,8 +6378,8 @@ mod tests {
         app.update();
         assert_eq!(
             sgl_colour_of(&app, &sgl_material_of(&app, ea)),
-            [250, 250, 30],
-            "按类型：PIPE 黄"
+            [0, 188, 0],
+            "按类型：PIPE 绿"
         );
         assert_eq!(
             sgl_colour_of(&app, &sgl_material_of(&app, eb)),
