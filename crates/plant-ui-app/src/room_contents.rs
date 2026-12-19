@@ -132,13 +132,18 @@ pub(crate) async fn fetch(
                         .collect(),
                 })
                 .collect(),
+            ..Default::default()
         };
         verify(row, &out)?;
         return Ok(out);
     }
     let path = spatial_api::member_tree_path(identity, row.room);
     let tree = room_catalog::fetch_pages(base, &path, version).await?;
-    from_tree(row, &tree)
+    let mut result=from_tree(row,&tree)?;
+    if let Some(revision)=version.and_then(|v|room_catalog::split_version(v).1){
+        crate::room_assignment::enrich(&mut result,row.room,identity,revision).await?;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

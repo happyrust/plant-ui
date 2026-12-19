@@ -42,7 +42,28 @@ impl Unit {
     }
 }
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct Attribution {
+    pub automatic: String,
+    pub manual: String,
+    pub effective: String,
+    pub primary: String,
+    pub status: String,
+}
+impl Attribution {
+    pub fn manual(&self) -> bool {
+        self.status != "自动计算"
+    }
+    pub fn pending(&self) -> bool {
+        matches!(self.status.as_str(), "待复核" | "目标失效")
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Contents {
+    pub attribution: BTreeMap<RefU64, Attribution>,
+    pub moved_in: usize,
+    pub moved_out: usize,
+    pub pending: usize,
+    pub revision: Option<String>,
     pub units: Vec<Unit>,
 }
 impl Contents {
@@ -79,6 +100,8 @@ pub(super) struct Inspector {
     folded: HashSet<Node>,
     expanded: HashSet<usize>,
     reset_scroll: bool,
+    checked: HashSet<RefU64>,
+    source: usize,
 }
 impl State {
     pub fn is_exporting(&self) -> bool {
@@ -130,6 +153,57 @@ struct Line {
     groups: usize,
 }
 impl Inspector {
+    fn admits(&self, data: &Contents, id: RefU64) -> bool {
+        let a = data.attribution.get(&id);
+        match self.source {
+            1 => a.is_none_or(|v| !v.manual()),
+            2 => a.is_some_and(Attribution::manual),
+            3 => a.is_some_and(Attribution::pending),
+            _ => true,
+        }
+    }
+    fn matching(&self, data: &Contents, node: Option<Node>) -> Vec<RefU64> {
+        let q = self.query.trim().to_lowercase();
+        let matches = |s: &str| s.to_lowercase().contains(&q);
+        let mut ids = Vec::new();
+        if let Some(Node::Leaf(i, j)) = node {
+            return vec![data.units[i].members[j].id];
+        }
+        for (i, u) in data.units.iter().enumerate() {
+            let use_group = match node {
+                None => true,
+                Some(Node::Spec(spec)) => spec == u.spec,
+                Some(Node::Category(spec, unit)) => spec == u.spec && unit == u.id.is_some(),
+                Some(Node::Group(n)) => i == n,
+                _ => false,
+            };
+            if !use_group {
+                continue;
+            }
+            let all = q.is_empty()
+                || matches(&u.discipline())
+                || matches(&u.noun)
+                || matches(&u.name)
+                || u.id
+                    .is_some_and(|id| matches(&id.to_e3d_id()) || matches(&id.to_string()));
+            ids.extend(
+                u.members
+                    .iter()
+                    .filter(|m| {
+                        self.admits(data, m.id)
+                            && (all
+                                || matches(&m.noun)
+                                || matches(&m.name)
+                                || matches(&m.id.to_e3d_id())
+                                || matches(&m.id.to_string()))
+                    })
+                    .map(|m| m.id),
+            );
+        }
+        ids
+    }
+}
+impl Inspector {
     pub(super) fn current(&self) -> Option<RefU64> {
         self.room
     }
@@ -178,10 +252,13 @@ impl Inspector {
                     });
                     let mut hits = 0;
                     let open = self.open(Node::Group(i));
-                    if all && !open {
+                    if all && !open && self.source == 0 {
                         hits = u.members.len();
                     } else {
                         for (j, m) in u.members.iter().enumerate() {
+                            if !self.admits(data, m.id) {
+                                continue;
+                            }
                             if all
                                 || matches(&m.noun)
                                 || matches(&m.name)
@@ -451,6 +528,7 @@ pub(super) fn details(
         })
         .desired_width((boxline.width() - d.px(if small { 154. } else { 382. })).max(d.px(72.)));
     if line_ui.add(search).changed() {
+        s.checked.clear();
         s.folded.clear();
         s.reset_scroll = true;
     }
@@ -470,6 +548,8 @@ pub(super) fn details(
     }
     if line_ui.button("重置").clicked() {
         s.query.clear();
+        s.source = 0;
+        s.checked.clear();
         s.folded = data
             .units
             .iter()
@@ -487,6 +567,48 @@ pub(super) fn details(
             cmds.push(Cmd::RevealRoomInTree(row.room));
             state.open = false;
         }
+    }
+    if list.service && !list.legacy {
+        ui.horizontal_wrapped(|ui| {
+            if data.revision.is_some() {
+                let filters = ["全部归属", "自动计算", "人工指定", "待复核或失效"];
+                egui::ComboBox::from_id_salt("room-attribution")
+                    .selected_text(filters[s.source])
+                    .show_ui(ui, |ui| {
+                        for (i, name) in filters.iter().enumerate() {
+                            if ui.selectable_value(&mut s.source, i, *name).changed() {
+                                s.checked.clear();
+                                s.folded.clear();
+                                s.reset_scroll = true;
+                            }
+                        }
+                    });
+            } else {
+                ui.weak("仅自动计算");
+            }
+            if ui.button("选中匹配项").clicked() {
+                s.checked = s.matching(&data, None).into_iter().collect();
+            }
+            if ui.button("清空").clicked() {
+                s.checked.clear();
+            }
+            if ui
+                .add_enabled(
+                    !s.checked.is_empty() && !state.exporting && list.error.is_none(),
+                    egui::Button::new(format!("批量调整（{}）", s.checked.len())),
+                )
+                .clicked()
+            {
+                let mut ids: Vec<_> = s.checked.iter().copied().collect();
+                ids.sort_unstable();
+                cmds.push(Cmd::EditRoomAssignments(ids, Some(row.room)));
+            }
+            if ui.button("纠正记录").clicked() {
+                cmds.push(Cmd::RoomAssignmentHistory);
+            }
+        });
+    } else {
+        ui.label("当前数据源仅支持查看自动计算结果，未核对人工纠正。");
     }
     let lines = s.lines(&data);
     let head = block(ui, d.px(31.));
@@ -592,12 +714,37 @@ pub(super) fn details(
                         } else {
                             m.name.clone()
                         },
-                        format!("{}  {}", m.noun, m.id.to_e3d_id()),
+                        format!(
+                            "{}  {}  {}",
+                            m.noun,
+                            m.id.to_e3d_id(),
+                            data.attribution
+                                .get(&m.id)
+                                .map_or("", |v| v.status.as_str())
+                        ),
                         Some(m.id),
                     )
                 }
             };
-            let r = block(ui, h);
+            let mut r = block(ui, h);
+            if list.service && !list.legacy {
+                let ids = s.matching(&data, Some(node));
+                let selected = ids.iter().filter(|id| s.checked.contains(*id)).count();
+                let mut all = selected > 0 && selected == ids.len();
+                let check = egui::Checkbox::without_text(&mut all)
+                    .indeterminate(selected > 0 && selected < ids.len());
+                let cell = span(r, d.px(5.), d.px(23.));
+                if ui.put(cell, check).changed() {
+                    if all {
+                        s.checked.extend(ids);
+                    } else {
+                        for id in ids {
+                            s.checked.remove(&id);
+                        }
+                    }
+                }
+                r.min.x += d.px(29.);
+            }
             let hit = ui.interact(
                 r,
                 ui.scope_id().with(("content", row.room, node)),
@@ -723,6 +870,11 @@ mod tests {
             name: format!("item-{id}"),
         };
         Contents {
+            attribution: Default::default(),
+            moved_in: 0,
+            moved_out: 0,
+            pending: 0,
+            revision: None,
             units: vec![
                 Unit {
                     id: None,
@@ -778,5 +930,29 @@ mod tests {
         assert_eq!(list[3].node, Node::Leaf(1, 1));
         assert_eq!(list[0].count, 1);
         assert_eq!(data.members(), 4);
+    }
+
+    #[test]
+    fn selection_honors_filters_even_inside_collapsed_groups() {
+        let mut data = mixed();
+        data.attribution.insert(
+            RefU64(11),
+            Attribution {
+                status: "待复核".into(),
+                ..Default::default()
+            },
+        );
+        let mut s = Inspector::default();
+        s.folded.insert(Node::Spec(Some(1)));
+        assert_eq!(
+            s.matching(&data, Some(Node::Category(Some(1), true))),
+            vec![RefU64(11), RefU64(12)]
+        );
+        s.query = "item-12".into();
+        assert_eq!(s.matching(&data, None), vec![RefU64(12)]);
+        s.source = 3;
+        assert!(s.matching(&data, None).is_empty());
+        s.query.clear();
+        assert_eq!(s.matching(&data, None), vec![RefU64(11)]);
     }
 }

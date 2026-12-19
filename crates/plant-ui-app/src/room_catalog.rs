@@ -62,7 +62,7 @@ impl Requests {
             list.error = Some("成员统计失败，请刷新重试".into());
             return;
         };
-        if self.version != response.definition_version {
+        if self.version.as_deref().map(|v|v.split('@').next().unwrap_or(v))!=response.definition_version.as_deref() {
             list.error = Some("房间清单已变更，请刷新重试".into());
             return;
         }
@@ -126,6 +126,8 @@ pub(crate) fn parse(raw: &str) -> Option<RefU64> {
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Overview {
+    #[serde(default)]
+    pub assignment_revision:Option<String>,
     #[serde(flatten)]
     pub registry: RoomsResponse,
     #[serde(default)]
@@ -141,6 +143,7 @@ pub(crate) struct OverviewDetail {
 #[cfg(test)]
 fn listing(data: RoomsResponse) -> anyhow::Result<Listing> {
     overview(Overview {
+        assignment_revision:None,
         registry: data,
         details: Default::default(),
     })
@@ -201,7 +204,10 @@ pub(crate) fn overview(response: Overview) -> anyhow::Result<Listing> {
         _ => Some("成员统计失败，请刷新重试".into()),
     };
     Ok(Listing {
-        version: data.definition_version,
+        version: match (data.definition_version,response.assignment_revision) {
+            (Some(v),Some(rev))=>Some(format!("{v}@{rev}")),
+            (v,_)=>v,
+        },
         list: List {
             rows,
             counting,
@@ -396,6 +402,9 @@ pub(crate) async fn detail(
     Ok(Some(room_members(room, item, &tree)?))
 }
 
+pub(crate) fn split_version(token:&str)->(&str,Option<&str>){
+    match token.rsplit_once('@'){Some((v,r))=>(v,Some(r)),None=>(token,None)}
+}
 pub(crate) async fn fetch_pages(
     base: &str,
     path: &str,
@@ -426,7 +435,9 @@ pub(crate) async fn fetch_pages(
             .as_ref()
             .and_then(|s| s.definition_version.as_ref()),
     ) {
-        anyhow::ensure!(expected == actual, "房间清单已更新，请刷新");
+        let (definition,assignment)=split_version(expected);
+        anyhow::ensure!(definition==actual,"房间清单已更新，请刷新");
+        if let Some(rev)=assignment{anyhow::ensure!(first.tree.tree_revision.as_deref().and_then(|v|split_version(v).1)==Some(rev),"人工归属已变更，请刷新");}
     }
     let pages = first.leaf_pages.unwrap_or(1);
     anyhow::ensure!(

@@ -15,7 +15,7 @@ use egui_phosphor::regular as ph;
 mod contents;
 #[path = "room_browser_filter.rs"]
 mod scope;
-pub use contents::{Contents, Member, Unit};
+pub use contents::{Attribution, Contents, Member, Unit};
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct List {
@@ -454,6 +454,9 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, vm: &Vm, state: &mut St
                     {
                         contents::details(ui, t, d, row, l, state, &mut cmds);
                     } else {
+                        if l.service && !l.legacy {
+                            if ui.button("归属纠正记录与批量复核").clicked(){cmds.push(Cmd::RoomAssignmentHistory);}
+                        }else{ui.label("仅显示自动计算归属，未核对人工纠正。");}
                         table(ui, t, d, l, state, vm.loading(), &mut cmds)
                     }
                 }

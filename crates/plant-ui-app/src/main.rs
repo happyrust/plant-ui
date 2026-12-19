@@ -35,6 +35,7 @@ mod queue_schedule;
 mod read_face;
 mod deployment_preview;
 mod room_tree_actions;
+mod room_assignment;
 mod room_catalog;
 mod room_contents;
 mod write_preview;
@@ -1739,6 +1740,7 @@ struct App {
     /// 房间浏览器的全表数据（重查询，只在打开浮窗 / 手动刷新时拉）。
     rooms_overview: RoomBrowserVm,
     room_catalog: room_catalog::Requests,
+    assignment: room_assignment::Editor,
     room_browser_state: RoomBrowserState,
     room_export: room_export::Export,
     pairing: site_access::Pairing,
@@ -3085,6 +3087,7 @@ impl App {
             model_update_state: ModelUpdateState::default(),
             rooms_overview: RoomBrowserVm::default(),
             room_catalog: Default::default(),
+            assignment: Default::default(),
             room_browser_state: RoomBrowserState::default(),
             room_export: Default::default(),
             pairing: Default::default(),
@@ -3726,6 +3729,16 @@ impl App {
                                 self.rooms_overview.fail(message);
                             }
                         }
+                    }
+                }
+                data::Evt::Assignment(seq,result)=>{
+                    if self.assignment.receive(seq,result) {
+                        self.room_browser_state.reset_contents();
+                        self.room_browser_state.export_finished("房间归属已变更，正在重新读取".into());
+                        self.room_catalog.begin(&mut self.rooms_overview,&self.bridge.req);
+                        self.room_tree_load(true);
+                        self.vm.room_detail=Default::default();
+                        if let Some(id)=self.vm.selection.primary(){self.refetch_rooms(id);}
                     }
                 }
                 data::Evt::BrowserContents {
@@ -6296,6 +6309,8 @@ impl App {
                 Cmd::ToggleDock(side) => self.state.toggle_dock(side),
                 Cmd::ToggleFocusView => self.state.toggle_focus(),
                 Cmd::ResetWorkbenchLayout => self.state.reset_layout(),
+                Cmd::EditRoomAssignments(ids,room)=>self.assignment.open(ids,room,&self.bridge.req),
+                Cmd::RoomAssignmentHistory=>self.assignment.history(0,&self.bridge.req),
                 Cmd::InspectRoom(row) => {
                     let (epoch, version) = self.room_catalog.stamp();
                     let room = row.room;
@@ -9145,6 +9160,7 @@ impl App {
         self.pbs_tree_reset();
         // 立即清空旧库的房间总览。窗口开着时由 Ready 发起查询。
         self.reset_write_preview();
+        self.assignment.invalidate();
         self.room_catalog.reset();
         self.room_browser_state.export_finished(String::new());
         self.room_browser_state.reset_contents();
@@ -13556,6 +13572,8 @@ fn build_rooms(refno: RefU64, relations: Vec<plant_ui_data::room::RoomRelation>)
                 room_num: r.room_num,
                 room_code: r.room_code,
                 panel: r.panel,
+                holder:r.holder,
+                assignment_status:r.assignment_status,
                 inside_count: r.inside_count,
                 center_dist: r.center_dist,
                 via_member: r.via_member,
@@ -13927,6 +13945,7 @@ impl App {
         if let Some(message) = self.room_export.poll() {
             self.room_browser_state.export_finished(message);
         }
+        self.assignment.show(ui.ctx(),&self.bridge.req);
         cmds.extend(room_browser::show(
             ui.ctx(),
             &t,

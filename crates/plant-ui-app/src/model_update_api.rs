@@ -831,6 +831,10 @@ fn element_attributes_body(
 /// 由 `data::classify_element_rooms` 整次判失败并点名那一行——在这里让反序列化报错，只得到一句不带行号的错。
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 pub struct ElementRoomMembership {
+    #[serde(default)]
+    pub assignment_status:Option<String>,
+    #[serde(default)]
+    pub holder:Option<String>,
     /// 房间 FRMW（`a_b`）；面板不在册、或共用墙按房号也挑不出唯一一间时为 `null`。
     #[serde(default)]
     pub room: Option<String>,

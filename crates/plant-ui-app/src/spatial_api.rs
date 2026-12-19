@@ -171,6 +171,7 @@ pub async fn overview_then_count(
     if matches!(&list, Err(SpatialError::Unsupported(_))) {
         return list_then_count(base, identity, |r| {
             publish(r.map(|registry| Overview {
+                assignment_revision:None,
                 registry,
                 details: Default::default(),
             }))

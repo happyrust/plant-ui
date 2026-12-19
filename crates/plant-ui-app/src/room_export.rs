@@ -23,18 +23,18 @@ const HEADERS: [&str; 11] = [
 fn report_book(report: &Report) -> Result<Vec<u8>> {
     let mut book = Workbook::new();
     sheets::write(&mut book, report)?;
-    summary(&mut book, &report.rows)?;
+    summary(&mut book, &report.rows,Some(&report.loaded))?;
     Ok(book.save_to_buffer()?)
 }
 
 #[cfg(test)]
 fn workbook(rows: &[Row]) -> Result<Vec<u8>> {
     let mut book = Workbook::new();
-    summary(&mut book, rows)?;
+    summary(&mut book, rows,None)?;
     Ok(book.save_to_buffer()?)
 }
 
-fn summary(book: &mut Workbook, rows: &[Row]) -> Result<()> {
+fn summary(book: &mut Workbook, rows: &[Row],loaded:Option<&[plant_ui::room_browser::Contents]>) -> Result<()> {
     anyhow::ensure!(!rows.is_empty(), "没有可导出的房间");
     anyhow::ensure!(
         rows.len() < 1_048_576,
@@ -43,7 +43,7 @@ fn summary(book: &mut Workbook, rows: &[Row]) -> Result<()> {
     let sheet = book.add_worksheet();
     sheet.set_name("房间列表")?;
     sheet.set_freeze_panes(1, 0)?;
-    sheet.autofilter(0, 0, rows.len() as u32, 10)?;
+    sheet.autofilter(0, 0, rows.len() as u32, if loaded.is_some(){15}else{10})?;
     let title = Format::new()
         .set_bold()
         .set_font_color(Color::White)
@@ -54,6 +54,13 @@ fn summary(book: &mut Workbook, rows: &[Row]) -> Result<()> {
     {
         sheet.set_column_width(c as u16, width as f64)?;
         sheet.write_string_with_format(0, c as u16, HEADERS[c], &title)?;
+    }
+    if loaded.is_some(){
+        for (c,label) in ["自动计算成员数","生效成员数","人工移入数","人工移出数","待复核或失效数"].iter().enumerate(){
+            let col=11+c as u16;
+            sheet.set_column_width(col,22.)?;
+            sheet.write_string_with_format(0,col,*label,&title)?;
+        }
     }
     for (index, row) in rows.iter().enumerate() {
         let i = index as u32 + 1;
@@ -72,6 +79,13 @@ fn summary(book: &mut Workbook, rows: &[Row]) -> Result<()> {
         sheet.write_number(i, 8, row.panel_count as f64)?;
         if let Some(count) = row.member_count {
             sheet.write_number(i, 9, count as f64)?;
+        }
+        if let Some(all)=loaded {
+            let d=&all[index];let count=d.members();
+            let auto=(count+d.moved_out).checked_sub(d.moved_in).ok_or_else(||anyhow::anyhow!("纠正统计与房间成员不匹配"))?;
+            for (j,n) in [auto,count,d.moved_in,d.moved_out,d.pending].iter().enumerate(){
+                sheet.write_number(i,11+j as u16,*n as f64)?;
+            }
         }
         sheet.write_string(i, 10, row.status_label())?;
     }
@@ -252,6 +266,7 @@ mod tests {
             pending_recalc: false,
         };
         let contents = |unit| Contents {
+            attribution:Default::default(),moved_in:0,moved_out:0,pending:0,revision:None,
             units: vec![Unit {
                 id: unit,
                 noun: if unit.is_some() { "BRAN" } else { "VALV" }.to_owned(),
@@ -272,7 +287,7 @@ mod tests {
         let mut x = Xlsx::new(std::io::Cursor::new(bytes)).unwrap();
         assert_eq!(x.sheet_names(), &["构件明细", "最小交付单元", "房间列表"]);
         let values = x.worksheet_range("构件明细").unwrap();
-        assert_eq!(values.get_size(), (3, 16));
+        assert_eq!(values.get_size(), (3, 22));
         assert_eq!(values[(1, 5)], Data::String("22001/10".into()));
         assert_eq!(values[(2, 5)], Data::String("22001/20".into()));
         assert_eq!(values[(1, 14)], values[(2, 14)]);
