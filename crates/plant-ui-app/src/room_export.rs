@@ -1,7 +1,10 @@
 //! 导出点击时的已排序快照，写文件与下载共用一份工作簿。
 use anyhow::Result;
 use plant_ui::room_browser::Row;
+#[path = "room_sheets.rs"]
+mod sheets;
 use rust_xlsxwriter::{Color, Format, Workbook};
+pub(crate) use sheets::Report;
 
 const HEADERS: [&str; 11] = [
     "序号",
@@ -17,13 +20,26 @@ const HEADERS: [&str; 11] = [
     "房间状态",
 ];
 
+fn report_book(report: &Report) -> Result<Vec<u8>> {
+    let mut book = Workbook::new();
+    sheets::write(&mut book, report)?;
+    summary(&mut book, &report.rows)?;
+    Ok(book.save_to_buffer()?)
+}
+
+#[cfg(test)]
 fn workbook(rows: &[Row]) -> Result<Vec<u8>> {
+    let mut book = Workbook::new();
+    summary(&mut book, rows)?;
+    Ok(book.save_to_buffer()?)
+}
+
+fn summary(book: &mut Workbook, rows: &[Row]) -> Result<()> {
     anyhow::ensure!(!rows.is_empty(), "没有可导出的房间");
     anyhow::ensure!(
         rows.len() < 1_048_576,
         "超过 Excel 单表行数上限，请缩小筛选范围"
     );
-    let mut book = Workbook::new();
     let sheet = book.add_worksheet();
     sheet.set_name("房间列表")?;
     sheet.set_freeze_panes(1, 0)?;
@@ -59,7 +75,7 @@ fn workbook(rows: &[Row]) -> Result<Vec<u8>> {
         }
         sheet.write_string(i, 10, row.status_label())?;
     }
-    Ok(book.save_to_buffer()?)
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -90,7 +106,7 @@ fn filename(project: &str) -> String {
     } else {
         &project
     };
-    format!("{prefix}_房间列表_{}.xlsx", timestamp())
+    format!("{prefix}_房间构件明细_{}.xlsx", timestamp())
 }
 
 #[derive(Default)]
@@ -100,10 +116,13 @@ pub(crate) struct Export {
 }
 
 impl Export {
-    pub fn start(&mut self, project: &str, rows: Vec<Row>, ctx: &egui::Context) -> Option<String> {
+    pub fn start(&mut self, project: &str, report: Report, ctx: &egui::Context) -> Option<String> {
+        let rows = &report.rows;
         if rows.is_empty() {
             return None;
         }
+        let total = rows.len();
+        let members = report.loaded.iter().map(|x| x.members()).sum::<usize>();
         let name = filename(project);
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -115,15 +134,20 @@ impl Export {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let result = match rfd::FileDialog::new()
-                    .set_title("导出房间列表")
+                    .set_title("导出交付单元与构件明细")
                     .add_filter("Excel 工作簿", &["xlsx"])
                     .set_file_name(&name)
                     .save_file()
                 {
                     None => "已取消导出".to_owned(),
                     Some(path) => {
-                        match workbook(&rows).and_then(|bytes| Ok(std::fs::write(&path, bytes)?)) {
-                            Ok(()) => format!("已导出 {} 间房 · {}", rows.len(), path.display()),
+                        match report_book(&report)
+                            .and_then(|bytes| Ok(std::fs::write(&path, bytes)?))
+                        {
+                            Ok(()) => format!(
+                                "已导出 {total} 间房、{members} 个构件归属 · {}",
+                                path.display()
+                            ),
                             Err(e) => format!("导出失败，请重试 · {e}"),
                         }
                     }
@@ -137,8 +161,8 @@ impl Export {
         {
             let _ = ctx;
             Some(
-                match workbook(&rows).and_then(|bytes| download(&name, &bytes)) {
-                    Ok(()) => format!("已请求下载 {} 间房 · {name}", rows.len()),
+                match report_book(&report).and_then(|bytes| download(&name, &bytes)) {
+                    Ok(()) => format!("已请求下载 {total} 间房、{members} 个构件归属 · {name}"),
                     Err(e) => format!("导出失败，请重试 · {e}"),
                 },
             )
@@ -211,6 +235,99 @@ mod tests {
     use calamine::{Data, Reader, Xlsx};
     use plant_ui::RefU64;
     #[test]
+    fn detail_book_keeps_cross_room_members_and_unassigned_rows() {
+        use plant_ui::room_browser::{Contents, Member, Unit};
+        let id = |v| RefU64::from_two_nums(22001, v);
+        let make = |v| Row {
+            room: id(v),
+            site: Some(id(1)),
+            site_name: "/SITE".into(),
+            dbnum: Some(3),
+            room_num: "R971".into(),
+            name: "/S-RM-R971".into(),
+            room_code: None,
+            panel_count: 1,
+            member_count: Some(1),
+            valid_name: true,
+            pending_recalc: false,
+        };
+        let contents = |unit| Contents {
+            units: vec![Unit {
+                id: unit,
+                noun: if unit.is_some() { "BRAN" } else { "VALV" }.to_owned(),
+                spec: Some(1),
+                name: "=TEST()".into(),
+                members: vec![Member {
+                    id: id(88),
+                    noun: "VALV".into(),
+                    name: "=X".into(),
+                }],
+            }],
+        };
+        let report = Report {
+            rows: vec![make(10), make(20)],
+            loaded: vec![contents(Some(id(99))), contents(None)],
+        };
+        let bytes = report_book(&report).unwrap();
+        let mut x = Xlsx::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(x.sheet_names(), &["构件明细", "最小交付单元", "房间列表"]);
+        let values = x.worksheet_range("构件明细").unwrap();
+        assert_eq!(values.get_size(), (3, 16));
+        assert_eq!(values[(1, 5)], Data::String("22001/10".into()));
+        assert_eq!(values[(2, 5)], Data::String("22001/20".into()));
+        assert_eq!(values[(1, 14)], values[(2, 14)]);
+        assert_eq!(values[(1, 9)], Data::String("最小交付单元".into()));
+        assert_eq!(values[(2, 9)], Data::String("非最小交付单元".into()));
+        assert_eq!(values[(2, 12)], Data::Empty);
+        assert_eq!(x.worksheet_range("最小交付单元").unwrap().height(), 2);
+        assert!(
+            x.worksheet_formula("构件明细")
+                .unwrap()
+                .used_cells()
+                .next()
+                .is_none()
+        );
+    }
+    #[test]
+    #[ignore = "本机真实房间树采集目录"]
+    fn captured_rooms_detail_book() {
+        let path = std::path::PathBuf::from(std::env::var_os("ROOM_TREE_CAPTURE").unwrap());
+        let load = |p: &str| std::fs::read(path.join(p)).unwrap();
+        let mut ov: crate::room_catalog::Overview =
+            serde_json::from_slice(&load("overview.json")).unwrap();
+        let cr: plant_ui::room_tree::RoomsResponse =
+            serde_json::from_slice(&load("counts.json")).unwrap();
+        ov.registry.rooms = cr.rooms;
+        let listing = crate::room_catalog::overview(ov).unwrap();
+        let mut vm = plant_ui::room_browser::Vm::Idle;
+        crate::room_catalog::Requests::default().publish(&mut vm, listing);
+        let plant_ui::room_browser::Vm::Ready(list) = vm else {
+            panic!()
+        };
+        let mut loaded = Vec::new();
+        for r in &list.rows {
+            if r.panel_count == 0 {
+                loaded.push(Default::default());
+                continue;
+            }
+            let raw = load(&format!("trees/{}-1.json", r.room));
+            let meta: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            let mut tree: plant_ui::room_tree::TreeResponse = serde_json::from_slice(&raw).unwrap();
+            for n in 2..=meta["leaf_pages"].as_u64().unwrap_or(1) {
+                let part =
+                    serde_json::from_slice(&load(&format!("trees/{}-{n}.json", r.room))).unwrap();
+                tree = plant_ui::room_tree::merge_tree_leaves(&tree, &part);
+            }
+            loaded.push(crate::room_contents::from_tree(r, &tree).unwrap());
+        }
+        let bytes = report_book(&Report {
+            rows: list.rows,
+            loaded,
+        })
+        .unwrap();
+        std::fs::write(path.join("native-detail.xlsx"), bytes).unwrap();
+    }
+    #[test]
     fn exported_cells_preserve_order_types_and_untrusted_labels() {
         let mut row = Row {
             room: RefU64::from_two_nums(24381, 20),
@@ -259,6 +376,6 @@ mod tests {
                 .is_none()
         );
         assert!(workbook(&[]).is_err());
-        assert!(filename("a/b").starts_with("a_b_房间列表_"));
+        assert!(filename("a/b").starts_with("a_b_房间构件明细_"));
     }
 }

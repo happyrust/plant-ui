@@ -207,6 +207,16 @@ pub enum Req {
     },
     /// 清单先交付，计数慢或不可用时仍可使用检索与定位。
     RoomsOverview { epoch: u64 },
+    BrowserContents {
+        epoch: u64,
+        row: plant_ui::room_browser::Row,
+        version: Option<String>,
+    },
+    BrowserReport {
+        epoch: u64,
+        rows: Vec<plant_ui::room_browser::Row>,
+        version: Option<String>,
+    },
     /// 全部在册 PANEL → 所属房间（230 行级，轻）。右键菜单靠它认出「这一行是房间」，
     /// 一次取回放进 Vm，之后纯内存判定。
     PanelRooms,
@@ -608,6 +618,20 @@ pub enum Evt {
     RoomsOverview {
         epoch: u64,
         result: anyhow::Result<crate::room_catalog::Listing>,
+    },
+    BrowserContents {
+        epoch: u64,
+        room: RefU64,
+        result: anyhow::Result<plant_ui::room_browser::Contents>,
+    },
+    BrowserProgress {
+        epoch: u64,
+        done: usize,
+        total: usize,
+    },
+    BrowserReport {
+        epoch: u64,
+        result: Result<crate::room_export::Report, (String, anyhow::Error)>,
     },
     RoomOverviewCounts {
         epoch: u64,
@@ -1361,6 +1385,80 @@ async fn handle_read(
                 room,
                 result,
             });
+        }
+        Req::BrowserContents {
+            epoch,
+            row,
+            version,
+        } => {
+            let identity = crate::spatial_api::Identity {
+                project: scope.project,
+                mdb: scope.mdb,
+                namespace: scope.ns,
+            };
+            let base = crate::model_update_api::base_url();
+            let result = crate::room_contents::fetch(
+                &row,
+                &base,
+                &identity,
+                version.as_deref(),
+                face.kind() == ReadFaceKind::Service,
+            )
+            .await;
+            let _ = evt_tx.send(Evt::BrowserContents {
+                epoch,
+                room: row.room,
+                result,
+            });
+        }
+        Req::BrowserReport {
+            epoch,
+            rows,
+            version,
+        } => {
+            let identity = crate::spatial_api::Identity {
+                project: scope.project,
+                mdb: scope.mdb,
+                namespace: scope.ns,
+            };
+            let base = crate::model_update_api::base_url();
+            let total = rows.len();
+            let service = face.kind() == ReadFaceKind::Service;
+            let mut loaded = Vec::with_capacity(total);
+            let tasks = rows.clone();
+            let mut jobs = futures::stream::iter(tasks.into_iter().map(move |row| {
+                let base = base.clone();
+                let identity = identity.clone();
+                let version = version.clone();
+                async move {
+                    crate::room_contents::fetch(&row, &base, &identity, version.as_deref(), service)
+                        .await
+                }
+            }))
+            .buffered(4);
+            let mut failed = None;
+            while let Some(value) = jobs.next().await {
+                match value {
+                    Ok(value) => loaded.push(value),
+                    Err(error) => {
+                        let r = &rows[loaded.len()];
+                        failed = Some((format!("{} {}", r.room_num, r.room.to_e3d_id()), error));
+                        break;
+                    }
+                }
+                let _ = evt_tx.send(Evt::BrowserProgress {
+                    epoch,
+                    done: loaded.len(),
+                    total,
+                });
+                ctx.request_repaint();
+            }
+            drop(jobs);
+            let result = match failed {
+                Some(e) => Err(e),
+                None => Ok(crate::room_export::Report { rows, loaded }),
+            };
+            let _ = evt_tx.send(Evt::BrowserReport { epoch, result });
         }
         Req::RoomsOverview { epoch } => {
             if face.kind() == ReadFaceKind::Service {

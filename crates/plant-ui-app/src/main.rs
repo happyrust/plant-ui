@@ -36,6 +36,7 @@ mod read_face;
 mod deployment_preview;
 mod room_tree_actions;
 mod room_catalog;
+mod room_contents;
 mod write_preview;
 mod site_access;
 mod room_export;
@@ -3336,6 +3337,7 @@ impl App {
                     self.panel_rooms.clear();
                     let _ = self.bridge.req.send(data::Req::PanelRooms);
                     if self.room_browser_state.open {
+                        self.room_browser_state.reset_contents();
                         self.room_catalog.begin(&mut self.rooms_overview, &self.bridge.req);
                     }
                     // 换面之后的重装（ADR-0026 热切，计划 §5.3）：清场前的快照到这儿才
@@ -3722,6 +3724,45 @@ impl App {
                                 let message = room_catalog::failure(&error);
                                 self.logs.error(&mut self.vm.logs, "房间总览查询失败", &error, None);
                                 self.rooms_overview.fail(message);
+                            }
+                        }
+                    }
+                }
+                data::Evt::BrowserContents {
+                    epoch,
+                    room,
+                    result,
+                } => {
+                    if self.vm.data_source_ok && self.room_catalog.accepts(epoch) {
+                        let result = result.map(std::sync::Arc::new).map_err(|error| {
+                            self.logs
+                                .error(&mut self.vm.logs, "房间明细读取失败", &error, None);
+                            "未能取齐房间明细，请刷新清单或重试".to_string()
+                        });
+                        self.room_browser_state.receive_contents(room, result);
+                    }
+                }
+                data::Evt::BrowserProgress { epoch, done, total } => {
+                    if self.room_catalog.accepts(epoch) {
+                        self.room_browser_state
+                            .export_progress(format!("已读取 {done} / {total} 间"));
+                    }
+                }
+                data::Evt::BrowserReport { epoch, result } => {
+                    if self.vm.data_source_ok && self.room_catalog.accepts(epoch) {
+                        match result {
+                            Ok(report) => {
+                                if let Some(message) = self.room_export.start(&self.vm.project, report, ctx)
+                                {
+                                    self.room_browser_state.export_finished(message);
+                                }
+                            }
+                            Err((room, error)) => {
+                                self.logs
+                                    .error(&mut self.vm.logs, "房间明细导出失败", &error, None);
+                                self.room_browser_state.export_finished(format!(
+                                    "{room} 明细未取齐，已中止导出，请刷新后重试"
+                                ));
                             }
                         }
                     }
@@ -6255,9 +6296,39 @@ impl App {
                 Cmd::ToggleDock(side) => self.state.toggle_dock(side),
                 Cmd::ToggleFocusView => self.state.toggle_focus(),
                 Cmd::ResetWorkbenchLayout => self.state.reset_layout(),
+                Cmd::InspectRoom(row) => {
+                    let (epoch, version) = self.room_catalog.stamp();
+                    let room = row.room;
+                    if self
+                        .bridge
+                        .req
+                        .send(data::Req::BrowserContents {
+                            epoch,
+                            row,
+                            version,
+                        })
+                        .is_err()
+                    {
+                        self.room_browser_state
+                            .receive_contents(room, Err("数据连接已断开".into()));
+                    }
+                }
                 Cmd::ExportRooms(rows) => {
-                    if let Some(message) = self.room_export.start(&self.vm.project, rows, ctx) {
-                        self.room_browser_state.export_finished(message);
+                    let (epoch, version) = self.room_catalog.stamp();
+                    self.room_browser_state
+                        .export_progress(format!("正在读取 {} 间房的构件…", rows.len()));
+                    if self
+                        .bridge
+                        .req
+                        .send(data::Req::BrowserReport {
+                            epoch,
+                            rows,
+                            version,
+                        })
+                        .is_err()
+                    {
+                        self.room_browser_state
+                            .export_finished("连接不可用，未导出".into());
                     }
                 }
                 Cmd::OpenRoomBrowser => {
@@ -6267,7 +6338,8 @@ impl App {
                         if matches!(self.vm.tree, TreeVm::Failed(_)) {
                             self.reconnect();
                         }
-                    } else if !self.rooms_overview.loading() {
+                    } else if !self.rooms_overview.loading() && !self.room_browser_state.is_exporting() {
+                        self.room_browser_state.reset_contents();
                         self.room_catalog.begin(&mut self.rooms_overview, &self.bridge.req);
                     }
                 }
@@ -9074,6 +9146,8 @@ impl App {
         // 立即清空旧库的房间总览。窗口开着时由 Ready 发起查询。
         self.reset_write_preview();
         self.room_catalog.reset();
+        self.room_browser_state.export_finished(String::new());
+        self.room_browser_state.reset_contents();
         self.room_browser_state.clear_query();
         self.rooms_overview = RoomBrowserVm::Idle;
         if self.room_browser_state.open {

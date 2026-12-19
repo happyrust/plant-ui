@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
 use anyhow::Result;
+#[path="room_browser.rs"]
+mod browser;
+pub use browser::{browser_groups,BrowserGroup};
 
 /// 元素对一间房的一条归属（同房多面板已归并成最强一条）。
 #[derive(Debug, Clone, PartialEq)]
