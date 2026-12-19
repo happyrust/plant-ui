@@ -1779,7 +1779,7 @@ mod tests {
                 room: None,
                 room_num: room_num.into(),
                 room_code: None,
-                panel: RefU64::from(1),
+                panel: Some(RefU64::from(1)), holder:None, assignment_status:None,
                 inside_count,
                 center_dist: None,
                 via_member: false,

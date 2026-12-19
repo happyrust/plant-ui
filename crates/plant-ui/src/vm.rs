@@ -1434,7 +1434,9 @@ pub struct RoomRelationVm {
     /// 如 `1RX-R301`；算不出时不显示。
     pub room_code: Option<String>,
     /// 归属经由的面板。
-    pub panel: RefU64,
+    pub panel: Option<RefU64>,
+    pub holder: Option<RefU64>,
+    pub assignment_status: Option<String>,
     /// 0-8，越大归属越强。老边没有强度时为 None，显示为空、不显示 0。
     pub inside_count: Option<u8>,
     pub center_dist: Option<f32>,
@@ -1734,7 +1736,7 @@ mod tests {
             room: Some(r(9)),
             room_num: "R512".into(),
             room_code: None,
-            panel: r(8),
+            panel: Some(r(8)), holder:None, assignment_status:None,
             inside_count: Some(8),
             center_dist: None,
             via_member: false,

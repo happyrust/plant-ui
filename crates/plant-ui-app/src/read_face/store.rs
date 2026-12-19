@@ -220,7 +220,7 @@ mod tests {
             room: None,
             room_num: "R301".into(),
             room_code: None,
-            panel: plant_ui_data::RefU64(42),
+            panel: Some(plant_ui_data::RefU64(42)), holder:None, assignment_status:None,
             inside_count: Some(8),
             center_dist: Some(1.0),
             via_member: true,

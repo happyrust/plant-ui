@@ -336,6 +336,7 @@ async fn increment_preview(
         .await
         .map_err(|_| anyhow::anyhow!("请求增量预览失败，请检查数据服务连接"))?;
     if !response.ok {
+        if response.status==409{anyhow::bail!("房间归属需复核，{}",response.text().unwrap_or_default());}
         anyhow::bail!("增量预览失败（HTTP {}）", response.status);
     }
     let body = response.text().context("增量预览响应不是 UTF-8")?;
@@ -687,6 +688,7 @@ fn request_body(request: &PublishRequest) -> anyhow::Result<serde_json::Value> {
         if !request.reviewed_delete_refnos.is_empty() {
             body["reviewed_delete_refnos"] = serde_json::to_value(&request.reviewed_delete_refnos)?;
         }
+        if let Some(rev)=&request.room_assignment_revision{body["room_assignment_revision"]=rev.clone().into();}
         if let Some(targets) = &request.preview_targets {
             body["preview_targets"] = serde_json::to_value(targets)?;
         }

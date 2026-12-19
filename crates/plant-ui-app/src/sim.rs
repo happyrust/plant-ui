@@ -2040,6 +2040,16 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             result: Ok(Vec::new()),
         },
         // 剧本里没有房间：浏览器打开就是一张空表。
+        Req::Assignment(j)=>Evt::Assignment(j.seq,Err("演示数据仅供查看".into())),
+        Req::BrowserContents { epoch, row, .. } => Evt::BrowserContents {
+            epoch,
+            room: row.room,
+            result: Err(anyhow::anyhow!("模拟数据没有房间明细")),
+        },
+        Req::BrowserReport { epoch, .. } => Evt::BrowserReport {
+            epoch,
+            result: Err(("模拟房间".into(), anyhow::anyhow!("模拟数据没有房间明细"))),
+        },
         Req::RoomsOverview { epoch } => Evt::RoomsOverview { epoch, result: Ok(crate::room_catalog::from_store(Vec::new())) },
         Req::ResolveName(name) => {
             let result = engine.resolve_name(&name);

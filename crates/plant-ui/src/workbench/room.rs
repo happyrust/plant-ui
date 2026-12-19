@@ -20,6 +20,14 @@ use crate::vm::{RoomDetailDataVm, RoomDetailVm, RoomRelationVm, RoomVm, RoomsDat
 use crate::{Cmd, IsolateMatching, ModelAction};
 
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    if let Some(id)=vm.selection.primary() {
+        ui.horizontal_wrapped(|ui|{
+            if ui.button("修改所属房间").on_hover_text("仅修改当前构件自身。成员归属请进入对应构件调整。").clicked(){
+                cmds.push(Cmd::EditRoomAssignments(vec![id],None));
+            }
+            if ui.button("纠正记录").clicked(){cmds.push(Cmd::RoomAssignmentHistory);}
+        });
+    }
     match &vm.rooms {
         RoomVm::Uninit => {
             if matches!(vm.room_detail, RoomDetailVm::Uninit) {
@@ -160,6 +168,11 @@ fn list(
             && unsettled_banner(ui, t, d, reason)
         {
             cmds.push(Cmd::RetryRooms(refno));
+        }
+        for row in relations.iter().filter(|r|r.via_member) {
+            if let Some(id)=row.holder && ui.small_button(format!("{} · 定位实际成员 {}",row.room_num,id.to_e3d_id())).clicked(){
+                cmds.push(Cmd::EditRoomAssignments(vec![id],None));
+            }
         }
         banner(ui, t, d, &vm.room_detail, cmds);
         summary(ui, t, d, &vm.room_detail, relations, live, cmds);
@@ -451,7 +464,13 @@ fn relation_row(
             icon_color,
         );
         let mut x = rect.left() + pad + d.px(20.0);
-        let title = top_p.layout_no_wrap(rel.room_num.clone(), Font::strong(d), t.text_primary);
+        let title=match rel.assignment_status.as_deref(){
+            Some("confirmed")=>format!("{} · 人工",rel.room_num),
+            Some("pending")=>format!("{} · 待复核",rel.room_num),
+            Some("invalid")=>format!("{} · 目标失效",rel.room_num),
+            _=>rel.room_num.clone(),
+        };
+        let title = top_p.layout_no_wrap(title, Font::strong(d), t.text_primary);
         top_p.galley(
             egui::pos2(x, rect.top() + d.px(14.0) - title.size().y / 2.0),
             title.clone(),
@@ -719,7 +738,7 @@ mod tests {
             room: Some(RefU64(room)),
             room_num: room_num.into(),
             room_code: None,
-            panel: RefU64(room + 1000),
+            panel: Some(RefU64(room + 1000)), holder:None, assignment_status:None,
             inside_count: Some(8),
             center_dist: Some(120.0),
             via_member,

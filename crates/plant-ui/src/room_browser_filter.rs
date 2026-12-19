@@ -196,12 +196,12 @@ pub(super) fn scope_bar<'a>(
     let text = if state.exporting {
         "导出中…".into()
     } else {
-        format!("导出 Excel（{count}）")
+        format!("导出明细（{count} 间）")
     };
     let export = controls
         .add_enabled(reason.is_empty(), Button::new(text))
         .on_disabled_hover_text(reason)
-        .on_hover_text("按当前顺序导出所有匹配的房间");
+        .on_hover_text("按筛选范围导出 Excel，含最小交付单元与构件明细");
     if export.clicked() {
         state.exporting = true;
         state.export_message = None;
@@ -212,7 +212,10 @@ pub(super) fn scope_bar<'a>(
             .add(egui::Label::new(format!("{hidden} 间已选房间不在范围内")).truncate())
             .on_hover_text("选择已保留，可清空筛选");
     }
-    if hidden == 0 && reason.is_empty() && let Some(msg) = &state.export_message {
+    if hidden == 0
+        && (reason.is_empty() || state.exporting)
+        && let Some(msg) = &state.export_message
+    {
         controls
             .add(egui::Label::new(msg).truncate())
             .on_hover_text(msg);

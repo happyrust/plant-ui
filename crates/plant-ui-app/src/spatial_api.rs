@@ -89,8 +89,22 @@ fn counts_path(identity: &Identity) -> String {
 /// `GET /api/v1/spatial/rooms/{a_b}/tree?tubes=1[&unit=a_b | &other_noun=NOUN]` 的路径。
 /// 路径里的房间 refno 用 `a_b`（下划线形态，URL 安全），选择器里的单元 refno 同。
 pub fn room_tree_path(identity: &Identity, room: RefU64, only: Option<&LeafSelector>) -> String {
+    tree_path(identity, room, only, true)
+}
+
+/// 房间浏览器仅列可独立定位的构件。隐式管段没有独立参考号，仍由房间树展示。
+pub(crate) fn member_tree_path(identity: &Identity, room: RefU64) -> String {
+    tree_path(identity, room, None, false)
+}
+
+fn tree_path(
+    identity: &Identity,
+    room: RefU64,
+    only: Option<&LeafSelector>,
+    tubes: bool,
+) -> String {
     let mut pairs = identity.query();
-    pairs.push(("tubes", "1".to_owned()));
+    pairs.push(("tubes", if tubes { "1" } else { "0" }.to_owned()));
     match only {
         Some(LeafSelector::Unit(unit)) => pairs.push(("unit", unit.to_string())),
         Some(LeafSelector::OtherNoun(noun)) => {
@@ -104,7 +118,6 @@ pub fn room_tree_path(identity: &Identity, room: RefU64, only: Option<&LeafSelec
         query_string(&pairs)
     )
 }
-
 /// 在册房间清单 + 房间体制状态。
 pub async fn rooms(base: &str, identity: &Identity) -> Result<RoomsResponse, SpatialError> {
     model_update_api::get::<RoomsResponse>(base, &rooms_path(identity))
@@ -158,6 +171,7 @@ pub async fn overview_then_count(
     if matches!(&list, Err(SpatialError::Unsupported(_))) {
         return list_then_count(base, identity, |r| {
             publish(r.map(|registry| Overview {
+                assignment_revision:None,
                 registry,
                 details: Default::default(),
             }))
