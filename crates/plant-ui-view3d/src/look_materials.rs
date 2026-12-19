@@ -870,7 +870,7 @@ mod tests {
         let mut by_type = look;
         by_type.colour_scheme = ColourScheme::ByType;
         let typed_pipe = bench.resolve(by_type, &pipe, MaterialState::Base);
-        assert_eq!(bench.sgl_colour(&typed_pipe), ([250, 250, 30], 1.0));
+        assert_eq!(bench.sgl_colour(&typed_pipe), ([0, 188, 0], 1.0));
         let typed_equi = bench.resolve(by_type, &equi, MaterialState::Base);
         assert_ne!(typed_pipe, typed_equi);
     }

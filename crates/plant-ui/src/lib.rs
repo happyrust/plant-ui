@@ -263,7 +263,7 @@ impl LookPreset {
 pub enum ColourScheme {
     /// E3D 出厂：所有元素一色 lightgrey #bdbdbd（Design 模块 autocolour 关、Add element colour = lightgrey）。
     E3dFactory,
-    /// 保留今天按类型的配色（管道黄、结构蓝…），只换 E3D 的光照与后处理。
+    /// 按模型类型配色，管线和托盘用绿色，支架型钢用暖棕色。
     ByType,
 }
 
