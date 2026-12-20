@@ -1740,6 +1740,7 @@ struct App {
     /// 房间浏览器的全表数据（重查询，只在打开浮窗 / 手动刷新时拉）。
     rooms_overview: RoomBrowserVm,
     room_catalog: room_catalog::Requests,
+    room_access: room_assignment::Access,
     assignment: room_assignment::Editor,
     room_browser_state: RoomBrowserState,
     room_export: room_export::Export,
@@ -3087,6 +3088,7 @@ impl App {
             model_update_state: ModelUpdateState::default(),
             rooms_overview: RoomBrowserVm::default(),
             room_catalog: Default::default(),
+            room_access: Default::default(),
             assignment: Default::default(),
             room_browser_state: RoomBrowserState::default(),
             room_export: Default::default(),
@@ -3730,6 +3732,9 @@ impl App {
                             }
                         }
                     }
+                }
+                data::Evt::RoomEditAccess(epoch,ids,result)=>{
+                    self.room_access.receive(&mut self.vm.room_edit_access,epoch,ids,result);
                 }
                 data::Evt::Assignment(seq,result)=>{
                     if self.assignment.receive(seq,result) {
@@ -6309,6 +6314,15 @@ impl App {
                 Cmd::ToggleDock(side) => self.state.toggle_dock(side),
                 Cmd::ToggleFocusView => self.state.toggle_focus(),
                 Cmd::ResetWorkbenchLayout => self.state.reset_layout(),
+                Cmd::CheckRoomEdit(ids) => {
+                    self.room_access.request(&mut self.vm.room_edit_access,ids,&self.bridge.req);
+                    ctx.request_repaint_after(std::time::Duration::from_secs(31));
+                }
+                Cmd::EditViewedRoom(ids) => {
+                    if self.room_access.valid(&self.vm.room_edit_access,&ids,self.vm.selection.primary()) {
+                        self.assignment.open(vec![ids[0]],ids.get(1).copied(),&self.bridge.req);
+                    }
+                }
                 Cmd::EditRoomAssignments(ids,room)=>self.assignment.open(ids,room,&self.bridge.req),
                 Cmd::RoomAssignmentHistory=>self.assignment.history(0,&self.bridge.req),
                 Cmd::InspectRoom(row) => {
@@ -8218,6 +8232,7 @@ impl App {
     /// 只问构件的房间归属。每问一次序号加一，回包靠它认出是不是最后一次问的。类型从模型树上取
     /// （树还没展开到它时为 `None`），库供数靠它拒层级容器。
     fn ask_rooms(&mut self, refno: RefU64) {
+        self.room_access.clear(&mut self.vm.room_edit_access);
         self.vm.rooms.begin_query();
         self.rooms_seq += 1;
         let _ = self.bridge.req.send(data::Req::ElementRooms {
@@ -9160,6 +9175,7 @@ impl App {
         self.pbs_tree_reset();
         // 立即清空旧库的房间总览。窗口开着时由 Ready 发起查询。
         self.reset_write_preview();
+        self.room_access.clear(&mut self.vm.room_edit_access);
         self.assignment.invalidate();
         self.room_catalog.reset();
         self.room_browser_state.export_finished(String::new());
@@ -13767,6 +13783,7 @@ impl App {
 
 impl App {
     fn ui(&mut self, ui: &mut egui::Ui) {
+        self.room_access.sync(&mut self.vm.room_edit_access, self.vm.selection.primary());
         if self
             .camera_move
             .is_some_and(|(_, deadline)| deadline.is_some_and(|t| Instant::now() >= t))

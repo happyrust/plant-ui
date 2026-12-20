@@ -4,6 +4,42 @@ use plant_ui::RefU64;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::mpsc::Sender, time::Duration};
 
+/// 旧服务或已关闭人工纠正的模型服务只能查看。
+pub(crate) async fn can_edit(base: &str, id: RefU64, identity: &Identity) -> anyhow::Result<()> {
+    let mut body = json!({"refnos":[id.to_string()]});
+    for (k, v) in [
+        ("project", &identity.project),
+        ("mdb", &identity.mdb),
+        ("namespace", &identity.namespace),
+    ] {
+        if !v.is_empty() {
+            body[k] = json!(v);
+        }
+    }
+    let answer: Value = model_update_api::post(
+        base,
+        "/api/v1/rooms/assignments/resolve",
+        body.to_string(),
+        Duration::from_secs(30),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("当前服务不支持编辑或暂不可用"))?;
+    let row = &answer["rows"][0];
+    anyhow::ensure!(
+        row["refno"] == id.to_string()
+            && answer["revision"].as_str().is_some_and(|v| !v.is_empty()),
+        "归属信息不完整，请刷新"
+    );
+    anyhow::ensure!(
+        !matches!(
+            row["noun"].as_str(),
+            None | Some("SITE" | "WORL" | "WORLD" | "ZONE" | "PIPE" | "BRAN" | "GPSET" | "GPWL")
+        ) && answer["rooms"].get(id.to_string().as_str()).is_none(),
+        "请选择实际构件"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct Job {
     pub seq: u64,
@@ -600,10 +636,10 @@ impl Editor {
             .id(egui::Id::unique("assignment-editor"))
             .open(&mut visible)
             .order(egui::Order::Foreground)
-            .default_pos(ctx.content_rect().center()-egui::vec2(322.,288.))
-            .default_width((ctx.content_rect().width()-36.).clamp(280.,644.))
-            .default_height((ctx.content_rect().height()-56.).clamp(260.,594.))
-            .max_height((ctx.content_rect().height()-50.).max(240.))
+            .default_pos(ctx.content_rect().center() - egui::vec2(322., 288.))
+            .default_width((ctx.content_rect().width() - 36.).clamp(280., 644.))
+            .default_height((ctx.content_rect().height() - 56.).clamp(260., 594.))
+            .max_height((ctx.content_rect().height() - 50.).max(240.))
             .collapsible(false)
             .resizable(true)
             .vscroll(true)
@@ -773,5 +809,110 @@ mod tests {
         assert!(!editor.receive(8, Ok(json!({"committed":true}))));
         assert!(editor.receive(9, Ok(json!({"committed":true}))));
         assert!(!editor.receive(9, Ok(json!({"committed":true}))));
+    }
+}
+
+/// 授权状态只在当前选中项、账号、服务与短时有效期内可复用。
+#[derive(Default)]
+pub(crate) struct Access {
+    epoch: u64,
+    key: Option<(Option<RefU64>, u64, String, String)>,
+    started: Option<web_time::Instant>,
+}
+impl Access {
+    fn identity(selection: Option<RefU64>) -> (Option<RefU64>, u64, String, String) {
+        (
+            selection,
+            crate::data_publish_api::access_generation(),
+            model_update_api::base_url(),
+            crate::data_publish_api::base_url(),
+        )
+    }
+    pub fn clear(&mut self, access: &mut plant_ui::vm::RoomEditAccess) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.started = None;
+        access.checks.clear();
+    }
+    pub fn sync(&mut self, access: &mut plant_ui::vm::RoomEditAccess, selection: Option<RefU64>) {
+        let key = Self::identity(selection);
+        if self.key.as_ref() != Some(&key)
+            || self
+                .started
+                .is_some_and(|v| v.elapsed() >= Duration::from_secs(30))
+        {
+            self.clear(access);
+            self.key = Some(key);
+        }
+    }
+    pub fn request(
+        &mut self,
+        access: &mut plant_ui::vm::RoomEditAccess,
+        ids: Vec<RefU64>,
+        tx: &Sender<Req>,
+    ) {
+        if ids.is_empty() || access.checks.contains_key(&ids) {
+            return;
+        }
+        self.started.get_or_insert_with(web_time::Instant::now);
+        access.checks.insert(ids.clone(), None);
+        if tx
+            .send(Req::RoomEditAccess(self.epoch, ids.clone()))
+            .is_err()
+        {
+            access.checks.insert(ids, Some(Err("连接已断开".into())));
+        }
+    }
+    pub fn receive(
+        &self,
+        access: &mut plant_ui::vm::RoomEditAccess,
+        epoch: u64,
+        ids: Vec<RefU64>,
+        result: Result<(), String>,
+    ) {
+        if epoch == self.epoch && matches!(access.checks.get(&ids), Some(None)) {
+            access.checks.insert(ids, Some(result));
+        }
+    }
+    pub fn valid(
+        &self,
+        access: &plant_ui::vm::RoomEditAccess,
+        ids: &[RefU64],
+        selected: Option<RefU64>,
+    ) -> bool {
+        !ids.is_empty()
+            && selected.is_some()
+            && self.key.as_ref() == Some(&Self::identity(selected))
+            && self
+                .started
+                .is_some_and(|s| s.elapsed() < Duration::from_secs(30))
+            && access.allows(ids)
+    }
+}
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    #[test]
+    fn permission_expires_and_stale_replies_cannot_enable_another_selection() {
+        let mut gate = Access::default();
+        let mut access = plant_ui::vm::RoomEditAccess::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let k = vec![RefU64(8), RefU64(40)];
+        gate.sync(&mut access, Some(k[0]));
+        gate.request(&mut access, k.clone(), &tx);
+        gate.request(&mut access, k.clone(), &tx);
+        assert_eq!(rx.try_iter().count(), 1);
+        let old = gate.epoch;
+        assert!(!gate.valid(&access, &k, Some(k[0])));
+        gate.receive(&mut access, old, k.clone(), Ok(()));
+        assert!(gate.valid(&access, &k, Some(k[0])));
+        gate.sync(&mut access, Some(RefU64(99)));
+        gate.receive(&mut access, old, k.clone(), Ok(()));
+        assert!(access.checks.is_empty());
+        gate.request(&mut access, k.clone(), &tx);
+        gate.receive(&mut access, gate.epoch, k.clone(), Err("无权".into()));
+        assert!(!access.allows(&k));
+        gate.started = Some(web_time::Instant::now() - Duration::from_secs(31));
+        gate.sync(&mut access, Some(RefU64(99)));
+        assert!(access.checks.is_empty());
     }
 }

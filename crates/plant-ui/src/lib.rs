@@ -668,6 +668,8 @@ pub enum Cmd {
     /// 所以由这条命令按需触发，不进启动路径；查询在途时再按只开窗不重发。
     OpenRoomBrowser,
     ExportRooms(Vec<room_browser::Row>),
+    CheckRoomEdit(Vec<RefU64>),
+    EditViewedRoom(Vec<RefU64>),
     EditRoomAssignments(Vec<RefU64>, Option<RefU64>),
     RoomAssignmentHistory,
     InspectRoom(room_browser::Row),

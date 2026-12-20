@@ -207,6 +207,7 @@ pub enum Req {
     },
     /// 清单先交付，计数慢或不可用时仍可使用检索与定位。
     RoomsOverview { epoch: u64 },
+    RoomEditAccess(u64, Vec<RefU64>),
     Assignment(crate::room_assignment::Job),
     BrowserContents {
         epoch: u64,
@@ -620,6 +621,7 @@ pub enum Evt {
         epoch: u64,
         result: anyhow::Result<crate::room_catalog::Listing>,
     },
+    RoomEditAccess(u64, Vec<RefU64>, Result<(), String>),
     Assignment(u64, Result<serde_json::Value,String>),
     BrowserContents {
         epoch: u64,
@@ -1393,6 +1395,13 @@ async fn handle_read(
                 room,
                 result,
             });
+        }
+        Req::RoomEditAccess(epoch, ids) => {
+            let result=if face.kind()==ReadFaceKind::Service && !ids.is_empty() {
+                let identity=crate::spatial_api::Identity{project:scope.project,mdb:scope.mdb,namespace:scope.ns};
+                crate::site_access::check_room_edit(&ids,&identity).await.map_err(|e|e.to_string())
+            }else{Err("请连接支持房间纠正的模型服务".into())};
+            let _=evt_tx.send(Evt::RoomEditAccess(epoch,ids,result));
         }
         Req::Assignment(job) => {
             let seq=job.seq;
