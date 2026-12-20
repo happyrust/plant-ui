@@ -166,6 +166,8 @@ fn visuals(t: &Tokens) -> Visuals {
     v.menu_corner_radius = CornerRadius::same(radius::MD);
 
     v.override_text_color = None;
+    // 结果数量、空状态使用不透明的次级文字。禁用态仍由控件自身处理。
+    v.weak_text_color = Some(t.text_secondary);
     v.warn_fg_color = t.warn;
     v.error_fg_color = t.danger;
     v.hyperlink_color = t.accent;
@@ -289,5 +291,34 @@ impl Font {
     }
     pub fn mono(d: Density) -> FontId {
         FontId::new(d.body(), FontFamily::Monospace)
+    }
+}
+
+#[cfg(test)]
+mod status_contrast {
+    use super::*;
+    fn luminance(c: Color32) -> f32 {
+        let [r, g, b, _] = c.to_array().map(|x| x as f32 / 255.);
+        let linear = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    #[test]
+    fn result_text_has_body_contrast_on_both_surfaces() {
+        for t in [Tokens::light(), Tokens::dark()] {
+            let fg = visuals(&t).weak_text_color();
+            assert_eq!(fg.a(), 255);
+            let a = luminance(fg);
+            for bg in [t.bg_panel, t.bg_elevated, t.bg_input] {
+                let b = luminance(bg);
+                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
+            }
+        }
     }
 }

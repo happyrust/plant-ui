@@ -207,6 +207,7 @@ pub struct WorkbenchVm {
     pub tree: TreeVm,
     /// Empty unless the user is filtering the already downloaded tree.
     pub tree_filter: String,
+    pub suspended_tree_filter: Option<String>,
     pub tree_scope: crate::workbench::tree::TreeScope,
     pub tree_matches: Vec<RefU64>,
     pub isolated: bool,
@@ -243,6 +244,10 @@ pub struct WorkbenchVm {
     /// 尺寸标注层（计划 B2–B4）：视口此刻挂着哪条 BRAN 的尺寸标注、到了哪一步。
     /// 不跟选中走——右键「查看尺寸标注」才换，之后换选中它照样挂着。
     pub dimensions: DimensionsVm,
+    /// 同一分支重新打开只唤起面板，刷新仍使用独立请求代次。
+    pub dimensions_open: u64,
+    pub dimensions_refreshing: bool,
+    pub dimensions_refresh_error: Option<String>,
     /// 主选中能挂尺寸标注的 BRAN（自己是 BRAN，或所在 BRAN；计划 B2 / D3）。视口右键
     /// 菜单作用于主选中，而「它是不是管道元素」只有宿主对着已加载的树才答得出，所以随
     /// 选中与树的变化由宿主填。`None` = 主选中不是管道元素，或者它还不在已加载的树里。
@@ -1501,7 +1506,7 @@ pub struct RoomMemberVm {
 /// 尺寸标注层的状态（计划 B2）。同时只挂一条 BRAN：再看另一条就把前一条换掉，
 /// 「隐藏尺寸标注」回到 [`Self::Off`]。
 ///
-/// 三个非空态都带 refno：右键菜单要认得出「落点这条 BRAN 就是挂着的那条」，才好把
+/// 非空态都带 refno：右键菜单要认得出「落点这条 BRAN 就是挂着的那条」，才好把
 /// 「查看」翻成「隐藏」。失败态**不算挂着**（[`Self::shows`]）——画面上什么都没有，
 /// 菜单上那一项仍是「查看」，再点一次就是重试；错误本身由 B4 的状态入口呈现。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1511,6 +1516,8 @@ pub enum DimensionsVm {
     Off,
     /// 取数在途（服务端每次请求新开 `DbSet` 跑求解，大 BRAN 要几秒）。
     Loading(RefU64),
+    /// 求解已完成，等当前分支的网格实际可见后再绘制。
+    WaitingForModel(DimensionsDataVm),
     /// 已通过整包校验，空包用空记录集和提示表达。
     Ready(DimensionsDataVm),
     /// 取数失败。`message` 是分好型的 `MbdError` 的人话（宿主拼好，绘制层不解析）。
@@ -1523,7 +1530,7 @@ impl DimensionsVm {
         match self {
             Self::Off => None,
             Self::Loading(refno) | Self::Failed { refno, .. } => Some(*refno),
-            Self::Ready(data) => Some(data.refno),
+            Self::WaitingForModel(data) | Self::Ready(data) => Some(data.refno),
         }
     }
 
@@ -1532,7 +1539,7 @@ impl DimensionsVm {
     pub fn shows(&self, refno: RefU64) -> bool {
         match self {
             Self::Loading(shown) => *shown == refno,
-            Self::Ready(data) => data.refno == refno,
+            Self::WaitingForModel(data) | Self::Ready(data) => data.refno == refno,
             Self::Off | Self::Failed { .. } => false,
         }
     }

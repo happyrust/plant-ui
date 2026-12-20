@@ -26,6 +26,11 @@ pub(super) struct Form {
     applied: u64,
     message: String,
     compact: bool,
+    all_results: bool,
+    scope_key: Option<(u64, String, bool)>,
+    matches: Vec<usize>,
+    filtered: Option<BulkScope>,
+    copy_result: Option<(usize, String)>,
 }
 impl Default for Form {
     fn default() -> Self {
@@ -47,6 +52,11 @@ impl Default for Form {
             applied: 0,
             message: String::new(),
             compact: false,
+            all_results: false,
+            scope_key: None,
+            matches: Vec::new(),
+            filtered: None,
+            copy_result: None,
         }
     }
 }
@@ -58,13 +68,41 @@ fn scene(cmds: &mut Vec<Cmd>, op: Op, ids: Vec<RefU64>, focus: Option<Aabb>) {
         dispatch(cmds, Action::Scene(Targets { op, ids, focus }))
     }
 }
-fn copy(ui: &Ui, ids: &[RefU64]) {
-    ui.ctx().copy_text(
-        ids.iter()
+fn copy_button(ui: &mut Ui, label: &str, ids: &[RefU64], result: &mut Option<(usize, String)>) {
+    let name = format!("复制{label}编号 {}", ids.len());
+    if ui
+        .add_enabled(!ids.is_empty(), egui::Button::new(name).small())
+        .clicked()
+    {
+        let text = ids
+            .iter()
             .map(|r| r.to_slash_string())
             .collect::<Vec<_>>()
-            .join("\n"),
-    )
+            .join("\n");
+        ui.ctx().copy_text(text.clone());
+        *result = Some((ids.len(), text));
+    }
+}
+
+fn copy_status(ui: &mut Ui, result: &mut Option<(usize, String)>) {
+    if let Some((count, text)) = result {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("已请求复制 {count} 个构件编号"));
+            if button(ui, "关闭提示") {
+                *count = 0;
+            }
+        });
+        ui.collapsing("未复制成功？手动选择编号", |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut text.as_str())
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        if *count == 0 {
+            *result = None;
+        }
+    }
 }
 fn button(ui: &mut Ui, label: &str) -> bool {
     ui.small_button(label).clicked()
@@ -397,6 +435,8 @@ impl Form {
                 self.draft = prefill.clone();
             }
             self.input = *seq;
+            self.all_results = false;
+            self.copy_result = None;
             self.selected = None;
             match origin {
                 Origin::Object(id, line) => {
@@ -414,6 +454,14 @@ impl Form {
             }
             self.mini = false;
             self.compact = false;
+        }
+        if r.serial != self.applied {
+            self.scope_key = None;
+            self.all_results = false;
+            self.copy_result = None;
+        }
+        if r.serial != self.applied && r.pending.is_none() && r.error.is_some() {
+            self.applied = r.serial;
         }
         if r.serial != self.applied && r.pending.is_none() && r.error.is_none() {
             self.applied = r.serial;
@@ -502,9 +550,14 @@ impl Form {
                     let room_search_was_empty = self.rooms.is_empty();
                     let editing_before = ui.memory(|m| m.focused());
                     if !self.compact {
+                        let before = self.query();
                         self.origin(ui, vm, cmds);
                         ui.collapsing("更多条件", |ui| self.filters(ui, vm, cmds));
                         let q = self.query();
+                        if q != before {
+                            self.all_results = false;
+                            self.copy_result = None;
+                        }
                         if let Err(msg) = &q {
                             ui.weak(msg);
                         }
@@ -539,7 +592,11 @@ impl Form {
                     if r.pending.is_some() {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("正在查询…");
+                            ui.label(if r.completing {
+                                "正在补齐明细…"
+                            } else {
+                                "正在查询…"
+                            });
                             if button(ui, "取消") {
                                 dispatch(cmds, Action::Cancel)
                             }
@@ -668,13 +725,19 @@ impl Form {
                 n.page += 1;
                 dispatch(cmds, Action::Change(n))
             }
-            if button(ui, "复制本页") {
-                copy(ui, &ids)
-            }
-            if button(ui, "复制全部") {
-                copy(ui, &r.data.all)
-            }
+            copy_button(ui, "本页", &ids, &mut self.copy_result);
+            copy_button(
+                ui,
+                if r.data.ids.truncated_results {
+                    "已取得"
+                } else {
+                    "全部"
+                },
+                &r.data.all,
+                &mut self.copy_result,
+            );
         });
+        copy_status(ui, &mut self.copy_result);
         ui.horizontal_wrapped(|ui| {
             let mut next = q.clone();
             if ui.checkbox(&mut next.show_rooms, "本页所在房间").changed() {
@@ -806,42 +869,100 @@ impl Form {
         if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.search.clear()
         }
-        let term = self
-            .search
-            .trim()
-            .trim_start_matches('=')
-            .replace('/', "_")
-            .to_lowercase();
-        let nodes: Vec<_> = r
-            .nodes
-            .iter()
-            .filter(|n| {
-                (!self.empty || n.meta == "仅范围相交") && n.hover.to_lowercase().contains(&term)
-            })
-            .collect();
+        if self.scope_key.as_ref().is_none_or(|(rev, term, empty)| {
+            *rev != r.revision || *term != self.search || *empty != self.empty
+        }) {
+            self.scope_key = Some((r.revision, self.search.clone(), self.empty));
+            self.all_results = false;
+            self.copy_result = None;
+            let term = self
+                .search
+                .trim()
+                .trim_start_matches('=')
+                .replace('/', "_")
+                .to_lowercase();
+            let searching = !self.search.trim().is_empty();
+            self.matches = r
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| {
+                    ((!self.empty || n.meta == "仅范围相交")
+                        && (!searching || !term.is_empty())
+                        && n.hover.to_lowercase().contains(&term))
+                    .then_some(i)
+                })
+                .collect();
+            self.filtered = (!self.empty && (searching || self.matches.is_empty()))
+                .then(|| BulkScope::filtered(self.matches.iter().map(|&i| &r.nodes[i])));
+        }
         ui.horizontal_wrapped(|ui| {
             if button(ui, "展开房间") {
-                self.expanded.extend(nodes.iter().map(|n| n.id.clone()))
+                self.expanded
+                    .extend(self.matches.iter().map(|&i| r.nodes[i].id.clone()));
             }
             if button(ui, "收起房间") {
-                self.expanded.clear()
+                self.expanded.clear();
             }
-            ui.weak(format!("当前 {} 组", nodes.len()));
+            ui.label(format!("当前 {} 组", self.matches.len()));
         });
         if !self.empty {
-            let roots = r.scene_ids.len().saturating_sub(r.data.all.len());
-            if roots > 0 {
-                ui.weak(format!("批量操作另含 {roots} 个管道分支"));
+            let truncated = r.data.ids.truncated_results;
+            let all_name = if truncated {
+                "已取得"
+            } else {
+                "全部结果"
+            };
+            if let Some(filtered) = &self.filtered {
+                ui.horizontal_wrapped(|ui| {
+                    let label = if filtered.missing {
+                        "当前筛选 · 待补齐".into()
+                    } else {
+                        format!("当前筛选 {}", filtered.components.len())
+                    };
+                    if ui
+                        .selectable_value(&mut self.all_results, false, label)
+                        .changed()
+                        | ui.selectable_value(
+                            &mut self.all_results,
+                            true,
+                            format!("{all_name} {}", r.data.all.len()),
+                        )
+                        .changed()
+                    {
+                        self.copy_result = None;
+                    }
+                });
             }
-            toolbar(ui, r, &r.scene_ids, &r.scene_ids, cmds);
-            if !r.data.all.is_empty() && button(ui, "复制构件编号") {
-                copy(ui, &r.data.all)
+            let current = self.filtered.as_ref().filter(|_| !self.all_results);
+            if current.is_some_and(|scope| scope.missing) {
+                ui.label("当前房间明细不完整，补齐后可操作");
+                if button(ui, "补齐明细") {
+                    dispatch(cmds, Action::Complete);
+                }
+            } else {
+                let (components, models, title) = match current {
+                    Some(scope) => (
+                        scope.components.as_slice(),
+                        scope.models.as_slice(),
+                        "筛选结果",
+                    ),
+                    None => (r.data.all.as_slice(), r.scene_ids.as_slice(), all_name),
+                };
+                let roots = models.len().saturating_sub(components.len());
+                if roots > 0 {
+                    ui.label(format!("场景操作另含 {roots} 个管道分支"));
+                }
+                toolbar(ui, r, models, models, cmds);
+                copy_button(ui, title, components, &mut self.copy_result);
             }
+            copy_status(ui, &mut self.copy_result);
         }
-        if nodes.is_empty() {
-            ui.weak("没有符合当前条件的结果");
+        if self.matches.is_empty() {
+            ui.label("没有符合当前条件的结果");
         }
-        for n in nodes {
+        for &i in &self.matches {
+            let n = &r.nodes[i];
             row(ui, r, n, 0, &mut self.expanded, cmds)
         }
     }
@@ -896,8 +1017,13 @@ fn actions(ui: &mut Ui, cmds: &mut Vec<Cmd>, ids: impl Fn() -> Vec<RefU64>) {
     });
 }
 fn toolbar(ui: &mut Ui, r: &Results, load: &[RefU64], all: &[RefU64], cmds: &mut Vec<Cmd>) {
-    if all.is_empty() {
-        return;
+    let list = r.query.as_ref().is_some_and(|q| q.list);
+    let extra = r.query.as_ref().and_then(|q| match q.origin {
+        Origin::Object(id, true) if !all.is_empty() && !all.contains(&id) => Some(id),
+        _ => None,
+    });
+    if extra.is_some() {
+        ui.label("仅显示及隔离另含源分支");
     }
     ui.horizontal_wrapped(|ui| {
         let count = load
@@ -930,12 +1056,27 @@ fn toolbar(ui: &mut Ui, r: &Results, load: &[RefU64], all: &[RefU64], cmds: &mut
             )
         }
         for (op, label) in [
-            (Op::Show, "全部显示"),
-            (Op::Hide, "全部隐藏"),
+            (Op::Show, "显示"),
+            (Op::Hide, "隐藏"),
             (Op::Only, "仅显示"),
-            (Op::Isolate, "隔离结果"),
+            (Op::Isolate, "隔离"),
         ] {
-            if button(ui, label) {
+            let count =
+                all.len() + usize::from(extra.is_some() && matches!(op, Op::Only | Op::Isolate));
+            let scope = if list && r.data.ids.truncated_results {
+                "已取得"
+            } else if list {
+                "全部"
+            } else {
+                ""
+            };
+            if ui
+                .add_enabled(
+                    count > 0,
+                    egui::Button::new(format!("{label}{scope} {count}")).small(),
+                )
+                .clicked()
+            {
                 scene(cmds, op, all.to_vec(), None)
             }
         }

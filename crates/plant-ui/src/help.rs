@@ -263,6 +263,8 @@ fn show_help_window(
                                 ("右键拖拽", "围绕指针落点旋转轨道视角"),
                                 ("鼠标滚轮", "向指针所在方向缩放视图"),
                                 ("左键单击", "拾取构件并联动模型树与属性面板"),
+                                ("管道标注", "单击标注查看明细，按住 Ctrl 或 Shift 单击可选取下方模型"),
+                                ("测量中", "单击优先拾点。需要查看标注时，在明细中点击准星"),
                                 ("ViewCube / Home", "点击方向立方体切换正交/轴测视角，Home 适配全图"),
                             ],
                         );
@@ -288,7 +290,7 @@ fn show_help_window(
                                 ),
                                 (
                                     &format!("{} / {} / {}",keys.label(Action::Show),keys.label(Action::Hide),keys.label(Action::Focus)),
-                                    &format!("在视口显示、隐藏、定位所选对象，{} 显示全部，{} 隐藏全部，{} 适应视图",keys.label(Action::ShowAll),keys.label(Action::HideAll),keys.label(Action::Fit)),
+                                    &format!("在模型树或视口显示、隐藏所选对象，定位主项。视口内{} 显示全部，{} 隐藏全部，{} 适应视图",keys.label(Action::ShowAll),keys.label(Action::HideAll),keys.label(Action::Fit)),
                                 ),
                                 ("长按 0.5 秒", "从指针下的对象中选择，Ctrl 或 Shift 追加"),
                                 ("隔离", "通过视口的退出隔离按钮恢复，Esc 只取消临时操作"),

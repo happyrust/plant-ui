@@ -318,7 +318,7 @@ pub fn search_box(
     }
     if let Some(refno) = picked {
         // 定位走命令行 `/名称` 那条既有链路：选中、展开祖先、把行滚进视野。
-        cmds.push(Cmd::LocateElement(refno));
+        cmds.push(Cmd::LocateInTree(refno));
         state.close();
         cmds.push(Cmd::CloseSearch);
         ui.memory_mut(|memory| memory.surrender_focus(id));
@@ -847,7 +847,7 @@ mod tests {
             assert!(run(&mut state, &vm, false).is_empty());
             assert!(matches!(
                 run(&mut state, &vm, true).first(),
-                Some(Cmd::LocateElement(_))
+                Some(Cmd::LocateInTree(_))
             ));
         }
     }

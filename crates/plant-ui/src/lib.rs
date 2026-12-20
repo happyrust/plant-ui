@@ -609,12 +609,18 @@ pub enum Cmd {
     /// 定位到元素：选中它、把树上挡着的祖先一路展开、再把行滚进视野。
     /// 与 `SelectElement` 分开，是因为树上点行本来就看得见，不该跟着跳。
     LocateElement(aios_core::RefU64),
+    /// 显式跨面板定位，可恢复被临时解除的树筛选。
+    LocateInTree(aios_core::RefU64),
+    RestoreTreeFilter,
+    KeepTreeLocation,
     /// Reveal the canonical path without changing the selection or camera.
     RevealTree(aios_core::RefU64),
     InspectReference(aios_core::RefU64),
     /// 展开 / 折叠模型树节点；子层未加载时由 App 侧懒加载。
     ToggleExpand(aios_core::RefU64),
     FilterTree(String, workbench::tree::TreeScope),
+    /// 只有本次树筛选发起的隔离可由该筛选撤销。
+    IsolateTreeMatches(Vec<aios_core::RefU64>),
     /// 属性面板提交了一次改值（回车或失焦）。`attr` 是真实属性名，
     /// `value` 是已按类型校验过的显示串。
     EditAttr {
@@ -694,6 +700,7 @@ pub enum Cmd {
     /// `WorkbenchVm::selection_branch`，两者都由宿主对着已加载的树算好），宿主拿到的
     /// 一律是可以直接去问服务的目标。同时只挂一条：再看另一条就把前一条换掉。
     ShowPipeDimensions(aios_core::RefU64),
+    RefreshPipeDimensions(aios_core::RefU64),
     /// 右键「隐藏尺寸标注」：清掉视口上挂着的尺寸标注层。不带 refno——这一层同时只有
     /// 一条 BRAN，清的就是它；在途的取数回来也不再上屏（宿主按帧号丢弃）。
     ClearPipeDimensions,

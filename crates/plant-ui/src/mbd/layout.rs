@@ -7,6 +7,8 @@ use glam::{Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod welds;
+
 const MIN_HEIGHT: f32 = 13.0;
 const DETAIL_HEIGHT: f32 = 18.0;
 const MAX_HEIGHT: f32 = 28.0;
@@ -167,8 +169,68 @@ pub(super) struct Output {
     pub(super) shapes: Vec<Shape>,
     // 按绘制顺序保存最终文字位置，点击重叠区域时最上层优先。
     targets: Vec<(usize, Footprint)>,
+    // shapes 前段是线和符号，直接复用裁剪、排版后的几何，避免再做一次三维投影。
+    geometry_owners: Vec<usize>,
     // 与源记录索引一致。优先排版和高亮重绘均只记一次。
     pub(super) visibility: Vec<Visibility>,
+}
+
+// 绘制和命中共用相同的顺序，选中的线最后画，交点等距时也最后画的优先。
+#[derive(Default)]
+struct Geometry {
+    shapes: Vec<Shape>,
+    owners: Vec<usize>,
+}
+
+impl Geometry {
+    fn push(&mut self, index: usize, shape: Shape) {
+        self.shapes.push(shape);
+        self.owners.push(index);
+    }
+}
+
+const PICK_RADIUS: f32 = 3.5;
+
+fn segment_distance_sq(at: Pos2, [a, b]: [Pos2; 2]) -> f32 {
+    let ab = b - a;
+    let t = ((at - a).dot(ab) / ab.length_sq().max(f32::EPSILON)).clamp(0., 1.);
+    at.distance_sq(a + ab * t)
+}
+
+fn distance_to_symbol_sq(at: Pos2, shape: &Shape) -> Option<f32> {
+    match shape {
+        Shape::LineSegment { points, .. } => {
+            let [a, b] = *points;
+            if !Rect::from_two_pos(a, b).expand(PICK_RADIUS).contains(at) {
+                return None;
+            }
+            Some(segment_distance_sq(at, *points))
+        }
+        // 焊点圆环的内部也可点选。
+        Shape::Circle(circle) => {
+            let gap = (circle.center.distance(at) - circle.radius).max(0.);
+            Some(gap * gap)
+        }
+        Shape::Path(path) => {
+            let &[a, b, c] = path.points.as_slice() else {
+                return None;
+            };
+            let edges = [[a, b], [b, c], [c, a]];
+            let sides = edges.map(|[u, v]| (v - u).rot90().dot(at - u));
+            if ((b - a).rot90().dot(c - a)).abs() > f32::EPSILON
+                && (sides.iter().all(|&s| s >= 0.) || sides.iter().all(|&s| s <= 0.))
+            {
+                return Some(0.);
+            }
+            Some(
+                edges
+                    .into_iter()
+                    .map(|e| segment_distance_sq(at, e))
+                    .fold(f32::INFINITY, f32::min),
+            )
+        }
+        _ => None,
+    }
 }
 
 impl Output {
@@ -191,12 +253,29 @@ impl Output {
     }
 
     pub(super) fn hit_at(&self, point: Pos2) -> Option<usize> {
-        self.targets.iter().rev().find_map(|(index, face)| {
+        if let Some(index) = self.targets.iter().rev().find_map(|(index, face)| {
             let d = point - face.center;
             (d.dot(face.right).abs() <= face.half.x
                 && d.dot(face.right.rot90()).abs() <= face.half.y)
                 .then_some(*index)
-        })
+        }) {
+            return Some(index);
+        }
+        let mut best = None;
+        let mut limit = PICK_RADIUS * PICK_RADIUS;
+        for (&index, shape) in self.geometry_owners.iter().zip(&self.shapes).rev() {
+            if let Some(d) = distance_to_symbol_sq(point, shape)
+                && d <= limit
+                && (best.is_none() || d < limit)
+            {
+                best = Some(index);
+                limit = d;
+                if d == 0. {
+                    break;
+                }
+            }
+        }
+        best
     }
 
     fn caption(&mut self, t: &Tokens, index: usize, cap: Caption, selected: bool, halo: bool) {
@@ -346,6 +425,40 @@ impl Caption {
     }
 }
 
+/// 尺寸线和箭头保持原位，文字沿线滑动、换侧，外排时还可换到另一端。
+struct LinearTrack {
+    along: Vec2,
+    low: f32,
+    high: f32,
+    flip: Vec2,
+    other_end: Option<Vec2>,
+}
+
+impl LinearTrack {
+    fn shifts(&self) -> impl Iterator<Item = Vec2> + '_ {
+        let offsets = [
+            0.,
+            self.low / 3.,
+            self.high / 3.,
+            self.low * 2. / 3.,
+            self.high * 2. / 3.,
+            self.low,
+            self.high,
+        ];
+        std::iter::once((Vec2::ZERO, 1.))
+            .chain(self.other_end.map(|delta| (delta, -1.)))
+            .flat_map(move |(end, sign)| {
+                [Vec2::ZERO, self.flip].into_iter().flat_map(move |side| {
+                    offsets
+                        .into_iter()
+                        .enumerate()
+                        .filter(|&(i, d)| i == 0 || d != 0.)
+                        .map(move |(_, d)| end + side + self.along * (sign * d))
+                })
+            })
+    }
+}
+
 #[derive(Default)]
 struct Item {
     lines: Vec<[Pos2; 2]>,
@@ -353,8 +466,7 @@ struct Item {
     caption: Option<Caption>,
     rank: f32,
     lod: bool,
-    // 确保退让后的文字仍在这条尺寸的两箭头之间，或同一侧的外延线上。
-    slide: Option<(Vec2, f32, f32)>,
+    track: Option<LinearTrack>,
     // 裁剪后的尺寸线。选中时可沿可见部分换侧放字，端点仍以真实测点为准。
     span: Option<[Pos2; 2]>,
 }
@@ -438,21 +550,28 @@ fn spatial(
         let from = Vec3::from(main.from);
         let span = Vec3::from(main.to) - from;
         let t = (Vec3::from(label.anchor) - from).dot(span) / span.length_squared().max(1e-9);
-        let along = if outside {
+        let (along, low, high, other_end) = if outside {
             let distance = width * 0.5 + arrow * 1.45 + 4.;
+            let left = s - axis * distance;
+            let right = e + axis * distance;
             if small && t < 0.5 {
-                item.slide = Some((axis, -width, 0.));
-                s - axis * distance
+                (left, -width, 0., Some(right - left))
             } else {
-                item.slide = Some((axis, 0., width));
-                e + axis * distance
+                (right, 0., width, Some(left - right))
             }
         } else {
             let max_slide = ((length - width) * 0.5 - arrow - 2.).max(0.);
-            item.slide = Some((axis, -max_slide, max_slide));
-            s.lerp(e, 0.5)
+            (s.lerp(e, 0.5), -max_slide, max_slide, None)
         };
-        cap.face.center = along + vec2(baseline.y, -baseline.x) * (cap.face.half.y + 0.3 * h_px);
+        let side = vec2(baseline.y, -baseline.x) * (cap.face.half.y + 0.3 * h_px);
+        cap.face.center = along + side;
+        item.track = Some(LinearTrack {
+            along: axis,
+            low,
+            high,
+            flip: -2. * side,
+            other_end,
+        });
         if item.span.is_some() || p.view.intersects(cap.face.bounds()) {
             item.caption = Some(cap);
         }
@@ -690,29 +809,16 @@ fn put_caption(
         };
         !angle_lines.iter().any(|&line| padded.crosses(line))
     };
-    let candidates = if let Some((along, low, high)) = item.slide {
-        [
-            Vec2::ZERO,
-            along * (low * 0.33),
-            along * (high * 0.33),
-            along * (low * 0.66),
-            along * (high * 0.66),
-            along * low,
-            along * high,
-            Vec2::ZERO,
-        ]
-    } else {
-        [
-            Vec2::ZERO,
-            axis * step,
-            -axis * step,
-            normal * step,
-            normal * step + axis * step,
-            normal * step - axis * step,
-            axis * step * 2.,
-            -axis * step * 2.,
-        ]
-    };
+    let candidates = [
+        Vec2::ZERO,
+        axis * step,
+        -axis * step,
+        normal * step,
+        normal * step + axis * step,
+        normal * step - axis * step,
+        axis * step * 2.,
+        -axis * step * 2.,
+    ];
     // 同一安装角有两条方向附注，源锚点可相距不足一行。优先向弧外再排一行，
     // 翻转视角或贴近边界时也能沿基线两侧退让。
     let extra = [
@@ -725,7 +831,14 @@ fn put_caption(
     let mut best = None;
     for shift in candidates
         .into_iter()
-        .take(if options.spatial { 8 } else { 1 })
+        .take(if !options.spatial {
+            1
+        } else if item.track.is_some() {
+            0
+        } else {
+            8
+        })
+        .chain(item.track.iter().flat_map(LinearTrack::shifts))
         .chain(extra.into_iter().filter(|_| !angle_lines.is_empty()))
     {
         let face = Footprint {
@@ -741,7 +854,7 @@ fn put_caption(
         }
         let focused_angle = priority && !angle_lines.is_empty();
         let mut occupied = face;
-        if focused_angle {
+        if focused_angle || priority && item.track.is_some() {
             occupied.half += Vec2::splat(3.);
         }
         let Some(mut collision) = obstacles.cost(occupied, options.lod || focused_angle) else {
@@ -801,6 +914,15 @@ fn stroke_hits(rect: Rect, [a, b]: [Pos2; 2]) -> bool {
     (rect.center() - a).dot(axis).abs() <= half.x * axis.x.abs() + half.y * axis.y.abs()
 }
 
+// 共用测点的引线可以相接，只有两条线段的内部相交才需要换位。
+fn leaders_cross([a, b]: [Pos2; 2], [c, d]: [Pos2; 2]) -> bool {
+    let opposite = |p: Pos2, q: Pos2, u: Pos2, v: Pos2| {
+        let n = (q - p).rot90();
+        n.dot(u - p) * n.dot(v - p) < 0.
+    };
+    opposite(a, b, c, d) && opposite(c, d, a, b)
+}
+
 fn body_edge(rect: Rect, target: Pos2) -> Pos2 {
     let d = target - rect.center();
     let t = (d.x.abs() / rect.width()).max(d.y.abs() / rect.height()) * 2.;
@@ -812,7 +934,9 @@ struct Obstacles {
     controls: Vec<Footprint>,
     text: Vec<Footprint>,
     models: Vec<Rect>,
+    pipes: Vec<([Pos2; 2], f32)>,
     strokes: Vec<[Pos2; 2]>,
+    leaders: Vec<[Pos2; 2]>,
 }
 
 impl Obstacles {
@@ -841,11 +965,18 @@ impl Obstacles {
 
     fn model_overlap(&self, body: Footprint) -> f32 {
         let hit = body.bounds();
-        self.models
+        let pipe = self
+            .pipes
             .iter()
-            .filter(|&&b| hit.intersects(b) && body.overlaps(Footprint::rect(b)))
-            .map(|&b| hit.intersect(b).area())
-            .sum()
+            .any(|&(axis, radius)| stroke_hits(hit.expand(radius), axis));
+        let pipe_cost = if pipe { 900. } else { 0. };
+        pipe_cost
+            + self
+                .models
+                .iter()
+                .filter(|&&b| hit.intersects(b) && body.overlaps(Footprint::rect(b)))
+                .map(|&b| hit.intersect(b).area())
+                .sum::<f32>()
     }
 }
 
@@ -856,7 +987,7 @@ fn place_tag(
     painter: &Painter,
     (index, record): (usize, &Record),
     obstacles: &mut Obstacles,
-    geometry: &mut Vec<Shape>,
+    geometry: &mut Geometry,
     output: &mut Output,
     options: &Options,
 ) -> Visibility {
@@ -901,11 +1032,11 @@ fn place_tag(
     } else {
         &label.text
     };
-    let mut cap = Caption::new(painter, text, 12., anchor, Vec2::X);
-    let (gap, padding, round) = match style {
-        TagStyle::Card => (96., vec2(7., 5.), 4),
-        TagStyle::Frame => (64., vec2(6., 3.), 2),
-        TagStyle::Pill => (34., vec2(5., 2.), 8),
+    let cap = Caption::new(painter, text, 12., anchor, Vec2::X);
+    let (gap, padding) = match style {
+        TagStyle::Card => (96., vec2(7., 5.)),
+        TagStyle::Frame => (64., vec2(6., 3.)),
+        TagStyle::Pill => (34., vec2(5., 2.)),
     };
     let half = cap.galley.size() * 0.5 + padding;
     let area = p.view.shrink2(half + Vec2::splat(2.));
@@ -929,15 +1060,28 @@ fn place_tag(
         -std::f32::consts::FRAC_PI_2
     };
     let angles = [0_f32, 30., -30., 60., -60., 90., -90., 135., -135., 180.];
-    let rings = [1., 1.6, 2.4, 3.4];
+    // 窄窗先尝试靠近目标，长引线很容易跨过整段管道。
+    let compact = area.width() < 2. * gap * 3.4;
+    let rings = if compact {
+        [0.6, 1., 1.6, 2.4]
+    } else {
+        [1., 1.6, 2.4, 3.4]
+    };
     let candidates = rings.into_iter().flat_map(|scale| {
         angles.into_iter().map(move |angle| {
             let dir = Vec2::angled(base + angle.to_radians());
             anchor + dir * (gap * scale + half.dot(dir.abs()))
         })
     });
+    // 常规方向均有遮挡时，试一下间隙中的短引线。
+    let extra = [0.6, 1.].into_iter().flat_map(|scale| {
+        (0..12).map(move |i| {
+            let dir = Vec2::angled(base + (15. + 30. * i as f32).to_radians());
+            anchor + dir * (gap * scale + half.dot(dir.abs()))
+        })
+    });
     let preferred = outward.is_none().then_some(original);
-    for center in preferred.into_iter().chain(candidates) {
+    for center in preferred.into_iter().chain(candidates).chain(extra) {
         let center = area.clamp(center);
         let rect = Rect::from_center_size(center, half * 2.);
         if target.is_some() && rect.expand(4.).contains(anchor) {
@@ -952,12 +1096,33 @@ fn place_tag(
             let line = [anchor, body_edge(rect, anchor)];
             for b in obstacles.text.iter().chain(&obstacles.controls) {
                 if b.crosses(line) {
-                    score += 300.;
+                    score += 1200.;
                 }
             }
+            for &other in &obstacles.leaders {
+                if stroke_hits(rect, other) {
+                    score += 1200.;
+                }
+                if leaders_cross(line, other) {
+                    score += 240.;
+                }
+            }
+            for &model in &obstacles.models {
+                if !model.contains(anchor) && stroke_hits(model, line) {
+                    score += 32.;
+                }
+            }
+            for &stroke in &obstacles.strokes {
+                if leaders_cross(line, stroke) {
+                    score += 12.;
+                }
+            }
+            // 保留短且干净的源引线，过长时允许就近重排。
+            let excess = anchor.distance(line[1]) - gap * if compact { 0.9 } else { 1.4 };
+            score += excess.max(0.) * 0.25;
         }
         let free = score == 0.;
-        score += (center - anchor).length() * 0.03 + (center.y - anchor.y).max(0.) * 0.04;
+        score += (center - anchor).length() * 0.05 + (center.y - anchor.y).max(0.) * 0.02;
         if best.is_none_or(|(prev, _)| score < prev) {
             best = Some((score, rect));
         }
@@ -968,20 +1133,49 @@ fn place_tag(
     let Some((_, rect)) = best else {
         return Visibility::Conflict;
     };
-    if options.shows(Kind::Leader) && (target.is_some() || !rect.contains(anchor)) {
+    let leader = (options.shows(Kind::Leader) && (target.is_some() || !rect.contains(anchor)))
+        .then_some(anchor);
+    paint_tag(
+        t, index, style, cap, rect, leader, selected, obstacles, geometry, output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tag(
+    t: &Tokens,
+    index: usize,
+    style: TagStyle,
+    mut cap: Caption,
+    rect: Rect,
+    anchor: Option<Pos2>,
+    selected: bool,
+    obstacles: &mut Obstacles,
+    geometry: &mut Geometry,
+    output: &mut Output,
+) -> Visibility {
+    let round = match style {
+        TagStyle::Frame => 2,
+        TagStyle::Pill => 8,
+        TagStyle::Card => 4,
+    };
+    if let Some(anchor) = anchor {
         let line = [anchor, body_edge(rect, anchor)];
-        geometry.push(Shape::line_segment(
-            line,
-            if selected {
-                Stroke::new(2., t.accent_strong)
-            } else {
-                Stroke::new(1., t.text_secondary)
-            },
-        ));
+        geometry.push(
+            index,
+            Shape::line_segment(
+                line,
+                if selected {
+                    Stroke::new(2., t.accent_strong)
+                } else {
+                    Stroke::new(1., t.text_secondary)
+                },
+            ),
+        );
         if style == TagStyle::Card {
-            geometry.push(Shape::circle_filled(anchor, 2.4, t.text_secondary));
+            geometry.push(index, Shape::circle_filled(anchor, 2.4, t.text_secondary));
         }
         obstacles.strokes.push(line);
+        obstacles.leaders.push(line);
     }
     output
         .shapes
@@ -1000,7 +1194,7 @@ fn place_tag(
         ));
     }
     cap.face.center = rect.center();
-    cap.face.half = half;
+    cap.face.half = rect.size() * 0.5;
     output.caption(t, index, cap, selected, false);
     obstacles.text.push(Footprint::rect(rect.expand(2.)));
     Visibility::Drawn
@@ -1035,6 +1229,8 @@ pub(super) fn draw(
             .filter_map(|&b| p.bounds(b))
             .collect(),
         strokes: Vec::new(),
+        leaders: Vec::new(),
+        pipes: Vec::new(),
     };
     let mut tags = vec![];
     let mut other = vec![];
@@ -1053,15 +1249,16 @@ pub(super) fn draw(
             || angle.is_some_and(|r| drawing.records[i].companion_of.as_ref() == Some(&r.id))
     };
     // 所有线和端点都在卡片与文字下方。高亮仅在各自的图层内最后绘制。
-    let mut geometry = Vec::new();
-    let mut selected_geometry = Vec::new();
+    let mut geometry = Geometry::default();
+    let mut selected_geometry = Geometry::default();
     let mut highlight = Output::default();
     for (index, r) in drawing.records.iter().enumerate() {
+        let reveal = options.selected == Some(index) || parent == Some(index);
         if options.hidden.contains(&index) {
             out.visibility[index] = Visibility::Suppressed;
             continue;
         }
-        if !options.shows(r.category) {
+        if !options.shows(r.category) && !reveal {
             out.visibility[index] = Visibility::Filtered;
             continue;
         }
@@ -1145,7 +1342,13 @@ pub(super) fn draw(
                 cap
             })
             .filter(|cap| {
-                view.intersects(cap.face.bounds()) || priority(index) && item.span.is_some()
+                view.intersects(cap.face.bounds())
+                    || item.span.is_some()
+                        && (priority(index)
+                            || item
+                                .track
+                                .as_ref()
+                                .is_some_and(|track| track.other_end.is_some()))
             })
         {
             let anchor = r
@@ -1178,7 +1381,7 @@ pub(super) fn draw(
                 }
                 obstacles.text.push(face);
                 labels.push((index, cap));
-            } else {
+            } else if view.intersects(cap.face.bounds()) || priority(index) {
                 out.visibility[index] = Visibility::Conflict;
                 if options.lod {
                     continue;
@@ -1203,7 +1406,10 @@ pub(super) fn draw(
         };
         if selected && r.flow_arrow().is_some() {
             for &line in &item.lines {
-                geometry.push(Shape::line_segment(line, Stroke::new(5., t.bg_elevated)));
+                geometry.push(
+                    index,
+                    Shape::line_segment(line, Stroke::new(5., t.bg_elevated)),
+                );
             }
         }
         let shapes = if selected {
@@ -1213,7 +1419,7 @@ pub(super) fn draw(
         };
         for line in item.lines {
             obstacles.strokes.push(line);
-            shapes.push(Shape::line_segment(line, stroke));
+            shapes.push(index, Shape::line_segment(line, stroke));
         }
         // 箭头与焊点在几何阶段只生成形状，落笔时再应用当前主题与高亮。
         for symbol in &mut item.symbols {
@@ -1224,10 +1430,30 @@ pub(super) fn draw(
                 _ => {}
             }
         }
-        shapes.append(&mut item.symbols);
+        for symbol in item.symbols {
+            shapes.push(index, symbol);
+        }
         if visible {
             out.visibility[index] = Visibility::Drawn;
         }
+    }
+    // 一条 BRAN 的所有直管共享参考号，模型障碍里只有管件。用尺寸界线的
+    // 两个根点投影出管身，避免把斜管外接矩形里的空白也算成遮挡。
+    if options.spatial && !tags.is_empty() {
+        obstacles
+            .pipes
+            .extend(drawing.records.iter().filter_map(|r| {
+                let Presentation::Linear {
+                    running: Some(run), ..
+                } = r.presentation
+                else {
+                    return None;
+                };
+                let [a, b] = run.roots.map(Vec3::from);
+                let span = p.segment(a, b)?;
+                let radius = (run.surface_mm * p.px_per_mm(a.lerp(b, 0.5))?).max(PICK_RADIUS);
+                Some((span, radius))
+            }));
     }
     tags.sort_by(|(_, a), (_, b)| {
         let rank = |r: &Record| match r.presentation {
@@ -1243,21 +1469,90 @@ pub(super) fn draw(
         };
         rank(a).cmp(&rank(b)).then_with(|| a.id.cmp(&b.id))
     });
-    for r in tags {
-        out.visibility[r.0] = place_tag(
+    // 连接卡和位号先落位，随后给相邻焊点成组找空位。原位模式和无引线模式不分组。
+    let mut welds = Vec::new();
+    let mut pending = Vec::new();
+    // 直段共用分支包围盒，投影里不一定有每个焊口的实体范围。
+    // 先为所有可见焊点留出位置，早排的标签也能避开尚未处理的测点。
+    if options.shows(Kind::Leader) {
+        obstacles.models.extend(tags.iter().filter_map(|(_, r)| {
+            let Presentation::Tag {
+                weld_point: Some(at),
+                ..
+            } = r.presentation
+            else {
+                return None;
+            };
+            let point = p.point(at.into()).filter(|at| p.view.contains(*at))?;
+            Some(Rect::from_center_size(point, Vec2::splat(18.)))
+        }));
+    }
+    for (index, r) in tags {
+        if options.shows(Kind::Leader)
+            && let Presentation::Tag {
+                style: TagStyle::Frame,
+                weld_point: Some(at),
+                target: None,
+                ..
+            } = r.presentation
+            && let Some(at) = p.point(at.into()).filter(|at| p.view.contains(*at))
+            && let Some(label) = &r.label
+        {
+            let caption = Caption::new(painter, &label.text, 12., at, Vec2::X);
+            welds.push(welds::Weld { index, at, caption });
+            continue;
+        }
+        out.visibility[index] = place_tag(
             t,
             &p,
             painter,
-            r,
+            (index, r),
             &mut obstacles,
             &mut geometry,
             &mut out,
             &options,
         );
     }
-    geometry.append(&mut selected_geometry);
-    geometry.append(&mut out.shapes);
-    out.shapes = geometry;
+    for mut group in welds::groups(welds) {
+        let slots = welds::arrange(&mut group, p.view, &obstacles);
+        if slots.is_empty() {
+            pending.extend(group.into_iter().map(|w| w.index));
+            continue;
+        }
+        for (weld, slot) in group.into_iter().zip(slots) {
+            let i = weld.index;
+            debug_assert_eq!(slot.index, i);
+            out.visibility[i] = paint_tag(
+                t,
+                i,
+                TagStyle::Frame,
+                weld.caption,
+                slot.rect,
+                Some(weld.at),
+                false,
+                &mut obstacles,
+                &mut geometry,
+                &mut out,
+            );
+        }
+    }
+    for index in pending {
+        out.visibility[index] = place_tag(
+            t,
+            &p,
+            painter,
+            (index, &drawing.records[index]),
+            &mut obstacles,
+            &mut geometry,
+            &mut out,
+            &options,
+        );
+    }
+    geometry.shapes.append(&mut selected_geometry.shapes);
+    geometry.owners.append(&mut selected_geometry.owners);
+    out.geometry_owners = geometry.owners;
+    geometry.shapes.append(&mut out.shapes);
+    out.shapes = geometry.shapes;
     for (index, cap) in labels {
         if options.selected == Some(index) {
             highlight.caption(t, index, cap, true, true);
@@ -1522,6 +1817,226 @@ mod tests {
                 (0, 1, 0, 1)
             );
             assert!(hidden.targets.is_empty() && hidden.shapes.is_empty());
+        });
+    }
+
+    #[test]
+    fn geometry_picking_prefers_nearest_visible_stroke_then_topmost_and_text() {
+        with_context(|ctx| {
+            let segment = |id: &str, from, to| Record {
+                id: id.into(),
+                kind: Kind::Line,
+                category: Kind::Line,
+                presentation: Presentation::Plain,
+                label: None,
+                lines: vec![Line { from, to }],
+                ..dimension()
+            };
+            let horizontal = segment("a", [-0.5, 0., 0.5], [0.5, 0., 0.5]);
+            let vertical = segment("b", [0., -0.5, 0.5], [0., 0.5, 0.5]);
+            let mut drawing = Drawing {
+                records: vec![horizontal, vertical],
+                ..Default::default()
+            };
+            let render = |d: &Drawing, options: Options| {
+                draw(
+                    &THEME,
+                    d,
+                    &projection(),
+                    &ctx.debug_painter(),
+                    screen(),
+                    uv(),
+                    &[],
+                    options,
+                )
+            };
+            let out = render(&drawing, Options::default());
+            assert_eq!(out.hit_at(pos2(400., 300.)), Some(1));
+            assert_eq!(out.hit_at(pos2(403., 301.)), Some(0));
+            assert_eq!(out.hit_at(pos2(401., 303.)), Some(1));
+            assert_eq!(out.hit_at(pos2(198., 300.)), Some(0));
+            assert_eq!(out.hit_at(pos2(193., 300.)), None);
+            assert_eq!(out.hit_at(pos2(450., 305.)), None);
+            let selected = render(
+                &drawing,
+                Options {
+                    selected: Some(0),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(selected.hit_at(pos2(400., 300.)), Some(0));
+            let hidden = render(
+                &drawing,
+                Options {
+                    hidden: Arc::new([1].into()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(hidden.hit_at(pos2(400., 300.)), Some(0));
+            assert_eq!(hidden.hit_at(pos2(400., 250.)), None);
+            let filtered = render(
+                &drawing,
+                Options {
+                    kinds: Kind::Linear.bit(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(filtered.hit_at(pos2(400., 300.)), None);
+            drawing.records.push(Record {
+                id: "c".into(),
+                kind: Kind::Text,
+                category: Kind::Text,
+                presentation: Presentation::Plain,
+                lines: vec![],
+                label: Some(Label {
+                    anchor: [0., 0., 0.5],
+                    text: "1000".into(),
+                }),
+                ..dimension()
+            });
+            let flat = render(
+                &drawing,
+                Options {
+                    spatial: false,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(flat.hit_at(screen().center()), Some(2));
+        });
+    }
+
+    #[test]
+    fn symbols_and_leaders_map_to_their_own_records_after_layout() {
+        with_context(|ctx| {
+            let mut dim = dimension();
+            dim.height_mm = Some(0.09);
+            let mark = Record {
+                id: "weld".into(),
+                kind: Kind::Weld,
+                category: Kind::Weld,
+                presentation: Presentation::Mark {
+                    position: [0., -0.6, 0.5],
+                    field: false,
+                },
+                label: None,
+                lines: vec![],
+                ..dimension()
+            };
+            let tag = Record {
+                id: "tag".into(),
+                kind: Kind::Tag,
+                category: Kind::Tag,
+                presentation: Presentation::Tag {
+                    style: TagStyle::Card,
+                    target: Some([0.4, -0.6, 0.5]),
+                    away: None,
+                    weld_point: None,
+                },
+                label: Some(Label {
+                    anchor: [0.75, -0.6, 0.5],
+                    text: "TAG".into(),
+                }),
+                lines: vec![],
+                ..dimension()
+            };
+            let drawing = Drawing {
+                records: vec![dim, mark, tag],
+                ..Default::default()
+            };
+            let render = |options| {
+                draw(
+                    &THEME,
+                    &drawing,
+                    &projection(),
+                    &ctx.debug_painter(),
+                    screen(),
+                    uv(),
+                    &[],
+                    options,
+                )
+            };
+            let out = render(Options::default());
+            let arrow = out
+                .shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    Shape::Path(path) if path.points.len() == 3 => Some(&path.points),
+                    _ => None,
+                })
+                .unwrap();
+            let near_wing = arrow[1].lerp(arrow[2], 0.1).lerp(arrow[0], 0.1);
+            assert!((near_wing.y - arrow[0].y).abs() > PICK_RADIUS);
+            assert_eq!(out.hit_at(near_wing), Some(0));
+            assert_eq!(out.hit_at(pos2(400., 480.)), Some(1));
+            assert_eq!(out.hit_at(pos2(407., 480.)), Some(1));
+            assert_eq!(out.hit_at(pos2(410., 480.)), None);
+            assert_eq!(out.hit_at(pos2(560., 480.)), Some(2));
+            assert_eq!(out.hit_at(pos2(616., 480.)), Some(2));
+            let no_leaders = render(Options {
+                kinds: super::super::ALL_KINDS & !Kind::Leader.bit(),
+                ..Default::default()
+            });
+            assert_eq!(no_leaders.hit_at(pos2(616., 480.)), None);
+            assert_eq!(no_leaders.hit_at(pos2(700., 480.)), Some(2));
+        });
+    }
+
+    #[test]
+    fn spatial_dimensions_use_other_side_and_other_end_without_moving_endpoints() {
+        with_context(|ctx| {
+            let render = |r, avoid: &[Rect], spatial| {
+                draw(
+                    &THEME,
+                    &Drawing {
+                        records: vec![r],
+                        ..Default::default()
+                    },
+                    &projection(),
+                    &ctx.debug_painter(),
+                    screen(),
+                    uv(),
+                    avoid,
+                    Options {
+                        spatial,
+                        ..Default::default()
+                    },
+                )
+            };
+            let top = Rect::from_min_max(Pos2::ZERO, pos2(800., 264.));
+            let out = render(dimension(), &[top], true);
+            assert_eq!(out.visibility, [Visibility::Drawn]);
+            assert!(out.targets[0].1.bounds().top() > 269.4);
+            assert_eq!(out.hit_at(pos2(400., 269.4)), Some(0));
+            let original = render(dimension(), &[top], false);
+            assert_eq!(original.visibility, [Visibility::Conflict]);
+            for (left, right, anchor, to_left) in
+                [(0.75, 0.98, 0.4, true), (-0.98, -0.75, -0.4, false)]
+            {
+                let mut r = dimension();
+                r.label.as_mut().unwrap().anchor[0] = anchor;
+                if let Presentation::Linear {
+                    running: Some(run),
+                    small,
+                    ..
+                } = &mut r.presentation
+                {
+                    run.roots[0][0] = left;
+                    run.roots[1][0] = right;
+                    *small = true;
+                }
+                let out = render(r, &[], true);
+                assert_eq!(out.visibility, [Visibility::Drawn]);
+                let rect = out.targets[0].1.bounds();
+                assert!(screen().contains_rect(rect));
+                assert!(if to_left {
+                    rect.right() < 400. * (1. + left)
+                } else {
+                    rect.left() > 400. * (1. + right)
+                });
+                for x in [left, right] {
+                    assert_eq!(out.hit_at(pos2(400. * (1. + x), 269.4)), Some(0));
+                }
+            }
         });
     }
 
@@ -2164,6 +2679,186 @@ mod tests {
                 assert!((cap.step - step).length() < 0.01);
                 assert!(cap.face.half.x >= (cap.galley.size().x + step.x.abs()) * 0.5);
             }
+        });
+    }
+
+    #[test]
+    fn tag_leaders_avoid_crossings_and_long_detours_but_can_share_an_anchor() {
+        let diagonal = [pos2(10., 10.), pos2(90., 90.)];
+        assert!(leaders_cross(diagonal, [pos2(90., 10.), pos2(10., 90.)]));
+        assert!(!leaders_cross(diagonal, [diagonal[0], pos2(10., 90.)]));
+        assert!(!leaders_cross(diagonal, [pos2(95., 95.), pos2(100., 100.)]));
+        with_context(|ctx| {
+            let tag = |id: &str, x, label_x| Record {
+                id: id.into(),
+                kind: Kind::Tag,
+                category: Kind::Tag,
+                presentation: Presentation::Tag {
+                    style: TagStyle::Frame,
+                    target: Some([x, 0., 0.5]),
+                    away: None,
+                    weld_point: None,
+                },
+                label: Some(Label {
+                    anchor: [label_x, 0.2, 0.5],
+                    text: id.into(),
+                }),
+                lines: vec![],
+                ..dimension()
+            };
+            let drawing = Drawing {
+                records: vec![
+                    tag("a", -0.06, 0.06),
+                    tag("b", 0.06, -0.06),
+                    tag("c", 0.6, -0.9),
+                ],
+                ..Default::default()
+            };
+            let out = draw(
+                &THEME,
+                &drawing,
+                &projection(),
+                &ctx.debug_painter(),
+                screen(),
+                uv(),
+                &[],
+                Options::default(),
+            );
+            let lines: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match s {
+                    Shape::LineSegment { points, .. } => Some(*points),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lines.len(), 3);
+            assert!(!leaders_cross(lines[0], lines[1]));
+            assert!(lines[2][0].distance(lines[2][1]) < 110.);
+            assert_eq!(out.hit_at(lines[2][0].lerp(lines[2][1], 0.5)), Some(2));
+        });
+    }
+
+    #[test]
+    fn a_weld_label_avoids_the_projected_pipe_without_blocking_its_entire_box() {
+        let mut obstacles = Obstacles::default();
+        obstacles
+            .pipes
+            .push(([pos2(40., 40.), pos2(220., 220.)], 6.));
+        let label = |x, y| Footprint::rect(Rect::from_center_size(pos2(x, y), vec2(30., 18.)));
+        assert!(obstacles.model_overlap(label(130., 130.)) > 0.);
+        assert!(obstacles.model_overlap(label(130., 158.)) > 0.);
+        assert_eq!(obstacles.model_overlap(label(70., 190.)), 0.);
+        assert_eq!(obstacles.model_overlap(label(270., 270.)), 0.);
+    }
+
+    #[test]
+    fn crowded_weld_numbers_keep_their_leaders_clear_and_pickable() {
+        with_context(|ctx| {
+            // 密排的焊点和阀门，右上是连接卡，左下是尺寸文字占用的区域。
+            let points = [
+                (390., 314.),
+                (403., 306.),
+                (411., 302.),
+                (412., 293.),
+                (425., 285.),
+                (444., 284.),
+                (450., 280.),
+                (463., 277.),
+                (472., 269.),
+                (488., 260.),
+                (496., 257.),
+            ];
+            let records = points
+                .into_iter()
+                .enumerate()
+                .map(|(i, (x, y))| {
+                    let at = [x / 400. - 1., 1. - y / 300., 0.5];
+                    let mut tag = dimension();
+                    tag.id = format!("weld-{i:02}");
+                    tag.kind = Kind::Tag;
+                    tag.category = Kind::Tag;
+                    tag.presentation = Presentation::Tag {
+                        style: TagStyle::Frame,
+                        target: None,
+                        away: None,
+                        weld_point: Some(at),
+                    };
+                    tag.label = Some(Label {
+                        text: format!("A{}", 11 + i),
+                        anchor: at,
+                    });
+                    tag.lines.clear();
+                    tag
+                })
+                .collect();
+            let drawing = Drawing {
+                records,
+                ..Default::default()
+            };
+            let avoid = [
+                Rect::from_min_max(pos2(434., 193.), pos2(595., 249.)),
+                Rect::from_min_max(pos2(310., 320.), pos2(415., 360.)),
+                Rect::from_min_max(pos2(389., 226.), pos2(418., 269.)),
+            ];
+            let render = |options| {
+                draw(
+                    &THEME,
+                    &drawing,
+                    &projection(),
+                    &ctx.debug_painter(),
+                    screen(),
+                    uv(),
+                    &avoid,
+                    options,
+                )
+            };
+            let out = render(Options::default());
+            assert_eq!(out.counts().drawn, points.len());
+            let lines: Vec<_> = out
+                .shapes
+                .iter()
+                .zip(&out.geometry_owners)
+                .filter_map(|(shape, &id)| match shape {
+                    Shape::LineSegment { points, .. } => Some((id, *points)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lines.len(), points.len());
+            let mut crossings = 0;
+            for (i, &(id, line)) in lines.iter().enumerate() {
+                crossings += lines[..i]
+                    .iter()
+                    .filter(|(_, other)| leaders_cross(line, *other))
+                    .count();
+                let (x, y) = points[id];
+                assert!(line[0].distance(pos2(x, y)) < 0.01);
+                for &(owner, face) in &out.targets {
+                    assert!(
+                        !face.bounds().contains(line[0]),
+                        "label {owner} covers weld {id}"
+                    );
+                    if owner != id {
+                        assert!(!face.crosses(line), "label {owner} covers leader {id}");
+                    }
+                }
+                assert!(
+                    avoid.iter().all(|&b| !stroke_hits(b, line)),
+                    "leader {id} crosses a control"
+                );
+                assert_eq!(
+                    out.hit_at(line[0].lerp(line[1], 0.7)),
+                    Some(id),
+                    "{lines:?}"
+                );
+            }
+            assert_eq!(crossings, 0, "{lines:?}");
+            let hidden = render(Options {
+                kinds: super::super::ALL_KINDS & !Kind::Leader.bit(),
+                ..Default::default()
+            });
+            assert!(hidden.geometry_owners.is_empty());
+            assert_eq!(hidden.counts().drawn, points.len());
         });
     }
 

@@ -187,6 +187,7 @@ pub struct WorkbenchState {
     records: crate::increment_records::State,
     search: search::State,
     tree_filter: tree::Filter,
+    saved_filter: Option<tree::Filter>,
     ribbon: ribbon::State,
     profile: workspace::Profile,
 }
@@ -221,6 +222,7 @@ impl Default for WorkbenchState {
             records: crate::increment_records::State::default(),
             search: search::State::default(),
             tree_filter: tree::Filter::default(),
+            saved_filter: None,
             ribbon: Default::default(),
             profile: Default::default(),
         }
@@ -617,6 +619,26 @@ impl WorkbenchState {
         self.transient = None;
     }
 
+    pub fn suspend_tree_filter(&mut self) {
+        if self.saved_filter.is_none() {
+            self.saved_filter = Some(self.tree_filter.suspend());
+        }
+    }
+
+    pub fn finish_tree_location(&mut self, restore: bool) {
+        if let Some(saved) = self.saved_filter.take() && restore {
+            self.tree_filter = saved;
+            self.focus(Pane::ModelTree);
+        }
+    }
+
+    pub fn release_filter_isolation(&mut self) {
+        self.tree_filter.release_isolation();
+        if let Some(saved) = &mut self.saved_filter {
+            saved.release_isolation();
+        }
+    }
+
     pub fn end_tree_filter(&mut self) {
         self.tree_filter = tree::Filter::default();
     }
@@ -902,6 +924,13 @@ pub fn show(
         state.tree_filter.summon();
     }
     state.prepare_layout(size);
+    // The dock may focus the auto-opened properties pane after a tree click.
+    // Remember the input source until the next pointer action or tab switch.
+    if !state.is_pane_active(Pane::ModelTree)
+        || ui.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Tab) || !i.focused)
+    {
+        ui.data_mut(|data| data.remove::<bool>(tree::selection_keys_id()));
+    }
     if state.panels.is_none() && state.tree_filter.open && !state.is_pane_active(Pane::ModelTree) {
         state.end_tree_filter();
         cmds.push(Cmd::FilterTree(String::new(), tree::TreeScope::All));

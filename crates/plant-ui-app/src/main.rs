@@ -30,6 +30,7 @@ mod monitor_pref;
 mod nav_history;
 mod pbs_api;
 mod pbs_host;
+mod pipe_dimensions;
 mod queue_poll;
 mod queue_schedule;
 mod read_face;
@@ -864,7 +865,8 @@ fn show_app(
     app.tick_load_timing();
     // 同帧的终态必须先入账，随后才能判断哪一个加载范围缺少网格。
     let render_states = view3d.take_render_states();
-    if !render_states.is_empty() {
+    let render_changed = !render_states.is_empty();
+    if render_changed {
         app.sync_render_states(render_states);
     }
     if let Some(progress) = view3d.take_mesh_progress() {
@@ -877,9 +879,11 @@ fn show_app(
     app.sync_deployment_receipt();
     // 直段的逐段回执（ADR-0033 阶段四）：房间树直段行的眼睛照它画。
     let tube_states = view3d.take_tube_render_states();
-    if !tube_states.is_empty() {
+    let tube_changed = !tube_states.is_empty();
+    if tube_changed {
         app.sync_tube_render_states(tube_states);
     }
+    app.sync_pipe_dimensions(&mut view3d, render_changed || tube_changed);
     // 房间视图的截断回执（直段截断计划 M4）：视口上一拍的进度抄给 HUD。
     app.room_scene().sync_room_clip(view3d.room_clip_status());
     // 虚拟孔洞（ADR-0031 阶段四）：视口上一拍的布尔回执取回，落进会话。
@@ -987,17 +991,11 @@ fn show_app(
     if let Some(models) = app.pending_models.take() {
         view3d.load(models);
     }
-    for models in app.pending_incremental_models.drain(..) {
-        view3d.append(models);
+    for (models, frame_if_empty) in app.pending_incremental_models.drain(..) {
+        view3d.append_with_initial_frame(models, frame_if_empty);
     }
     for (stale, models) in app.pending_refreshes.drain(..) {
         view3d.refresh(stale, models);
-    }
-    if std::mem::take(&mut app.frame_dimensions) && !view3d.has_model_bounds()
-        && let DimensionsVm::Ready(data) = &app.vm.dimensions
-        && let Some([min_mm, max_mm]) = data.drawing.bounds_mm
-    {
-        view3d.model(plant_ui::ModelAction::FocusBounds { min_mm, max_mm });
     }
     app.sync_spatial_loads();
     app.sync_spatial_dimensions(&mut view3d);
@@ -1027,7 +1025,18 @@ fn show_app(
             Cmd::HoverViewport(uv) => view3d.hover(uv),
             Cmd::Camera(gesture) => view3d.camera(gesture),
             Cmd::ToggleProjection => view3d.toggle_projection(),
-            Cmd::Model(action) => view3d.model(action),
+            Cmd::IsolateTreeMatches(refnos) => view3d.model(plant_ui::ModelAction::Isolate {
+                refnos,
+                matching: IsolateMatching::RefnoOrOwner,
+            }),
+            Cmd::Model(action) => {
+                // 各入口最终都把隔离交给视口。房间、PBS 或右键替换隔离后，
+                // 树筛选仍可撤销全选，但不能退出新入口的隔离。
+                if matches!(action, plant_ui::ModelAction::Isolate { .. } | plant_ui::ModelAction::ExitIsolate) {
+                    app.state.release_filter_isolation();
+                }
+                view3d.model(action);
+            }
             // 视口不可能比窗口大：比窗口还大的请求来自 egui 还没拿到真窗口尺寸的头几帧（浏览器里按缺省的
             // 10000×10000 布局），按它建图会要一张六七千像素见方的渲染目标（超采样再翻倍），WebGL2 分不出来还丢上下文。
             Cmd::ResizeViewport(size) => {
@@ -1903,8 +1912,8 @@ struct App {
     /// 或清层都进一帧：大 BRAN 的求解要跑几秒，那期间人早就右键了别的 BRAN 或点了隐藏，
     /// 晚到的旧结果靠它认出来丢掉——与搜索 / 清点同一套取消口径。
     dimensions_epoch: u64,
-    /// 仅在新包到达且没有已加载模型时自动取景一次。
-    frame_dimensions: bool,
+    /// 取景意图和只读模型请求各有自己的生命周期，关闭标注不取消其他显示请求。
+    pipe_model: pipe_dimensions::PipeModel,
     room_view: room_view::RoomView,
     /// 虚拟孔洞会话（ADR-0031）：孔洞列表、映射与布尔状态的编排账。内存-only，
     /// 布尔结果只换三维画面，不写回正式模型。
@@ -1930,12 +1939,14 @@ struct App {
     tree: TreeModel,
     /// 还没落地的那一次树定位。同时只留一个：连续定位只完成最后一次。
     pending_locate: Option<PendingLocate>,
+    suspended_filter: Option<(String, workbench::tree::TreeScope, HashSet<RefU64>)>,
     follow_target: Option<RefU64>,
     prop_sequence: u64,
     reference_jump: Option<(RefU64, u64)>,
     logs: logs::LogBuffer,
     pending_models: Option<Vec<plant_ui::ModelRecord>>,
-    pending_incremental_models: Vec<Vec<plant_ui::ModelRecord>>,
+    /// 追加的模型和空场景是否自动取景。标注单独发起的加载等到网格就绪再取景。
+    pending_incremental_models: Vec<(Vec<plant_ui::ModelRecord>, bool)>,
     /// 重新生成之后的换装：（场景里要卸掉的旧 refno，重算过的记录），交给 `View3d::refresh`
     /// 同一批先卸后装（ADR-0030 D2 第 3 步）。
     pending_refreshes: Vec<(Vec<RefU64>, Vec<plant_ui::ModelRecord>)>,
@@ -2244,7 +2255,7 @@ fn dimension_affected(
     owners: &HashMap<RefU64, RefU64>,
 ) -> bool {
     let Some(branch) = dimensions.refno() else { return false };
-    if let DimensionsVm::Ready(data) = dimensions
+    if let DimensionsVm::Ready(data) | DimensionsVm::WaitingForModel(data) = dimensions
         && data.drawing.members.binary_search(&changed).is_ok()
     {
         return true;
@@ -3154,7 +3165,7 @@ impl App {
             camera_pose: None,
             camera_move: None,
             dimensions_epoch: 0,
-            frame_dimensions: false,
+            pipe_model: Default::default(),
             room_view: room_view::RoomView::default(),
             hole_session: VirtualHoleSession::new(),
             pending_hole_ops: Vec::new(),
@@ -3171,6 +3182,7 @@ impl App {
                 ..TreeModel::default()
             },
             pending_locate: None,
+            suspended_filter: None,
             follow_target: None,
             prop_sequence: 0,
             reference_jump: None,
@@ -3545,17 +3557,26 @@ impl App {
                     refno,
                     result,
                 } if epoch == self.dimensions_epoch
-                    && matches!(self.vm.dimensions, DimensionsVm::Loading(id) if id == refno) =>
+                    && (matches!(self.vm.dimensions, DimensionsVm::Loading(id) if id == refno)
+                        || self.vm.dimensions_refreshing
+                            && matches!(&self.vm.dimensions, DimensionsVm::Ready(data) if data.refno == refno)) =>
                 {
+                    let was_refresh = std::mem::take(&mut self.vm.dimensions_refreshing);
                     let el = self.tree.element(refno);
                     self.vm.dimensions = match result.and_then(|data| dimension_layer::prepare(refno, &data)) {
                         Ok(ready) => {
-                            self.frame_dimensions = !ready.drawing.records.is_empty();
                             self.logs.info_of(&mut self.vm.logs, el, format!(
                                 "管道标注 {refno} · {} 个图元，{} 条记录，{} 条提示",
                                 ready.primitives, ready.drawing.records.len(), ready.issues
                             ));
-                            DimensionsVm::Ready(ready)
+                            if ready.drawing.records.is_empty() {
+                                DimensionsVm::Ready(ready)
+                            } else if !self.vm.data_source_ok {
+                                DimensionsVm::Failed { refno, message: "模型服务未连接，请连接后重试。".into() }
+                            } else {
+                                self.load_pipe_model(refno);
+                                DimensionsVm::WaitingForModel(ready)
+                            }
                         }
                         Err(error) => {
                             let message = error.to_string();
@@ -3566,7 +3587,12 @@ impl App {
                                 &anyhow::Error::new(error),
                                 None,
                             );
-                            DimensionsVm::Failed { refno, message }
+                            if was_refresh {
+                                self.vm.dimensions_refresh_error = Some(message);
+                                self.vm.dimensions.clone()
+                            } else {
+                                DimensionsVm::Failed { refno, message }
+                            }
                         }
                     };
                 }
@@ -4016,9 +4042,21 @@ impl App {
                     self.model_scope_pending.remove(&target);
                     self.vm.display_issues.remove(&target);
                     let retry = self.readonly_retries.remove(&target);
+                    let pipe_read = self.pipe_model.queries.remove(&target);
                     let spatial_read = self.spatial.readonly.remove(&target);
                     self.spatial.mask_dirty = true;
                     let preview = self.deployment_preview.readonly.remove(&target);
+                    // 只由已关闭或已切换的标注发起，且没有其他入口接手的查询，不能再显示旧管道。
+                    let waiting_for_pipe = pipe_dimensions::PipeModel::waiting_for(&self.vm.dimensions, target);
+                    let pipe_only = pipe_read && !spatial_read && !preview && !retry
+                        && !self.pbs.readonly_targets.contains(&target);
+                    if pipe_only && !waiting_for_pipe {
+                        self.tree.pending_direction.remove(&target);
+                        self.tree.pending_visibility.remove(&target);
+                        self.finish_model_progress("管道标注已取消");
+                        dirty = true;
+                        continue;
+                    }
                     // 装载计时（T0）：一个目标的记录回包到了；全部目标都回了 = 记录末页到。
                     if let Some(timing) = self.load_timing.as_mut() {
                         let (requests, bytes, records) =
@@ -4041,6 +4079,13 @@ impl App {
                         }
                         other => other,
                     };
+                    if waiting_for_pipe {
+                        match &result {
+                            Ok(loaded) if loaded.records.is_empty() => self.fail_pipe_model(target, "没有可用的管道模型，请确认分支已生成三维模型。"),
+                            Err(_) => self.fail_pipe_model(target, "管道模型查询失败，请检查模型服务后重试。"),
+                            _ => {}
+                        }
+                    }
                     if let (Some(batch), Ok(loaded)) = (&mut self.scope_batch, &result) {
                         let visible = self.tree.pending_direction.get(&target).copied().unwrap_or(true);
                         batch.record(target, visible, loaded);
@@ -4094,7 +4139,7 @@ impl App {
                             let wants_show =
                                 self.tree.pending_direction.get(&target).copied() == Some(true);
                             let readonly_show =
-                                self.pbs.readonly_targets.remove(&target) || spatial_read || preview || retry;
+                                self.pbs.readonly_targets.remove(&target) || spatial_read || preview || retry || pipe_read;
                             let auto = wants_show
                                 && !readonly_show
                                 && !self.auto_generate_attempted.contains(&target)
@@ -4257,7 +4302,7 @@ impl App {
                             }
                             if !new_models.is_empty() {
                                 if stale.is_empty() {
-                                    self.pending_incremental_models.push(new_models);
+                                    self.pending_incremental_models.push((new_models, !pipe_only));
                                 } else {
                                     self.pending_refreshes.push((stale, new_models));
                                 }
@@ -4449,6 +4494,7 @@ impl App {
                                 .copied()
                                 .filter(|target| {
                                     !self.spatial.readonly.contains(target)
+                                        && !self.pipe_model.queries.contains(target)
                                         && self.tree.dbnum_of(*target) == Some(dbnum)
                                         && self.tree.pending_direction.get(target).copied()
                                             == Some(true)
@@ -5549,6 +5595,7 @@ impl App {
                 | Cmd::ChooseViewport { .. }
                 | Cmd::InspectReference(_)
                 | Cmd::LocateElement(_)
+                | Cmd::LocateInTree(_)
                 | Cmd::RevealTree(_)
                 | Cmd::SearchElements { .. }
                     if !self.vm.data_source_ok =>
@@ -5585,15 +5632,31 @@ impl App {
                             .warn(&mut self.vm.logs, "属性服务未连接，保留当前选择".to_owned());
                     }
                 }
+                Cmd::LocateInTree(refno) => {
+                    self.prepare_tree_location();
+                    self.locate(refno, false);
+                    dirty = true;
+                }
                 Cmd::RevealTree(refno) => {
-                    self.state.focus(Pane::ModelTree);
-                    self.state.end_tree_filter();
-                    self.vm.tree_filter.clear();
-                    self.vm.tree_scope = Default::default();
+                    self.prepare_tree_location();
                     self.reveal_tree(refno, false, false);
                     dirty = true;
                 }
+                Cmd::RestoreTreeFilter => {
+                    self.finish_tree_location(true);
+                    dirty = true;
+                }
+                Cmd::KeepTreeLocation => self.finish_tree_location(false),
+                Cmd::IsolateTreeMatches(refnos) => {
+                    if !refnos.is_empty() {
+                        self.view3d_commands.push(Cmd::IsolateTreeMatches(refnos));
+                    }
+                }
                 Cmd::FilterTree(query, scope) => {
+                    if self.suspended_filter.is_some() {
+                        self.end_locate();
+                        self.finish_tree_location(false);
+                    }
                     if self.vm.tree_filter != query || self.vm.tree_scope != scope {
                         self.vm.tree_scope = scope;
                         self.vm.tree_filter = query;
@@ -6235,6 +6298,7 @@ impl App {
                 // 右键「查看 / 隐藏尺寸标注」（计划 B2）。带过来的已经是 BRAN——成员上溯
                 // 在绘制层的靶子字段里做完了，这里不再判 noun。
                 Cmd::ShowPipeDimensions(refno) => self.show_pipe_dimensions(refno),
+                Cmd::RefreshPipeDimensions(refno) => self.refresh_pipe_dimensions(refno),
                 Cmd::ClearPipeDimensions => self.clear_pipe_dimensions(),
                 Cmd::SetTubeTruncation(on) => self.set_tube_truncation(on),
                 Cmd::SetRoomViewOnlyRoom(on) => self.set_room_view_only_room(on),
@@ -6335,6 +6399,7 @@ impl App {
                         // 最后一次指令，查询回来时得照它走，不然那几个目标会在
                         // 一片全隐藏里独自冒出来。
                         plant_ui::ModelAction::HideAll => {
+                            self.clear_pipe_dimensions();
                             self.tree
                                 .pending_direction
                                 .values_mut()
@@ -6378,6 +6443,7 @@ impl App {
                     self.view3d_commands.push(command);
                 }
                 Cmd::Camera(gesture) => {
+                    self.pipe_model.frame = false;
                     use plant_ui::CameraGesture;
                     match gesture {
                         CameraGesture::Begin { .. } => {
@@ -6402,6 +6468,7 @@ impl App {
                     self.view3d_commands.push(Cmd::Camera(gesture));
                 }
                 Cmd::ToggleProjection => {
+                    self.pipe_model.frame = false;
                     self.finish_camera_move();
                     self.camera_move = self
                         .camera_pose
@@ -6635,9 +6702,7 @@ impl App {
             kind,
             label,
             dbnum: None,
-            // 「一并删除网格文件」默认勾上（2026-10-23）。只有清理那一档画这一格、也只有
-            // 它消费这个值；重新生成走的是 `force = true`，服务端那条不收这个参数。
-            purge_meshes: matches!(kind, model_mutation::Kind::Cleanup),
+            purge_meshes: false,
         });
     }
 
@@ -6667,9 +6732,7 @@ impl App {
             kind: model_mutation::Kind::Cleanup,
             label,
             dbnum: Some(dbnum),
-            // 整库清理也画这一格（`DELETE /dbnums/{dbnum}/model` 收 `purge_meshes`），默认与
-            // 右键那一档一致：勾上。
-            purge_meshes: true,
+            purge_meshes: false,
         });
     }
 
@@ -7450,6 +7513,39 @@ impl App {
         plan.refnos
     }
 
+    fn prepare_tree_location(&mut self) {
+        self.state.focus(Pane::ModelTree);
+        if self.suspended_filter.is_none() && (!self.vm.tree_filter.trim().is_empty()
+            || self.vm.tree_scope != workbench::tree::TreeScope::All)
+        {
+            let query = std::mem::take(&mut self.vm.tree_filter);
+            let scope = std::mem::take(&mut self.vm.tree_scope);
+            self.vm.suspended_tree_filter = Some(if query.is_empty() {
+                use workbench::tree::TreeScope;
+                match scope {
+                    TreeScope::Selected => "已选",
+                    TreeScope::Visible => "可见",
+                    TreeScope::Issues => "异常",
+                    TreeScope::All => "全部",
+                }.into()
+            } else { query.clone() });
+            self.suspended_filter = Some((query, scope, self.tree.expanded.clone()));
+            self.state.suspend_tree_filter();
+        }
+    }
+
+    fn finish_tree_location(&mut self, restore: bool) {
+        self.vm.suspended_tree_filter = None;
+        self.state.finish_tree_location(restore);
+        if let Some((query, scope, expanded)) = self.suspended_filter.take() && restore {
+            self.end_locate();
+            self.follow_target = None;
+            self.vm.tree_filter = query;
+            self.vm.tree_scope = scope;
+            self.tree.expanded = expanded;
+        }
+    }
+
     /// 树定位：选中目标并让属性跟上，再想办法把它那一行露出来（ADR-0014）。
     ///
     /// 祖先链已经在缓存里的话这一帧就能展开到位；不在的话现查一条，滚动留给
@@ -7876,8 +7972,16 @@ impl App {
     /// 取这条 BRAN 的尺寸标注并挂到视口上（计划 B2）。一层只挂一条，换目标就是换帧：
     /// 在途的旧取数回来时帧号对不上，宿主直接丢——与搜索 / 清点同一套取消口径。
     fn show_pipe_dimensions(&mut self, refno: RefU64) {
+        if self.vm.dimensions.shows(refno) {
+            self.vm.dimensions_open = self.vm.dimensions_open.wrapping_add(1);
+            self.state.focus(Pane::View3d);
+            return;
+        }
+        self.vm.dimensions_refresh_error = None;
+        self.vm.dimensions_refreshing = false;
+        self.supersede_camera_intents();
         self.dimensions_epoch = self.dimensions_epoch.wrapping_add(1);
-        self.frame_dimensions = false;
+        self.pipe_model.frame = true;
         self.vm.dimensions = DimensionsVm::Loading(refno);
         let sent = self.bridge.req.send(data::Req::PipeDimensions {
             epoch: self.dimensions_epoch,
@@ -7890,11 +7994,29 @@ impl App {
         }
     }
 
+    /// 显式刷新保留上一次绘图，成功后替换。重复点击不再发请求。
+    fn refresh_pipe_dimensions(&mut self, refno: RefU64) {
+        if self.vm.dimensions_refreshing
+            || !matches!(&self.vm.dimensions, DimensionsVm::Ready(data) if data.refno == refno)
+        {
+            return;
+        }
+        self.dimensions_epoch = self.dimensions_epoch.wrapping_add(1);
+        self.vm.dimensions_refreshing = true;
+        self.vm.dimensions_refresh_error = None;
+        if self.bridge.req.send(data::Req::PipeDimensions { epoch: self.dimensions_epoch, refno }).is_err() {
+            self.vm.dimensions_refreshing = false;
+            self.vm.dimensions_refresh_error = Some("模型服务通道已断开".into());
+        }
+    }
+
     /// 清层和切换项目都递增帧号，迟到的旧包不会再上屏。
     fn clear_pipe_dimensions(&mut self) {
+        self.vm.dimensions_refresh_error = None;
+        self.vm.dimensions_refreshing = false;
         self.dimensions_epoch = self.dimensions_epoch.wrapping_add(1);
         self.vm.dimensions = DimensionsVm::Off;
-        self.frame_dimensions = false;
+        self.pipe_model.frame = false;
     }
 
     /// 会话 → 页签 Vm 的同步。会话是真值，`vm.virtual_holes` 是每帧抄过去的投影。
@@ -8445,12 +8567,29 @@ impl App {
         if !self.vm.data_source_ok && visible {
             return;
         }
+        if !visible && pipe_dimensions::hide_affects_pipe(
+            &self.vm.dimensions,
+            &refnos,
+            &self.model_scopes,
+            &self.tree.parent,
+            &self.model_owner,
+        ) {
+            self.clear_pipe_dimensions();
+        }
+        // 另一个显示入口已经接手，标注关闭后仍应正常交付这次查询。
+        for id in &refnos {
+            self.pipe_model.queries.remove(id);
+        }
         // 再点一次「显示」，顺带把早先没取到、再试可能就成的网格重取一遍（连接断过、服务报过错的
         // 那些）；隐藏方向不发。没有这样的网格时视口什么也不做，日志里也不添东西。
         if !refnos.iter().any(|id| self.readonly_retries.contains(id)) {
             self.view3d_commands
                 .extend(visible.then_some(Cmd::RetryRecoverableMeshes));
         }
+        self.set_model_visibility(refnos, visible);
+    }
+
+    fn set_model_visibility(&mut self, refnos: Vec<RefU64>, visible: bool) {
         // 只记方向，不动 eye：图标要等三维真的画成这样再变。
         for refno in &refnos {
             let previous = self.tree.visibility_for(*refno, &self.model_scopes);
@@ -8477,7 +8616,15 @@ impl App {
                 },
             );
         }
-        let plan = model_visibility_plan(&refnos, &self.model_scopes, &self.model_scope_pending);
+        let mut plan = model_visibility_plan(&refnos, &self.model_scopes, &self.model_scope_pending);
+        // 其他范围加载直段时可能只登记了 BRAN 自身。此时必须补查整条分支。
+        for id in &refnos {
+            if self.pipe_model.queries.contains(id) && !self.model_scope_pending.contains(id)
+                && self.model_scopes.contains_key(id)
+            {
+                plan.query.push(*id);
+            }
+        }
         if !plan.resolved.is_empty() {
             self.view3d_commands
                 .push(Cmd::Model(plant_ui::ModelAction::SetVisible {
@@ -8523,6 +8670,7 @@ impl App {
             for target in plan.query {
                 if self.spatial.readonly.contains(&target)
                     || self.readonly_retries.contains(&target)
+                    || self.pipe_model.queries.contains(&target)
                 {
                     query.push(target);
                     continue;
@@ -8619,6 +8767,7 @@ impl App {
                         self.model_scope_pending.remove(&target);
                         self.deployment_preview.readonly.remove(&target);
                         self.readonly_retries.remove(&target);
+                        self.pipe_model.queries.remove(&target);
                         self.tree.pending_direction.remove(&target);
                         self.tree.visibility_unavailable.insert(target);
                         self.vm.display_issues.insert(target, DisplayIssue::Offline);
@@ -8772,6 +8921,7 @@ impl App {
         self.regenerate_refresh.clear();
         self.regenerate_previous_scopes.clear();
         self.model_scope_pending.clear();
+        self.pipe_model = Default::default();
         self.deployment_preview.readonly.clear();
         // 在途的范围查询说的是清场前那个世界，回包一律作废。库级探针同帧换代，
         // 在途账一并摘掉，不然这一库就再也探不动了；已问出的结论（known）仍有效。
@@ -8885,6 +9035,7 @@ impl App {
         self.tree.group_links.clear();
         self.tree.unresolved.clear();
         self.tree.stored_views.clear();
+        self.finish_tree_location(false);
         self.tree.expanded.clear();
         self.tree.loading.clear();
         self.tree.failed_children.clear();
@@ -8978,6 +9129,7 @@ impl App {
     }
 
     fn reset_for_reconnect(&mut self) {
+        self.finish_tree_location(false);
         self.state.reset_increment_records();
         self.clear_publish_receipts();
         self.drop_stale_handover_check();
@@ -9002,6 +9154,7 @@ impl App {
         self.readonly_retries.clear();
         self.empty_scopes = 0;
         self.model_scope_pending.clear();
+        self.pipe_model = Default::default();
         self.loaded_models.clear();
         self.model_owner.clear();
         self.model_show_waiting.clear();
@@ -9682,6 +9835,9 @@ impl App {
             );
             return;
         }
+        if !visible && self.vm.dimensions.shows(bran) {
+            self.clear_pipe_dimensions();
+        }
         self.tube_pending
             .entry(bran)
             .or_default()
@@ -9839,6 +9995,7 @@ impl App {
     ///
     /// 进入房间、加载模型和挂接图层仍然继续，只取消取景。
     fn supersede_camera_intents(&mut self) {
+        self.pipe_model.frame = false;
         self.cancel_spatial_focus();
         self.focus_bounds_request.cancel();
         self.hole_focus_pending = None;
@@ -10793,8 +10950,8 @@ mod tests {
             .expect("整库清理开框")
             .0;
         assert!(
-            begin.contains("purge_meshes: matches!(kind, model_mutation::Kind::Cleanup),"),
-            "默认勾上（只有清理那一档画它）：{begin}"
+            begin.contains("purge_meshes: false,"),
+            "子树清理默认保留网格：{begin}"
         );
         let dbnum_begin = source
             .split_once("fn begin_dbnum_model_cleanup(&mut self, dbnum: u32) {")
@@ -10804,8 +10961,8 @@ mod tests {
             .expect("下一个开框")
             .0;
         assert!(
-            dbnum_begin.contains("purge_meshes: true,"),
-            "整库那一档也默认勾上：{dbnum_begin}"
+            dbnum_begin.contains("purge_meshes: false,"),
+            "整库清理默认保留网格：{dbnum_begin}"
         );
         assert!(
             confirm.contains("另把这片范围引用过的网格文件从磁盘删掉")
@@ -13714,7 +13871,8 @@ impl App {
             .shortcuts
             .clone_from(&self.settings_state.saved.shortcuts);
         self.vm.hole_picking = self.hole_pick.is_some();
-        self.vm.shortcuts_blocked = self.settings_state.open
+        self.vm.shortcuts_blocked = self.mutation.is_some()
+            || self.settings_state.open
             || self.project_picker_state.open
             || self.room_browser_state.open
             || self.model_update_state.open
@@ -13769,6 +13927,21 @@ impl App {
             } else {
                 self.data_handover_state.cancel_top();
             }
+        }
+        // 先于工作台消费取消键，防止同一帧改变底层筛选或测量。
+        if let Some(dialog) = self.mutation.as_ref()
+            && !self.settings_state.open
+            && !self.project_picker_state.open
+            && !self.help_state.help_open
+            && !self.help_state.about_open
+            && !self.room_browser_state.open
+            && !self.model_update_state.open
+            && !self.data_handover_state.open
+            && !self.data_publish_state.open
+            && !self.manual_data_publish_state.open
+            && let Some(cancel) = model_mutation::cancel_on_escape(ui.ctx(), dialog)
+        {
+            self.handle_cmds(ui.ctx(), vec![cancel]);
         }
         let picker_open = self.project_picker_state.open;
         let picker_commands =

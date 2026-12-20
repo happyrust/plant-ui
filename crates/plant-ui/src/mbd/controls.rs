@@ -29,6 +29,7 @@ struct Cache {
 struct State {
     expanded: bool,
     small: bool,
+    open_epoch: u64,
     options: Options,
     inspector: Inspector,
     branch: Option<crate::RefU64>,
@@ -120,6 +121,7 @@ fn switches(ui: &mut Ui, options: &mut Options) {
 }
 
 pub(crate) struct Panel {
+    floating: bool,
     pub bounds: Rect,
     state: State,
     id: egui::Id,
@@ -130,10 +132,11 @@ pub(crate) fn panel(
     ui: &mut Ui,
     response: &egui::Response,
     view: Rect,
-    data: &DimensionsVm,
+    vm: &crate::vm::WorkbenchVm,
     fixed: [Rect; 6],
     d: Density,
 ) -> Option<Panel> {
+    let data = &vm.dimensions;
     let id = response.id.with("pipe-dimensions");
     let cache_id = id.with("layout");
     if data.refno().is_none() {
@@ -150,19 +153,48 @@ pub(crate) fn panel(
         || panel_rect(view, fixed, d, true, 380.)
             .expand(d.px(24.))
             .contains(view.center());
+    if state.branch != data.refno() {
+        state.open_epoch = vm.dimensions_open;
+    }
     state.sync(data, small);
+    if state.open_epoch != vm.dimensions_open {
+        state.open_epoch = vm.dimensions_open;
+        state.expanded = true;
+    }
     // 取数和失败时只为状态信息留出空间，避免挡住模型。
     let content_height = match data {
-        DimensionsVm::Loading(_) => 64.,
+        DimensionsVm::Loading(_) | DimensionsVm::WaitingForModel(_) => 64.,
         DimensionsVm::Failed { .. } => 126.,
         DimensionsVm::Ready(r) if r.drawing.records.is_empty() => 104.,
         _ if state.inspector.list => 380.,
         _ => 304.,
     };
+    let mut bounds = panel_rect(view, fixed, d, state.expanded, content_height);
+    let needs_list = matches!(data, DimensionsVm::Ready(r) if !r.drawing.records.is_empty());
+    let floating = state.expanded
+        && (bounds.width() < d.px(260.)
+            || bounds.height() < d.px(if needs_list { 235. } else { content_height }));
+    if floating || !bounds.is_positive() {
+        let work = ui.ctx().content_rect().shrink(d.px(6.));
+        let size = if floating {
+            vec2(d.px(340.), d.px(420.))
+        } else {
+            vec2(d.px(220.), d.px(34.))
+        };
+        let size = size.min(work.size().max(vec2(1., 1.)));
+        let origin = if floating {
+            pos2(view.left() + d.px(12.), view.top() + d.px(8.))
+        } else {
+            let right = (view.right() - size.x - d.px(8.)).max(view.left());
+            pos2(right, view.top() + d.px(6.))
+        };
+        bounds = Rect::from_min_size(origin.min(work.max - size).max(work.min), size);
+    }
     Some(Panel {
-        bounds: panel_rect(view, fixed, d, state.expanded, content_height),
+        bounds,
         state,
         id,
+        floating,
     })
 }
 
@@ -175,18 +207,20 @@ pub(crate) fn overlay(
     view: Rect,
     uv: Rect,
     projection: Option<&Projection>,
-    data: &DimensionsVm,
+    vm: &crate::vm::WorkbenchVm,
     panel: Panel,
     avoid: &[Rect],
     t: &Tokens,
     d: Density,
     cmds: &mut Vec<Cmd>,
 ) -> bool {
+    let data = &vm.dimensions;
     let Some(bran) = data.refno() else {
         return false;
     };
     let Panel {
         bounds: panel,
+        floating,
         mut state,
         id,
     } = panel;
@@ -194,7 +228,7 @@ pub(crate) fn overlay(
     let old_options = state.options.clone();
     let expanded = state.expanded;
     let list = state.inspector.list;
-    let mut over_label = false;
+    let mut over_annotation = false;
     let mut layout_cache = None;
     let mut summary = String::new();
     let mut detail = String::new();
@@ -250,6 +284,8 @@ pub(crate) fn overlay(
                     .set(slot, Shape::Vec(result.shapes.clone()));
                 // 模型悬停按本帧指针位置判定。egui 首次移入 Area 时 hovered 可能晚一帧。
                 if !pointer_reserved
+                    && !response.dragged()
+                    && !ui.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl)
                     && panel.is_positive()
                     && !egui::Popup::is_any_open(ui.ctx())
                     && let Some(at) = ui.ctx().pointer_hover_pos()
@@ -257,9 +293,22 @@ pub(crate) fn overlay(
                     && !avoid.iter().any(|r| r.contains(at))
                     && let Some(index) = result.hit_at(at)
                 {
-                    over_label = true;
+                    over_annotation = true;
                     if response.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        response.clone().on_hover_ui_at_pointer(|ui| {
+                            let record = &data.drawing.records[index];
+                            ui.label(
+                                RichText::new(record.display_name()).font(Font::meta_strong(d)),
+                            );
+                            if let Some(label) = &record.label {
+                                ui.label(&label.text);
+                            }
+                            if let Some(id) = record.object {
+                                ui.label(RichText::new(id.to_string()).font(Font::mono_meta(d)));
+                            }
+                            ui.label("Ctrl 或 Shift 单击可选取模型");
+                        });
                     }
                     if response.clicked_by(egui::PointerButton::Primary) {
                         state.expanded = true;
@@ -295,7 +344,8 @@ pub(crate) fn overlay(
                 detail.push_str(&data.diagnostics.join("\n"));
             }
         }
-        DimensionsVm::Loading(_) => summary = "正在取数…".into(),
+        DimensionsVm::Loading(_) => summary = "正在读取标注…".into(),
+        DimensionsVm::WaitingForModel(_) => summary = "正在加载管道…".into(),
         DimensionsVm::Failed { message, .. } => {
             warning = true;
             summary = "加载失败".into();
@@ -306,135 +356,200 @@ pub(crate) fn overlay(
     if !panel.is_positive() {
         return false;
     }
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .id_salt(id)
-            .max_rect(panel.shrink2(vec2(d.px(7.), d.px(4.))))
-            .layout(Layout::top_down(Align::Min)),
-    );
-    child.set_clip_rect(panel.intersect(ui.clip_rect()));
-    child.painter().rect_filled(panel, 6., t.bg_elevated);
-    child.painter().rect_stroke(
-        panel,
-        6.,
-        Stroke::new(1., t.border_strong),
-        StrokeKind::Inside,
-    );
-    child.spacing_mut().item_spacing = vec2(d.px(6.), d.px(3.));
-    let color = if warning { t.warn } else { t.text_secondary };
-    child.horizontal(|ui| {
-        let failed = matches!(data, DimensionsVm::Failed { .. });
-        let title = if panel.width() < d.px(125.) {
-            ""
-        } else if panel.width() < d.px(195.) {
-            " MBD"
-        } else {
-            " 管道标注"
-        };
-        let icon = if state.expanded { "−" } else { "+" };
-        if ui
-            .button(format!("{icon}{title}"))
-            .on_hover_text(format!("BRAN {bran}\n{summary}\n{detail}"))
-            .clicked()
-        {
-            state.expanded = !state.expanded;
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("×").on_hover_text("清除尺寸标注").clicked() {
-                cmds.push(Cmd::ClearPipeDimensions);
+    let mut paint = |ui: &mut Ui| {
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .id_salt(id)
+                .max_rect(panel.shrink2(vec2(d.px(7.), d.px(4.))))
+                .layout(Layout::top_down(Align::Min)),
+        );
+        child.set_clip_rect(panel.intersect(ui.clip_rect()));
+        child.painter().rect_filled(panel, 6., t.bg_elevated);
+        child.painter().rect_stroke(
+            panel,
+            6.,
+            Stroke::new(1., t.border_strong),
+            StrokeKind::Inside,
+        );
+        child.spacing_mut().item_spacing = vec2(d.px(6.), d.px(3.));
+        let color = if warning { t.warn } else { t.text_secondary };
+        child.horizontal(|ui| {
+            let failed = matches!(data, DimensionsVm::Failed { .. });
+            let title = if panel.width() < d.px(125.) {
+                ""
+            } else if panel.width() < d.px(195.) {
+                " MBD"
+            } else {
+                " 管道标注"
+            };
+            let icon = if state.expanded { "−" } else { "+" };
+            if ui
+                .button(format!("{icon}{title}"))
+                .on_hover_text(format!("BRAN {bran}\n{summary}\n{detail}"))
+                .clicked()
+            {
+                state.expanded = !state.expanded;
             }
-            if failed && panel.width() >= d.px(125.) && ui.small_button("重试").clicked() {
-                cmds.push(Cmd::ShowPipeDimensions(bran));
-            }
-            if ui.available_width() < d.px(26.) {
-                return;
-            }
-            ui.add(
-                egui::Label::new(RichText::new(&summary).color(color).font(Font::meta(d)))
-                    .truncate(),
-            )
-            .on_hover_text(&detail);
-        });
-    });
-    if expanded && panel.height() > d.px(50.) {
-        let ready = match data {
-            DimensionsVm::Ready(r) if !r.drawing.records.is_empty() => Some(r),
-            _ => None,
-        };
-        if ready.is_some() {
-            child.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut state.inspector.list, false, "显示设置");
-                ui.selectable_value(&mut state.inspector.list, true, "标注明细");
-            });
-        }
-        if list && let Some(ready) = ready {
-            let before = cmds.len();
-            child.push_id(bran, |ui| {
-                state.inspector.show(
-                    ui,
-                    View {
-                        drawing: &ready.drawing,
-                        visibility: layout_cache
-                            .as_ref()
-                            .map_or(&[], |c| c.result.visibility.as_slice()),
-                        models: projection.map_or(&[], |p| p.obstacles_mm.as_slice()),
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if floating && ui.small_button("×").on_hover_text("收起浮窗").clicked() {
+                    state.expanded = false;
+                }
+                if ui
+                    .small_button(if floating { "清除" } else { "×" })
+                    .on_hover_text("清除尺寸标注")
+                    .clicked()
+                {
+                    cmds.push(Cmd::ClearPipeDimensions);
+                }
+                if failed && panel.width() >= d.px(125.) && ui.small_button("重试").clicked() {
+                    cmds.push(Cmd::ShowPipeDimensions(bran));
+                }
+                if ui.available_width() < d.px(26.) {
+                    return;
+                }
+                let caption = RichText::new(&summary).color(color).font(Font::meta(d));
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), d.px(20.)),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(egui::Label::new(caption).truncate())
+                            .on_hover_text(format!("{summary}\n{detail}"));
                     },
-                    &mut state.options,
-                    t,
-                    d,
-                    cmds,
                 );
             });
-            if state.small
-                && cmds[before..]
-                    .iter()
-                    .any(|cmd| matches!(cmd, Cmd::Model(crate::ModelAction::FocusBounds { .. })))
-            {
-                state.expanded = false;
+        });
+        if expanded && vm.dimensions_refreshing {
+            child.label("正在刷新，暂时显示上次结果");
+        } else if expanded && let Some(error) = &vm.dimensions_refresh_error {
+            child.horizontal_wrapped(|ui| {
+                if ui.small_button("重试刷新").clicked() {
+                    cmds.push(Cmd::RefreshPipeDimensions(bran));
+                }
+                ui.add(
+                    egui::Label::new(RichText::new("刷新失败，保留上次结果").color(t.warn))
+                        .truncate(),
+                )
+                .on_hover_text(error);
+            });
+        }
+        if expanded && panel.height() > d.px(50.) {
+            let ready = match data {
+                DimensionsVm::Ready(r) if !r.drawing.records.is_empty() => Some(r),
+                _ => None,
+            };
+            if ready.is_some() {
+                child.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut state.inspector.list, false, "显示设置");
+                    ui.selectable_value(&mut state.inspector.list, true, "标注明细");
+                });
             }
-        } else {
-            egui::ScrollArea::vertical()
-                .id_salt(("options", bran))
-                .auto_shrink([false, true])
-                .show(&mut child, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if panel.width() < d.px(125.)
-                            && matches!(data, DimensionsVm::Failed { .. })
-                            && ui.small_button("重试").clicked()
-                        {
-                            cmds.push(Cmd::ShowPipeDimensions(bran));
-                        }
-                        ui.label(
-                            RichText::new(format!("BRAN {bran}"))
-                                .color(t.text_secondary)
-                                .font(Font::body(d)),
-                        );
-                        if matches!(data, DimensionsVm::Ready(_))
-                            && ui.small_button("刷新").clicked()
-                        {
-                            cmds.push(Cmd::ShowPipeDimensions(bran));
-                        }
-                    });
-                    if let Some(ready) = ready {
-                        switches(ui, &mut state.options);
-                        state.options.clear_hidden_selection(&ready.drawing);
-                    }
-                    if !detail.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&detail).font(Font::meta(d)).color(color),
-                            )
-                            .wrap(),
-                        );
+            if list && let Some(ready) = ready {
+                let before = cmds.len();
+                child.push_id(bran, |ui| {
+                    let mut rows = |ui: &mut Ui| {
+                        state.inspector.show(
+                            ui,
+                            View {
+                                drawing: &ready.drawing,
+                                visibility: layout_cache
+                                    .as_ref()
+                                    .map_or(&[], |c| c.result.visibility.as_slice()),
+                                models: projection.map_or(&[], |p| p.obstacles_mm.as_slice()),
+                            },
+                            &mut state.options,
+                            t,
+                            d,
+                            cmds,
+                        )
+                    };
+                    if floating && ui.available_height() < d.px(166.) {
+                        egui::ScrollArea::vertical()
+                            .id_salt("short-pipe-list")
+                            .show(ui, |ui| {
+                                ui.set_min_height(d.px(240.));
+                                ui.allocate_ui(vec2(ui.available_width(), d.px(240.)), &mut rows);
+                            });
+                    } else {
+                        rows(ui);
                     }
                 });
+                if state.small
+                    && cmds[before..].iter().any(|cmd| {
+                        matches!(cmd, Cmd::Model(crate::ModelAction::FocusBounds { .. }))
+                    })
+                {
+                    state.expanded = false;
+                }
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt(("options", bran))
+                    .auto_shrink([false, true])
+                    .show(&mut child, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if panel.width() < d.px(125.)
+                                && matches!(data, DimensionsVm::Failed { .. })
+                                && ui.small_button("重试").clicked()
+                            {
+                                cmds.push(Cmd::ShowPipeDimensions(bran));
+                            }
+                            ui.label(
+                                RichText::new(format!("BRAN {bran}"))
+                                    .color(t.text_secondary)
+                                    .font(Font::body(d)),
+                            );
+                            if matches!(data, DimensionsVm::Ready(_))
+                                && ui
+                                    .add_enabled(
+                                        !vm.dimensions_refreshing,
+                                        egui::Button::new("刷新").small(),
+                                    )
+                                    .on_hover_text("刷新成功后重置搜索、高亮、折叠和临时隐藏")
+                                    .clicked()
+                            {
+                                cmds.push(Cmd::RefreshPipeDimensions(bran));
+                            }
+                        });
+                        if let Some(ready) = ready {
+                            let previous = (state.options.kinds, state.options.spatial);
+                            switches(ui, &mut state.options);
+                            if previous != (state.options.kinds, state.options.spatial) {
+                                state.options.clear_hidden_selection(&ready.drawing);
+                            }
+                        }
+                        if !detail.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&detail).font(Font::meta(d)).color(color),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            }
         }
+    };
+    if floating || !view.contains_rect(panel) {
+        egui::Area::new(id.with("floating"))
+            .order(egui::Order::Middle)
+            .movable(false)
+            .fixed_pos(panel.min)
+            .default_size(panel.size())
+            .fade_in(false)
+            .show(ui.ctx(), |ui| {
+                ui.set_min_size(panel.size());
+                paint(ui);
+            });
+        if floating && !vm.shortcuts_blocked && crate::style::widgets::close_on_escape(ui.ctx()) {
+            state.expanded = false;
+        }
+    } else {
+        paint(ui);
     }
     if state.options != old_options || state.expanded != expanded || state.inspector.list != list {
         ui.ctx().request_repaint();
     }
     ui.data_mut(|m| m.insert_temp(id, state));
-    over_label
+    over_annotation
 }
 
 #[cfg(test)]

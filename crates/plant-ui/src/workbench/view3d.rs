@@ -262,7 +262,7 @@ fn show_with_panels(
     });
     occupied.push(stats);
     let fixed = [bar, cube, hud[0], hud[1], stats, nav];
-    let panel = crate::mbd::panel(ui, &response, control_area, &vm.dimensions, fixed, d);
+    let panel = crate::mbd::panel(ui, &response, control_area, vm, fixed, d);
     occupied.push(panel.as_ref().map_or(Rect::NOTHING, |p| p.bounds));
     let card = if vm.measuring {
         let points = pick.paint_measure(ui, rect, uv, vm, t, d, &occupied);
@@ -301,7 +301,7 @@ fn show_with_panels(
         super::publish_view_region(ui.ctx(), rect, &occupied);
     }
     let free = |p: egui::Pos2| rect.contains(p) && !occupied.iter().any(|r| r.contains(p));
-    let over_label = panel.is_some_and(|panel| {
+    let over_annotation = panel.is_some_and(|panel| {
         label_bounds.extend_from_slice(&occupied);
         crate::mbd::overlay(
             ui,
@@ -317,7 +317,7 @@ fn show_with_panels(
             rect,
             uv,
             view.dimension_projection.as_ref(),
-            &vm.dimensions,
+            vm,
             panel,
             &label_bounds,
             t,
@@ -325,7 +325,7 @@ fn show_with_panels(
             cmds,
         )
     });
-    let pickable = |pos| !over_label && free(pos);
+    let pickable = |pos| !over_annotation && free(pos);
     let to_uv = |pos: egui::Pos2| pointer_texture_uv(rect.size(), view.size, pos - rect.min);
     // Press ownership outlives the surface that was pressed, even if the panel
     // moves, folds, or disappears before the release.
@@ -368,7 +368,7 @@ fn show_with_panels(
         rect,
         view,
         &occupied,
-        blocked || over_label || zooming || pick.mode != Mode::Select,
+        blocked || over_annotation || zooming || pick.mode != Mode::Select,
         cmds,
     );
     if !blocked {
@@ -400,14 +400,20 @@ fn show_with_panels(
     });
     pick.store(ui, response.id);
     if !blocked
+        && ui.is_enabled()
         && !vm.shortcuts_blocked
         && !crate::settings::shortcuts::composing(ui.ctx())
         && !ui.ctx().text_edit_focused()
         && !egui::Popup::is_any_open(ui.ctx())
         && ui.memory(|memory| memory.top_modal_layer().is_none())
     {
+        let from_tree = !vm.selection.is_empty()
+            && ui.data(|data| {
+                data.get_temp::<bool>(super::tree::selection_keys_id()).unwrap_or(false)
+            });
         for tool in Tool::BAR {
-            if (response.has_focus() || matches!(tool, Tool::Show) && !vm.selection.is_empty())
+            let selection_key = from_tree && matches!(tool, Tool::Show | Tool::Hide | Tool::Focus);
+            if (response.has_focus() || selection_key)
                 && vm.shortcuts.consume(ui.ctx(), tool.binding())
                 && let Some(action) = tool.action(&vm.selection)
             {
@@ -1713,6 +1719,41 @@ mod tests {
             measuring.iter().any(|c| matches!(c, Cmd::PickViewport(_))),
             "{measuring:?}"
         );
+    }
+
+    #[test]
+    fn pipe_stroke_reserves_only_plain_clicks_and_allows_measurement_and_zoom() {
+        let mut vm = vm_with_pipe_caption();
+        let crate::vm::DimensionsVm::Ready(data) = &mut vm.dimensions else { unreachable!() };
+        let record = &mut std::sync::Arc::make_mut(&mut data.drawing).records[0];
+        record.kind = crate::mbd::Kind::Line;
+        record.category = record.kind;
+        record.label = None;
+        record.lines.push(crate::mbd::Line { from: [-0.3, 0., 0.5], to: [0.3, 0., 0.5] });
+        let at = pos2(600., 352.);
+        let picks = |vm, events| viewport_cmds_on(vm, events).iter().any(|cmd| matches!(cmd, Cmd::PickViewport(_)));
+        assert!(!picks(vm.clone(), click_at(at)));
+        assert!(picks(vm.clone(), click_at(pos2(600., 362.))));
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., 40.),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        };
+        let zoom = viewport_cmds_on(
+            vm.clone(),
+            vec![
+                vec![egui::Event::PointerMoved(at)],
+                vec![egui::Event::PointerMoved(at), wheel],
+            ],
+        );
+        assert!(
+            zoom.iter().any(|cmd| matches!(cmd, Cmd::Camera(CameraGesture::Zoom { .. }))),
+            "{zoom:?}"
+        );
+        vm.measuring = true;
+        assert!(picks(vm, click_at(at)));
     }
 
     #[test]

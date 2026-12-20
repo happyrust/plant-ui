@@ -101,13 +101,33 @@ pub(super) struct Filter {
     pub(super) open: bool,
     focus: bool,
     text: String,
+    before_preedit: Option<String>,
     undo: Option<Selection>,
     isolated_by_filter: bool,
     pub(super) search_project: bool,
     pub(super) other_editor: bool,
+    offset: f32,
+    restore_offset: bool,
+}
+
+pub(super) fn selection_keys_id() -> Id {
+    Id::unique("model-tree-keys")
 }
 
 impl Filter {
+    pub(super) fn suspend(&mut self) -> Self {
+        let mut saved = std::mem::take(self);
+        saved.restore_offset = true;
+        saved.focus = false;
+        saved.search_project = false;
+        saved.other_editor = false;
+        saved
+    }
+
+    pub(super) fn release_isolation(&mut self) {
+        self.isolated_by_filter = false;
+    }
+
     pub(super) fn project_query(&self, ui: &Ui) -> Option<&str> {
         let id = Id::unique("workbench-tree-filter");
         (self.open && (self.search_project || ui.memory(|m| m.has_focus(id)))).then_some(&self.text)
@@ -123,12 +143,24 @@ impl Filter {
         let filter_key = vm.shortcuts.label(Action::Filter);
         let classic = super::current_layout(ui.ctx()).1;
         let id = Id::unique("workbench-tree-filter");
-        let mut close = ui.is_enabled()
+        // egui 可以在本帧绘制前因 Esc 释放编辑焦点，所以保留组合开始前的查询。
+        let can_cancel = ui.is_enabled()
             && self.open
+            && !vm.shortcuts_blocked
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|m| m.top_modal_layer().is_none());
+        let cancel_preedit = can_cancel
+            && self.before_preedit.is_some()
+            && (!self.other_editor || ui.memory(|m| m.had_focus_last_frame(id)))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if cancel_preedit {
+            self.text = self.before_preedit.take().unwrap_or_default();
+            self.focus = true;
+        }
+        let mut close = can_cancel
+            && !cancel_preedit
             && !crate::settings::shortcuts::composing(ui.ctx())
             && (!self.other_editor || ui.memory(|m| m.had_focus_last_frame(id)))
-            && ui.memory(|m| m.top_modal_layer().is_none())
-            && !egui::Popup::is_any_open(ui.ctx())
             && (!ui.ctx().text_edit_focused() || ui.memory(|m| m.has_focus(id)))
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         egui::Frame::new()
@@ -142,37 +174,7 @@ impl Filter {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = egui::vec2(d.px(4.), d.px(2.));
                 ui.horizontal(|ui| {
-                    if !classic {
-                        if std::mem::take(&mut self.focus) {
-                            ui.memory_mut(|m| m.request_focus(id));
-                        }
-                        let w = (ui.available_width() - d.input_h() - ui.spacing().item_spacing.x)
-                            .max(d.px(50.));
-                        let hint = format!("{}  名称、类型或参考号", ph::MAGNIFYING_GLASS);
-                        let input = widgets::text_input(ui, t, d, id, &mut self.text, &hint, w)
-                            .on_hover_text(format!(
-                                "筛选已加载节点  {filter_key}\n项目搜索  {}",
-                                vm.shortcuts.label(Action::Search)
-                            ));
-                        if input.has_focus() || input.changed() {
-                            self.open = true;
-                        }
-                        if input.changed() {
-                            cmds.push(Cmd::FilterTree(self.text.clone(), vm.tree_scope));
-                        }
-                        if self.open {
-                            close |= ui
-                                .add_sized([d.input_h(); 2], egui::Button::new(ph::X).frame(false))
-                                .on_hover_text("清除并退出筛选  Esc")
-                                .clicked();
-                        } else if ui
-                            .add_sized([d.input_h(); 2], egui::Button::new(ph::FUNNEL).frame(false))
-                            .on_hover_text("按选择、可见性或异常筛选")
-                            .clicked()
-                        {
-                            self.summon();
-                        }
-                    } else if !self.open {
+                    if classic && !self.open {
                         if ui
                             .add(
                                 egui::Button::new(
@@ -200,16 +202,74 @@ impl Filter {
                         if std::mem::take(&mut self.focus) {
                             ui.memory_mut(|m| m.request_focus(id));
                         }
-                        let input = ui.add(
-                            egui::TextEdit::singleline(&mut self.text)
-                                .id(id)
-                                .desired_width((ui.available_width() - d.px(36.)).max(24.))
-                                .hint_text("名称、类型或参考号"),
-                        );
-                        if input.changed() {
+                        let mut commit = false;
+                        let mut end_preedit = false;
+                        if ui.memory(|m| m.has_focus(id)) && !cancel_preedit {
+                            ui.input(|i| {
+                                for event in &i.events {
+                                    match event {
+                                        egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                                            end_preedit = text.is_empty();
+                                            if !end_preedit && self.before_preedit.is_none() {
+                                                self.before_preedit = Some(self.text.clone());
+                                            }
+                                        }
+                                        egui::Event::Ime(egui::ImeEvent::Commit(_)) => commit = true,
+                                        _ => {}
+                                    }
+                                }
+                            });
+                        }
+                        let input = if classic {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.text)
+                                    .id(id)
+                                    .desired_width((ui.available_width() - d.px(36.)).max(24.))
+                                    .hint_text("名称、类型或参考号"),
+                            )
+                        } else {
+                            let w = (ui.available_width() - d.input_h() - ui.spacing().item_spacing.x)
+                                .max(d.px(50.));
+                            let hint = format!("{}  名称、类型或参考号", ph::MAGNIFYING_GLASS);
+                            widgets::text_input(ui, t, d, id, &mut self.text, &hint, w)
+                                .on_hover_text(format!(
+                                    "筛选已加载节点  {filter_key}\n项目搜索  {}",
+                                    vm.shortcuts.label(Action::Search)
+                                ))
+                        };
+                        // 暂停筛选或切换工程后，常驻输入框可能仍持有上帧焦点。
+                        // 等用户重新点入或编辑再展开，不能仅靠旧焦点重开。
+                        if input.gained_focus() || input.clicked() || input.changed() {
+                            self.open = true;
+                        }
+                        if commit {
+                            self.before_preedit = None;
+                        } else if (end_preedit || !input.has_focus())
+                            && let Some(original) = self.before_preedit.take()
+                        {
+                            self.text = original;
+                        }
+                        if (input.changed() || commit)
+                            && self.before_preedit.is_none()
+                            && !cancel_preedit
+                            && self.text != vm.tree_filter
+                        {
                             cmds.push(Cmd::FilterTree(self.text.clone(), vm.tree_scope));
                         }
-                        close |= ui.button(ph::X).on_hover_text("退出筛选  Esc").clicked();
+                        if classic {
+                            close |= ui.button(ph::X).on_hover_text("退出筛选  Esc").clicked();
+                        } else if self.open {
+                            close |= ui
+                                .add_sized([d.input_h(); 2], egui::Button::new(ph::X).frame(false))
+                                .on_hover_text("清除并退出筛选  Esc")
+                                .clicked();
+                        } else if ui
+                            .add_sized([d.input_h(); 2], egui::Button::new(ph::FUNNEL).frame(false))
+                            .on_hover_text("按选择、可见性或异常筛选")
+                            .clicked()
+                        {
+                            self.summon();
+                        }
                     }
                 });
                 if self.open {
@@ -233,6 +293,28 @@ impl Filter {
                         )
                         .on_hover_text("筛选范围仅限模型树中已经加载的节点");
                     });
+                }
+                if let Some(saved) = &vm.suspended_tree_filter {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(egui::Button::new(format!("恢复筛选「{saved}」")).truncate())
+                            .on_hover_text(saved).clicked() {
+                            cmds.push(Cmd::RestoreTreeFilter);
+                        }
+                        if ui.small_button("继续浏览").clicked() {
+                            cmds.push(Cmd::KeepTreeLocation);
+                        }
+                    });
+                }
+                if !vm.isolated {
+                    self.isolated_by_filter = false;
+                }
+                if (self.undo.is_some() || self.isolated_by_filter) && ui.button("撤销").clicked() {
+                    if let Some(old) = self.undo.take() {
+                        cmds.push(Cmd::SetSelection(old));
+                    }
+                    if std::mem::take(&mut self.isolated_by_filter) && vm.isolated {
+                        cmds.push(Cmd::Model(ModelAction::ExitIsolate));
+                    }
                 }
                 if self.open && (!self.text.trim().is_empty() || vm.tree_scope != TreeScope::All) {
                     let ready = vm.tree_filter == self.text && !vm.tree_matches.is_empty();
@@ -281,24 +363,7 @@ impl Filter {
                             .clicked()
                         {
                             self.isolated_by_filter = true;
-                            cmds.push(Cmd::Model(ModelAction::Isolate {
-                                refnos: vm.tree_matches.clone(),
-                                matching: crate::IsolateMatching::RefnoOrOwner,
-                            }));
-                        }
-                        if ui
-                            .add_enabled(
-                                self.undo.is_some() || self.isolated_by_filter,
-                                egui::Button::new("撤销"),
-                            )
-                            .clicked()
-                        {
-                            if let Some(old) = self.undo.take() {
-                                cmds.push(Cmd::SetSelection(old));
-                            }
-                            if std::mem::take(&mut self.isolated_by_filter) && vm.isolated {
-                                cmds.push(Cmd::Model(ModelAction::ExitIsolate));
-                            }
+                            cmds.push(Cmd::IsolateTreeMatches(vm.tree_matches.clone()));
                         }
                     });
                 }
@@ -315,7 +380,7 @@ impl Filter {
 }
 
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
-    rows_ui(ui, t, d, vm, cmds);
+    rows_ui(ui, t, d, vm, cmds, None);
 }
 
 pub(super) fn show_filtered(
@@ -328,7 +393,7 @@ pub(super) fn show_filtered(
 ) {
     ui.spacing_mut().item_spacing.y = 0.;
     filter.bar(ui, t, d, vm, cmds);
-    rows_ui(ui, t, d, vm, cmds);
+    rows_ui(ui, t, d, vm, cmds, Some(filter));
 }
 
 /// 只携带拖动起点。松开后由宿主从当前模型树重新核对类型、名称和库号。
@@ -362,7 +427,7 @@ fn site_drag_source(out: &widgets::TreeRowOut, row: &TreeRowVm, d: Density, clas
     }
 }
 
-fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>, mut filter: Option<&mut Filter>) {
     match &vm.tree {
         TreeVm::Loading => {
             note(ui, t, d, PaneState::Loading, ph::SPINNER, "正在连接数据源…");
@@ -411,13 +476,15 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                     let mut area = ScrollArea::vertical()
                         .id_salt(("tree-scroll", &vm.project, filtering))
                         .auto_shrink([false, false]);
-                    if let Some(y) = reveal_offset(ui, row_h, rows, vm.tree_reveal) {
+                    if let Some(state) = filter.as_deref_mut() && std::mem::take(&mut state.restore_offset) {
+                        area = super::jump_scroll_to(ui, area, state.offset);
+                    } else if let Some(y) = reveal_offset(ui, row_h, rows, vm.tree_reveal) {
                         area = super::jump_scroll_to(ui, area, y);
                     }
                     // 模型动作要有真的渲染器才做得成，独立壳里不摆这几项。
                     let live = vm.view3d.as_ref().is_some_and(|v| v.live);
                     let primary = vm.selection.primary();
-                    area.show_rows(ui, row_h, rows.len(), |ui, range| {
+                    let visible = area.show_rows(ui, row_h, rows.len(), |ui, range| {
                         let needle = vm.tree_filter.trim().to_lowercase();
                         for row in &rows[range] {
                             let mut tone = *t;
@@ -577,6 +644,9 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                                         .is_some_and(|p| r.contains(p))
                                 })
                             };
+                            if out.response.clicked() || out.response.secondary_clicked() {
+                                ui.data_mut(|data| data.insert_temp(selection_keys_id(), true));
+                            }
                             let on_caret = hit(out.caret_rect);
                             if hit(out.eye_rect) {
                                 // 眼睛这一格只切可见性：不选中也不展开，双击不例外
@@ -641,6 +711,9 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                             });
                         }
                     });
+                    if let Some(state) = filter {
+                        state.offset = visible.state.clamped_offset().y;
+                    }
                 });
         }
     }

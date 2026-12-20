@@ -505,13 +505,26 @@ impl View3d {
 
     /// 在当前场景上只追加新模型；调用方负责按 refno 去重。
     pub fn append(&mut self, models: Vec<ModelRecord>) {
+        self.append_with_initial_frame(models, true);
+    }
+
+    /// 若调用方在网格就绪后自行取景，传 false，避免首批记录到达时抢走相机。
+    pub fn append_with_initial_frame(&mut self, models: Vec<ModelRecord>, frame_if_empty: bool) {
         if models.is_empty() {
             return;
         }
-        if let Some(ModelBatch::Append(pending)) = self.pending_models.back_mut() {
+        if let Some(ModelBatch::Append {
+            models: pending,
+            frame_if_empty: frame,
+        }) = self.pending_models.back_mut()
+        {
             pending.extend(models);
+            *frame |= frame_if_empty;
         } else {
-            self.pending_models.push_back(ModelBatch::Append(models));
+            self.pending_models.push_back(ModelBatch::Append {
+                models,
+                frame_if_empty,
+            });
         }
     }
 
@@ -806,9 +819,7 @@ impl View3d {
                 if id == branch || !state.visible || state.mesh_loaded == 0 {
                     continue;
                 }
-                if let Some(&(lo, hi)) = self.bounds.get(&id) {
-                    let mm = |x: f32, y: f32, z: f32| (Vec3::new(x, -z, y) * MM_PER_WORLD).to_array();
-                    let bounds = [mm(lo.x, lo.y, hi.z), mm(hi.x, hi.y, lo.z)];
+                if let Some(bounds) = self.source_bounds_mm(id) {
                     if Vec3::from(bounds[0]).cmple(max + margin).all()
                         && Vec3::from(bounds[1]).cmpge(min - margin).all() {
                         boxes.push(bounds);
@@ -821,6 +832,28 @@ impl View3d {
             clip_from_mm: (self.clip_from_world * scene_transform().to_matrix()).to_cols_array_2d(),
             obstacles_mm: self.dimension_obstacles.as_ref().unwrap().2.clone(),
         }
+    }
+
+    /// 用户确认重试后，即使上次报文件缺失也重读这一组模型的失败网格。
+    pub fn retry_model_meshes(&mut self, models: &[RefU64]) {
+        if !self.failed_meshes.is_empty() {
+            self.retry_meshes_for(&models.iter().copied().collect());
+        }
+    }
+
+    /// 重试入队到实际成功之间，渲染回执仍带着上轮失败计数。
+    pub fn retrying_model_meshes(&self, models: &[RefU64]) -> bool {
+        self.retrying_meshes.iter().any(|entry| models.contains(&entry.mesh.refno))
+            || self.failed_meshes.iter().any(|mesh| {
+                (self.retry_requested == Some(RetryScope::All) || self.retry_paths.contains(&mesh.path))
+                    && models.contains(&mesh.refno)
+            })
+    }
+
+    /// 相机包围盒从世界毫米还原到模型源坐标。Z 轴翻转时必须交换极值。
+    pub fn source_bounds_mm(&self, id: RefU64) -> Option<[[f32; 3]; 2]> {
+        let [lo, hi] = self.model_bounds_mm(id)?;
+        Some([[lo[0], -hi[2], lo[1]], [hi[0], -lo[2], hi[1]]])
     }
 
     pub fn has_model_bounds(&self) -> bool {
@@ -884,7 +917,7 @@ impl View3d {
     /// 用户再点一次「显示」时由宿主发起。
     ///
     /// 「没有这个文件」的不在此列：再问还是没有，每点一次显示都去问一遍，只是给日志
-    /// 添两行报错。那种失败要等换网格目录（[`Self::retry_failed_meshes`]）或模型重新装载。
+    /// 添两行报错。换网格目录、显式重试指定模型或模型重新装载时才会再取。
     pub fn retry_recoverable_meshes(&mut self) {
         // 已经要「全部重来」了就不覆盖：那一个的范围更大。
         if !self.failed_meshes.is_empty() && self.retry_requested.is_none() {
@@ -1213,7 +1246,10 @@ impl RetryRound {
 
 enum ModelBatch {
     Replace(Vec<ModelRecord>),
-    Append(Vec<ModelRecord>),
+    Append {
+        models: Vec<ModelRecord>,
+        frame_if_empty: bool,
+    },
     /// 先卸场景里 `stale` 名下的根，再装 `models`，见 [`View3d::refresh`]。
     Refresh {
         stale: HashSet<RefU64>,
@@ -1230,19 +1266,21 @@ impl ModelBatch {
     fn take_stale(&mut self) -> HashSet<RefU64> {
         match self {
             Self::Refresh { stale, .. } => std::mem::take(stale),
-            Self::Replace(_) | Self::Append(_) => HashSet::new(),
+            Self::Replace(_) | Self::Append { .. } => HashSet::new(),
         }
     }
 
     fn into_models(self) -> Vec<ModelRecord> {
         match self {
-            Self::Replace(models) | Self::Append(models) | Self::Refresh { models, .. } => models,
+            Self::Replace(models) | Self::Append { models, .. } | Self::Refresh { models, .. } => {
+                models
+            }
         }
     }
 
     fn retain(&mut self, keep: impl FnMut(&ModelRecord) -> bool) {
         match self {
-            Self::Replace(models) | Self::Append(models) | Self::Refresh { models, .. } => {
+            Self::Replace(models) | Self::Append { models, .. } | Self::Refresh { models, .. } => {
                 models.retain(keep)
             }
         }
@@ -1351,8 +1389,8 @@ fn track_tube_segments(
 /// 只有落进空场景的那一批需要自动取景：首个模型进场时相机多半还停在出厂
 /// 位置，不取景就是一屏空白。整场替换不再取景——取回工作的约定是回到取回
 /// 前的样子，相机也算在内（docs/plans/get-work-clear-and-reload.md 决定 5）。
-fn should_frame_batch(scene_empty: bool) -> bool {
-    scene_empty
+fn should_frame_batch(batch: &ModelBatch, scene_empty: bool) -> bool {
+    scene_empty && !matches!(batch, ModelBatch::Append { frame_if_empty: false, .. })
 }
 
 fn srgb(c: egui::Color32) -> Color {
@@ -2379,15 +2417,15 @@ fn load_models(
         removed.extend(stale);
         forget_model_state(&mut view, &removed);
     }
-    let frame = should_frame_batch(roots.is_empty());
+    let frame = should_frame_batch(&batch, roots.is_empty());
     let models = batch.into_models();
     if replace {
         view.clear_bounds();
         view.loading_meshes.clear();
         // 整场换掉，上一场的失败连同它指向的实体一起作废。
         view.failed_meshes.clear();
-        view.retry_paths.clear();
         view.retrying_meshes.clear();
+        view.retry_paths.clear();
         view.mesh_progress = None;
         view.render_states.clear();
         view.render_dirty.clear();
@@ -5075,7 +5113,11 @@ mod tests {
     #[test]
     fn incremental_batches_keep_the_existing_scene_and_last_visibility_wins() {
         assert!(ModelBatch::Replace(Vec::new()).clears_scene());
-        assert!(!ModelBatch::Append(Vec::new()).clears_scene());
+        assert!(!ModelBatch::Append {
+            models: Vec::new(),
+            frame_if_empty: true,
+        }
+        .clears_scene());
 
         let target = RefU64::from(42);
         let mut desired = HashMap::new();
@@ -5154,9 +5196,23 @@ mod tests {
 
     #[test]
     fn only_a_batch_into_an_empty_scene_frames_the_camera() {
-        assert!(should_frame_batch(true));
+        let batch = ModelBatch::Replace(Vec::new());
+        assert!(should_frame_batch(&batch, true));
         // 整场替换不取景：取回工作清场重装要回到取回前的样子，相机也算在内。
-        assert!(!should_frame_batch(false));
+        assert!(!should_frame_batch(&batch, false));
+    }
+
+    #[test]
+    fn a_deferred_append_preserves_the_camera_unless_a_normal_load_joins() {
+        let mut view = test_view();
+        let branch = RefU64(11);
+        view.append_with_initial_frame(vec![test_model(branch, branch)], false);
+        assert!(!should_frame_batch(view.pending_models.front().unwrap(), true));
+        view.append(vec![test_model(RefU64(12), branch)]);
+        assert_eq!(view.pending_models.len(), 1);
+        let batch = view.pending_models.front().unwrap();
+        assert!(should_frame_batch(batch, true));
+        assert!(!should_frame_batch(batch, false));
     }
 
     fn test_model(refno: RefU64, owner: RefU64) -> ModelRecord {
@@ -5365,8 +5421,10 @@ mod tests {
     #[test]
     fn incremental_load_system_keeps_the_existing_scene_root() {
         let mut view = test_view();
-        view.pending_models
-            .push_back(ModelBatch::Append(Vec::new()));
+        view.pending_models.push_back(ModelBatch::Append {
+            models: Vec::new(),
+            frame_if_empty: true,
+        });
         let mut app = load_models_app(view);
         let existing = app
             .world_mut()
@@ -5963,10 +6021,16 @@ mod tests {
         assert_eq!(view.retry_requested, None, "请求收到了，只是没有可重发的");
         assert_eq!(view.failed_mesh_count(), 1);
 
-        // 「全部重来」才轮到它。
-        assert_eq!(view.retry_failed_meshes(), 1);
+        // 只重试指定模型的缺失文件。无关分支和重复请求都不能额外发起读取。
+        view.retry_model_meshes(&[flaky]);
+        assert!(!view.retrying_model_meshes(&[gone]));
+        view.retry_model_meshes(&[gone]);
+        view.retry_model_meshes(&[gone]);
+        assert!(view.retrying_model_meshes(&[gone]));
+        assert!(!view.retrying_model_meshes(&[flaky]));
         assert_eq!(retry_events(&mut app), one_file_came_back);
         assert_eq!(counts(&app, gone), (1, 0));
+        assert!(!app.world().resource::<View3d>().retrying_model_meshes(&[gone]));
         assert_eq!(app.world().resource::<View3d>().failed_mesh_count(), 0);
     }
 

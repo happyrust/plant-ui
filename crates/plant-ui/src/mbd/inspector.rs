@@ -16,6 +16,9 @@ pub(super) struct Inspector {
     query: String,
     collapsed: BTreeSet<Option<usize>>,
     reveal: bool,
+    previous: Option<(String, BTreeSet<Option<usize>>, f32)>,
+    offset: f32,
+    restore_offset: Option<f32>,
     // State::sync 在换包时重建 Inspector。仅搜索或折叠变化需要重排列表。
     rows: Option<Arc<Rows>>,
 }
@@ -39,7 +42,7 @@ pub(super) struct View<'a> {
 }
 
 impl Record {
-    fn display_name(&self) -> &str {
+    pub(super) fn display_name(&self) -> &str {
         match (self.kind, self.category) {
             (Kind::Tag, Kind::Weld) => "焊号",
             (Kind::Weld, _) => "焊点",
@@ -164,20 +167,30 @@ impl Options {
                 hidden.insert(index);
             }
         }
-        self.clear_hidden_selection(drawing);
+        if !visible
+            && self
+                .selected
+                .into_iter()
+                .chain(self.selected_parent(drawing))
+                .any(|i| indices.contains(&i))
+        {
+            self.selected = None;
+        }
     }
 
     fn select(&mut self, drawing: &Drawing, index: usize) {
-        let r = &drawing.records[index];
-        self.visibility(drawing, &[index], true);
-        self.kinds |= r.category.bit();
-        if self.spatial
-            && let Some(parent) = drawing.parent(index)
-        {
-            self.visibility(drawing, &[parent], true);
-            self.kinds |= drawing.records[parent].category.bit();
+        if let Some(record) = drawing.records.get(index) {
+            // 明确选择会恢复该条和必要的主项，其他隐藏状态保持不变。
+            let hidden = Arc::make_mut(&mut self.hidden);
+            hidden.remove(&index);
+            if self.spatial
+                && record.companion_of.is_some()
+                && let Some(parent) = drawing.parent(index)
+            {
+                hidden.remove(&parent);
+            }
+            self.selected = Some(index);
         }
-        self.selected = Some(index);
     }
 }
 
@@ -238,12 +251,32 @@ impl Inspector {
         self.rows = None;
     }
 
+    fn restore_search(&mut self) {
+        if let Some((query, collapsed, offset)) = self.previous.take() {
+            self.query = query;
+            self.collapsed = collapsed;
+            self.restore_offset = Some(offset);
+            self.reveal = false;
+            self.rows = None;
+        }
+    }
+
     pub fn reveal(&mut self, drawing: &Drawing, options: &mut Options, index: usize) {
         options.select(drawing, index);
         self.list = true;
-        self.query.clear();
-        self.collapsed.remove(&drawing.records[index].isoline);
-        self.rows = None;
+        if !self.query.trim().is_empty()
+            && !self.rows(drawing).visible.contains(&Row::Record(index))
+        {
+            self.previous = Some((
+                std::mem::take(&mut self.query),
+                self.collapsed.clone(),
+                self.offset,
+            ));
+            self.rows = None;
+        }
+        if self.query.trim().is_empty() && self.collapsed.remove(&drawing.records[index].isoline) {
+            self.rows = None;
+        }
         self.reveal = true;
     }
 
@@ -282,7 +315,15 @@ impl Inspector {
             })
             .inner;
         if reset_scroll {
+            self.previous = None;
+            self.restore_offset = None;
             self.rows = None;
+        }
+        if self.previous.is_some()
+            && (options.selected.is_none() || ui.small_button("返回筛选结果").clicked())
+        {
+            options.selected = None;
+            self.restore_search();
         }
         let rows = self.rows(drawing);
         let searching = !self.query.trim().is_empty();
@@ -294,6 +335,7 @@ impl Inspector {
             }
             if options.selected.is_some() && ui.small_button("取消高亮").clicked() {
                 options.selected = None;
+                self.restore_search();
             }
             if !options.hidden.is_empty()
                 && ui
@@ -316,18 +358,23 @@ impl Inspector {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("records")
             .auto_shrink([false, true]);
-        if std::mem::take(&mut self.reveal) {
+        if let Some(offset) = self.restore_offset.take() {
+            scroll = scroll.vertical_scroll_offset(offset);
+        } else if std::mem::take(&mut self.reveal) {
             if let Some(i) = visible.iter().position(
                 |row| matches!(row, Row::Record(index) if Some(*index) == options.selected),
             ) {
-                let offset = (i as f32 + 0.5) * (height + ui.spacing().item_spacing.y)
-                    - ui.available_height() * 0.5;
-                scroll = scroll.vertical_scroll_offset(offset.max(0.));
+                let top = i as f32 * (height + ui.spacing().item_spacing.y);
+                let available = ui.available_height();
+                if top < self.offset || top + height > self.offset + available {
+                    scroll =
+                        scroll.vertical_scroll_offset((top + (height - available) * 0.5).max(0.));
+                }
             }
         } else if reset_scroll {
             scroll = scroll.vertical_scroll_offset(0.);
         }
-        scroll.show_rows(ui, height, visible.len(), |ui, range| {
+        let output = scroll.show_rows(ui, height, visible.len(), |ui, range| {
             for i in range {
                 let (rect, _) = ui.allocate_exact_size(
                     vec2((ui.available_width() - d.px(6.)).max(0.), height),
@@ -359,15 +406,21 @@ impl Inspector {
                             "− "
                         };
                         let header = format!("{icon}{title} · {}", rows.len());
-                        let response = row.add(
-                            Button::new(RichText::new(header).strong())
-                                .frame(false)
-                                .truncate(),
-                        );
-                        if response.clicked() && active {
-                            self.toggle_group(key);
-                            row.ctx().request_repaint();
-                        }
+                        let response = if active {
+                            let response = row.add(
+                                Button::new(RichText::new(header).strong())
+                                    .frame(false)
+                                    .truncate(),
+                            );
+                            if response.clicked() {
+                                self.toggle_group(key);
+                                row.ctx().request_repaint();
+                            }
+                            response
+                        } else {
+                            row.add(egui::Label::new(RichText::new(header).strong()).truncate())
+                                .on_hover_text("清空搜索后可折叠直段或切换整组显隐")
+                        };
                         if let Some(info) = key.and_then(|i| drawing.isolines.get(&i)) {
                             let mm = |n: f32| {
                                 egui::emath::format_with_decimals_in_range(n as f64, 0..=2)
@@ -396,6 +449,7 @@ impl Inspector {
                 }
             }
         });
+        self.offset = output.state.clamped_offset().y;
     }
 }
 
@@ -461,7 +515,7 @@ fn record_row(
                 .on_hover_text(format!("在模型树定位 {object}"))
                 .clicked()
         {
-            cmds.push(Cmd::LocateElement(object));
+            cmds.push(Cmd::LocateInTree(object));
         }
         let value = r
             .label
@@ -687,6 +741,60 @@ mod tests {
     }
 
     #[test]
+    fn matching_reveal_keeps_query_and_scroll() {
+        let drawing = Drawing {
+            records: vec![tag("A15", Some(1)), tag("A16", Some(1))],
+            ..Default::default()
+        };
+        let mut list = Inspector {
+            query: "A15".into(),
+            offset: 15.,
+            ..Default::default()
+        };
+        let mut options = Options::default();
+        list.reveal(&drawing, &mut options, 0);
+        assert_eq!(list.query, "A15");
+        assert_eq!(list.rows(&drawing).count, 1);
+        assert_eq!(list.offset, 15.);
+        assert!(list.previous.is_none());
+    }
+
+    #[test]
+    fn outside_reveal_can_return_to_query() {
+        let drawing = Drawing {
+            records: vec![tag("A15", Some(1)), tag("A16", Some(1))],
+            ..Default::default()
+        };
+        let mut list = Inspector {
+            query: "A15".into(),
+            offset: 80.,
+            ..Default::default()
+        };
+        let mut options = Options::default();
+        list.reveal(&drawing, &mut options, 1);
+        assert_eq!(list.rows(&drawing).count, 2);
+        list.restore_search();
+        assert_eq!(list.rows(&drawing).count, 1);
+        assert_eq!(list.restore_offset, Some(80.));
+    }
+
+    #[test]
+    fn highlight_does_not_enable_sibling_category() {
+        let drawing = Drawing {
+            records: vec![tag("A15", None), tag("A16", None)],
+            ..Default::default()
+        };
+        let mut options = Options {
+            kinds: Kind::Linear.bit(),
+            ..Default::default()
+        };
+        options.select(&drawing, 0);
+        assert!(!options.shows(Kind::Tag));
+        options.selected = None;
+        assert_eq!(options.kinds, Kind::Linear.bit());
+    }
+
+    #[test]
     fn visible_rows_are_reused_until_collapse_search_or_reveal() {
         let drawing = Drawing {
             records: vec![tag("A", Some(1)), tag("B", Some(1)), tag("C", Some(2))],
@@ -711,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn revealing_a_row_restores_its_group_and_parent_but_keeps_other_hidden_rows() {
+    fn reveal_temporarily_overrides_the_record_and_parent_without_rewriting_filters() {
         let mut note = tag("note", Some(1));
         note.companion_of = Some("dim".into());
         note.category = Kind::Text;
@@ -733,9 +841,11 @@ mod tests {
         assert!(inspector.list && inspector.query.is_empty() && inspector.collapsed.is_empty());
         assert_eq!(options.selected, Some(1));
         assert_eq!(*options.hidden, BTreeSet::from([2]));
-        assert!(
-            options.shows(Kind::Text) && options.shows(Kind::Tag) && options.shows(Kind::Linear)
-        );
+        assert_eq!(options.kinds, Kind::Linear.bit());
+        assert_eq!(options.selected_parent(&drawing), Some(0));
+        inspector.restore_search();
+        assert_eq!(inspector.query, "other");
+        assert!(inspector.collapsed.contains(&Some(1)));
         options.visibility(&drawing, &[0], false);
         assert!(options.selected.is_none());
         options.spatial = false;

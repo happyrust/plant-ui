@@ -57,8 +57,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-const PLANS = ['look', 'baseline', 'starve', 'drip', 'post', 'soak', 'serve'];
-const SCENES = ['empty', 'rows'];
+const PLANS = ['look', 'baseline', 'starve', 'drip', 'post', 'soak', 'serve', 'workbench'];
+import { interactionReply } from './workbench-fixtures.mjs';
+const SCENES = ['empty', 'rows', 'workbench'];
 const USAGE = `用法：node scripts/web-http-check.mjs --pkg=<包目录> --chrome=<浏览器> [--plan=${PLANS.join('|')}] [--scene=${SCENES.join('|')}] [--out=<目录>]`;
 
 const args = Object.fromEntries(
@@ -84,7 +85,8 @@ function need(name, envName) {
 
 const plan = args.plan ?? 'look';
 if (!PLANS.includes(plan)) bail(`没有这个计划：${plan}`);
-const scene = args.scene ?? 'empty';
+const scene = args.scene ?? (plan === 'workbench' ? 'workbench' : 'empty');
+if (plan === 'workbench' && scene !== 'workbench') bail('交互验收仅使用本机工作台样本');
 if (!SCENES.includes(scene)) bail(`假服务没有这一套回包：${scene}`);
 // serve 只起接口端口：不发页面、不开浏览器，包与浏览器都不用给。
 const serveOnly = plan === 'serve';
@@ -346,7 +348,11 @@ const replies =
     : { queue: { paused: false, rows: [] }, tasks: { tasks: [], has_more: false }, dbnums: { dbnums: [] } };
 
 // 队列轮询用到的几条与模型树的根，给最小的合法回包（队列、任务表、登记表这三条按 `--scene`）；别的路由一律 404（带错误包封）。
-function respond(req, url, res) {
+function respond(req, url, res, body) {
+  if (scene === 'workbench') {
+    const reply = interactionReply(req, url, body);
+    if (reply !== undefined) return json(res, 200, reply);
+  }
   if (req.method === 'OPTIONS') {
     res.writeHead(204, CORS);
     res.end();
@@ -416,7 +422,7 @@ const api = http.createServer((req, res) => {
       res.write('{"paused":');
       return;
     }
-    respond(req, url, res);
+    respond(req, url, res, body);
   });
   res.on('close', () => {
     const entry = held.get(id);
@@ -573,11 +579,19 @@ async function debugTarget() {
   throw new Error('浏览器的调试口没起来');
 }
 
+const errorLog = fs.openSync(path.join(outDir, 'chrome-stderr.log'), 'w');
 const child = spawn(
   chrome,
   [
     `--remote-debugging-port=${cdpPort}`,
-    '--remote-allow-origins=*',
+    ...(plan === 'workbench' ? [] : ['--remote-allow-origins=*']),
+    ...(plan === 'workbench' ? [
+      '--headless=new', '--enable-unsafe-swiftshader', '--use-angle=swiftshader',
+      '--remote-debugging-address=127.0.0.1', '--no-proxy-server', '--no-first-run',
+      '--disable-extensions', '--disable-sync', '--disable-features=msEdgeFirstRunExperience',
+      '--disable-background-networking', '--disable-component-update', '--disable-crash-reporter',
+      '--disable-gpu-shader-disk-cache', '--disk-cache-dir=' + path.join(profileDir, 'disk-cache'),
+    ] : []),
     `--user-data-dir=${profileDir}`,
     '--no-first-run',
     '--no-default-browser-check',
@@ -589,8 +603,11 @@ const child = spawn(
     '--window-position=40,40',
     'about:blank',
   ],
-  { detached: true, stdio: 'ignore' },
+  { detached: true, stdio: ['ignore', 'ignore', errorLog], windowsHide: true },
 );
+fs.closeSync(errorLog);
+child.on('error', err => note(timeline, { ev: 'browser-error', error: err.message }));
+child.on('exit', code => note(timeline, { ev: 'browser-exit', code }));
 child.unref();
 note(timeline, { ev: 'chrome', pid: child.pid, plan, scene, pkg: pkgDir });
 
@@ -738,6 +755,121 @@ async function loaded() {
 }
 
 const plans = {
+  async workbench() {
+    // Capture only what this isolated test page asks to write, leaving the OS clipboard untouched.
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `window.__fixtureCopies = [];
+        if (navigator.clipboard) {
+          Object.defineProperty(navigator.clipboard, 'writeText', {
+            value: async text => { window.__fixtureCopies.push(text); }
+          });
+        }`,
+    });
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1366, height: 768, deviceScaleFactor: 1, mobile: false,
+    });
+    await cdp.send('Page.navigate', { url: pageUrl });
+    async function expectRequest(suffix) {
+      const deadline = Date.now() + loadTimeout;
+      do {
+        const hit = fs.readFileSync(serverLog, 'utf8').trim().split('\n')
+          .filter(Boolean).map(line => JSON.parse(line))
+          .some(e => e.ev === 'req' && e.path?.startsWith(suffix));
+        if (hit) return;
+        await sleep(300);
+      } while (Date.now() < deadline);
+      await shot('workbench-timeout');
+      throw new Error('未收到预期请求 ' + suffix);
+    }
+    const shortcut = async (letter, modifiers = 0) => {
+      const key = letter.length === 1 ? letter.toLowerCase() : letter;
+      const code = letter.length === 1 ? 'Key' + letter : letter;
+      const windowsVirtualKeyCode = letter === 'Escape' ? 27 : letter.charCodeAt(0);
+      for (const type of ['rawKeyDown', 'keyUp']) {
+        await cdp.send('Input.dispatchKeyEvent', { type, key, code, modifiers, windowsVirtualKeyCode });
+        await sleep(90);
+      }
+    };
+    await expectRequest('/api/v1/tree/roots');
+    await sleep(1800);
+    await shot('workbench-start');
+    await shortcut('F', 2);
+    await cdp.send('Input.insertText', { text: 'A15' });
+    await sleep(700);
+    await shot('workbench-filter');
+    await shortcut('K', 2);
+    await expectRequest('/api/v1/search?');
+    await sleep(800);
+    await shot('workbench-search');
+    await shortcut('Escape');
+    await sleep(400);
+    await shot('workbench-filter-return');
+    await shortcut('Escape');
+    await sleep(400);
+    await shot('workbench-restored');
+
+    const point = async (x, y, name) => {
+      await click([x / 1366, y / 768], name);
+      await sleep(600);
+    };
+    await shortcut('F', 2);
+    await cdp.send('Input.insertText', { text: 'PUMP' });
+    await sleep(400);
+    await shortcut('K', 2);
+    await shortcut('A', 2);
+    await cdp.send('Input.insertText', { text: 'A15' });
+    await sleep(900);
+    await shot('workbench-target');
+    await point(815, 56, '定位 A15');
+    await expectRequest('/api/v1/tree/ancestors');
+    await expectRequest('/api/v1/tree/children');
+    await sleep(1000);
+    await shot('workbench-located');
+    await point(59, 242, '恢复筛选');
+    await shot('workbench-original-filter');
+    await shortcut('Escape');
+    await point(141, 172, '空间查询');
+    await shot('workbench-spatial');
+    await cdp.send('Page.navigate', {
+      url: pageUrl + '?spatial_refno=24381_145018&spatial_radius=1&spatial_radius_unit=m&spatial_autorun=1',
+    });
+    await expectRequest('/api/v1/spatial/nearby/tree');
+    await expectRequest('/api/v1/spatial/nearby/refnos');
+    await sleep(1400);
+    await shot('workbench-rooms');
+    await point(55, 242, '收起查询条件');
+    await shot('workbench-compact');
+    await point(73, 459, '查找房间');
+    await cdp.send('Input.insertText', { text: 'A101' });
+    await sleep(700);
+    await shot('workbench-room-filter');
+    await point(72, 606, '复制匹配房间的构件编号');
+    await shot('workbench-room-copy');
+    await point(72, 459, '改查找条件');
+    await shortcut('A', 2);
+    await cdp.send('Input.insertText', { text: 'ZZZ' });
+    await sleep(700);
+    await shot('workbench-room-empty');
+    await point(108, 578, '尝试空范围操作');
+    await point(72, 606, '尝试复制空范围');
+    await shot('workbench-room-empty-after');
+    const filtered = await evaluate('window.__fixtureCopies.slice()');
+    await point(137, 520, '选择全部结果');
+    await shot('workbench-room-all');
+    await point(72, 606, '显式复制全部结果');
+    const copies = await evaluate('window.__fixtureCopies.slice()');
+    note(timeline, { ev: 'clipboard', filtered, copies });
+    if (filtered?.length !== 1 || filtered[0] !== '24381/145019' ||
+        copies?.length !== 2 || copies[1].replaceAll('\r', '') !== '24381/145019\n24381/145020') {
+      throw new Error('房间筛选、零匹配或全量复制结果与固定样本不一致');
+    }
+    const calls = fs.readFileSync(serverLog, 'utf8').trim().split('\n')
+      .filter(Boolean).map(line => JSON.parse(line)).filter(e => e.ev === 'req');
+    if (calls.some(e => e.method === 'DELETE' || e.path.startsWith('/api/v1/model/generate')
+        || e.path.startsWith('/api/v1/model/records'))) {
+      throw new Error('范围检查期间不应修改模型或发起加载');
+    }
+  },
   async look() {
     await loaded();
     await sleep(10000);
@@ -887,6 +1019,7 @@ function verdict() {
   };
   const checks = {
     look: [],
+    workbench: [],
     baseline: [aborted, notPiledUp],
     starve: [aborted, notPiledUp, probesAnswered],
     drip: [aborted, notPiledUp, probesAnswered],

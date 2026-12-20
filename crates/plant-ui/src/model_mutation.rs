@@ -40,7 +40,7 @@ impl Kind {
     fn confirm_label(self) -> &'static str {
         match self {
             Self::Regenerate => "重新生成",
-            Self::Cleanup => "清理",
+            Self::Cleanup => "清理模型",
             Self::RoomRebuild => "重新生成房间",
         }
     }
@@ -201,6 +201,21 @@ pub fn confirm_prompt(kind: Kind, label: &str) -> String {
     }
 }
 
+fn cancel_command(vm: &Vm) -> Cmd {
+    if matches!(vm, Vm::ConfirmDataIngest { .. }) {
+        Cmd::NodeDataIngestChoice(DataIngestChoice::Cancel)
+    } else {
+        Cmd::ModelMutationConfirm {
+            accepted: false,
+            purge_meshes: false,
+        }
+    }
+}
+
+pub fn cancel_on_escape(ctx: &egui::Context, vm: &Vm) -> Option<Cmd> {
+    (!matches!(vm, Vm::Running { .. }) && widgets::close_on_escape(ctx)).then(|| cancel_command(vm))
+}
+
 /// `queued` 是显示路径上排着队等「默认重新生成」的目标数：模型变更一次只跑一趟，这一框占着
 /// 的时候后来点的眼睛只能等。树行在排队期间没有任何变化，所以在这一框底下说一句（`queue_note`）。
 pub fn show(
@@ -242,14 +257,8 @@ pub fn show(
     // 关窗等于不做。窗口右上角那个叉与「取消」必须是同一件事，不然人以为
     // 自己躲开了这个决定。
     if closable && !open {
-        if is_data_ingest {
-            cmds.push(Cmd::NodeDataIngestChoice(DataIngestChoice::Cancel));
-        } else {
-            cmds.push(Cmd::ModelMutationConfirm {
-                accepted: false,
-                purge_meshes: false,
-            });
-        }
+        cmds.clear();
+        cmds.push(cancel_command(vm));
     }
     cmds
 }
@@ -277,38 +286,56 @@ fn body(ui: &mut egui::Ui, t: &Tokens, d: Density, vm: &mut Vm, cmds: &mut Vec<C
             ui.label(RichText::new(prompt).color(t.text_primary));
             ui.add_space(d.px(6.0));
             ui.label(RichText::new(note).small().color(t.text_muted));
-            // 「一并删除网格文件」那一格（2026-10-23）：两个清理档都有它——右键「清理模型」
-            // 走子树、库行「清理模型（整库）」走整库，两条服务端接口都收这个参数。默认勾上，
-            // 但要摆在按钮上面：网格是内容寻址的，别的范围复用的同一份也会跟着没，这一按的
-            // 后果得在按之前看得见。整库那一档范围更大，撞上共享网格的机会也更大。
+            // 两个清理入口均要求显式选择，网格可能被其他范围复用。
             if kind == Kind::Cleanup {
                 ui.add_space(d.px(6.0));
                 ui.checkbox(purge_meshes, "一并删除网格文件（.mesh）");
                 ui.label(
                     RichText::new(
-                        "网格文件是内容寻址的、可能被其他范围复用：勾上后它们引用的同一份也会一起\
-                         删掉，那些范围要重新生成才会补回来。",
+                        "网格可能被其他范围复用。删除后，其他范围需要重新生成才能恢复显示。",
                     )
-                    .small()
-                    .color(t.text_muted),
+                    .color(if *purge_meshes {
+                        t.danger
+                    } else {
+                        t.text_secondary
+                    }),
                 );
             }
             ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        widgets::button(t, d, kind.confirm_label())
-                            .icon(kind.confirm_icon())
-                            .primary(),
-                    )
-                    .clicked()
-                {
+            ui.horizontal_wrapped(|ui| {
+                let mut colors = *t;
+                if kind == Kind::Cleanup {
+                    colors.accent = t.danger;
+                }
+                let label = if kind == Kind::Cleanup && *purge_meshes {
+                    "清理并删除网格"
+                } else {
+                    kind.confirm_label()
+                };
+                let accept = ui.add(
+                    widgets::button(&colors, d, label)
+                        .icon(kind.confirm_icon())
+                        .primary(),
+                );
+                let cancel = ui.add(widgets::button(t, d, "取消"));
+                if kind == Kind::Cleanup {
+                    let focus_key = cancel.id.with("initial-cancel");
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    let last = ui.data_mut(|data| {
+                        let last = data.get_temp::<u64>(focus_key);
+                        data.insert_temp(focus_key, frame);
+                        last
+                    });
+                    if last.is_none_or(|last| frame.saturating_sub(last) > 1) {
+                        cancel.request_focus();
+                    }
+                }
+                if accept.clicked() {
                     cmds.push(Cmd::ModelMutationConfirm {
                         accepted: true,
                         purge_meshes: *purge_meshes,
                     });
-                }
-                if ui.add(widgets::button(t, d, "取消")).clicked() {
+                } else if cancel.clicked() {
                     cmds.push(Cmd::ModelMutationConfirm {
                         accepted: false,
                         purge_meshes: false,
@@ -419,9 +446,7 @@ fn body(ui: &mut egui::Ui, t: &Tokens, d: Density, vm: &mut Vm, cmds: &mut Vec<C
                     } else {
                         format!("面板网格 {done}/{total}")
                     };
-                    ui.add(
-                        egui::ProgressBar::new(*done as f32 / *total as f32).text(text),
-                    );
+                    ui.add(egui::ProgressBar::new(*done as f32 / *total as f32).text(text));
                 }
             }
             if let Some((done, total)) = dbnums {
@@ -454,9 +479,9 @@ fn body(ui: &mut egui::Ui, t: &Tokens, d: Density, vm: &mut Vm, cmds: &mut Vec<C
                 };
                 if ui.add(widgets::button(t, d, leave)).clicked() {
                     cmds.push(Cmd::ModelMutationConfirm {
-                    accepted: false,
-                    purge_meshes: false,
-                });
+                        accepted: false,
+                        purge_meshes: false,
+                    });
                 }
             });
         }
@@ -465,21 +490,28 @@ fn body(ui: &mut egui::Ui, t: &Tokens, d: Density, vm: &mut Vm, cmds: &mut Vec<C
                 ui.add(egui::Spinner::new().size(d.px(14.0)));
                 ui.label(RichText::new(kind.running_line(label)));
             });
-            ui.label(RichText::new(kind.running_note()).small().color(t.text_muted));
+            ui.label(
+                RichText::new(kind.running_note())
+                    .small()
+                    .color(t.text_muted),
+            );
         }
         Vm::Failed {
             kind,
             label,
             reason,
         } => {
-            ui.colored_label(t.danger, format!("{label} {}：{reason}", kind.failed_verb()));
+            ui.colored_label(
+                t.danger,
+                format!("{label} {}：{reason}", kind.failed_verb()),
+            );
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.add(widgets::button(t, d, "关闭")).clicked() {
                     cmds.push(Cmd::ModelMutationConfirm {
-                    accepted: false,
-                    purge_meshes: false,
-                });
+                        accepted: false,
+                        purge_meshes: false,
+                    });
                 }
             });
         }
@@ -580,7 +612,58 @@ mod tests {
     /// 两条接口都收这个参数；重新生成（`force = true`）不画，它先删后算、网格删了要整批重写。
     /// 勾选状态随确认回执一起交出去（`accepted` 那一发带上它，其余出口一律 `false`）。
     /// 默认值由宿主开框时给（`main.rs` 的 `begin_mutation` / `begin_dbnum_model_cleanup`，
-    /// 都默认勾上），这一层只管画与交。
+    /// 都默认保留），这一层只管画与交。
+    #[test]
+    fn esc_cancels_each_cleanup_scope_only_once() {
+        for dbnum in [None, Some(24381)] {
+            let vm = Vm::Confirm {
+                kind: Kind::Cleanup,
+                label: "test".into(),
+                dbnum,
+                purge_meshes: true,
+            };
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            ctx.begin_pass(input);
+            assert_eq!(
+                cancel_on_escape(&ctx, &vm),
+                Some(Cmd::ModelMutationConfirm {
+                    accepted: false,
+                    purge_meshes: false
+                })
+            );
+            assert_eq!(cancel_on_escape(&ctx, &vm), None);
+            ctx.end_pass().textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn esc_cannot_cancel_accepted_request() {
+        let vm = Vm::Running {
+            kind: Kind::Cleanup,
+            label: "test".into(),
+        };
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_pass(input);
+        assert!(cancel_on_escape(&ctx, &vm).is_none());
+        ctx.end_pass().textures_delta.clear();
+    }
+
     #[test]
     fn the_mesh_purge_checkbox_belongs_to_the_cleanup_dialog_only() {
         let source = include_str!("model_mutation.rs");
@@ -610,10 +693,7 @@ mod tests {
             "确认那一发把勾选状态原样带走：{confirm}"
         );
         // 其余出口（取消 / 关窗 / 取消等待 / 关闭失败态）一律 false：没有框在问这件事。
-        let elsewhere = body
-            .split_once("Vm::WaitingResident {")
-            .expect("下一臂")
-            .1;
+        let elsewhere = body.split_once("Vm::WaitingResident {").expect("下一臂").1;
         assert!(
             !elsewhere.contains("purge_meshes: true"),
             "别的出口不许凭空打开这一格：{elsewhere}"

@@ -3,8 +3,7 @@ use super::settings_store;
 use super::{App, data, model_update_api};
 use plant_ui::room_tree::Aabb;
 use plant_ui::{
-    Cmd, ModelAction, RefU64, room_range::*, room_tree::LARGE_LOAD_CONFIRM_THRESHOLD,
-    settings::ReadFaceKind, vm::Selection, workbench::Pane,
+    Cmd, ModelAction, RefU64, room_range::*, settings::ReadFaceKind, vm::Selection, workbench::Pane,
 };
 use plant_ui_view3d::{DimensionBatch, DimensionLabel, DimensionLine, View3d};
 use std::collections::{HashMap, HashSet};
@@ -591,19 +590,11 @@ impl App {
         self.spatial.tracking = None;
     }
     fn apply_targets(&mut self, mut t: Targets, confirmed: bool) {
-        let mut unique = HashSet::new();
-        t.ids.retain(|id| id.is_valid() && unique.insert(*id));
-        if t.ids.is_empty() {
+        if !t.prepare(self.vm.room_range.query.as_ref()) {
             return;
         }
-        if matches!(t.op, Op::Only | Op::Isolate)
-            && let Some(Origin::Object(source, true)) =
-                self.vm.room_range.query.as_ref().map(|q| &q.origin)
-            && unique.insert(*source)
-        {
-            t.ids.push(*source);
-        }
-        if !confirmed && t.ids.len() > LARGE_LOAD_CONFIRM_THRESHOLD {
+        let unique = t.ids.iter().copied().collect::<HashSet<_>>();
+        if !confirmed && t.needs_confirmation() {
             self.vm.room_range.confirm = Some(t);
             return;
         }
@@ -680,7 +671,8 @@ impl App {
     }
     pub(super) fn spatial_action(&mut self, action: Action) {
         match action {
-            Action::Submit(_) | Action::Change(_) | Action::Expand(_) => {
+            Action::Submit(_) | Action::Change(_) | Action::Expand(_) | Action::Complete => {
+                let complete = matches!(action, Action::Complete);
                 if matches!(action, Action::Submit(_)) {
                     self.cancel_spatial_focus();
                 }
@@ -696,6 +688,13 @@ impl App {
                             v.tree = None
                         }
                         (q, None, v)
+                    }
+                    Action::Complete => {
+                        let Some(q) = r.query.clone() else { return };
+                        if q.list || r.pending.is_some() {
+                            return;
+                        }
+                        (q, None, r.data.version())
                     }
                     Action::Expand(sel) => {
                         let Some(q) = r.query.clone() else { return };
@@ -727,7 +726,9 @@ impl App {
                     request.origin = center.clone();
                 }
                 r.expanding = only.clone();
+                r.completing = complete;
                 let job = Box::new(Search {
+                    complete,
                     query: request,
                     only,
                     previous,
@@ -744,6 +745,7 @@ impl App {
                     .is_err()
                 {
                     r.pending = None;
+                    r.completing = false;
                     r.error = Some("模型查询线程已停止".into())
                 }
             }

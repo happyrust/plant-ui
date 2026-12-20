@@ -177,8 +177,69 @@ pub struct Targets {
     pub ids: Vec<RefU64>,
     pub focus: Option<Aabb>,
 }
+
+/// 编号清单只含构件。用于绘制直管的分支根单独加入场景目标。
+#[derive(Debug, Default, Clone)]
+pub struct BulkScope {
+    pub components: Vec<RefU64>,
+    pub models: Vec<RefU64>,
+    pub missing: bool,
+}
+
+impl BulkScope {
+    pub fn filtered<'a>(nodes: impl IntoIterator<Item = &'a RoomTreeNode>) -> Self {
+        let mut scope = Self::default();
+        let mut seen = HashSet::new();
+        let mut branches = Vec::new();
+        for node in nodes {
+            if !node.leaves_inline || !pending_leaf_nodes_under(node).is_empty() {
+                scope.missing = true;
+            }
+            scope.components.extend(
+                refnos_under(node)
+                    .into_iter()
+                    .filter(|id| id.is_valid() && seen.insert(*id)),
+            );
+            branches.extend(bran_units_under(node));
+        }
+        if scope.missing {
+            // 仅有部分明细时没有可执行的操作集合。
+            scope.components.clear();
+        } else {
+            scope.models.clone_from(&scope.components);
+            scope.models.extend(
+                branches
+                    .into_iter()
+                    .filter(|id| id.is_valid() && seen.insert(*id)),
+            );
+        }
+        scope
+    }
+}
+
+impl Targets {
+    pub fn prepare(&mut self, query: Option<&Query>) -> bool {
+        let mut seen = HashSet::new();
+        self.ids.retain(|id| id.is_valid() && seen.insert(*id));
+        if self.ids.is_empty() {
+            return false;
+        }
+        if matches!(self.op, Op::Only | Op::Isolate)
+            && let Some(Origin::Object(source, true)) = query.map(|q| &q.origin)
+            && source.is_valid()
+            && seen.insert(*source)
+        {
+            self.ids.push(*source);
+        }
+        true
+    }
+    pub fn needs_confirmation(&self) -> bool {
+        self.ids.len() > LARGE_LOAD_CONFIRM_THRESHOLD
+    }
+}
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    Complete,
     Submit(Query),
     Change(Query),
     Expand(LeafSelector),
@@ -204,6 +265,7 @@ pub struct Version {
 #[derive(Debug, Clone)]
 pub struct Search {
     pub query: Query,
+    pub complete: bool,
     pub only: Option<LeafSelector>,
     pub previous: Version,
     pub scene: Scene,
@@ -262,6 +324,8 @@ pub struct Record {
 }
 #[derive(Debug, Clone, Default)]
 pub struct Results {
+    pub revision: u64,
+    pub completing: bool,
     pub prefill: Option<Query>,
     pub serial: u64,
     pub pending: Option<Query>,
@@ -307,6 +371,7 @@ impl Results {
         }
     }
     pub fn cancel(&mut self) {
+        self.completing = false;
         self.serial = self.serial.wrapping_add(1);
         self.pending = None;
         self.expanding = None;
@@ -336,6 +401,7 @@ impl Results {
         let Some(query) = self.pending.take() else {
             return;
         };
+        self.completing = false;
         let expanding = self.expanding.take();
         let mut data = match response {
             Err(e) => {
@@ -373,6 +439,8 @@ impl Results {
         self.rebuild();
     }
     pub fn rebuild(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.confirm = None;
         self.nodes.clear();
         self.scene_ids.clear();
         let data = &self.data;
@@ -529,6 +597,92 @@ pub fn filter_tree(tree: &mut TreeResponse, q: &Query, scene: &Scene) -> HashSet
 mod tests {
     use super::*;
     use serde_json::json;
+    fn make_models(count: u32) -> Vec<RefU64> {
+        (1..=count)
+            .map(|n| RefU64::from_two_nums(24381, n))
+            .collect()
+    }
+
+    #[test]
+    fn scene_targets_are_stable_and_deduplicated() {
+        let ids = make_models(2);
+        let mut group = Targets {
+            op: Op::Hide,
+            ids: vec![ids[1], RefU64(0), ids[0], ids[1]],
+            focus: None,
+        };
+        assert!(group.prepare(None));
+        assert_eq!(group.ids, [ids[1], ids[0]]);
+    }
+
+    #[test]
+    fn no_empty_mask_even_when_centreline_is_retained() {
+        let query = Query {
+            origin: Origin::Object(make_models(1)[0], true),
+            ..Default::default()
+        };
+        let mut group = Targets {
+            op: Op::Only,
+            ids: vec![],
+            focus: None,
+        };
+        assert!(!group.prepare(Some(&query)));
+        assert!(group.ids.is_empty());
+    }
+
+    #[test]
+    fn threshold_counts_the_extra_branch_once() {
+        let query = Query {
+            origin: Origin::Object(make_models(201)[200], true),
+            ..Default::default()
+        };
+        for op in [Op::Load, Op::Show, Op::Hide, Op::Isolate, Op::Only] {
+            let mut group = Targets {
+                op,
+                ids: make_models(200),
+                focus: None,
+            };
+            assert!(group.prepare(Some(&query)));
+            assert!(group.prepare(Some(&query)));
+            let extra = matches!(op, Op::Only | Op::Isolate);
+            assert_eq!(group.ids.len(), 200 + usize::from(extra));
+            assert_eq!(group.needs_confirmation(), extra);
+        }
+    }
+
+    #[test]
+    fn updated_data_invalidates_confirmation() {
+        let mut r = Results {
+            confirm: Some(Targets {
+                op: Op::Hide,
+                ids: make_models(1),
+                focus: None,
+            }),
+            ..Default::default()
+        };
+        r.rebuild();
+        assert_eq!(r.revision, 1);
+        assert!(r.confirm.is_none());
+    }
+
+    #[test]
+    fn cancelled_completion_cannot_overwrite_new_result() {
+        let mut r = Results {
+            completing: true,
+            pending: Some(Query::default()),
+            ..Default::default()
+        };
+        r.cancel();
+        r.receive(
+            0,
+            Ok(Response {
+                all: make_models(3),
+                ..Default::default()
+            }),
+        );
+        assert!(!r.completing && r.data.all.is_empty());
+    }
+
     #[test]
     fn boundaries() {
         let mut q = Query::default();

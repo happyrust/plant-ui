@@ -513,6 +513,13 @@ impl Client<'_> {
             {
                 return Err(Failure::Changed);
             }
+            if job.complete
+                && !retry
+                && (job.previous.hits != tree.tree.match_revision
+                    || job.previous.tree != tree.tree.tree_revision)
+            {
+                return Err(Failure::Changed);
+            }
             if job.only.is_some() && !retry {
                 if job.previous.hits != tree.tree.match_revision {
                     return Err(Failure::Changed);
@@ -562,7 +569,8 @@ impl Client<'_> {
                 .push("旧服务缺少版本信息，批量操作仅限已返回的构件".into());
             let mut ids = Ids::default();
             ids.refnos = if let Some(t) = &tree {
-                tree_ids(t).into_iter().map(|r| r.to_string()).collect()
+                // 无版本的服务以房间树内联明细为准，跨房构件按第一次出现的次序去重。
+                ordered_tree_ids(t)
             } else {
                 page.results.iter().map(|i| i.refno.clone()).collect()
             };
@@ -602,6 +610,14 @@ impl Client<'_> {
         let keep =
             |id: &str| parse_id(id).is_some_and(|r| set.contains(&r) && job.scene.keep(q, r));
         if let Some(t) = &mut tree {
+            if job.complete && !t.leaves_inline {
+                if t.match_revision.is_none() || t.tree_revision.is_none() {
+                    return Err(Failure::Invalid(
+                        "服务缺少明细版本，请缩小范围或更新服务".into(),
+                    ));
+                }
+                self.complete(t).await?;
+            }
             if q.visible || q.loaded {
                 if !t.leaves_inline && (!job.scene.models.is_empty() || !job.scene.tubes.is_empty())
                 {
@@ -740,10 +756,24 @@ impl Client<'_> {
         Ok(())
     }
 }
+fn ordered_tree_ids(t: &TreeResponse) -> Vec<String> {
+    let mut seen = HashSet::new();
+    t.rooms
+        .iter()
+        .flat_map(room_members)
+        .filter(|r| seen.insert(*r))
+        .map(|r| r.to_string())
+        .collect()
+}
+
 fn tree_ids(t: &TreeResponse) -> HashSet<RefU64> {
-    t.rooms.iter().flat_map(room_ids).collect()
+    t.rooms.iter().flat_map(room_members).collect()
 }
 fn room_ids(r: &plant_ui::room_tree::TreeRoom) -> HashSet<RefU64> {
+    room_members(r).collect()
+}
+
+fn room_members(r: &plant_ui::room_tree::TreeRoom) -> impl Iterator<Item = RefU64> {
     r.specs
         .iter()
         .flat_map(|s| {
@@ -759,7 +789,6 @@ fn room_ids(r: &plant_ui::room_tree::TreeRoom) -> HashSet<RefU64> {
                 )
         })
         .filter_map(|l| parse_id(&l.refno))
-        .collect()
 }
 pub async fn search(base: &str, identity: &Identity, job: &Search) -> Result<Response, String> {
     job.query.validate()?;
@@ -812,6 +841,36 @@ pub async fn clearance(
 #[cfg(test)]
 mod range_tests {
     use super::*;
+    #[test]
+    fn unversioned_room_ids_keep_first_seen_order_across_rooms() {
+        let room = |number: &str, ids: &[&str]| {
+            let items = ids
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "refno": id, "noun": "BOX", "distance": 1.0
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::json!({
+                "refno": number, "room_num": number, "count": items.len(),
+                "specs": [{"spec_value": 1, "count": items.len(), "unit_types": [],
+                    "others": {"count": items.len(), "by_noun": [{
+                        "noun": "BOX", "count": items.len(), "min_distance": 1.0, "elements": items
+                    }]}}]
+            })
+        };
+        let tree: TreeResponse = serde_json::from_value(serde_json::json!({
+            "total_count": 3, "leaves_inline": true, "leaf_count": 4, "rooms": [
+                room("24381_10", &["24381_3", "24381_1"]),
+                room("24381_11", &["24381_1", "24381_2"])
+            ]
+        }))
+        .unwrap();
+        assert_eq!(ordered_tree_ids(&tree), ["24381_3", "24381_1", "24381_2"]);
+        assert_eq!(tree_ids(&tree).len(), 3);
+    }
+
     #[test]
     fn spatial_routes_keep_filters_and_separate_selector_and_page() {
         let id = Identity::default();
@@ -872,6 +931,7 @@ mod range_tests {
             ..Default::default()
         };
         let mut job = Search {
+            complete: false,
             query: q.clone(),
             only: None,
             previous: Default::default(),

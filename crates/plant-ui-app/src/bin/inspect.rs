@@ -14,7 +14,7 @@
 //!   inspect scroll <x> <y> <dy>   在逻辑坐标滚一下（dy 正值内容下移）
 //!   inspect type <文本>           往当前焦点控件敲一段文本
 //!   inspect key <键>              敲一个键：enter / esc / tab / up / down / backspace / home
-//!                                 / a / f / h / s，可带 ctrl+ 或 shift+ 前缀
+//!                                 / a / f / h / s / v / k，可带 ctrl+ 或 shift+ 前缀
 //!   inspect shot <文件>           截图存 PNG
 
 use std::net::TcpStream;
@@ -169,6 +169,8 @@ fn parse_key(name: &str) -> anyhow::Result<(Key, Modifiers)> {
         "a" => Key::A,
         // 视口工具栏的键位。
         "f" => Key::F,
+        "v" => Key::V,
+        "k" => Key::K,
         "h" => Key::H,
         "s" => Key::S,
         other => anyhow::bail!("不认识的键 {other}"),
