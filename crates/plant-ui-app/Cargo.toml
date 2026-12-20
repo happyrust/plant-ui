@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = []
+# Bevy 的 webgpu 会覆盖 webgl2 的着色器兼容逻辑。每次网页构建只选一个后端。
+default = ["webgl2"]
+webgl2 = ["bevy/webgl2"]
+webgpu = ["bevy/webgpu", "dep:wgpu"]
 # `--look-demo` / `?look_demo=1` 的演示厂：debug 构建总带着，release 构建要它时开这个。
 look-demo = ["plant-ui-view3d/look-demo"]
 
@@ -58,6 +61,8 @@ tungstenite.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 bevy-wasm-tasks = { workspace = true, features = ["wasm"] }
+# 与 bevy_render 锁在同一个 wgpu 上，设备准备成功后直接移交给 Bevy。
+wgpu = { version = "30", default-features = false, features = ["webgpu"], optional = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
 ring = { workspace = true, features = ["wasm32_unknown_unknown_js"] }
 wasm-bindgen.workspace = true

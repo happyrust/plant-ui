@@ -19,9 +19,9 @@
 
 ## 前置
 
-- Rust 工具链按 `rust-toolchain.toml`（`nightly-2026-07-21`，带 `wasm32-unknown-unknown`）。
+- Rust 工具链按 `rust-toolchain.toml`（`nightly-2026-11-13`，带 `wasm32-unknown-unknown`）。
 - Windows 上要能编 C 依赖（`ring` 等），构建 wasm 还需要带 wasm32 target 的 LLVM clang 或 Zig，`scripts/build-wasm.ps1` 会自己找。
-- 构建 wasm 用的 `wasm-bindgen-cli` 要与 `Cargo.toml` 里钉的 `wasm-bindgen` 同一个版本（眼下 `0.2.130`），差一个版本 wasm-bindgen 那一步就报 schema 对不上、不出包。`scripts/build-wasm.ps1` 只在找不到 `wasm-bindgen` 时才装，不核版本，本机装着别的版本要自己换。
+- 构建 wasm 用的 `wasm-bindgen-cli` 要与 `Cargo.toml` 里钉的 `wasm-bindgen` 同一个版本（眼下 `0.2.130`），差一个版本 wasm-bindgen 那一步就报 schema 对不上、不出包。`scripts/build-wasm.ps1` 会检查版本，本机装有旧版本时请先切换至项目锁定版本。
 - 编译并发在 `.cargo/config.toml` 里限到 `jobs = 8`：bevy / parry / wgpu 这一档单个 rustc 峰值能吃到数 GB，跑满会以 `STATUS_STACK_BUFFER_OVERRUN` 退出并在仓库根吐 `rustc-ice-*.txt`，看着像代码问题。
 - 本机把 `CARGO_TARGET_DIR` 指到仓库外的 `D:\Rust\target`，与其他仓共用一份 target。要独占就自己设一个别的目录。
 
@@ -54,6 +54,22 @@ cargo run -p rs-plant
 $env:PLANT_UI_SIM = "1"
 cargo run -p rs-plant
 ```
+
+## 网页渲染后端
+
+网页版在每次启动时优先尝试 WebGPU。在 HTTPS 或浏览器信任的本机地址上，页面会请求适配器，再用实际设备验证临时画布。非安全上下文、适配器不可用、设备申请失败或 WebGPU 包缺失时，页面会自动加载 WebGL 2.0。正常情况下只下载一份 WASM。视口「统计」的「后端」显示实际使用的渲染器。
+
+- 临时指定 WebGL 2.0 可在网址后加 `?renderer=webgl2`，已带参数时追加 `&renderer=webgl2`。移除参数即可恢复自动选择，不保存到设置。
+- 适配器探测超时为 3 秒，设备准备超时为 10 秒。普通页面在前台等候 WebGPU 首帧超过 30 秒时只自动重载一次，重载时使用 WebGL 2.0。一次性授权入口不自动刷新。运行中不切换后端。
+- 普通网页使用 `initRenderer()` 保留下载进度。自定义宿主沿用 `await init()` 和 `start(canvas, configJson)` 即可自动选择。显式传入 WebGL2 模块的 `init(input)` 以及 `initSync(input)` 继续使用原有 WebGL2 绑定。
+
+### 构建和部署
+
+Windows 在仓库根运行 `./scripts/build-wasm.ps1`，需要 Forge、支持 wasm32 的 Clang 或 Zig、匹配版本的 wasm-bindgen、Node.js 和 Brotli。两个后端分别按 `--no-default-features --features webgl2` 和 `--no-default-features --features webgpu` 构建。Bevy 0.20.1 会在同时开启时覆盖 WebGL2 的着色器兼容逻辑，因此不合并两个特性。每次编译之后先执行 wasm-bindgen，以免下次构建覆盖同名 WASM。
+
+部署时同时更新 `web/public/index.html` 和完整 `web/public/pkg/`。包内 `rs-plant.js` 是统一入口，`first-frame.js` 管理首帧等待。两个绑定脚本分别对应 `rs-plant_bg.wasm` 和 `rs-plant-webgpu_bg.wasm`。仅在请求的 `Accept-Encoding` 包含 `br` 时返回预压缩文件，设置 `Content-Encoding: br` 和 `Vary: Accept-Encoding`。普通 HTTP 内网浏览器可能只接受未压缩版本，两种响应均使用 `Content-Type: application/wasm`。纯内嵌发布需要先更新同级 plant-ui 的网页包，再构建 gen-model 的 aios-server。rs-server 继续使用现有的网页包目录。
+
+修改加载逻辑时编辑 `web/` 下的源文件，构建会将它们复制到发布目录。用 Node.js 22.13 及以上运行 `node --test scripts/web-renderer.test.mjs`。浏览器集成检查需要本机已安装 Chrome 和 `playwright-core`，设置 `PLANT_UI_CHROME` 为可执行文件路径后运行 `node scripts/web-renderer-check.mjs`。默认检查发布包，也可以用 `PLANT_UI_PKG` 指定其他包目录。用带 `look-demo` 特性的两套测试包访问 `?look_demo=1` 和 `?look_demo=1&renderer=webgl2`，可以在没有模型服务的情况下对照检查画面。
 
 ## 环境变量
 

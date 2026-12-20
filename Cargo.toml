@@ -40,7 +40,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "bevy_asset", "bevy_window", "bevy_winit", "mouse", "keyboard", "touch",
     "bevy_color", "bevy_image", "bevy_mesh", "bevy_camera", "bevy_light", "bevy_shader", "bevy_material",
     "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_anti_alias",
-    "bevy_picking", "mesh_picking", "png", "webgl2",
+    "bevy_picking", "mesh_picking", "png",
 ] }
 # 上游 bevy_egui 0.43.1（Bevy 0.20）还停在 egui 0.36，所以以可编辑源码树进 vendor：照上游 #510 升 egui 0.37，
 # 再带四个本地补丁（网页端剪贴板快捷键、粘贴只进一次、内网 HTTP 下的复制、桌面浏览器输入法）。
