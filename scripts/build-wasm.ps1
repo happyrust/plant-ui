@@ -26,66 +26,38 @@ if (-not $clang) {
   $env:AR_wasm32_unknown_unknown = Join-Path (Split-Path $clang) "llvm-ar.exe"
 }
 
-# wasm 固定用 cargo（配合上面选出的 LLVM clang / Zig），不走 forge
-cargo build -p rs-plant --bin rs-plant --target wasm32-unknown-unknown --profile wasm-release
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$targetDir = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).target_directory
-$wasm = Join-Path $targetDir "wasm32-unknown-unknown/wasm-release/rs-plant.wasm"
-
+# 两个构建共用此工作树的 target。下一次 build 会覆盖同名 wasm，须先逐个完成绑定。
 $requiredBindgen = "0.2.130"
-$bindgenCmd = Get-Command wasm-bindgen -ErrorAction SilentlyContinue
-if (-not $bindgenCmd) {
-  cargo install wasm-bindgen-cli --version $requiredBindgen --locked
+$buildTool = "forge"
+if (-not (Get-Command forge -ErrorAction SilentlyContinue)) {
+  # 托管的 Windows runner 用工作流提供的工具链，本机的 cargo 必须路由到 Forge。
+  if ($env:GITHUB_ACTIONS -ne "true") {
+    cargo --forge-version
+    if ($LASTEXITCODE -ne 0) { throw "需要 Forge 或已经通过 Forge 路由的 cargo" }
+  }
+  $buildTool = "cargo"
+}
+if (-not (Get-Command wasm-bindgen -ErrorAction SilentlyContinue)) {
+  & $buildTool install wasm-bindgen-cli --version $requiredBindgen --locked
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-} else {
-  $bindgenVer = (& wasm-bindgen --version 2>&1) -join " "
-  if ($bindgenVer -notmatch [regex]::Escape($requiredBindgen)) {
-    throw "wasm-bindgen 版本不匹配：期望 $requiredBindgen，实际为 $bindgenVer"
-  }
 }
-wasm-bindgen `
-  --target web `
-  --remove-name-section `
-  --remove-producers-section `
-  --out-dir web/public/pkg `
-  --out-name rs-plant `
-  $wasm
+if ((& wasm-bindgen --version) -ne "wasm-bindgen $requiredBindgen") {
+  throw "wasm-bindgen 版本不匹配，期望 $requiredBindgen"
+}
+Get-Command node, brotli -ErrorAction Stop | Out-Null
+$metadata = & $buildTool metadata --no-deps --format-version 1
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$targetDir = ($metadata | ConvertFrom-Json).target_directory
+$wasm = Join-Path $targetDir "wasm32-unknown-unknown/wasm-release/rs-plant.wasm"
+$staging = Join-Path $targetDir "wasm-bindgen"
 
-$pkgDir = Join-Path $PSScriptRoot "..\web\public\pkg"
-
-# `#[wasm_bindgen(inline_js = ...)]` is emitted as a separate ES module under
-# `pkg/snippets`. Keep the published package self-contained by moving those
-# snippets into the generated entry module, then remove their staging folder.
-$entryPath = Join-Path $pkgDir "rs-plant.js"
-$snippetDir = Join-Path $pkgDir "snippets"
-$entry = Get-Content -LiteralPath $entryPath -Raw
-$snippetImportPattern = "(?m)^import \{ (?<exports>[^}]+) \} from '\./snippets/(?<path>[^']+)';\r?\n"
-$imports = [regex]::Matches($entry, $snippetImportPattern)
-
-if ($imports.Count -gt 0) {
-  $inlinedSnippets = foreach ($import in $imports) {
-    $snippetPath = Join-Path $snippetDir $import.Groups['path'].Value
-    if (-not (Test-Path -LiteralPath $snippetPath -PathType Leaf)) {
-      throw "wasm-bindgen snippet missing: $snippetPath"
-    }
-    (Get-Content -LiteralPath $snippetPath -Raw) -replace '(?m)^export\s+', ''
-  }
-
-  $entry = [regex]::Replace($entry, $snippetImportPattern, '')
-  $firstNewline = $entry.IndexOf("`n")
-  $entry = $entry.Insert($firstNewline + 1, "`n$($inlinedSnippets -join "`n")`n")
-  Set-Content -LiteralPath $entryPath -Value $entry -NoNewline
+foreach ($backend in "webgl2", "webgpu") {
+  $name = if ($backend -eq "webgpu") { "rs-plant-webgpu" } else { "rs-plant" }
+  & $buildTool build --locked -p rs-plant --bin rs-plant --target wasm32-unknown-unknown --profile wasm-release --no-default-features --features $backend
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir (Join-Path $staging $backend) --out-name $name $wasm
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-if (Test-Path -LiteralPath $snippetDir) {
-  Remove-Item -LiteralPath $snippetDir -Recurse -Force
-}
-
-$brotli = Get-Command brotli -ErrorAction SilentlyContinue
-if (-not $brotli) {
-  throw "预压缩 wasm 需要 brotli，PATH 中未找到 brotli"
-}
-$wasmOut = Join-Path $pkgDir "rs-plant_bg.wasm"
-& $brotli.Source -q 11 -w 24 -f -o "$wasmOut.br" $wasmOut
+node (Join-Path $PSScriptRoot "package-wasm.mjs") $staging
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

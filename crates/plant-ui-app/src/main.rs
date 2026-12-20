@@ -58,6 +58,13 @@ mod virtual_hole_pick;
 mod virtual_hole_session;
 #[cfg(target_arch = "wasm32")]
 mod web_fonts;
+#[cfg(target_arch = "wasm32")]
+mod web_renderer;
+
+#[cfg(all(target_arch = "wasm32", feature = "webgpu", feature = "webgl2"))]
+compile_error!("网页构建只能选一个后端，WebGPU 请使用 --no-default-features --features webgpu");
+#[cfg(all(target_arch = "wasm32", not(any(feature = "webgl2", feature = "webgpu"))))]
+compile_error!("网页构建需要 webgl2 或 webgpu");
 
 use std::collections::{HashMap, HashSet};
 use web_time::{Duration, Instant};
@@ -160,6 +167,7 @@ pub fn start(canvas: String, config_json: String) -> Result<(), wasm_bindgen::Js
     }
     let config = startup::browser_runtime_config(&config_json)
         .map_err(|error| wasm_bindgen::JsValue::from_str(&format!("浏览器配置无效：{error:#}")))?;
+    let renderer = web_renderer::take_renderer()?;
     aios_core::set_db_option(config.db)
         .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))?;
     startup::record_config_source("宿主页面注入");
@@ -190,7 +198,7 @@ pub fn start(canvas: String, config_json: String) -> Result<(), wasm_bindgen::Js
     settings_store::set_browser_look(look);
     let assets_url = config.assets_url.unwrap_or_else(|| "assets".into());
     queue_schedule::listen();
-    run(&canvas, assets_url);
+    run(&canvas, assets_url, renderer);
     Ok(())
 }
 
@@ -483,7 +491,11 @@ fn run_gallery(scene: &str) -> eframe::Result {
     )
 }
 
-fn run(canvas: &str, asset_root: String) {
+fn run(
+    canvas: &str,
+    asset_root: String,
+    #[cfg(target_arch = "wasm32")] renderer: bevy::render::settings::RenderCreation,
+) {
     let window = Window {
         title: product_title(),
         resolution: (1600_u32, 1000_u32).into(),
@@ -516,8 +528,15 @@ fn run(canvas: &str, asset_root: String) {
         );
         app.register_asset_source(plant_ui_view3d::mesh_source::SOURCE_NAME, source);
     }
+    #[cfg(target_arch = "wasm32")]
+    let plugins = DefaultPlugins.set(bevy::render::RenderPlugin {
+        render_creation: renderer,
+        ..Default::default()
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let plugins = DefaultPlugins;
     app.add_plugins(
-        DefaultPlugins
+        plugins
             .set(WindowPlugin {
                 primary_window: Some(window),
                 ..Default::default()
@@ -561,6 +580,8 @@ fn run(canvas: &str, asset_root: String) {
     if let Some(view) = look_debug_requested() {
         app.insert_resource(view);
     }
+    #[cfg(target_arch = "wasm32")]
+    web_renderer::notify_on_first_frame(&mut app);
     app.run();
 }
 

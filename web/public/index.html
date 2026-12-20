@@ -271,13 +271,12 @@
       const startup = new AbortController();
 
       // 边下载边统计字节数，再把同一条流包成 Response 交给 init，保留 instantiateStreaming 的流式编译。
-      async function loadWasm() {
-        const [{ default: init, start }, response] = await Promise.all([
-          import("./pkg/rs-plant.js").catch((cause) => {
-            throw new Error("启动脚本加载失败", { cause });
-          }),
-          fetch(new URL("./pkg/rs-plant_bg.wasm", import.meta.url), { signal: startup.signal }),
-        ]);
+      async function loadWasm(url) {
+        startup.signal.throwIfAborted();
+        loadingBar.style.width = "";
+        loading.classList.remove("indeterminate");
+        loadingLabel.textContent = "正在下载…";
+        const response = await fetch(url, { signal: startup.signal });
         startup.signal.throwIfAborted();
         if (!response.ok) throw new Error("应用模块 HTTP " + response.status);
         // 带 Content-Encoding（如 .br 预压缩）时 Content-Length 是压缩后大小，而流读出的是解压后字节，无法算百分比。
@@ -306,8 +305,7 @@
             loadingLabel.textContent = "正在初始化…";
           },
         }));
-        await init({ module_or_path: new Response(counted, { headers: { "content-type": "application/wasm" } }) });
-        return start;
+        return new Response(counted, { headers: { "content-type": "application/wasm" } });
       }
 
       function dismissLoading() {
@@ -363,9 +361,16 @@
 
       // 常用中文、三档字重、等宽字和图标都在 WASM 内，启动无需等待独立字体请求。
       try {
-        const [config, start] = await Promise.all([loadConfig(), loadWasm()]);
+        const [{ initRenderer, start }, { consumeRetry, startAndWaitForFrame }] = await Promise.all([
+          import("./pkg/rs-plant.js"),
+          import("./pkg/first-frame.js"),
+        ]);
+        const [config, backend] = await Promise.all([
+          loadConfig(),
+          initRenderer({ loadWasm, forceWebGl2: consumeRetry(), signal: startup.signal }),
+        ]);
         loadingLabel.textContent = "正在启动…";
-        start("#rs-plant", JSON.stringify(config));
+        await startAndWaitForFrame(start, config, backend);
         dismissLoading();
       } catch (error) {
         startup.abort();
