@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Plant UI · WebGPU 遮挡剔除实验</title>
+<style>
+:root{font:16px/1.55 system-ui,sans-serif;color:#dbe7f1;background:#0b1520;color-scheme:dark}
+body{margin:3vh auto;max-width:960px;padding:0 16px} h1{font-size:1.4rem;margin:0 0 12px}
+form{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-bottom:14px}
+input{width:3.2em}input,select,button{font:inherit;border:1px solid #45617b;border-radius:5px;padding:5px 10px;background:#17283a}
+button{color:#0c1825;background:#6bd6c2;border-color:transparent;cursor:pointer;font-weight:600}
+canvas{display:block;max-width:100%;height:auto!important;aspect-ratio:16/9;background:#162332}
+#status{color:#77e2d1}pre{overflow:auto;font-size:13px}small{color:#a3baca}
+</style>
+<h1>Plant UI · WebGPU 遮挡剔除实验</h1>
+<form>
+<label>模型 <select name="scene"><option value="single">原始管件组</option><option value="open">单层平铺</option><option value="dense">多层密集</option><option value="wall">双挡墙</option><option value="panel">房间墙板</option></select></label>
+<label>渲染 <select name="mode"><option value="off">基线</option><option value="depth">添加深度预通道</option><option value="on">深度预通道 + 遮挡剔除</option></select></label>
+<label>配置 <select name="profile"><option value="plain">单采样</option><option value="normal">法线预通道</option><option value="msaa">4× MSAA</option></select></label>
+<label>每边组数 <input type="number" name="side" min="1" max="20" value="8"></label>
+<label>层数 <input type="number" name="layers" min="1" max="32" value="12"></label>
+<button>运行</button><span id="status">正在启动 WebGPU…</span>
+</form>
+<canvas id="viewport" width="960" height="540"></canvas>
+<p id="metrics"></p>
+<p><small>相机沿固定轨迹运动，画布为 960 × 540。原始组只画一次，单层平铺固定一层。其他场景按每边组数和层数复制。法线配置的基线已包含法线预通道。受刷新率限制时可对比 GPU 耗时。</small></p>
+<details><summary>设备与运行记录</summary><pre id="details"></pre></details>
+<script type="module" src="./bench.js"></script>
+</html>
