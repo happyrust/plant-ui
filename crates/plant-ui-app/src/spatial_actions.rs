@@ -26,7 +26,69 @@ pub(super) struct State {
     dirty: bool,
     generation: u64,
     along_retried: bool,
+    along_scene: AlongScene,
 }
+/// 只追踪本轮沿线测量请求显示的根及它们原先可见的实体。
+#[derive(Default)]
+struct AlongScene {
+    roots: HashSet<RefU64>,
+    visible_before: HashSet<RefU64>,
+}
+
+impl AlongScene {
+    fn changes(
+        &mut self,
+        next: HashSet<RefU64>,
+        scopes: &HashMap<RefU64, Vec<RefU64>>,
+        visible: impl Fn(RefU64) -> bool,
+    ) -> (Vec<RefU64>, Vec<RefU64>, Vec<RefU64>) {
+        let mut show = Vec::new();
+        let mut hide = HashSet::new();
+        let mut cancel = Vec::new();
+        let members = |roots: &HashSet<RefU64>| {
+            roots.iter().flat_map(|id| {
+                scopes.get(id).into_iter().flatten().copied().chain(std::iter::once(*id))
+            }).collect::<HashSet<_>>()
+        };
+        let kept = members(&next);
+        for id in self.roots.difference(&next) {
+            if let Some(scope) = scopes.get(id) {
+                hide.extend(scope.iter().copied().filter(|r| {
+                    !kept.contains(r) && !self.visible_before.contains(r)
+                }));
+            } else if !self.visible_before.contains(id) {
+                cancel.push(*id);
+            }
+        }
+        let previous = members(&self.roots);
+        for id in next.difference(&self.roots) {
+            if let Some(scope) = scopes.get(id) {
+                let mut needs_show = false;
+                for &r in scope {
+                    if visible(r) {
+                        if !previous.contains(&r) {
+                            self.visible_before.insert(r);
+                        }
+                    } else {
+                        needs_show = true;
+                    }
+                }
+                if needs_show {
+                    show.push(*id);
+                }
+            } else {
+                if visible(*id) {
+                    self.visible_before.insert(*id);
+                }
+                show.push(*id);
+            }
+        }
+        self.visible_before.retain(|r| kept.contains(r));
+        self.roots = next;
+        (show, hide.into_iter().collect(), cancel)
+    }
+}
+
 impl State {
     pub(super) fn mask_active(&self) -> bool {
         self.mask.is_some()
@@ -301,6 +363,61 @@ impl App {
             self.spatial.dirty = true;
         }
     }
+    fn sync_along_models(&mut self, view: &mut View3d) {
+        let along = &self.vm.room_range.along;
+        let targets: HashMap<_, _> = along.marks().into_iter().filter_map(|(_, _, r)| {
+            let colour = match r.kind.as_str() {
+                "wall" => [48, 132, 194, 49],
+                "above" | "below" => [130, 153, 171, 23],
+                _ => [175, 133, 82, 93],
+            };
+            Some((parse_id(&r.target)?, colour))
+        }).collect();
+        let mut roots: HashSet<_> = targets.keys().copied().collect();
+        if let Some(branch) = along.report.as_ref().and_then(|p| parse_id(&p.branch)) {
+            roots.insert(branch);
+        }
+        let state = &mut self.spatial.along_scene;
+        view.set_clearance_targets(targets);
+        if roots == state.roots {
+            return;
+        }
+        let (show, hide, cancel) = state.changes(roots, &self.model_scopes, |id| {
+            self.tree.pending_direction.get(&id).copied().unwrap_or_else(|| {
+                self.tree.visibility.get(&id).map_or_else(
+                    || self.loaded_models.contains(&id),
+                    |v| v.visible && !v.nothing_rendered(),
+                )
+            })
+        });
+        for id in cancel {
+            if self.model_scope_pending.contains(&id) && self.spatial.readonly.contains(&id) {
+                self.tree.pending_direction.insert(id, false);
+                if let Some(batch) = &mut self.scope_batch {
+                    batch.directions.insert(id, false);
+                }
+            }
+        }
+        if !hide.is_empty() {
+            for &id in &hide {
+                if let Some(direction) = self.tree.pending_direction.get_mut(&id) {
+                    *direction = false;
+                }
+            }
+            self.view3d_commands.push(Cmd::Model(ModelAction::SetVisible {
+                refnos: hide,
+                visible: false,
+            }));
+        }
+        if !show.is_empty() {
+            self.spatial.readonly.extend(show.iter().copied().filter(|id| {
+                !self.model_scopes.contains_key(id) && !self.model_scope_pending.contains(id)
+            }));
+            self.set_model_visibility(show, true);
+            self.spatial.readonly.retain(|id| self.model_scope_pending.contains(id));
+        }
+    }
+
     pub(super) fn sync_spatial_dimensions(&mut self, view: &mut View3d) {
         if !self.state.is_pane_active(Pane::SpatialQuery)
             && (self.vm.room_range.along.job.is_some() || self.vm.room_range.along.report.is_some())
@@ -326,6 +443,7 @@ impl App {
         if !std::mem::take(&mut self.spatial.dirty) {
             return;
         }
+        self.sync_along_models(view);
         // 管道 MBD 单独投影，更新净距或代理盒时只替换空间查询自己的图层。
         let mut batch = DimensionBatch::default();
         let along = &self.vm.room_range.along;
@@ -1060,6 +1178,33 @@ mod tests {
         );
         assert!(initial_query("spatial_refno=bad&spatial_radius=3").is_none());
     }
+    #[test]
+    fn along_changes_keep_shared_meshes_and_restore_only_temporary_objects() {
+        let id = |n| RefU64::from_two_nums(1, n);
+        let mut state = AlongScene::default();
+        let mut scopes = HashMap::from([
+            (id(1), vec![id(2), id(3)]),
+            (id(4), vec![id(4)]),
+            (id(5), vec![id(5), id(4)]),
+        ]);
+        let (show, hide, _) = state.changes(
+            HashSet::from([id(1), id(4), id(6)]), &scopes, |r| r == id(2) || r == id(3),
+        );
+        assert_eq!(HashSet::from_iter(show), HashSet::from([id(4), id(6)]));
+        assert!(hide.is_empty());
+        let (show, hide, cancel) = state.changes(
+            HashSet::from([id(1), id(5)]), &scopes, |r| r != id(5),
+        );
+        assert_eq!(show, [id(5)]);
+        assert!(hide.is_empty());
+        assert_eq!(cancel, [id(6)]);
+        scopes.insert(id(6), vec![id(6)]);
+        let (show, hide, _) = state.changes(HashSet::new(), &scopes, |_| true);
+        assert!(show.is_empty());
+        assert_eq!(HashSet::from_iter(hide), HashSet::from([id(4), id(5)]));
+        assert!(state.visible_before.is_empty());
+    }
+
     #[test]
     fn restored_clearances_are_stale_and_invalid_records_are_rejected() {
         let item = Record {

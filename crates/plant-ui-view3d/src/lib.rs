@@ -441,6 +441,7 @@ pub struct View3d {
     hover_applied: Option<RefU64>,
     /// 当前完整的 X-Ray 目标集；同时匹配模型 refno 与 owner。
     xray: HashSet<RefU64>,
+    clearance_targets: HashMap<RefU64, [u8; 4]>,
     material_dirty: bool,
     /// 每个模型（与它的 owner）的包围盒。只经 [`Self::extend_model_bounds`] / [`Self::remove_bounds`] /
     /// [`Self::clear_bounds`] 改，免得漏翻 `bounds_dirty`。
@@ -620,6 +621,14 @@ impl View3d {
 
     pub fn is_isolated(&self) -> bool {
         self.isolate_restore.is_some()
+    }
+
+    /// 沿线测量单独维护半透明材质，不替换房间或用户的 X-Ray。
+    pub fn set_clearance_targets(&mut self, targets: HashMap<RefU64, [u8; 4]>) {
+        if self.clearance_targets != targets {
+            self.clearance_targets = targets;
+            self.material_dirty = true;
+        }
     }
 
     pub fn model(&mut self, action: ModelAction) {
@@ -1663,6 +1672,7 @@ fn setup(
         hovered: None,
         hover_applied: None,
         xray: HashSet::new(),
+        clearance_targets: HashMap::new(),
         material_dirty: false,
         bounds: HashMap::new(),
         scene_aabb: None,
@@ -3469,6 +3479,17 @@ fn apply_materials(
             mesh.refno,
             mesh.owner,
         );
+        // 保留网格身份和原材质，切段或退出后由同一套材质缓存自动复原。
+        let mut tinted;
+        let mesh = if let Some(&colour) = view.clearance_targets.get(&mesh.refno)
+            .or_else(|| view.clearance_targets.get(&mesh.owner))
+        {
+            tinted = mesh.clone();
+            tinted.colour = colour;
+            &tinted
+        } else {
+            mesh
+        };
         look_materials
             .resolve(look, mesh, state, &mut assets)
             .attach(entity, pbr, sgl_material, &mut commands);
@@ -3801,6 +3822,7 @@ pub(crate) fn blank_view() -> View3d {
         hovered: None,
         hover_applied: None,
         xray: HashSet::new(),
+        clearance_targets: HashMap::new(),
         material_dirty: false,
         bounds: HashMap::new(),
         scene_aabb: None,
@@ -6638,6 +6660,32 @@ mod tests {
         view.set_selection(vec![a], Some(b));
         assert_eq!(view.primary, None, "主选中不在集内按没有算");
         assert_eq!(view.selected, HashSet::from([a]));
+    }
+
+    #[test]
+    fn along_tint_distinguishes_slab_and_wall_and_leaves_room_xray_intact() {
+        let wall = RefU64::from(42);
+        let slab = RefU64::from(43);
+        let pipe = RefU64::from(44);
+        let mut view = pbr_view();
+        view.xray.insert(RefU64::from(90));
+        let mut app = materials_app(view);
+        let a = spawn_model_mesh(&mut app, wall, wall, "WALL");
+        let b = spawn_model_mesh(&mut app, slab, slab, "FLOOR");
+        let c = spawn_model_mesh(&mut app, pipe, pipe, "PIPE");
+        app.update();
+        let original = [a, b, c].map(|e| standard_material_of(&app, e));
+        app.world_mut().resource_mut::<View3d>().set_clearance_targets(HashMap::from([
+            (wall, [48, 132, 194, 49]), (slab, [130, 153, 171, 23]),
+        ]));
+        app.update();
+        assert_ne!(standard_material_of(&app, a), original[0]);
+        assert_ne!(standard_material_of(&app, b), original[1]);
+        assert_eq!(standard_material_of(&app, c), original[2]);
+        app.world_mut().resource_mut::<View3d>().set_clearance_targets(HashMap::new());
+        app.update();
+        assert_eq!([a, b, c].map(|e| standard_material_of(&app, e)), original);
+        assert!(app.world().resource::<View3d>().xray.contains(&RefU64::from(90)));
     }
 
     /// 房间 X-Ray 压过选中：PBR 外观下换成 `XRayMaterial` 那枚；撤掉 X-Ray 回到高亮，再取消回常态。

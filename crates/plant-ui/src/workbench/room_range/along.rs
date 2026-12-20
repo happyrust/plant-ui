@@ -240,13 +240,7 @@ impl Panel {
         {
             ui.weak(row.detail());
         }
-        let mut ids: Vec<_> = p
-            .segments
-            .iter()
-            .flat_map(|s| s.readings.iter())
-            .filter(|r| a.visible(r))
-            .filter_map(|r| parse_id(&r.target))
-            .collect();
+        let mut ids: Vec<_> = a.scene_targets().into_iter().collect();
         let Some(branch) = parse_id(&p.branch) else {
             return true;
         };
