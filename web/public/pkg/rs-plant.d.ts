@@ -1,69 +1,14 @@
-/* tslint:disable */
-/* eslint-disable */
+import type { InitInput, InitOutput as WebGlOutput } from "./rs-plant-webgl2.js";
+import type { InitOutput as WebGpuOutput } from "./rs-plant-webgpu.js";
 
-export function preload_font(bytes: Uint8Array | number[]): void;
-
-export function start(canvas: string, config_json: string): void;
-
-export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
-
-export interface InitOutput {
-    readonly memory: WebAssembly.Memory;
-    readonly ring_core_0_17_14__bn_mul_mont: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
-    readonly preload_font: (a: number, b: number) => void;
-    readonly start: (a: number, b: number, c: number, d: number) => [number, number];
-    readonly main: (a: number, b: number) => number;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___js_sys_94ba95a7334e43f7___Array__web_sys_af9f5c0648ebce0f___features__gen_ResizeObserver__ResizeObserver______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___js_sys_94ba95a7334e43f7___Function_fn_wasm_bindgen_d1b093caf3047a4d___JsValue_____wasm_bindgen_d1b093caf3047a4d___sys__Undefined___js_sys_94ba95a7334e43f7___Function_fn_wasm_bindgen_d1b093caf3047a4d___JsValue_____wasm_bindgen_d1b093caf3047a4d___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___wasm_bindgen_d1b093caf3047a4d___JsValue__core_6c1206e26a8948b0___result__Result_____wasm_bindgen_d1b093caf3047a4d___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___js_sys_94ba95a7334e43f7___Array______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___wasm_bindgen_d1b093caf3047a4d___JsValue______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___wasm_bindgen_d1b093caf3047a4d___JsValue______true__1_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_CloseEvent__CloseEvent______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_FocusEvent__FocusEvent______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_FocusEvent__FocusEvent______true__12: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_FocusEvent__FocusEvent______true__14: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_FocusEvent__FocusEvent______true__17: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_FocusEvent__FocusEvent______true__18: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_FocusEvent__FocusEvent______true__20: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_InputEvent__InputEvent______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_InputEvent__InputEvent______true__10: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_InputEvent__InputEvent______true__13: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_InputEvent__InputEvent______true__19: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_MessageEvent__MessageEvent______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke___web_sys_af9f5c0648ebce0f___features__gen_MessageEvent__MessageEvent______true__1_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke_______true_: (a: number, b: number) => void;
-    readonly wasm_bindgen_d1b093caf3047a4d___convert__closures_____invoke_______true__1_: (a: number, b: number) => void;
-    readonly __wbindgen_malloc_command_export: (a: number, b: number) => number;
-    readonly __wbindgen_realloc_command_export: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_free_command_export: (a: number, b: number, c: number) => void;
-    readonly __externref_table_alloc_command_export: () => number;
-    readonly __wbindgen_externrefs: WebAssembly.Table;
-    readonly __wbindgen_exn_store_command_export: (a: number) => void;
-    readonly __externref_drop_slice_command_export: (a: number, b: number) => void;
-    readonly __wbindgen_destroy_closure_command_export: (a: number, b: number) => void;
-    readonly __externref_table_dealloc_command_export: (a: number) => void;
-    readonly __wbindgen_start: () => void;
-}
-
-export type SyncInitInput = BufferSource | WebAssembly.Module;
-
-/**
- * Instantiates the given `module`, which can either be bytes or
- * a precompiled `WebAssembly.Module`.
- *
- * @param {{ module: SyncInitInput }} module - Passing `SyncInitInput` directly is deprecated.
- *
- * @returns {InitOutput}
- */
-export function initSync(module: { module: SyncInitInput } | SyncInitInput): InitOutput;
-
-/**
- * If `module_or_path` is {RequestInfo} or {URL}, makes a request and
- * for everything else, calls `WebAssembly.instantiate` directly.
- *
- * @param {{ module_or_path: InitInput | Promise<InitInput> }} module_or_path - Passing `InitInput` directly is deprecated.
- *
- * @returns {Promise<InitOutput>}
- */
-export default function __wbg_init (module_or_path?: { module_or_path: InitInput | Promise<InitInput> } | InitInput | Promise<InitInput>): Promise<InitOutput>;
+export { start, preload_font, initSync } from "./rs-plant-webgl2.js";
+export type { InitInput, SyncInitInput } from "./rs-plant-webgl2.js";
+export type InitOutput = WebGlOutput | WebGpuOutput;
+declare function init(input?: undefined): Promise<InitOutput>;
+declare function init(input: { module_or_path: InitInput | Promise<InitInput> } | InitInput | Promise<InitInput>): Promise<WebGlOutput>;
+export default init;
+export function initRenderer(options?: {
+    loadWasm?: (url: URL) => Promise<Response>;
+    forceWebGl2?: boolean;
+    signal?: AbortSignal;
+}): Promise<"webgl2" | "webgpu">;
