@@ -260,6 +260,14 @@ impl Along {
             .position(|p| p.0 == r.kind)
             .is_some_and(|i| self.filters[i])
     }
+    /// 按显示模式收集测量对象。合并文字或避让折叠不应撤下任一目标实体。
+    pub fn scene_targets(&self) -> std::collections::HashSet<RefU64> {
+        self.marks()
+            .into_iter()
+            .filter_map(|(_, _, reading)| parse_id(&reading.target))
+            .collect()
+    }
+
     pub fn text(&self, i: usize, j: usize, r: &Reading) -> String {
         let active = self.hover == Some((i, j)) || self.focus == Some(Mark(i, j));
         let incomplete = self
@@ -369,8 +377,13 @@ mod tests {
             a.marks().iter().map(|(i, _, _)| *i).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
+        let target = |n| RefU64::from_two_nums(4, n);
+        assert_eq!(a.scene_targets(), std::collections::HashSet::from([target(1), target(2)]));
         a.mode = Mode::Current;
+        a.current = 2;
+        assert_eq!(a.scene_targets(), std::collections::HashSet::from([target(2)]));
         a.current = 1;
+        assert_eq!(a.scene_targets(), std::collections::HashSet::from([target(1)]));
         assert_eq!(a.marks().len(), 1);
         a.mode = Mode::All;
         assert_eq!(a.marks().len(), 4);
@@ -379,7 +392,12 @@ mod tests {
         assert_eq!(a.marks().len(), 4);
         a.filters[0] = false;
         assert!(a.marks().is_empty());
+        assert!(a.scene_targets().is_empty());
+        a.filters[0] = true;
+        a.report.as_mut().unwrap().segments[2].readings[0].pending = true;
+        assert!(a.scene_targets().contains(&target(2)));
         a.clear();
+        assert!(a.scene_targets().is_empty());
         assert!(a.report.is_none());
     }
     #[test]
