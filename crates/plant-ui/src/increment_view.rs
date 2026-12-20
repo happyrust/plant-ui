@@ -432,6 +432,10 @@ impl State {
     }
 
     pub(crate) fn wants_list_space(&self, vm: &Vm, expanded: bool) -> bool {
+        // 修改条件会立即作废旧请求。保留编辑时的底栏高度，避免输入框在敲字时跳走。
+        if self.editing {
+            return expanded;
+        }
         // 换页、重新配对或切换查看方式时，沿用当前高度直到拿到最终结果。
         let Some(q) = &self.request else {
             return self.run_node_query && expanded;
@@ -1921,5 +1925,20 @@ mod tests {
         assert_eq!(next.view, View::Saves);
         assert_eq!(next.window, Window::All);
         assert!(next.continuation.is_none());
+    }
+    #[test]
+    fn editing_filters_preserves_dock_height_even_after_dropping_the_old_query() {
+        let mut vm = Vm::default();
+        let mut state = State::default();
+        state.test_loaded_page(&mut vm);
+        assert!(state.wants_list_space(&vm, false));
+        state.editing = true;
+        state.request = None;
+        state.name_contains = "LNR".into();
+        assert!(state.wants_list_space(&vm, true));
+        assert!(!state.wants_list_space(&vm, false));
+        state.submit(&vm, None, 0, &mut vec![]);
+        assert!(!state.editing);
+        assert!(state.wants_list_space(&vm, true));
     }
 }
