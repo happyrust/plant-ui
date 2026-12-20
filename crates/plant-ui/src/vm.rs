@@ -228,6 +228,8 @@ pub struct WorkbenchVm {
     /// 选中元素的房间归属（右键「查看所属房间」子菜单与「房间」页签共用），
     /// 随 `selection.primary` 与属性同拍预取。
     pub rooms: RoomVm,
+    /// 房间归属编辑的异步预检与只读数据独立。键包括构件及可确认的原房间。
+    pub room_edit_access: RoomEditAccess,
     /// 「房间」页签聚焦房间的详情，预览或进入房间后由宿主填。
     pub room_detail: RoomDetailVm,
     /// 「房间树」面板（plant3d-web「房间」页签移植）：在册房间平铺一层，展开一间房是服务端聚合的
@@ -1421,6 +1423,16 @@ pub enum TruncationVm {
     Unavailable(String),
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RoomEditAccess {
+    pub checks: std::collections::BTreeMap<Vec<RefU64>, Option<Result<(), String>>>,
+}
+impl RoomEditAccess {
+    pub fn allows(&self, scope: &[RefU64]) -> bool {
+        matches!(self.checks.get(scope), Some(Some(Ok(()))))
+    }
+}
+
 /// 一个元素的房间归属数据。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RoomsDataVm {
@@ -1439,7 +1451,9 @@ pub struct RoomRelationVm {
     /// 如 `1RX-R301`；算不出时不显示。
     pub room_code: Option<String>,
     /// 归属经由的面板。
-    pub panel: RefU64,
+    pub panel: Option<RefU64>,
+    pub holder: Option<RefU64>,
+    pub assignment_status: Option<String>,
     /// 0-8，越大归属越强。老边没有强度时为 None，显示为空、不显示 0。
     pub inside_count: Option<u8>,
     pub center_dist: Option<f32>,
@@ -1741,7 +1755,7 @@ mod tests {
             room: Some(r(9)),
             room_num: "R512".into(),
             room_code: None,
-            panel: r(8),
+            panel: Some(r(8)), holder:None, assignment_status:None,
             inside_count: Some(8),
             center_dist: None,
             via_member: false,

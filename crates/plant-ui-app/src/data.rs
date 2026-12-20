@@ -207,6 +207,18 @@ pub enum Req {
     },
     /// 清单先交付，计数慢或不可用时仍可使用检索与定位。
     RoomsOverview { epoch: u64 },
+    RoomEditAccess(u64, Vec<RefU64>),
+    Assignment(crate::room_assignment::Job),
+    BrowserContents {
+        epoch: u64,
+        row: plant_ui::room_browser::Row,
+        version: Option<String>,
+    },
+    BrowserReport {
+        epoch: u64,
+        rows: Vec<plant_ui::room_browser::Row>,
+        version: Option<String>,
+    },
     /// 全部在册 PANEL → 所属房间（230 行级，轻）。右键菜单靠它认出「这一行是房间」，
     /// 一次取回放进 Vm，之后纯内存判定。
     PanelRooms,
@@ -496,6 +508,7 @@ pub enum Req {
         serial: u64,
         job: Box<plant_ui::room_range::Search>,
     },
+    SpatialAlong { epoch: u64, job: plant_ui::branch_structure::Job },
     SpatialMeasure {
         epoch: u64,
         source: RefU64,
@@ -608,6 +621,22 @@ pub enum Evt {
     RoomsOverview {
         epoch: u64,
         result: anyhow::Result<crate::room_catalog::Listing>,
+    },
+    RoomEditAccess(u64, Vec<RefU64>, Result<(), String>),
+    Assignment(u64, Result<serde_json::Value,String>),
+    BrowserContents {
+        epoch: u64,
+        room: RefU64,
+        result: anyhow::Result<plant_ui::room_browser::Contents>,
+    },
+    BrowserProgress {
+        epoch: u64,
+        done: usize,
+        total: usize,
+    },
+    BrowserReport {
+        epoch: u64,
+        result: Result<crate::room_export::Report, (String, anyhow::Error)>,
     },
     RoomOverviewCounts {
         epoch: u64,
@@ -803,6 +832,7 @@ pub enum Evt {
         serial: u64,
         result: Result<plant_ui::room_range::Response, String>,
     },
+    SpatialAlong { epoch: u64, result: Result<plant_ui::branch_structure::Page, String> },
     SpatialMeasure {
         epoch: u64,
         result: Result<plant_ui::room_range::Measurement, String>,
@@ -1243,7 +1273,11 @@ fn membership_row(
     let parse_refno = |field: &str, raw: &str| {
         RefU64::from_str(raw).map_err(|_| format!("{field} `{raw}` 不是 refno"))
     };
-    let panel = parse_refno("panel", row.panel.as_deref().ok_or("缺 panel")?)?;
+    let panel=match row.panel.as_deref(){
+        Some(s)=>Some(parse_refno("panel",s)?),
+        None if matches!(row.assignment_status.as_deref(),Some("confirmed"|"pending"|"invalid")) && row.room.is_some()=>None,
+        _=>return Err("缺 panel".into()),
+    };
     let room = row
         .room
         .as_deref()
@@ -1251,6 +1285,8 @@ fn membership_row(
         .transpose()?;
     let room_num = row.room_num.clone().ok_or("缺 room_num")?;
     Ok(plant_ui_data::room::RoomRelation {
+        assignment_status:row.assignment_status.clone(),
+        holder:row.holder.as_deref().map(|s|parse_refno("holder",s)).transpose()?,
         room,
         room_num,
         room_code: row.room_code.clone(),
@@ -1361,6 +1397,101 @@ async fn handle_read(
                 room,
                 result,
             });
+        }
+        Req::RoomEditAccess(epoch, ids) => {
+            let result=if face.kind()==ReadFaceKind::Service && !ids.is_empty() {
+                let identity=crate::spatial_api::Identity{project:scope.project,mdb:scope.mdb,namespace:scope.ns};
+                crate::site_access::check_room_edit(&ids,&identity).await.map_err(|e|e.to_string())
+            }else{Err("请连接支持房间纠正的模型服务".into())};
+            let _=evt_tx.send(Evt::RoomEditAccess(epoch,ids,result));
+        }
+        Req::Assignment(job) => {
+            let seq=job.seq;
+            let result=if face.kind()!=ReadFaceKind::Service {
+                Err("直连库仅提供自动计算归属。请连接启用人工纠正的模型服务。".to_owned())
+            } else {
+                crate::room_assignment::send(job,crate::spatial_api::Identity{project:scope.project,mdb:scope.mdb,namespace:scope.ns}).await.map_err(|e|format!("{e:#}"))
+            };
+            let _=evt_tx.send(Evt::Assignment(seq,result));
+        }
+        Req::BrowserContents {
+            epoch,
+            row,
+            version,
+        } => {
+            let identity = crate::spatial_api::Identity {
+                project: scope.project,
+                mdb: scope.mdb,
+                namespace: scope.ns,
+            };
+            let base = crate::model_update_api::base_url();
+            let result = crate::room_contents::fetch(
+                &row,
+                &base,
+                &identity,
+                version.as_deref(),
+                face.kind() == ReadFaceKind::Service,
+            )
+            .await;
+            let _ = evt_tx.send(Evt::BrowserContents {
+                epoch,
+                room: row.room,
+                result,
+            });
+        }
+        Req::BrowserReport {
+            epoch,
+            rows,
+            version,
+        } => {
+            let identity = crate::spatial_api::Identity {
+                project: scope.project,
+                mdb: scope.mdb,
+                namespace: scope.ns,
+            };
+            let base = crate::model_update_api::base_url();
+            let total = rows.len();
+            let service = face.kind() == ReadFaceKind::Service;
+            let mut loaded = Vec::with_capacity(total);
+            let (export_base,export_identity,export_version)=(base.clone(),identity.clone(),version.clone());
+            let tasks = rows.clone();
+            let mut jobs = futures::stream::iter(tasks.into_iter().map(move |row| {
+                let base = export_base.clone();
+                let identity = export_identity.clone();
+                let version = export_version.clone();
+                async move {
+                    crate::room_contents::fetch(&row, &base, &identity, version.as_deref(), service)
+                        .await
+                }
+            }))
+            .buffered(4);
+            let mut failed = None;
+            while let Some(value) = jobs.next().await {
+                match value {
+                    Ok(value) => loaded.push(value),
+                    Err(error) => {
+                        let r = &rows[loaded.len()];
+                        failed = Some((format!("{} {}", r.room_num, r.room.to_e3d_id()), error));
+                        break;
+                    }
+                }
+                let _ = evt_tx.send(Evt::BrowserProgress {
+                    epoch,
+                    done: loaded.len(),
+                    total,
+                });
+                ctx.request_repaint();
+            }
+            if failed.is_none() && let Some(rev)=version.as_deref().and_then(|v|crate::room_catalog::split_version(v).1)
+                && let Err(error)=crate::room_assignment::verify_revision(identity,rev).await{
+                failed=Some(("归属版本已变化".into(),error));
+            }
+            drop(jobs);
+            let result = match failed {
+                Some(e) => Err(e),
+                None => Ok(crate::room_export::Report { rows, loaded }),
+            };
+            let _ = evt_tx.send(Evt::BrowserReport { epoch, result });
         }
         Req::RoomsOverview { epoch } => {
             if face.kind() == ReadFaceKind::Service {
@@ -1912,6 +2043,11 @@ async fn handle_read(
             )
             .await;
             let _ = evt_tx.send(Evt::DeploymentRoom { room, result });
+        }
+        Req::SpatialAlong { epoch, job } => {
+            let identity = crate::spatial_api::Identity { project:scope.project, mdb:scope.mdb, namespace:scope.ns };
+            let result = crate::spatial_api::along(&crate::model_update_api::base_url(), &identity, job).await;
+            let _ = evt_tx.send(Evt::SpatialAlong { epoch, result });
         }
         Req::SpatialMeasure { epoch, source, target } => {
             let identity = crate::spatial_api::Identity {
@@ -2727,6 +2863,7 @@ mod tests {
 
         fn row() -> ElementRoomMembership {
             ElementRoomMembership {
+                assignment_status:None,holder:None,
                 room: Some("24381_1001".into()),
                 room_num: Some("R512".into()),
                 room_code: Some("1RX-R512".into()),
@@ -2755,7 +2892,7 @@ mod tests {
             room: row.room.map(|room| RefU64::from_str(&room).unwrap()),
             room_num: row.room_num.unwrap(),
             room_code: row.room_code,
-            panel: RefU64::from_str(&row.panel.unwrap()).unwrap(),
+            panel: Some(RefU64::from_str(&row.panel.unwrap()).unwrap()), holder:None, assignment_status:None,
             inside_count: row.inside_count,
             center_dist: row.center_dist,
             via_member: row.via_member,

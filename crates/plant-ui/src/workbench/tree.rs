@@ -1464,7 +1464,7 @@ mod tests {
             room: Some(RefU64(1)),
             room_num: "R512".into(),
             room_code: None,
-            panel: RefU64(2),
+            panel: Some(RefU64(2)), holder:None, assignment_status:None,
             inside_count: Some(8),
             center_dist: None,
             via_member: false,

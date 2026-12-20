@@ -275,6 +275,7 @@ pub struct PublishRequest {
     pub delete_refnos: Vec<String>,
     pub reviewed_delete_refnos: Vec<String>,
     pub preview_targets: Option<Vec<TargetSession>>,
+    pub room_assignment_revision:Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -542,6 +543,10 @@ impl State {
         let guard = self.preview_guard.as_ref().filter(|g| g.matches(&request));
         if self.preview_blocked(&request).is_some() {
             return None;
+        }
+        if self.preview_request.as_ref()==Some(&request)
+            && let PreviewStatus::Ready(data)=&self.preview_status {
+            request.room_assignment_revision=data.increment.as_ref().and_then(|v|v.room_assignments.as_ref()).map(|r|r.revision.clone());
         }
         request.preview_targets = guard.map(|g| g.targets.clone());
         request.reviewed_delete_refnos = self

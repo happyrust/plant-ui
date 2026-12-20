@@ -36,7 +36,9 @@ mod queue_schedule;
 mod read_face;
 mod deployment_preview;
 mod room_tree_actions;
+mod room_assignment;
 mod room_catalog;
+mod room_contents;
 mod write_preview;
 mod site_access;
 mod room_export;
@@ -1747,6 +1749,8 @@ struct App {
     /// 房间浏览器的全表数据（重查询，只在打开浮窗 / 手动刷新时拉）。
     rooms_overview: RoomBrowserVm,
     room_catalog: room_catalog::Requests,
+    room_access: room_assignment::Access,
+    assignment: room_assignment::Editor,
     room_browser_state: RoomBrowserState,
     room_export: room_export::Export,
     pairing: site_access::Pairing,
@@ -3095,6 +3099,8 @@ impl App {
             model_update_state: ModelUpdateState::default(),
             rooms_overview: RoomBrowserVm::default(),
             room_catalog: Default::default(),
+            room_access: Default::default(),
+            assignment: Default::default(),
             room_browser_state: RoomBrowserState::default(),
             room_export: Default::default(),
             pairing: Default::default(),
@@ -3348,6 +3354,7 @@ impl App {
                     self.panel_rooms.clear();
                     let _ = self.bridge.req.send(data::Req::PanelRooms);
                     if self.room_browser_state.open {
+                        self.room_browser_state.reset_contents();
                         self.room_catalog.begin(&mut self.rooms_overview, &self.bridge.req);
                     }
                     // 换面之后的重装（ADR-0026 热切，计划 §5.3）：清场前的快照到这儿才
@@ -3712,6 +3719,7 @@ impl App {
                         self.rebuild_room_tree();
                     }
                 }
+                data::Evt::SpatialAlong { epoch, result } => self.accept_along(epoch,result),
                 data::Evt::SpatialMeasure { epoch, result } => self.accept_measurement(epoch, result),
                 data::Evt::SpatialRange { serial, result } => {
                     self.vm.room_range.receive(serial, result);
@@ -3748,6 +3756,58 @@ impl App {
                                 let message = room_catalog::failure(&error);
                                 self.logs.error(&mut self.vm.logs, "房间总览查询失败", &error, None);
                                 self.rooms_overview.fail(message);
+                            }
+                        }
+                    }
+                }
+                data::Evt::RoomEditAccess(epoch,ids,result)=>{
+                    self.room_access.receive(&mut self.vm.room_edit_access,epoch,ids,result);
+                }
+                data::Evt::Assignment(seq,result)=>{
+                    if self.assignment.receive(seq,result) {
+                        self.room_browser_state.reset_contents();
+                        self.room_browser_state.export_finished("房间归属已变更，正在重新读取".into());
+                        self.room_catalog.begin(&mut self.rooms_overview,&self.bridge.req);
+                        self.room_tree_load(true);
+                        self.vm.room_detail=Default::default();
+                        if let Some(id)=self.vm.selection.primary(){self.refetch_rooms(id);}
+                    }
+                }
+                data::Evt::BrowserContents {
+                    epoch,
+                    room,
+                    result,
+                } => {
+                    if self.vm.data_source_ok && self.room_catalog.accepts(epoch) {
+                        let result = result.map(std::sync::Arc::new).map_err(|error| {
+                            self.logs
+                                .error(&mut self.vm.logs, "房间明细读取失败", &error, None);
+                            "未能取齐房间明细，请刷新清单或重试".to_string()
+                        });
+                        self.room_browser_state.receive_contents(room, result);
+                    }
+                }
+                data::Evt::BrowserProgress { epoch, done, total } => {
+                    if self.room_catalog.accepts(epoch) {
+                        self.room_browser_state
+                            .export_progress(format!("已读取 {done} / {total} 间"));
+                    }
+                }
+                data::Evt::BrowserReport { epoch, result } => {
+                    if self.vm.data_source_ok && self.room_catalog.accepts(epoch) {
+                        match result {
+                            Ok(report) => {
+                                if let Some(message) = self.room_export.start(&self.vm.project, report, ctx)
+                                {
+                                    self.room_browser_state.export_finished(message);
+                                }
+                            }
+                            Err((room, error)) => {
+                                self.logs
+                                    .error(&mut self.vm.logs, "房间明细导出失败", &error, None);
+                                self.room_browser_state.export_finished(format!(
+                                    "{room} 明细未取齐，已中止导出，请刷新后重试"
+                                ));
                             }
                         }
                     }
@@ -6319,9 +6379,50 @@ impl App {
                 Cmd::ToggleDock(side) => self.state.toggle_dock(side),
                 Cmd::ToggleFocusView => self.state.toggle_focus(),
                 Cmd::ResetWorkbenchLayout => self.state.reset_layout(),
+                Cmd::CheckRoomEdit(ids) => {
+                    self.room_access.request(&mut self.vm.room_edit_access,ids,&self.bridge.req);
+                    ctx.request_repaint_after(std::time::Duration::from_secs(31));
+                }
+                Cmd::EditViewedRoom(ids) => {
+                    if self.room_access.valid(&self.vm.room_edit_access,&ids,self.vm.selection.primary()) {
+                        self.assignment.open(vec![ids[0]],ids.get(1).copied(),&self.bridge.req);
+                    }
+                }
+                Cmd::EditRoomAssignments(ids,room)=>self.assignment.open(ids,room,&self.bridge.req),
+                Cmd::RoomAssignmentHistory=>self.assignment.history(0,&self.bridge.req),
+                Cmd::InspectRoom(row) => {
+                    let (epoch, version) = self.room_catalog.stamp();
+                    let room = row.room;
+                    if self
+                        .bridge
+                        .req
+                        .send(data::Req::BrowserContents {
+                            epoch,
+                            row,
+                            version,
+                        })
+                        .is_err()
+                    {
+                        self.room_browser_state
+                            .receive_contents(room, Err("数据连接已断开".into()));
+                    }
+                }
                 Cmd::ExportRooms(rows) => {
-                    if let Some(message) = self.room_export.start(&self.vm.project, rows, ctx) {
-                        self.room_browser_state.export_finished(message);
+                    let (epoch, version) = self.room_catalog.stamp();
+                    self.room_browser_state
+                        .export_progress(format!("正在读取 {} 间房的构件…", rows.len()));
+                    if self
+                        .bridge
+                        .req
+                        .send(data::Req::BrowserReport {
+                            epoch,
+                            rows,
+                            version,
+                        })
+                        .is_err()
+                    {
+                        self.room_browser_state
+                            .export_finished("连接不可用，未导出".into());
                     }
                 }
                 Cmd::OpenRoomBrowser => {
@@ -6331,7 +6432,8 @@ impl App {
                         if matches!(self.vm.tree, TreeVm::Failed(_)) {
                             self.reconnect();
                         }
-                    } else if !self.rooms_overview.loading() {
+                    } else if !self.rooms_overview.loading() && !self.room_browser_state.is_exporting() {
+                        self.room_browser_state.reset_contents();
                         self.room_catalog.begin(&mut self.rooms_overview, &self.bridge.req);
                     }
                 }
@@ -8253,6 +8355,7 @@ impl App {
     /// 只问构件的房间归属。每问一次序号加一，回包靠它认出是不是最后一次问的。类型从模型树上取
     /// （树还没展开到它时为 `None`），库供数靠它拒层级容器。
     fn ask_rooms(&mut self, refno: RefU64) {
+        self.room_access.clear(&mut self.vm.room_edit_access);
         self.vm.rooms.begin_query();
         self.rooms_seq += 1;
         let _ = self.bridge.req.send(data::Req::ElementRooms {
@@ -9226,7 +9329,11 @@ impl App {
         self.pbs_tree_reset();
         // 立即清空旧库的房间总览。窗口开着时由 Ready 发起查询。
         self.reset_write_preview();
+        self.room_access.clear(&mut self.vm.room_edit_access);
+        self.assignment.invalidate();
         self.room_catalog.reset();
+        self.room_browser_state.export_finished(String::new());
+        self.room_browser_state.reset_contents();
         self.room_browser_state.clear_query();
         self.rooms_overview = RoomBrowserVm::Idle;
         if self.room_browser_state.open {
@@ -13639,6 +13746,8 @@ fn build_rooms(refno: RefU64, relations: Vec<plant_ui_data::room::RoomRelation>)
                 room_num: r.room_num,
                 room_code: r.room_code,
                 panel: r.panel,
+                holder:r.holder,
+                assignment_status:r.assignment_status,
                 inside_count: r.inside_count,
                 center_dist: r.center_dist,
                 via_member: r.via_member,
@@ -13832,6 +13941,7 @@ impl App {
 
 impl App {
     fn ui(&mut self, ui: &mut egui::Ui) {
+        self.room_access.sync(&mut self.vm.room_edit_access, self.vm.selection.primary());
         if self
             .camera_move
             .is_some_and(|(_, deadline)| deadline.is_some_and(|t| Instant::now() >= t))
@@ -13871,7 +13981,8 @@ impl App {
             .shortcuts
             .clone_from(&self.settings_state.saved.shortcuts);
         self.vm.hole_picking = self.hole_pick.is_some();
-        self.vm.shortcuts_blocked = self.mutation.is_some()
+        self.vm.shortcuts_blocked = self.assignment.is_open()
+            || self.mutation.is_some()
             || self.settings_state.open
             || self.project_picker_state.open
             || self.room_browser_state.open
@@ -14026,6 +14137,7 @@ impl App {
         if let Some(message) = self.room_export.poll() {
             self.room_browser_state.export_finished(message);
         }
+        self.assignment.show(ui.ctx(), &t.room_form(), d, &self.bridge.req);
         cmds.extend(room_browser::show(
             ui.ctx(),
             &t,

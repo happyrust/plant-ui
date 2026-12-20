@@ -89,8 +89,22 @@ fn counts_path(identity: &Identity) -> String {
 /// `GET /api/v1/spatial/rooms/{a_b}/tree?tubes=1[&unit=a_b | &other_noun=NOUN]` 的路径。
 /// 路径里的房间 refno 用 `a_b`（下划线形态，URL 安全），选择器里的单元 refno 同。
 pub fn room_tree_path(identity: &Identity, room: RefU64, only: Option<&LeafSelector>) -> String {
+    tree_path(identity, room, only, true)
+}
+
+/// 房间浏览器仅列可独立定位的构件。隐式管段没有独立参考号，仍由房间树展示。
+pub(crate) fn member_tree_path(identity: &Identity, room: RefU64) -> String {
+    tree_path(identity, room, None, false)
+}
+
+fn tree_path(
+    identity: &Identity,
+    room: RefU64,
+    only: Option<&LeafSelector>,
+    tubes: bool,
+) -> String {
     let mut pairs = identity.query();
-    pairs.push(("tubes", "1".to_owned()));
+    pairs.push(("tubes", if tubes { "1" } else { "0" }.to_owned()));
     match only {
         Some(LeafSelector::Unit(unit)) => pairs.push(("unit", unit.to_string())),
         Some(LeafSelector::OtherNoun(noun)) => {
@@ -104,7 +118,6 @@ pub fn room_tree_path(identity: &Identity, room: RefU64, only: Option<&LeafSelec
         query_string(&pairs)
     )
 }
-
 /// 在册房间清单 + 房间体制状态。
 pub async fn rooms(base: &str, identity: &Identity) -> Result<RoomsResponse, SpatialError> {
     model_update_api::get::<RoomsResponse>(base, &rooms_path(identity))
@@ -158,6 +171,7 @@ pub async fn overview_then_count(
     if matches!(&list, Err(SpatialError::Unsupported(_))) {
         return list_then_count(base, identity, |r| {
             publish(r.map(|registry| Overview {
+                assignment_revision:None,
                 registry,
                 details: Default::default(),
             }))
@@ -1017,4 +1031,42 @@ mod range_tests {
             m.distance_mm
         );
     }
+}
+
+pub async fn along(
+    base: &str,
+    identity: &Identity,
+    job: plant_ui::branch_structure::Job,
+) -> Result<plant_ui::branch_structure::Page, String> {
+    if job.snapshot.is_none()
+        && model_update_api::model_capabilities(base).branch_structure_clearance != Some(true)
+    {
+        let health = model_update_api::service_health(base)
+            .await
+            .map_err(|e| format!("无法核对模型服务能力。{e:#}"))?;
+        if health.capabilities.branch_structure_clearance != Some(true) {
+            return Err("当前服务不支持沿线自动测量，请升级后端".into());
+        }
+    }
+    let mut body = serde_json::json!({
+        "source_refno":job.source.to_slash_string(),"radius_mm":job.radius,"angle_deg":job.angle,
+        "phase":if job.snapshot.is_some(){"exact"}else{"preview"},"snapshot":job.snapshot,"offset":job.offset
+    });
+    for (key, value) in [
+        ("mdb", &identity.mdb),
+        ("project", &identity.project),
+        ("namespace", &identity.namespace),
+    ] {
+        if !value.is_empty() {
+            body[key] = serde_json::Value::String(value.clone());
+        }
+    }
+    model_update_api::post(
+        base,
+        "/api/v1/spatial/branch-structure-clearance",
+        body.to_string(),
+        std::time::Duration::from_secs(90),
+    )
+    .await
+    .map_err(|e| format!("沿线测量失败，请确认模型服务支持该功能。{e:#}"))
 }

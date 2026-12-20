@@ -508,6 +508,8 @@ pub struct PbsIntegrityHealth {
 /// 前端使用的服务能力，未声明或格式不符时退回兼容路径。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct HealthCapabilities {
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub branch_structure_clearance: Option<bool>,
     /// 批量形 `model/records` 一发最多带几个根（spec §4.5.2）。没声明、`null`、不是整数
     /// → `None` = 这个后端不打包。字面值宽松：一个声明格写坏了不该让整份 `/health` 解析失败。
     #[serde(default, deserialize_with = "lenient_u64")]

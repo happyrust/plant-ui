@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
 use anyhow::Result;
+#[path="room_browser.rs"]
+mod browser;
+pub use browser::{browser_groups,BrowserGroup};
 
 /// 元素对一间房的一条归属（同房多面板已归并成最强一条）。
 #[derive(Debug, Clone, PartialEq)]
@@ -25,7 +28,9 @@ pub struct RoomRelation {
     /// 房间名解析不出前缀或房号长度算不出时为 `None`。
     pub room_code: Option<String>,
     /// 归属经由的面板（该房间下最强的那条边）。
-    pub panel: RefU64,
+    pub panel: Option<RefU64>,
+    pub holder: Option<RefU64>,
+    pub assignment_status: Option<String>,
     /// 元素 AABB 八顶点落在面板内的个数（0-8），主排序键。老边没有这一格时为 `None`（两种供数都是，
     /// 照实显示为空，不补 0）。
     pub inside_count: Option<u8>,
@@ -327,7 +332,7 @@ pub async fn element_rooms(refno: RefnoEnum, noun: Option<&str>) -> Result<Eleme
                         .and_then(|(_, name)| name.as_deref())
                         .and_then(|name| room_code_of(name, &e.room_num)),
                     room_num: e.room_num,
-                    panel: e.panel,
+                    panel: Some(e.panel), holder:None, assignment_status:None,
                     inside_count: e.inside_count,
                     center_dist: e.center_dist,
                     via_member: e.via_member,

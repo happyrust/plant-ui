@@ -13,13 +13,137 @@ use aios_core::RefU64;
 use egui::{Align2, CursorIcon, RichText, ScrollArea, Sense, Ui, vec2};
 use egui_phosphor::regular as ph;
 
+use crate::style::room_controls as ctrl;
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Tokens, space};
 use crate::style::widgets::{self, PaneNote, PaneState, PropRow, prop_row_ui};
 use crate::vm::{RoomDetailDataVm, RoomDetailVm, RoomRelationVm, RoomVm, RoomsDataVm, WorkbenchVm};
 use crate::{Cmd, IsolateMatching, ModelAction};
 
+fn edit_scope(id: RefU64, rows: &[RoomRelationVm], is_selection: bool) -> Vec<RefU64> {
+    let mut scope = vec![id];
+    let own: std::collections::BTreeSet<_> = rows
+        .iter()
+        .filter(|r| r.holder.map_or(is_selection && !r.via_member, |h| h == id))
+        .filter_map(|r| r.room)
+        .collect();
+    // 多房时实际移出范围要到编辑页才知道，保存前按最终差异复核。
+    if own.len() == 1 {
+        scope.extend(own);
+    }
+    scope
+}
+
+fn edit_button(
+    ui: &mut Ui,
+    vm: &WorkbenchVm,
+    cmds: &mut Vec<Cmd>,
+    title: &str,
+    scope: Vec<RefU64>,
+    unavailable: Option<&str>,
+    explain: bool,
+    t: &Tokens,
+    d: Density,
+) -> Option<String> {
+    let reason = unavailable.or_else(|| match vm.room_edit_access.checks.get(&scope) {
+        None => {
+            cmds.push(Cmd::CheckRoomEdit(scope.clone()));
+            Some("正在检查 SITE 权限")
+        }
+        Some(None) => Some("正在检查 SITE 权限"),
+        Some(Some(Err(message))) => Some(message.as_str()),
+        Some(Some(Ok(()))) => None,
+    });
+    let button = ctrl::button(
+        ui,
+        t,
+        d,
+        title,
+        ph::PENCIL_SIMPLE,
+        explain,
+        reason.is_none(),
+    );
+    if let Some(reason) = reason {
+        button.on_disabled_hover_text(reason);
+        Some(reason.to_owned())
+    } else {
+        if button
+            .on_hover_text("编辑此构件的归属，保存前将再次校验 SITE 权限")
+            .clicked()
+        {
+            cmds.push(Cmd::EditViewedRoom(scope));
+        }
+        None
+    }
+}
+
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    let t = &t.room_form();
+    if let Some(id) = vm.selection.primary() {
+        let (relations, current) = match &vm.rooms {
+            RoomVm::Ready(data) if data.refno == id => (data.relations.as_slice(), true),
+            RoomVm::Pending { refno, partial, .. } if *refno == id => (partial.as_slice(), true),
+            _ => (&[][..], false),
+        };
+        let scope = edit_scope(id, relations, true);
+        let child_only = !relations.is_empty() && relations.iter().all(|r| r.via_member);
+        let unavailable = if child_only {
+            Some("请选择下方实际命中的成员")
+        } else if !current {
+            Some("等待构件归属，读取失败时请重试")
+        } else {
+            None
+        };
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(d.px(12.) as i8, d.px(10.) as i8))
+            .fill(t.bg_panel)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(d.px(8.), d.px(7.));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(ph::CUBE)
+                            .font(Font::icon(d, 17.))
+                            .color(t.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(id.to_slash_string())
+                            .font(Font::strong(d))
+                            .color(t.text_primary),
+                    );
+                    if let Some(noun) = vm.selection_noun.as_deref().filter(|v| !v.is_empty()) {
+                        ui.label(
+                            RichText::new(noun)
+                                .font(Font::meta(d))
+                                .color(t.text_secondary),
+                        );
+                    }
+                });
+                let mut blocked = None;
+                ui.horizontal_wrapped(|ui| {
+                    blocked =
+                        edit_button(ui, vm, cmds, "编辑所属房间", scope, unavailable, true, t, d);
+                    if ctrl::link(ui, t, d, "纠正记录", ph::CLOCK_COUNTER_CLOCKWISE).clicked() {
+                        cmds.push(Cmd::RoomAssignmentHistory);
+                    }
+                });
+                if let Some(msg) = blocked {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(ph::LOCK_SIMPLE)
+                                .font(Font::icon(d, 14.))
+                                .color(t.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(msg)
+                                .font(Font::body(d))
+                                .color(t.text_secondary),
+                        );
+                    });
+                }
+            });
+        ctrl::rule(ui, t);
+    }
     match &vm.rooms {
         RoomVm::Uninit => {
             if matches!(vm.room_detail, RoomDetailVm::Uninit) {
@@ -161,6 +285,29 @@ fn list(
         {
             cmds.push(Cmd::RetryRooms(refno));
         }
+        let mut shown = std::collections::BTreeSet::new();
+        for row in relations.iter().filter(|r| r.via_member) {
+            if let Some(id) = row.holder
+                && shown.insert(id)
+            {
+                let current = match &vm.rooms {
+                    RoomVm::Ready(data) => vm.selection.primary() == Some(data.refno),
+                    RoomVm::Pending { refno, .. } => vm.selection.primary() == Some(*refno),
+                    _ => false,
+                };
+                let _ = edit_button(
+                    ui,
+                    vm,
+                    cmds,
+                    &format!("编辑成员 {} 的所属房间", id.to_slash_string()),
+                    edit_scope(id, relations, false),
+                    (!current).then_some("构件已变化，请重新查看"),
+                    false,
+                    t,
+                    d,
+                );
+            }
+        }
         banner(ui, t, d, &vm.room_detail, cmds);
         summary(ui, t, d, &vm.room_detail, relations, live, cmds);
         let title = if unsettled.is_some() {
@@ -267,7 +414,7 @@ fn summary(
     cmds: &mut Vec<Cmd>,
 ) {
     match detail {
-        RoomDetailVm::Uninit => hint_row(ui, t, d, "单击查看详情，进入房间后切换视角"),
+        RoomDetailVm::Uninit => hint_row(ui, t, d, "单击房间查看详情"),
         RoomDetailVm::Loading(None) => hint_row(ui, t, d, "房间详情加载中…"),
         RoomDetailVm::Failed(reason) => {
             egui::Frame::new()
@@ -419,7 +566,8 @@ fn relation_row(
             t.text_secondary,
         );
         let bottom_right = p.layout_no_wrap(
-            rel.center_dist.map_or_else(|| MISSING.to_owned(), format_dist),
+            rel.center_dist
+                .map_or_else(|| MISSING.to_owned(), format_dist),
             Font::mono_micro(d),
             t.text_muted,
         );
@@ -429,12 +577,18 @@ fn relation_row(
         let bottom_limit = (bottom_right_x - d.px(6.0)).max(rect.left() + pad + d.px(20.0));
 
         p.galley(
-            egui::pos2(top_right_x, rect.top() + d.px(14.0) - top_right.size().y / 2.0),
+            egui::pos2(
+                top_right_x,
+                rect.top() + d.px(14.0) - top_right.size().y / 2.0,
+            ),
             top_right,
             t.text_secondary,
         );
         p.galley(
-            egui::pos2(bottom_right_x, rect.top() + d.px(31.0) - bottom_right.size().y / 2.0),
+            egui::pos2(
+                bottom_right_x,
+                rect.top() + d.px(31.0) - bottom_right.size().y / 2.0,
+            ),
             bottom_right,
             t.text_muted,
         );
@@ -451,7 +605,13 @@ fn relation_row(
             icon_color,
         );
         let mut x = rect.left() + pad + d.px(20.0);
-        let title = top_p.layout_no_wrap(rel.room_num.clone(), Font::strong(d), t.text_primary);
+        let title = match rel.assignment_status.as_deref() {
+            Some("confirmed") => format!("{} · 人工", rel.room_num),
+            Some("pending") => format!("{} · 待复核", rel.room_num),
+            Some("invalid") => format!("{} · 目标失效", rel.room_num),
+            _ => rel.room_num.clone(),
+        };
+        let title = top_p.layout_no_wrap(title, Font::strong(d), t.text_primary);
         top_p.galley(
             egui::pos2(x, rect.top() + d.px(14.0) - title.size().y / 2.0),
             title.clone(),
@@ -719,7 +879,9 @@ mod tests {
             room: Some(RefU64(room)),
             room_num: room_num.into(),
             room_code: None,
-            panel: RefU64(room + 1000),
+            panel: Some(RefU64(room + 1000)),
+            holder: None,
+            assignment_status: None,
             inside_count: Some(8),
             center_dist: Some(120.0),
             via_member,
@@ -822,7 +984,15 @@ mod tests {
                 .show(&ctx, |ui| {
                     ui.set_min_size(screen.size());
                     ui.set_max_size(screen.size());
-                    relation_row(ui, &t, Density::Standard, true, false, &rel, &mut Vec::new());
+                    relation_row(
+                        ui,
+                        &t,
+                        Density::Standard,
+                        true,
+                        false,
+                        &rel,
+                        &mut Vec::new(),
+                    );
                 });
             let mut output = ctx.end_pass();
             boxes.clear();
@@ -894,7 +1064,8 @@ mod tests {
             stats: None,
         });
         let t = crate::style::theme_tokens::current();
-        let text = super::super::painted_text(|ui| show(ui, &t, Density::Standard, &vm, &mut Vec::new()));
+        let text =
+            super::super::painted_text(|ui| show(ui, &t, Density::Standard, &vm, &mut Vec::new()));
         for expected in ["L582", "面板数", "成员数", "显示房间模型"] {
             assert!(text.contains(expected), "缺「{expected}」：\n{text}");
         }
@@ -933,8 +1104,9 @@ mod tests {
                 room_detail: detail.clone(),
                 ..Default::default()
             };
-            let text =
-                super::super::painted_text(|ui| show(ui, &t, Density::Standard, &vm, &mut Vec::new()));
+            let text = super::super::painted_text(|ui| {
+                show(ui, &t, Density::Standard, &vm, &mut Vec::new())
+            });
             for expected in ["L582", "面板数", "成员数"] {
                 assert!(text.contains(expected), "缺「{expected}」：\n{text}");
             }
@@ -948,12 +1120,63 @@ mod tests {
                 refno: RefU64(5012),
                 relations: Vec::new(),
             }),
-            room_detail: RoomDetailVm::Failed("房间详情查询失败：很长一段用于验证折行的报错说明".into()),
+            room_detail: RoomDetailVm::Failed(
+                "房间详情查询失败：很长一段用于验证折行的报错说明".into(),
+            ),
             ..Default::default()
         };
         let failed_text = super::super::painted_text(|ui| {
             show(ui, &t, Density::Standard, &failed_vm, &mut Vec::new())
         });
-        assert!(failed_text.contains("很长一段用于验证折行的报错说明"), "{failed_text}");
+        assert!(
+            failed_text.contains("很长一段用于验证折行的报错说明"),
+            "{failed_text}"
+        );
+    }
+    #[test]
+    fn access_does_not_hide_rooms_and_targets_each_member() {
+        let id = RefU64(7);
+        let mut member = relation(2, "R233", true);
+        member.holder = Some(RefU64(8));
+        let rows = vec![relation(1, "R232", false), member];
+        let direct = edit_scope(id, &rows, true);
+        assert_eq!(direct, vec![id, RefU64(1)]);
+        assert_eq!(
+            edit_scope(RefU64(8), &rows, false),
+            vec![RefU64(8), RefU64(2)]
+        );
+        let mut vm = WorkbenchVm::default();
+        vm.selection = crate::vm::Selection::single(id);
+        vm.rooms = RoomVm::Ready(RoomsDataVm {
+            refno: id,
+            relations: rows,
+        });
+        let t = crate::style::theme_tokens::current();
+        let paint = |vm: &WorkbenchVm| {
+            let mut cmds = Vec::new();
+            let txt =
+                super::super::painted_text(|ui| show(ui, &t, Density::Standard, vm, &mut cmds));
+            (txt, cmds)
+        };
+        let (_, cmds) = paint(&vm);
+        assert!(
+            cmds.iter()
+                .any(|x| matches!(x,Cmd::CheckRoomEdit(v) if v==&direct))
+        );
+        vm.room_edit_access
+            .checks
+            .insert(direct.clone(), Some(Err("没有 SITE 写权限".into())));
+        let (txt, cmds) = paint(&vm);
+        for token in ["编辑所属房间", "没有 SITE 写权限", "R232", "纠正记录"] {
+            assert!(txt.contains(token), "{txt}");
+        }
+        assert!(!cmds.iter().any(|x| matches!(x, Cmd::EditViewedRoom(_))));
+        assert!(!vm.room_edit_access.allows(&direct));
+        vm.room_edit_access
+            .checks
+            .insert(direct.clone(), Some(Ok(())));
+        assert!(vm.room_edit_access.allows(&direct));
+        assert!(!vm.room_edit_access.allows(&[RefU64(9)]));
+        assert!(!paint(&vm).0.contains("没有 SITE 写权限"));
     }
 }

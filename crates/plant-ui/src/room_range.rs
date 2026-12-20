@@ -240,6 +240,7 @@ impl Targets {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Complete,
+    Along(crate::branch_structure::Event),
     Submit(Query),
     Change(Query),
     Expand(LeafSelector),
@@ -326,6 +327,7 @@ pub struct Record {
 pub struct Results {
     pub revision: u64,
     pub completing: bool,
+    pub along: crate::branch_structure::Along,
     pub prefill: Option<Query>,
     pub serial: u64,
     pub pending: Option<Query>,
