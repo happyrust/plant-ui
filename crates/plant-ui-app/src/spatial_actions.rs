@@ -26,6 +26,7 @@ pub(super) struct State {
     initial: bool,
     dirty: bool,
     generation: u64,
+    along_retried: bool,
 }
 impl State {
     pub(super) fn mask_active(&self) -> bool {
@@ -256,7 +257,9 @@ impl App {
             self.view3d_commands
                 .push(Cmd::Model(ModelAction::SetXRay { refnos: vec![] }));
         }
+        let epoch = self.vm.room_range.along.epoch.wrapping_add(1);
         self.vm.room_range.reset();
+        self.vm.room_range.along.epoch = epoch;
         self.spatial = State {
             initial,
             dirty: true,
@@ -300,10 +303,17 @@ impl App {
         }
     }
     pub(super) fn sync_spatial_dimensions(&mut self, view: &mut View3d) {
+        if !self.state.is_pane_active(Pane::SpatialQuery)
+            && (self.vm.room_range.along.job.is_some() || self.vm.room_range.along.report.is_some())
+        {
+            self.vm.room_range.along.clear();
+            self.spatial.dirty = true;
+        }
         if self.vm.data_source_ok {
             self.bind_records();
         }
         if self.spatial.generation != self.vm.refresh_generation {
+            self.vm.room_range.along.clear();
             self.vm.room_range.clear_if_changed();
             self.cancel_spatial_focus();
             self.spatial.generation = self.vm.refresh_generation;
@@ -319,6 +329,28 @@ impl App {
         }
         // 管道 MBD 单独投影，更新净距或代理盒时只替换空间查询自己的图层。
         let mut batch = DimensionBatch::default();
+        let along = &self.vm.room_range.along;
+        for (i, j, r) in along.marks() {
+            let from = r.from;
+            let to = r.to;
+            let selected = along.hover == Some((i, j));
+            if r.distance_mm > 0. && !r.intersects {
+                batch.lines.push(DimensionLine { from, to });
+            }
+            if selected || r.intersects || r.distance_mm == 0. {
+                for axis in 0..3 {
+                    let mut a = from;
+                    let mut b = from;
+                    a[axis] -= 45.;
+                    b[axis] += 45.;
+                    batch.lines.push(DimensionLine { from: a, to: b });
+                }
+            }
+            batch.labels.push(DimensionLabel {
+                anchor: std::array::from_fn(|n| (from[n] + to[n]) * 0.5),
+                text: along.text(i,j,r),
+            });
+        }
         if let Some(a) = self.spatial.proxy {
             box_lines(a, &mut batch);
         }
@@ -678,6 +710,49 @@ impl App {
             self.settle_room_tree_frame();
         }
     }
+    fn send_along(&mut self) {
+        let a = &mut self.vm.room_range.along;
+        if let Some(job) = a.job.clone()
+            && self
+                .bridge
+                .req
+                .send(data::Req::SpatialAlong {
+                    epoch: a.epoch,
+                    job,
+                })
+                .is_err()
+        {
+            a.error = Some("模型查询线程已停止".into());
+            a.job = None;
+        }
+    }
+    pub(super) fn accept_along(
+        &mut self,
+        epoch: u64,
+        result: Result<plant_ui::branch_structure::Page, String>,
+    ) {
+        let a = &mut self.vm.room_range.along;
+        if a.epoch != epoch || a.job.is_none() {
+            return;
+        }
+        if let Err(error) = result.and_then(|p| a.accept(p)) {
+            let retry = !self.spatial.along_retried && error.contains("模型版本变化");
+            let last_job = a.job.take();
+            a.clear();
+            if retry {
+                self.spatial.along_retried = true;
+                a.job = last_job.map(|mut job| {
+                    job.offset = 0;
+                    job.snapshot = None;
+                    job
+                });
+            } else {
+                a.error = Some(error);
+            }
+        }
+        self.spatial.dirty = true;
+        self.send_along();
+    }
     pub(super) fn spatial_action(&mut self, action: Action) {
         match action {
             Action::Submit(_) | Action::Change(_) | Action::Expand(_) => {
@@ -790,6 +865,37 @@ impl App {
                 }
                 self.remember_spatial();
                 self.set_tube_segment_visible(b, s, v, "空间查询");
+            }
+            Action::Along(event) => {
+                use plant_ui::branch_structure::Event;
+                let a = &mut self.vm.room_range.along;
+                match event {
+                    Event::Display(mode)=>{a.mode=mode;a.hover=None;}
+                    Event::Focus(mark)=>{a.focus=Some(mark);a.current=mark.0;}
+                    Event::Current(index)=>{a.current=index;a.focus=None;a.hover=None;}
+                    Event::Run(job) => {
+                        self.spatial.along_retried = false;
+                        a.clear();
+                        if self.read_face == ReadFaceKind::Store {
+                            a.error = Some("沿线测量需要模型服务供数".into());
+                        } else {
+                            a.job = Some(job);
+                            self.send_along();
+                        }
+                    }
+                    Event::Clear => a.clear(),
+                    Event::Stop => {
+                        a.epoch = a.epoch.wrapping_add(1);
+                        a.job = None;
+                        a.error = Some("计算已停止，未完成的管段保留估算".into());
+                    }
+                    Event::Filter(filters, merge) => {
+                        a.filters = filters;
+                        a.merge = merge;
+                    }
+                    Event::Hover(row) => a.hover = row,
+                }
+                self.spatial.dirty = true;
             }
             Action::Measure(source, target) => {
                 if self.read_face == ReadFaceKind::Store {

@@ -179,6 +179,7 @@ pub struct Targets {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    Along(crate::branch_structure::Event),
     Submit(Query),
     Change(Query),
     Expand(LeafSelector),
@@ -262,6 +263,7 @@ pub struct Record {
 }
 #[derive(Debug, Clone, Default)]
 pub struct Results {
+    pub along: crate::branch_structure::Along,
     pub prefill: Option<Query>,
     pub serial: u64,
     pub pending: Option<Query>,
