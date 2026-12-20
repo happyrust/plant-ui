@@ -324,7 +324,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, vm: &Vm, state: &mut St
         state.first = false;
         return cmds;
     }
-    let t = &t.workbench();
+    let t = &t.room_form();
     let bounds = widgets::panel_bounds(ctx, d);
     let size = vec2(d.px(1020.), d.px(650.)).min(bounds);
     let search_id = Id::unique("room-browser-search");
@@ -364,10 +364,10 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, vm: &Vm, state: &mut St
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let short = ui.available_height() < d.px(380.);
             let narrow = ui.available_width() < d.px(600.);
-            let header = block(ui, d.px(if short { 42. } else { 54. }));
+            let header = block(ui, d.px(if short { 40. } else { 46. }));
             let pad = d.px(if narrow { 10. } else { 16. });
             let inner = header.shrink2(vec2(pad, 0.));
-            let title_w = d.px(143.);
+            let title_w = d.px(if narrow {108.}else{143.});
             paint(
                 ui,
                 span(inner, 0., title_w),
@@ -405,6 +405,16 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, vm: &Vm, state: &mut St
                 Vm::Ready(list) | Vm::Loading(Some(list)) => Some(list),
                 _ => None,
             };
+            let mut reserved=0.;
+            if let Some(list)=list && list.service && !list.legacy && state.inspector.current().is_none(){
+                let w=d.px(if narrow{52.}else{104.});
+                let slot=span(inner,refresh.left()-inner.left()-d.px(8.)-w,w).shrink2(vec2(0.,(inner.height()-d.btn_h()).max(0.)*0.5));
+                if button(ui,slot,t,d,if narrow{"记录"}else{"纠正记录"},false,!state.exporting)
+                    .on_hover_text("查看人工归属、批量复核和历史记录").clicked(){
+                    cmds.push(Cmd::RoomAssignmentHistory);
+                }
+                reserved=w+d.px(10.);
+            }
             if !narrow && let Some(list) = list {
                 let desc = if vm.loading() {
                     "正在刷新…".into()
@@ -420,7 +430,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, vm: &Vm, state: &mut St
                     span(
                         inner,
                         title_w,
-                        inner.width() - title_w - rw - close_w - d.px(12.),
+                        inner.width() - title_w - rw - close_w - d.px(18.)-reserved,
                     ),
                     Align2::LEFT_CENTER,
                     desc,
@@ -454,9 +464,9 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, vm: &Vm, state: &mut St
                     {
                         contents::details(ui, t, d, row, l, state, &mut cmds);
                     } else {
-                        if l.service && !l.legacy {
-                            if ui.button("归属纠正记录与批量复核").clicked(){cmds.push(Cmd::RoomAssignmentHistory);}
-                        }else{ui.label("仅显示自动计算归属，未核对人工纠正。");}
+                        if !l.service||l.legacy{
+                            ui.label("仅显示自动计算归属，未核对人工纠正。");
+                        }
                         table(ui, t, d, l, state, vm.loading(), &mut cmds)
                     }
                 }

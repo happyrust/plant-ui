@@ -35,6 +35,11 @@ pub fn set_base_url(base: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+static ACCESS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn access_generation() -> u64 {
+    ACCESS_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub fn update_base_url(base: String) {
     *BASE_URL.write().unwrap_or_else(PoisonError::into_inner) =
         Some(base.trim_end_matches('/').to_owned());
@@ -46,7 +51,10 @@ pub fn set_auth_token(token: Option<String>) {
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
     if let Ok(mut guard) = AUTH_TOKEN.write() {
-        *guard = cleaned;
+        if *guard != cleaned {
+            *guard = cleaned;
+            ACCESS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -58,7 +66,10 @@ pub fn auth_token() -> Option<String> {
 pub fn set_initial_user(user: Option<crate::startup::AuthUser>) {
     let cleaned = user.filter(|u| !u.user_name.trim().is_empty() || !u.chinese_name.trim().is_empty());
     if let Ok(mut guard) = INITIAL_USER.write() {
-        *guard = cleaned;
+        if guard.as_ref().map(|a| (&a.user_name, &a.chinese_name)) != cleaned.as_ref().map(|a| (&a.user_name, &a.chinese_name)) {
+            *guard = cleaned;
+            ACCESS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 

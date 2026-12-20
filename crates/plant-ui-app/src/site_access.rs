@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 async fn post(url: String, body: Value, token: Option<&str>) -> Result<Value> {
+    let body_is_edit_check = body.get("action").and_then(Value::as_str)==Some("room_assignment");
     let mut request = ehttp::Request::post(url, serde_json::to_vec(&body)?);
     request.headers = ehttp::Headers::new(&[("Content-Type", "application/json")]);
     if let Some(token) = token {
@@ -18,6 +19,9 @@ async fn post(url: String, body: Value, token: Option<&str>) -> Result<Value> {
         .map_err(|_| anyhow::anyhow!("无法连接授权服务，请检查连接后重试"))?;
     let data: Value = serde_json::from_slice(&reply.bytes).unwrap_or(Value::Null);
     if !reply.ok {
+        if reply.status==403 && body_is_edit_check {
+            bail!("没有目标 SITE 的写权限");
+        }
         let default = match reply.status {
             401 => "请通过普华登录授权后重试",
             403 => "没有目标 SITE 的写权限",
@@ -99,6 +103,22 @@ async fn preflight(base: &str, scope: Value) -> Result<()> {
     );
     Ok(())
 }
+pub(crate) async fn check_room_edit(refs: &[aios_core::RefU64], identity: &crate::spatial_api::Identity) -> Result<()> {
+    let id = refs.first().copied().ok_or_else(|| anyhow::anyhow!("请选择构件"))?;
+    if auth::auth_token().is_none() { bail!("请先登录普华账号"); }
+    let base = model_update_api::base_url();
+    let ids: Vec<_> = refs.iter().map(ToString::to_string).collect();
+    let t = ticket(&base).await.map_err(|_|anyhow::anyhow!("登录授权不可用，请重新登录"))?;
+    let result=post(format!("{base}/api/v1/site-access/check"),json!({"action":"room_assignment","scope":"elements","refnos":ids}),Some(&t)).await;
+    match result {
+        Ok(v) if v.get("allowed")==Some(&Value::Bool(true))=>{}
+        Ok(_)=>bail!("没有 SITE 写权限"),
+        Err(e) if e.to_string()=="没有目标 SITE 的写权限"=>bail!("没有 SITE 写权限"),
+        Err(_)=>bail!("权限检查未完成，请稍后重试"),
+    }
+    crate::room_assignment::can_edit(&base,id,identity).await
+}
+
 pub async fn check_publish(
     refs: Vec<String>,
     deletes: &[String],

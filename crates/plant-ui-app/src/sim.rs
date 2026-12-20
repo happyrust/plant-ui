@@ -2040,6 +2040,7 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             result: Ok(Vec::new()),
         },
         // 剧本里没有房间：浏览器打开就是一张空表。
+        Req::RoomEditAccess(e,ids) => Evt::RoomEditAccess(e,ids,Err("演示数据只读".into())),
         Req::Assignment(j)=>Evt::Assignment(j.seq,Err("演示数据仅供查看".into())),
         Req::BrowserContents { epoch, row, .. } => Evt::BrowserContents {
             epoch,
