@@ -1,9 +1,14 @@
 use super::*;
 use crate::branch_structure::{Event, Job, KINDS};
 use crate::branch_structure::{Mark, Mode, folded_key};
+use crate::route_settings::LabelRange;
+use crate::route_settings::{GROUPS, Library, PRESETS, Settings};
 
 pub(super) struct Panel {
     active: bool,
+    editing: bool,
+    name: String,
+    message: String,
     follow: bool,
     source: String,
     angle: f32,
@@ -16,6 +21,9 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             active: false,
+            editing: false,
+            name: String::new(),
+            message: String::new(),
             follow: true,
             source: String::new(),
             angle: 5.,
@@ -30,6 +38,130 @@ fn send(cmds: &mut Vec<Cmd>, e: Event) {
     dispatch(cmds, Action::Along(e))
 }
 impl Panel {
+    fn settings(&mut self, ui: &mut Ui, lib: &mut Library, t: &Tokens) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("测量方案");
+            egui::ComboBox::from_id_salt("clearance-config")
+                .selected_text(lib.label())
+                .width(125.)
+                .show_ui(ui, |ui| {
+                    for (i, label) in PRESETS.iter().enumerate() {
+                        ui.selectable_value(&mut lib.current, Settings::preset(i), *label);
+                    }
+                    for (name, saved) in &lib.saved {
+                        ui.selectable_value(&mut lib.current, saved.clone(), name);
+                    }
+                });
+            if button(ui, "另存为") {
+                self.editing = !self.editing;
+                self.message.clear();
+            }
+            if button(ui, "恢复默认") {
+                lib.current = Settings::default();
+                self.message.clear();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("标注范围");
+            egui::ComboBox::from_id_salt("clearance-label-range")
+                .selected_text(lib.current.label_range.title())
+                .width(155.)
+                .show_ui(ui, |ui| {
+                    for range in [LabelRange::Nearest, LabelRange::PerKind, LabelRange::All] {
+                        ui.selectable_value(&mut lib.current.label_range, range, range.title());
+                    }
+                });
+        });
+        if self.editing {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.name)
+                        .desired_width(145.)
+                        .char_limit(32)
+                        .hint_text("输入方案名称"),
+                );
+                if button(ui, "保存方案") {
+                    match lib.save(&self.name) {
+                        Ok(()) => {
+                            self.message = format!("已保存方案「{}」", self.name.trim());
+                            self.editing = false;
+                            self.name.clear();
+                        }
+                        Err(e) => self.message = e.into(),
+                    }
+                }
+            });
+        }
+        if let Some(i) = lib.saved.iter().position(|(_, s)| *s == lib.current)
+            && button(ui, "移除当前方案")
+        {
+            lib.saved.remove(i);
+            self.message.clear();
+        }
+        if !self.message.is_empty() {
+            ui.weak(&self.message);
+        }
+        let c = &mut lib.current;
+        egui::CollapsingHeader::new("专业与构件")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (on, name) in c.disciplines.iter_mut().zip(GROUPS) {
+                        ui.checkbox(on, name);
+                    }
+                });
+                egui::Grid::new("clearance-settings")
+                    .striped(true)
+                    .min_col_width(44.)
+                    .spacing([9., 3.])
+                    .show(ui, |ui| {
+                        for heading in ["构件类型", "测量", "模型", "标注"] {
+                            ui.strong(heading);
+                        }
+                        ui.end_row();
+                        for (rule, (_, name)) in c.rules.iter_mut().zip(KINDS) {
+                            ui.label(name);
+                            for (field, mut on) in [rule.measure, rule.model, rule.label]
+                                .into_iter()
+                                .enumerate()
+                            {
+                                if ui
+                                    .checkbox(&mut on, "")
+                                    .on_hover_text(format!(
+                                        "{name} · {}",
+                                        ["测量", "模型", "标注"][field]
+                                    ))
+                                    .changed()
+                                {
+                                    rule.change(field, on);
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                ui.weak("标注会开启测量和模型。只选模型时仅作参照。");
+            });
+        ui.collapsing("三维显示与风险", |ui| {
+            ui.add(
+                egui::Slider::new(&mut c.transparency, 30..=95)
+                    .suffix("%")
+                    .text("结构透明度"),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut c.highlight, "高亮当前目标");
+                ui.checkbox(&mut c.merge, "合并连续标注");
+                ui.checkbox(&mut c.intersections, "只看相交");
+                ui.checkbox(&mut c.warn, "提示已发现相交");
+            });
+        });
+        if !c.disciplines.iter().any(|v| *v) {
+            ui.colored_label(t.warn, "请至少选择一个专业范围");
+        }
+        if !c.rules.iter().any(|v| v.measure) {
+            ui.weak("未选择测量类别，仅展示已勾选的参照模型。");
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -116,11 +248,17 @@ impl Panel {
         });
         if run {
             self.due = None;
+            if !a.library.current.disciplines.iter().any(|v| *v) {
+                run = false;
+            }
+        }
+        if run {
             if let Some(source) = parse_id(&self.source) {
                 send(
                     cmds,
                     Event::Run(Job {
                         source,
+                        scope: a.library.current.scope(),
                         radius: self.radius,
                         angle: self.angle,
                         snapshot: None,
@@ -148,21 +286,63 @@ impl Panel {
                 ui.selectable_value(&mut mode, value, name);
             }
         });
-        if mode != a.mode {
-            send(cmds, Event::Display(mode));
-        }
-        let mut f = a.filters;
-        let mut merge = a.merge;
-        ui.horizontal_wrapped(|ui| {
-            for (i, (_, name)) in KINDS.iter().enumerate() {
-                ui.checkbox(&mut f[i], *name);
+        let mut library = a.library.clone();
+        library.current.mode = mode;
+        self.settings(ui, &mut library, t);
+        if library != a.library {
+            if library.current.scope() != a.library.current.scope() {
+                self.due = if parse_id(&self.source).is_some()
+                    && library.current.disciplines.iter().any(|x| *x)
+                {
+                    Some(now + 0.30)
+                } else {
+                    None
+                };
+                ui.ctx().request_repaint();
             }
-        });
-        if mode == Mode::Smart {
-            ui.checkbox(&mut merge, "合并连续重复标注");
+            send(cmds, Event::Configure(Box::new(library)));
         }
-        if f != a.filters || merge != a.merge {
-            send(cmds, Event::Filter(f, merge));
+        if let Some(error) = &a.config_error {
+            ui.colored_label(t.warn, error);
+        }
+        if a.library.current.label_range == LabelRange::Nearest
+            && let Some(&(i, j, r)) = a.marks().first()
+        {
+            let caption = if a.job.is_some() || a.report.as_ref().is_some_and(|p| a.done < p.total)
+            {
+                "当前最小"
+            } else {
+                "最近"
+            };
+            if button(ui, &format!("{caption} · 第 {} 段    {}", i + 1, r.label())) {
+                send(cmds, Event::Focus(Mark(i, j)));
+                let min = std::array::from_fn(|k| f64::from(r.from[k].min(r.to[k])) - 500.);
+                let max = std::array::from_fn(|k| f64::from(r.from[k].max(r.to[k])) + 500.);
+                if let (Some(target), Some(branch)) = (
+                    parse_id(&r.target),
+                    a.report.as_ref().and_then(|p| parse_id(&p.branch)),
+                ) {
+                    scene(
+                        cmds,
+                        Op::Locate,
+                        vec![target, branch],
+                        Some(Aabb { min, max }),
+                    );
+                }
+            }
+        }
+        if a.library.current.warn && !a.risks.is_empty() {
+            ui.collapsing(
+                format!("本分支已发现 {} 条相交记录（含已筛除项）", a.risks.len()),
+                |ui| {
+                    for ((index, target, _), label) in &a.risks {
+                        ui.colored_label(
+                            t.danger,
+                            format!("第 {} 段 · {label} · {target}", index + 1),
+                        );
+                    }
+                },
+            );
         }
         let Some(p) = &a.report else { return true };
         ui.label(format!(
@@ -173,7 +353,7 @@ impl Panel {
             ui.colored_label(t.warn, "覆盖不完整，请查看计算异常");
         }
         ui.weak(format!(
-            "已排除其他专业 {} 项次（按段累计）",
+            "已排除范围外专业 {} 项次（按段累计）",
             p.segments.iter().map(|s| s.excluded).sum::<usize>()
         ));
         if mode == Mode::Current {
@@ -200,7 +380,7 @@ impl Panel {
             let rows = folded
                 .into_iter()
                 .filter_map(|m| Some((m, p.segments.get(m.0)?.readings.get(m.1)?)))
-                .filter(|(_, r)| a.visible(r))
+                .filter(|(m, r)| a.annotated(r) && (mode != Mode::Current || m.0 == a.current))
                 .collect::<Vec<_>>();
             if !rows.is_empty() {
                 let risks = rows.iter().filter(|(_, r)| r.intersects).count();
@@ -344,7 +524,11 @@ impl Panel {
                 } else if i >= a.done {
                     "等待精算"
                 } else {
-                    "所选类型范围内无匹配"
+                    if a.library.current.intersections {
+                        "当前筛选无相交记录"
+                    } else {
+                        "所选类型范围内无匹配"
+                    }
                 });
             }
         }
@@ -352,5 +536,104 @@ impl Panel {
             send(cmds, Event::Hover(hover));
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(
+        ctx: &egui::Context,
+        panel: &mut Panel,
+        lib: &mut Library,
+        events: Vec<egui::Event>,
+        now: f64,
+    ) -> Vec<(String, egui::Rect)> {
+        fn collect(shape: &egui::Shape, boxes: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => boxes.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(parts) => {
+                    for child in parts {
+                        collect(child, boxes);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(275., 850.));
+        let input = egui::RawInput {
+            screen_rect: Some(bounds),
+            events,
+            time: Some(now),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.set_width(245.);
+            panel.settings(ui, lib, &crate::style::theme_tokens::current());
+        });
+        let mut boxes = Vec::new();
+        for shape in &out.shapes {
+            collect(&shape.shape, &mut boxes);
+        }
+        out.textures_delta.clear();
+        boxes
+    }
+
+    #[test]
+    fn settings_panel_switches_the_actual_range() {
+        let ctx = egui::Context::default();
+        let mut panel = Panel::default();
+        let mut lib = Library::default();
+        let mut t = 0.;
+        let mut paint = |events| {
+            t += 0.25;
+            frame(&ctx, &mut panel, &mut lib, events, t)
+        };
+        paint(Vec::new());
+        let mut boxes = paint(Vec::new());
+        let mut click = |target: &str, boxes: &[(String, egui::Rect)]| {
+            let pos = boxes
+                .iter()
+                .find(|(text, _)| text == target)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "未绘制 {target}，面板中有 {:?}",
+                        boxes.iter().map(|(t, _)| t).collect::<Vec<_>>()
+                    )
+                })
+                .1
+                .center();
+            paint(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                paint(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]);
+            }
+            paint(Vec::new())
+        };
+        for (current, next) in [
+            ("仅标最近距离", "各类最近"),
+            ("各类最近", "沿线全部"),
+            ("沿线全部", "仅标最近距离"),
+        ] {
+            boxes = click(current, &boxes);
+            boxes = click(next, &boxes);
+            assert!(boxes.iter().any(|(t, _)| t == next));
+        }
+        boxes = click("综合土建净距", &boxes);
+        boxes = click("楼板净距", &boxes);
+        assert!(boxes.iter().any(|(text, _)| text == "楼板净距"));
+        assert_eq!(lib.current.scope().measure_kinds, ["above", "below"]);
+        assert_eq!(lib.current.label_range, LabelRange::Nearest);
     }
 }
