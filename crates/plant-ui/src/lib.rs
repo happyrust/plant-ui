@@ -830,12 +830,14 @@ pub enum Cmd {
     /// 增量记录页展开明细里「变化清单」：按需取这一批的元素级清单 `GET /tasks/{id}/changes`
     /// （gen-model 2026-10-24 W3）。回包进 `task_queue::Vm::changes`，取过就留着。
     LoadTaskChanges(String),
-    /// 在增量记录中查看指定 SITE 的历史变化，只读。
-    ViewSiteChanges(RefU64),
+    /// 在增量记录中查看指定节点及其全部后代的历史变化，只读。
+    ViewNodeChanges(RefU64),
     /// 未启用队列监视时，仅在增量筛选页按需检查当前库的入库进度。
     LoadIncrementWindows(increment_view::WindowCheck),
     /// 仅读取历史保存窗口，切换查询时旧响应作废。
     LoadIncrementView(increment_view::Query),
+    /// 取消当前查询，忽略正在返回的这一段。
+    CancelIncrementView(u64),
     /// 复活一行死信。自动路径到了重试上限就永不再碰它，人按这一下是**唯一**的出路。
     ///
     /// 它不排新的数据批次：服务端只把这一行的 `attempts` 清零、`revision` 加一，

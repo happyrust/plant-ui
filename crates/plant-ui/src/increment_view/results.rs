@@ -1,5 +1,5 @@
-//! 增量筛选结果。分类、搜索、展开只操作已返回的一页，不改变两端会话。
-use std::str::FromStr;
+//! 分类、页内搜索和展开只影响已加载结果。跨页名称筛选由服务端处理。
+use std::{collections::HashSet, str::FromStr};
 
 use egui::{
     Align, Button, Label, Layout, Margin, Rect, RichText, ScrollArea, Sense, TextEdit, Ui,
@@ -51,8 +51,8 @@ impl Row {
             .or_else(|| self.reasons.first())
             .map(String::as_str)
             .unwrap_or(match self.category.as_str() {
-                "added" => "目标会话新增",
-                "deleted" => "目标会话已删除",
+                "added" => "本次保存新增",
+                "deleted" => "本次保存已删除",
                 _ => "未提供变化明细",
             })
     }
@@ -61,6 +61,8 @@ impl Row {
         needle.is_empty()
             || [
                 self.title(),
+                self.renamed_from.as_deref().unwrap_or_default(),
+                self.renamed_to.as_deref().unwrap_or_default(),
                 &self.noun,
                 self.old_refno.as_deref().unwrap_or_default(),
                 self.new_refno.as_deref().unwrap_or_default(),
@@ -71,6 +73,9 @@ impl Row {
     }
 
     fn locate_key(&self) -> Option<RefU64> {
+        if self.category == "deleted" || self.can_locate == Some(false) {
+            return None;
+        }
         RefU64::from_str(self.new_refno.as_deref()?)
             .ok()
             .filter(|key| key.is_valid())
@@ -83,6 +88,7 @@ pub(super) struct Results {
     search: String,
     expanded: Option<usize>,
     notes_open: bool,
+    collapsed: HashSet<u32>,
 }
 
 impl Results {
@@ -138,7 +144,8 @@ impl Results {
         cursor: usize,
         cmds: &mut Vec<Cmd>,
     ) -> Option<usize> {
-        let paged = cursor > 0 || r.next_cursor.is_some() || r.total > PAGE_SIZE;
+        let paged =
+            r.saves.is_none() && (cursor > 0 || r.next_cursor.is_some() || r.total > PAGE_SIZE);
         let mut page = None;
         let mut reset_scroll = false;
         let mut visible = Vec::new();
@@ -146,21 +153,46 @@ impl Results {
         let notes = notes(r, paged);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(d.px(space::S1), d.px(space::S1));
-            ui.label(
-                RichText::new(format!(
+            let summary = if let Some(saves) = &r.saves {
+                format!(
+                    "DB {} · 已检查 {} / {} 次保存 · 已加载 {} 条",
+                    r.dbnum,
+                    saves.checked,
+                    saves.total,
+                    r.items.len()
+                )
+            } else {
+                format!(
                     "DB {} · {} 个{}",
                     r.dbnum,
                     r.total,
                     if r.by_unit { "交付单元" } else { "构件" }
-                ))
-                .font(Font::title(d))
-                .color(t.text_primary),
+                )
+            };
+            ui.label(
+                RichText::new(summary)
+                    .font(Font::title(d))
+                    .color(t.text_primary),
             );
+            if let Some(saves) = &r.saves
+                && saves.continuation.is_some()
+            {
+                let more = if saves.groups.last().is_some_and(|g| g.len < g.total) {
+                    "加载本次剩余明细"
+                } else {
+                    "加载更早"
+                };
+                if ui.button(more).clicked() {
+                    page = Some(0);
+                }
+            }
             ui.add_space(d.px(space::S1));
             if r.total > 0 {
                 reset_scroll |= self.categories(ui, t, r, paged);
                 ui.add_space(d.px(space::S1));
-                let hint = if paged {
+                let hint = if r.saves.is_some() {
+                    "搜索已加载的记录"
+                } else if paged {
                     "本页搜索名称、参考号、变化"
                 } else {
                     "搜索名称、参考号、变化"
@@ -271,7 +303,60 @@ impl Results {
                 ui.add_space(d.px(space::S2));
                 ui.colored_label(t.text_secondary, empty_message(r, paged));
             }
+            let mut groups = r.saves.iter().flat_map(|s| &s.groups);
+            let mut end = 0;
+            let mut current = None;
             for index in visible {
+                if r.saves.is_some() && index >= end {
+                    let mut group = groups.next();
+                    while let Some(g) = group {
+                        end += g.len;
+                        if index < end {
+                            break;
+                        }
+                        group = groups.next();
+                    }
+                    if let Some(g) = group {
+                        current = Some(g.b);
+                        let arrow = if self.collapsed.contains(&g.b) {
+                            "▶"
+                        } else {
+                            "▼"
+                        };
+                        let stamp = super::local_stamp(g.saved_at.as_deref());
+                        let count = if g.len < g.total {
+                            format!(" · 已加载 {}/{}", g.len, g.total)
+                        } else {
+                            String::new()
+                        };
+                        let label = format!(
+                            "{arrow}  {stamp}    新增 {}    修改 {}    删除 {}{count}",
+                            g.added, g.modified, g.deleted
+                        );
+                        if ui
+                            .push_id(("save", g.b), |ui| {
+                                ui.add_sized(
+                                    [ui.available_width(), d.px(29.)],
+                                    Button::new(
+                                        RichText::new(label)
+                                            .font(Font::strong(d))
+                                            .color(t.accent_strong),
+                                    )
+                                    .fill(t.accent_bg),
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            if !self.collapsed.remove(&g.b) {
+                                self.collapsed.insert(g.b);
+                            }
+                        }
+                    }
+                }
+                if current.is_some_and(|id| self.collapsed.contains(&id)) {
+                    continue;
+                }
                 let row = &r.items[index];
                 let open = self.expanded == Some(index);
                 let mut line = ui.new_child(
@@ -305,6 +390,12 @@ fn empty_message(r: &Report, paged: bool) -> &'static str {
         }
     } else if r.a.is_none() {
         "所选范围没有可比较的保存记录"
+    } else if r.continuation().is_some() {
+        "已检查的保存中没有匹配项，点击「加载更早」继续查询"
+    } else if r.name_contains.is_some() {
+        "没有符合名称的变化，请修改名称筛选"
+    } else if r.saves.is_some() {
+        "所选保存中没有符合条件的变化"
     } else if r.hidden_coordinate_roundoff.is_some_and(|n| n > 0) {
         "仅有坐标尾差，取消勾选可查看"
     } else {
@@ -319,6 +410,11 @@ fn notes(r: &Report, paged: bool) -> Vec<String> {
             "整个查询范围内新增 {}、修改 {}、删除 {}。分类和搜索仅筛选本页，翻页会清除本页筛选。",
             r.added, r.modified, r.deleted
         ));
+    }
+    if r.name_contains.is_some()
+        && (r.hidden_renumbered > 0 || r.hidden_coordinate_roundoff.is_some() || r.unassigned > 0)
+    {
+        notes.push("隐藏及未归属数量按名称筛选前的范围统计".into());
     }
     if r.hidden_renumbered > 0 {
         notes.push(format!("已隐藏纯换号 {} 条", r.hidden_renumbered));
@@ -578,16 +674,30 @@ fn details(ui: &mut Ui, t: &Tokens, d: Density, row: &Row, cmds: &mut Vec<Cmd>) 
                         .color(t.text_primary),
                 );
                 ui.colored_label(t.text_secondary, &row.noun);
+                if let Some(old) = &row.renamed_from {
+                    ui.label(format!("原名称 {old}"));
+                }
+                if let Some(new) = &row.renamed_to {
+                    ui.label(format!("改名为 {new}"));
+                }
                 if let Some(old) = &row.old_refno {
                     ui.label(format!("原参考号 {old}"));
                 }
                 if let Some(new) = &row.new_refno {
-                    ui.label(format!("现参考号 {new}"));
+                    if row.can_locate == Some(false) {
+                        ui.label(format!("当时参考号 {new}"));
+                        ui.colored_label(t.text_secondary, "当前不可定位");
+                    } else {
+                        ui.label(format!("现参考号 {new}"));
+                    }
                 }
-                if let Some(key) = row.locate_key()
-                    && ui.button("三维定位").clicked()
-                {
-                    cmds.push(Cmd::LocateElement(key));
+                if let Some(key) = row.locate_key() {
+                    if ui.button("树定位").clicked() {
+                        cmds.push(Cmd::LocateInTree(key));
+                    }
+                    if ui.button("三维定位").clicked() {
+                        cmds.push(Cmd::LocateElement(key));
+                    }
                 }
             });
             if row.reasons.is_empty() {
@@ -607,6 +717,9 @@ mod tests {
 
     fn row(category: &str, name: &str) -> Row {
         Row {
+            can_locate: None,
+            renamed_from: None,
+            renamed_to: None,
             category: category.to_owned(),
             name: name.to_owned(),
             noun: "EQUI".into(),
@@ -713,6 +826,7 @@ mod tests {
         for (button, present, absent) in [
             ("修改 1", "/B", "/A"),
             ("明细", "原参考号 24384/27899", "/C"),
+            ("树定位", "现参考号 24384/110497", "/C"),
             ("三维定位", "现参考号 24384/110497", "/C"),
             ("收起", "/B", "三维定位"),
             ("清除筛选", "/C", "清除筛选"),
@@ -744,7 +858,7 @@ mod tests {
             );
         }
         assert!(
-            matches!(&commands[..], [Cmd::LocateElement(key)] if *key == RefU64::from_two_nums(24384,110497))
+            matches!(&commands[..], [Cmd::LocateInTree(tree),Cmd::LocateElement(key)] if tree == key && *key == RefU64::from_two_nums(24384,110497))
         );
     }
 
@@ -758,13 +872,14 @@ mod tests {
         state.test_loaded_page(&mut vm);
         for change_site in [false, true] {
             state.results = Results {
+                collapsed: Default::default(),
                 kind: Kind::Deleted,
                 search: "A".into(),
                 expanded: Some(2),
                 notes_open: true,
             };
             if change_site {
-                state.open_site(RefU64::from_two_nums(24384, 20), "/NEW", Some(8000));
+                state.open_node(RefU64::from_two_nums(24384, 20), "SITE", "/NEW", Some(8000));
             } else {
                 state.submit(&vm, Some((4, 1214)), PAGE_SIZE, &mut vec![]);
             }
@@ -778,6 +893,10 @@ mod tests {
     #[test]
     fn locate_only_current_valid_reference() {
         let mut item = row("modified", "坐标");
+        item.can_locate = Some(false);
+        assert!(item.locate_key().is_none());
+        item.can_locate = None;
+        assert!(row("deleted", "旧构件").locate_key().is_none());
         assert_eq!(
             item.locate_key(),
             Some(RefU64::from_two_nums(24384, 110497))
@@ -786,5 +905,88 @@ mod tests {
         assert_eq!(item.locate_key(), None);
         item.new_refno = None;
         assert_eq!(item.locate_key(), None);
+    }
+    #[test]
+    fn save_groups_collapse_independently_and_more_is_an_explicit_action() {
+        use egui::{Event, Modifiers, PointerButton, RawInput, pos2};
+        let ctx = egui::Context::default();
+        let mut results = Results::default();
+        let mut vm = crate::task_queue::Vm::default();
+        super::super::State::default().test_loaded_page(&mut vm);
+        let mut r = vm.increment.result.take().unwrap().unwrap();
+        r.view = super::super::View::Saves;
+        r.items = vec![row("modified", "/LATEST"), row("added", "/EARLIER")];
+        r.total = 2;
+        r.modified = 1;
+        r.added = 1;
+        r.next_cursor = None;
+        r.saves = Some(
+            serde_json::from_value(serde_json::json!({
+                "checked":2,"total":8,"continuation":"load-earlier","groups":[
+                    {"a":7,"b":13,"saved_at":"2026-12-19T12:00:00Z","offset":0,
+                     "len":1,"total":1,"added":0,"modified":1,"deleted":0},
+                    {"a":3,"b":7,"saved_at":"2026-12-14T12:00:00Z","offset":0,
+                     "len":1,"total":1,"added":1,"modified":0,"deleted":0}
+                ]
+            }))
+            .unwrap(),
+        );
+        let mut paint = |events| {
+            let mut action = None;
+            let mut frame = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1200., 430.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let next =
+                        results.show(ui, &Tokens::light(), Density::Standard, &r, 0, &mut vec![]);
+                    action = action.or(next);
+                },
+            );
+            frame.textures_delta.clear();
+            let labels = frame
+                .shapes
+                .into_iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        Some((
+                            t.galley.text().to_owned(),
+                            t.galley.rect.translate(t.pos.to_vec2()).center(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            (labels, action)
+        };
+        paint(vec![]);
+        let (mut labels, _) = paint(vec![]);
+        for (needle, more) in [("▼", false), ("▶", false), ("加载更早", true)] {
+            let p = labels
+                .iter()
+                .find(|(s, _)| s.starts_with(needle))
+                .unwrap_or_else(|| panic!("找不到 {needle} {labels:?}"))
+                .1;
+            let mut action = None;
+            for pressed in [true, false] {
+                action = action.or(paint(vec![
+                    Event::PointerMoved(p),
+                    Event::PointerButton {
+                        pos: p,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ])
+                .1);
+            }
+            assert_eq!(action.is_some(), more);
+            labels = paint(vec![]).0;
+            assert!(labels.iter().any(|(s, _)| s == "/EARLIER"));
+            assert_eq!(labels.iter().any(|(s, _)| s == "/LATEST"), needle != "▼");
+        }
     }
 }

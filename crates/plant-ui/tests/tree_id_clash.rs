@@ -132,7 +132,7 @@ fn row_ids_survive_expanding_a_node() {
 
 /// 通过真实工作台按下、移动、松开，覆盖 ScrollArea 与 dock 的命中逻辑。
 #[test]
-fn site_drag_uses_the_source_row_and_only_drops_on_increment_targets() {
+fn node_drag_uses_the_source_row_and_only_drops_on_increment_targets() {
     use egui::{Event, Key, Modifiers, PointerButton};
     use plant_ui::Cmd;
     use plant_ui::vm::Selection;
@@ -201,7 +201,7 @@ fn site_drag_uses_the_source_row_and_only_drops_on_increment_targets() {
             .nth(1)
             .expect("第二个同名 SITE")
             .1;
-        let zone = labels.iter().find(|(s, _)| s == "/ZONE").unwrap().1;
+        let zone_pos = labels.iter().find(|(s, _)| s == "/ZONE").unwrap().1;
         let outside = pos2(720., 360.);
         let mut drag = |from, cancel| {
             let (mut sent, _) = frame(vec![Event::PointerMoved(from), button(from, true)]);
@@ -249,12 +249,12 @@ fn site_drag_uses_the_source_row_and_only_drops_on_increment_targets() {
         };
         assert_eq!(
             drag(source, false),
-            [Cmd::ViewSiteChanges(site)],
+            [Cmd::ViewNodeChanges(site)],
             "{target:?}"
         );
         assert!(drag(source, true).is_empty());
         if target.is_some() {
-            assert!(drag(zone, false).is_empty());
+            assert_eq!(drag(zone_pos, false), [Cmd::ViewNodeChanges(zone)]);
             assert!(drag(pos2(17., source.y), false).is_empty());
         }
         frame(vec![Event::PointerMoved(source), button(source, true)]);

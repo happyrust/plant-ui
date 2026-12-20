@@ -174,7 +174,7 @@ impl Tool {
             Update => "update",
             Tasks => "tasks queue 队列",
             Jobs => "jobs history 任务记录",
-            Records => "records site 增量变化 增量筛选 按名称",
+            Records => "records site node 节点 增量变化 增量筛选 按名称 逐次保存",
             Publish => "publish",
             Check => "check",
             Manual => "manual",
@@ -383,7 +383,7 @@ impl Tool {
             Update => "查看模型更新及设计库状态",
             Tasks => "查看设计库任务与进度",
             Jobs => "查看已跟踪的任务与会话回执",
-            Records => "单选 SITE 时查看该节点的增量变化，其他情况打开增量记录",
+            Records => "单选模型树节点时查看自身及后代的变化，其他情况打开增量记录",
             Publish => "使用普通提资流程",
             Check => "检查模型和房间归属，提交前再次复核",
             Manual => "手动创建提资任务",
@@ -474,8 +474,8 @@ impl Tool {
             Tasks => Cmd::FocusPane(Pane::TaskQueue),
             Jobs => Cmd::FocusPane(Pane::Jobs),
             Records => vm
-                .selected_site()
-                .map(Cmd::ViewSiteChanges)
+                .selected_increment_node()
+                .map(Cmd::ViewNodeChanges)
                 .unwrap_or(Cmd::FocusPane(Pane::IncrementRecords)),
             Publish => Cmd::OpenDataPublish,
             Check => Cmd::DataHandover(crate::data_handover::Action::OpenChecked),
@@ -2046,12 +2046,12 @@ impl State {
 mod tests {
     use super::*;
     #[test]
-    fn increment_records_uses_only_a_single_selected_site() {
+    fn increment_records_uses_only_a_single_selected_increment_node() {
         let mut vm = WorkbenchVm::default();
         let site = crate::RefU64::from_two_nums(24384, 103641);
         vm.selection = crate::vm::Selection::single(site);
         vm.selection_noun = Some("site".into());
-        assert!(matches!(Tool::Records.command(&vm), Ok(Cmd::ViewSiteChanges(id)) if id == site));
+        assert!(matches!(Tool::Records.command(&vm), Ok(Cmd::ViewNodeChanges(id)) if id == site));
         vm.selection = crate::vm::Selection::from_ordered(&[site, 2.into()]);
         assert!(matches!(
             Tool::Records.command(&vm),
@@ -2059,10 +2059,7 @@ mod tests {
         ));
         vm.selection = crate::vm::Selection::single(site);
         vm.selection_noun = Some("ZONE".into());
-        assert!(matches!(
-            Tool::Records.command(&vm),
-            Ok(Cmd::FocusPane(Pane::IncrementRecords))
-        ));
+        assert!(matches!(Tool::Records.command(&vm), Ok(Cmd::ViewNodeChanges(id)) if id == site));
         vm.selection = Default::default();
         assert!(matches!(
             Tool::Records.command(&vm),

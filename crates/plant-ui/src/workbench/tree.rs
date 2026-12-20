@@ -397,10 +397,10 @@ pub(super) fn show_filtered(
 }
 
 /// 只携带拖动起点。松开后由宿主从当前模型树重新核对类型、名称和库号。
-pub(super) struct SiteDrag(pub aios_core::RefU64);
+pub(super) struct IncrementDrag(pub aios_core::RefU64);
 
-fn site_drag_source(out: &widgets::TreeRowOut, row: &TreeRowVm, d: Density, classic: bool) {
-    if !row.noun.eq_ignore_ascii_case("SITE") || !row.refno.is_valid() {
+fn increment_drag_source(out: &widgets::TreeRowOut, row: &TreeRowVm, d: Density, classic: bool) {
+    if !row.refno.is_valid() || row.noun.trim().is_empty() {
         return;
     }
     let response = out.response.interact(egui::Sense::drag());
@@ -420,10 +420,10 @@ fn site_drag_source(out: &widgets::TreeRowOut, row: &TreeRowVm, d: Density, clas
         && let Some(origin) = response.ctx.input(|i| i.pointer.press_origin())
         && !on_control(origin)
     {
-        response.dnd_set_drag_payload(SiteDrag(row.refno));
+        response.dnd_set_drag_payload(IncrementDrag(row.refno));
     }
     if response.hovered() && response.hover_pos().is_some_and(|pos| !on_control(pos)) {
-        response.on_hover_text("拖到「增量记录」页签或面板，快速填入 SITE 和 DB 号");
+        response.on_hover_text("拖到「增量记录」页签或面板，快速填入节点和 DB 号");
     }
 }
 
@@ -552,7 +552,7 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                                     )
                                 })
                                 .inner;
-                            site_drag_source(&out, row, d, classic);
+                            increment_drag_source(&out, row, d, classic);
                             // 无名元素默认只显示短名（`ZONE 4`）；整条 E3D 全名
                             // （`ZONE 4 of SITE 2`）挂在悬停上，不另占一列。有名字的两者相同，
                             // 不挂——`on_hover_text` 会让每一行都多一次布局。
@@ -1069,16 +1069,16 @@ pub(super) fn element_menu(
     if grouped {
         ui.separator();
     }
-    if noun.is_some_and(|noun| noun.eq_ignore_ascii_case("SITE"))
+    if refno.is_valid() && noun.is_some_and(|n| !n.trim().is_empty())
         && ui
-            .button(format!("{}  查看 SITE 增量变化", ph::GIT_COMMIT))
+            .button(format!("{}  查看增量变化", ph::GIT_COMMIT))
             .on_hover_text(format!(
-                "按保存时间查询当前 SITE {} 的变化",
+                "按保存时间查询节点 {} 及全部后代的变化",
                 refno.to_e3d_id()
             ))
             .clicked()
     {
-        cmds.push(Cmd::ViewSiteChanges(refno));
+        cmds.push(Cmd::ViewNodeChanges(refno));
         ui.close();
     }
     room_menu_section(ui, t, d, refno, rooms, live, cmds);
@@ -1425,20 +1425,20 @@ mod tests {
     use aios_core::RefU64;
 
     #[test]
-    fn only_the_clicked_site_offers_read_only_increment_changes_without_3d() {
+    fn entity_nodes_offer_read_only_increment_changes_without_3d() {
         let t = crate::style::theme_tokens::current();
-        let menu = |noun: &str| {
+        let menu = |id: RefU64, noun: &str| {
             super::super::painted_text(|ui| {
                 super::element_menu(
                     ui,
                     &Default::default(),
                     &t,
                     Density::Standard,
-                    RefU64(3),
+                    id,
                     Some(noun),
                     &Default::default(),
                     true,
-                    &[RefU64(1), RefU64(3)],
+                    &[RefU64::from_two_nums(24384,1), id],
                     &RoomVm::Uninit,
                     super::ElementDimensions {
                         branch: None,
@@ -1451,8 +1451,12 @@ mod tests {
                 );
             })
         };
-        assert!(menu("SITE").contains("查看 SITE 增量变化"));
-        assert!(!menu("ZONE").contains("查看 SITE 增量变化"));
+        let id = RefU64::from_two_nums(24384, 101);
+        for noun in ["SITE", "ZONE", "VALV"] {
+            assert!(menu(id, noun).contains("查看增量变化"));
+        }
+        assert!(!menu(RefU64(0), "SITE").contains("查看增量变化"));
+        assert!(!menu(id, "").contains("查看增量变化"));
     }
 
     /// 右键子菜单对「还没算完但已读到几行」照列这些房间（spec 045 FR-110）：顶上那枚「重试」说明

@@ -49,7 +49,7 @@ pub struct State {
     query: String,
     only_changed: bool,
     filtering: bool,
-    selected_site: Option<RefU64>,
+    selected_increment_node: Option<RefU64>,
     expanded: bool,
     compact: bool,
     view: crate::increment_view::State,
@@ -137,8 +137,8 @@ struct Chains {
 }
 
 impl State {
-    pub(crate) fn set_dock(&mut self, selected_site: Option<RefU64>, expanded: bool) {
-        self.selected_site = selected_site;
+    pub(crate) fn set_dock(&mut self, selected_increment_node: Option<RefU64>, expanded: bool) {
+        self.selected_increment_node = selected_increment_node;
         self.expanded = expanded;
     }
 
@@ -146,9 +146,9 @@ impl State {
         self.filtering && !self.compact && self.view.wants_list_space(vm, self.expanded)
     }
 
-    pub(crate) fn open_site(&mut self, refno: RefU64, name: &str, dbnum: Option<u32>) {
+    pub(crate) fn open_node(&mut self, refno: RefU64, noun: &str, name: &str, dbnum: Option<u32>) {
         self.filtering = true;
-        self.view.open_site(refno, name, dbnum);
+        self.view.open_node(refno, noun, name, dbnum);
     }
 }
 
@@ -188,17 +188,17 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, state: &mut State, cmd
                 state.compact = state.expanded;
                 cmds.push(Cmd::ToggleQueueHeight);
             }
-            if let Some(site) = state.selected_site
-                && (!state.filtering || !state.view.is_tree_site(site))
+            if let Some(node) = state.selected_increment_node
+                && (!state.filtering || !state.view.is_tree_node(node))
                 && ui
-                    .button("查看所选 SITE")
-                    .on_hover_text(format!("查看 {} 的增量变化", site.to_e3d_id()))
+                    .button("查看所选节点")
+                    .on_hover_text(format!("查看 {} 的增量变化", node.to_e3d_id()))
                     .clicked()
             {
-                cmds.push(Cmd::ViewSiteChanges(site));
+                cmds.push(Cmd::ViewNodeChanges(node));
             }
             if state.filtering
-                && let Some(label) = state.view.site_caption()
+                && let Some(label) = state.view.node_caption()
             {
                 ui.add(
                     egui::Label::new(
@@ -213,13 +213,13 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &Vm, state: &mut State, cmd
             if ui.available_width() >= d.px(164.) {
                 ui.add(
                     egui::Label::new(
-                        RichText::new("可从模型树拖入 SITE")
+                        RichText::new("可从模型树拖入节点")
                             .font(Font::body(d))
                             .color(t.text_secondary),
                     )
                     .truncate(),
                 )
-                .on_hover_text("拖到本面板任意位置，自动带入 SITE 和 DB 号");
+                .on_hover_text("拖到本面板任意位置，自动带入节点和 DB 号");
             }
         });
         if state.filtering {
@@ -2075,7 +2075,7 @@ mod tests {
             initial.contains("增量筛选") && !initial.contains("还没连上"),
             "{initial}"
         );
-        state.open_site(RefU64::from_two_nums(24384, 103641), "/SITE-A", Some(8000));
+        state.open_node(RefU64::from_two_nums(24384, 103641), "SITE", "/SITE-A", None);
         let form = paint(&mut state, &vm, &mut commands, narrow);
         for text in [
             "DB 号",
@@ -2084,7 +2084,11 @@ mod tests {
             "SITE /SITE-A · 24384/103641",
             "开始时间（含）",
             "结束时间（不含）",
-            "按名称增量更新",
+            "全部历史",
+            "名称筛选",
+            "区间净变化",
+            "逐次保存",
+            "按名称配对",
             "按最小交付单元查看",
             "查询",
         ] {
@@ -2092,13 +2096,13 @@ mod tests {
         }
         let other = RefU64::from_two_nums(24384, 2);
         state.set_dock(Some(other), false);
-        state.open_site(
+        state.open_node(
             RefU64::from_two_nums(24384, 103641),
-            &"/LONG-SITE".repeat(100),
-            Some(8000),
+            "SITE", &"/LONG-SITE".repeat(100),
+            None,
         );
         let compact = paint(&mut state, &vm, &mut commands, default_dock);
-        for text in ["查看所选 SITE", "展开列表", "按名称增量更新", "查询"] {
+        for text in ["查看所选节点", "展开列表", "按名称配对", "查询"] {
             assert!(compact.contains(text), "{text} in {compact}");
         }
         assert!(commands.is_empty());
@@ -2128,7 +2132,7 @@ mod tests {
             "修改筛选",
             "下一页",
             "526 个交付单元",
-            "会话 4 → 1214",
+            "保存 4 → 1214",
             "本页筛选",
             "明细",
             "/FIRST-EQUI",

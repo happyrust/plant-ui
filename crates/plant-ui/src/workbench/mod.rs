@@ -410,14 +410,11 @@ fn normal_splits(
 }
 
 impl WorkbenchVm {
-    fn selected_site(&self) -> Option<aios_core::RefU64> {
+    fn selected_increment_node(&self) -> Option<aios_core::RefU64> {
         if self.selection.len() == 1
-            && self
-                .selection_noun
-                .as_deref()
-                .is_some_and(|n| n.eq_ignore_ascii_case("SITE"))
+            && self.selection_noun.as_deref().is_some_and(|n| !n.trim().is_empty())
         {
-            self.selection.primary()
+            self.selection.primary().filter(|r| r.is_valid())
         } else {
             None
         }
@@ -644,9 +641,9 @@ impl WorkbenchState {
     }
 
     /// 显式打开筛选才切换底栏。普通点选不抢走当前页签。
-    pub fn view_site_changes(&mut self, refno: aios_core::RefU64, name: &str, dbnum: Option<u32>) {
+    pub fn view_node_changes(&mut self, refno: aios_core::RefU64, noun: &str, name: &str, dbnum: Option<u32>) {
         self.focus(Pane::IncrementRecords);
-        self.records.open_site(refno, name, dbnum);
+        self.records.open_node(refno, noun, name, dbnum);
     }
 
     pub fn reset_increment_records(&mut self) {
@@ -904,7 +901,7 @@ pub fn show(
         .set_dock(state.split_command, state.expanded_queue);
     state
         .records
-        .set_dock(vm.selected_site(), state.expanded_queue);
+        .set_dock(vm.selected_increment_node(), state.expanded_queue);
     let editing = ui.ctx().text_edit_focused();
     let from_tree = state.tree_filter.project_query(ui);
     if shortcuts
@@ -1075,16 +1072,16 @@ fn picking_a_new_element_keeps_the_narrow_split_while_the_inspector_is_open() {
 }
 
 #[test]
-fn opening_site_changes_reveals_records_in_a_collapsed_dock() {
+fn opening_node_changes_reveals_records_in_a_collapsed_dock() {
     let mut state = WorkbenchState::default();
     let size = egui::vec2(820., 410.);
     state.resize_dock(egui::vec2(900., 410.));
     state.set_dock_visible(DockSide::Bottom, false);
     state.toggle_focus();
     state.prepare_layout(size);
-    state.view_site_changes(
+    state.view_node_changes(
         aios_core::RefU64::from_two_nums(24384, 103641),
-        "/A",
+        "SITE", "/A",
         Some(8000),
     );
     state.prepare_layout(size);

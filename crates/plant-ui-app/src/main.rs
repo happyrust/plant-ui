@@ -1532,10 +1532,10 @@ impl TreeModel {
             .collect()
     }
 
-    fn increment_site(&self, refno: RefU64) -> Option<&EleTreeNode> {
+    fn increment_node(&self, refno: RefU64) -> Option<&EleTreeNode> {
         self.root_nodes()
             .chain(self.children.values().flatten())
-            .find(|node| node.refno.refno() == refno && node.noun.eq_ignore_ascii_case("SITE"))
+            .find(|node| node.refno.refno() == refno && refno.is_valid() && !node.noun.trim().is_empty())
     }
 
     /// 这个 refno 属于哪个库。节点自己的 `dbnum` 是直接答案；还没物化出来的行
@@ -6240,9 +6240,10 @@ impl App {
                             .complete(id, Err("模型服务连接已关闭".into()));
                     }
                 }
+                Cmd::CancelIncrementView(id) => self.queue.increment.cancel(id),
                 Cmd::LoadIncrementView(query) => {
                     let id = query.id;
-                    self.queue.increment.start(id);
+                    self.queue.increment.start_query(&query);
                     if self
                         .bridge
                         .req
@@ -6363,15 +6364,15 @@ impl App {
                 Cmd::SetTubeTruncation(on) => self.set_tube_truncation(on),
                 Cmd::SetRoomViewOnlyRoom(on) => self.set_room_view_only_room(on),
                 Cmd::SetViewportStats(on) => self.set_viewport_stats(on),
-                Cmd::ViewSiteChanges(refno) => {
+                Cmd::ViewNodeChanges(refno) => {
                     // 右键落点可能不是多选集里的主选中，按命令携带的参考号解析。
-                    if let Some(site) = self.tree.increment_site(refno) {
+                    if let Some(node) = self.tree.increment_node(refno) {
                         self.state
-                            .view_site_changes(refno, &site.name, self.tree.dbnum_of(refno));
+                            .view_node_changes(refno, &node.noun, &node.name, self.tree.dbnum_of(refno));
                     } else {
                         self.logs.warn(
                             &mut self.vm.logs,
-                            "该 SITE 已不在当前模型树中，请重新选择",
+                            "该节点已不在当前模型树中，请重新选择",
                         );
                     }
                 }
@@ -11135,7 +11136,7 @@ mod tests {
     }
 
     #[test]
-    fn increment_site_uses_clicked_reference_even_when_names_collide() {
+    fn increment_node_uses_clicked_reference_even_when_names_collide() {
         let a = RefU64::from_two_nums(24384, 100);
         let b = RefU64::from_two_nums(24381, 100);
         let zone = RefU64::from_two_nums(24384, 101);
@@ -11148,10 +11149,10 @@ mod tests {
             tree.roots.push(root);
         }
         tree.children.insert(a, vec![node(zone, "ZONE", 0)]);
-        assert_eq!(tree.increment_site(b).unwrap().refno.refno(), b);
+        assert_eq!(tree.increment_node(b).unwrap().refno.refno(), b);
         assert_eq!(tree.dbnum_of(b), Some(7997));
-        assert!(tree.increment_site(zone).is_none());
-        assert!(tree.increment_site(RefU64(99)).is_none());
+        assert_eq!(tree.increment_node(zone).unwrap().noun, "ZONE");
+        assert!(tree.increment_node(RefU64(99)).is_none());
     }
 
     /// 库号落表与继承：节点自带的 `dbnum` 是直接答案；没注的行沿 `parent` 链往上
