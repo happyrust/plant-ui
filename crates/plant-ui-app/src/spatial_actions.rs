@@ -293,6 +293,19 @@ impl App {
         let r = &mut self.vm.room_range;
         r.measure_epoch = r.measure_epoch.wrapping_add(1);
         r.measuring = None;
+        r.along.clear();
+        r.along.config_error = None;
+        let plans = store(&format!("{}-along", self.spatial.key), None)
+            .and_then(|raw| match raw {
+                Some(body) => serde_json::from_str::<plant_ui::route_settings::Library>(&body)
+                    .ok().filter(|v| v.valid()).ok_or_else(|| "方案数据无效，已使用默认设置".to_string()),
+                None => Ok(Default::default()),
+            });
+        r.along.library = plans.unwrap_or_else(|e| {
+            r.along.config_error = Some(e);
+            Default::default()
+        });
+        r.along.mode = r.along.library.current.mode;
         self.spatial.blocked = false;
         r.storage_error = None;
         r.records.clear();
@@ -365,13 +378,18 @@ impl App {
     }
     fn sync_along_models(&mut self, view: &mut View3d) {
         let along = &self.vm.room_range.along;
-        let targets: HashMap<_, _> = along.marks().into_iter().filter_map(|(_, _, r)| {
-            let colour = match r.kind.as_str() {
+        let cfg = &along.library.current;
+        let focus = along.focus.and_then(|m| along.report.as_ref()?.segments.get(m.0)?.readings.get(m.1))
+            .and_then(|r| parse_id(&r.target));
+        let targets: HashMap<_, _> = along.scene_models().into_iter().map(|(id, kind)| {
+            let mut colour = match kind {
                 "wall" => [48, 132, 194, 49],
                 "above" | "below" => [130, 153, 171, 23],
                 _ => [175, 133, 82, 93],
             };
-            Some((parse_id(&r.target)?, colour))
+            if cfg.highlight && Some(id) == focus { colour = [235, 149, 37, 118]; }
+            colour[3] = (u16::from(colour[3]) * u16::from(100 - cfg.transparency) / 20).min(230) as u8;
+            (id, colour)
         }).collect();
         let mut roots: HashSet<_> = targets.keys().copied().collect();
         if let Some(branch) = along.report.as_ref().and_then(|p| parse_id(&p.branch)) {
@@ -990,12 +1008,11 @@ impl App {
                 use plant_ui::branch_structure::Event;
                 let a = &mut self.vm.room_range.along;
                 match event {
-                    Event::Display(mode)=>{a.mode=mode;a.hover=None;}
                     Event::Focus(mark)=>{a.focus=Some(mark);a.current=mark.0;}
                     Event::Current(index)=>{a.current=index;a.focus=None;a.hover=None;}
                     Event::Run(job) => {
                         self.spatial.along_retried = false;
-                        a.clear();
+                        a.reset_results();
                         if self.read_face == ReadFaceKind::Store {
                             a.error = Some("沿线测量需要模型服务供数".into());
                         } else {
@@ -1009,9 +1026,27 @@ impl App {
                         a.job = None;
                         a.error = Some("计算已停止，未完成的管段保留估算".into());
                     }
-                    Event::Filter(filters, merge) => {
-                        a.filters = filters;
-                        a.merge = merge;
+                    Event::Configure(library) => {
+                        if !library.valid() { return; }
+                        let changed = library.current.scope() != a.library.current.scope();
+                        a.library = *library;
+                        a.mode = a.library.current.mode;
+                        a.hover = None;
+                        a.config_error = if self.spatial.key.is_empty() {
+                            Some("项目未就绪，配置仅在当前会话生效".into())
+                        } else {
+                            serde_json::to_string(&a.library).map_err(|e| e.to_string())
+                                .and_then(|body| store(&format!("{}-along", self.spatial.key), Some(&body)))
+                                .err().map(|_| "本机保存失败，设置仍在本次会话生效".into())
+                        };
+                        if changed {
+                            a.reset_results();
+                        } else if let Some(mark) = a.focus
+                            && !a.report.as_ref().and_then(|p| p.segments.get(mark.0))
+                                .and_then(|s| s.readings.get(mark.1)).is_some_and(|r| a.visible(r))
+                        {
+                            a.focus = None;
+                        }
                     }
                     Event::Hover(row) => a.hover = row,
                 }

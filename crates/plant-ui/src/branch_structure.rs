@@ -1,6 +1,7 @@
 //! 沿线自动测量的会话结果独立于手工保存的净距。
+use crate::route_settings::{LabelRange, Library, Scope, Settings};
 use crate::{RefU64, room_range::parse_id};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Reading {
@@ -25,7 +26,7 @@ pub struct Basis {
     pub source: String,
     pub axis_from_vertical_deg: Option<f64>,
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     #[default]
     Smart,
@@ -82,7 +83,11 @@ impl Reading {
             .iter()
             .find(|p| p.0 == self.kind)
             .map_or("未分类", |p| p.1);
-        let status = if self.pending && self.kind != "unclassified" { "待核实 " } else { "" };
+        let status = if self.pending && self.kind != "unclassified" {
+            "待核实 "
+        } else {
+            ""
+        };
         let mm = if self.intersects {
             "相交".into()
         } else {
@@ -111,7 +116,16 @@ impl Reading {
     }
 }
 #[derive(Debug, Clone, Deserialize)]
+pub struct Reference {
+    pub target: String,
+    pub kind: String,
+    pub spec: i64,
+    pub pending: bool,
+}
+#[derive(Debug, Clone, Deserialize)]
 pub struct Segment {
+    #[serde(default)]
+    pub references: Vec<Reference>,
     #[serde(default)]
     pub excluded: usize,
     pub key: String,
@@ -122,6 +136,10 @@ pub struct Segment {
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct Page {
+    #[serde(default)]
+    pub model_snapshot: Option<String>,
+    #[serde(default)]
+    pub scope: Option<Scope>,
     #[serde(default)]
     pub skipped_members: Vec<String>,
     pub unit: String,
@@ -137,6 +155,7 @@ pub struct Page {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Job {
+    pub scope: Scope,
     pub source: RefU64,
     pub radius: f32,
     pub angle: f32,
@@ -145,13 +164,12 @@ pub struct Job {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    Display(Mode),
     Current(usize),
     Focus(Mark),
     Run(Job),
     Clear,
     Stop,
-    Filter([bool; 6], bool),
+    Configure(Box<Library>),
     Hover(Option<(usize, usize)>),
 }
 #[derive(Clone, Debug)]
@@ -164,8 +182,10 @@ pub struct Along {
     pub report: Option<Page>,
     pub error: Option<String>,
     pub done: usize,
-    pub merge: bool,
-    pub filters: [bool; 6],
+    pub library: Library,
+    pub config_error: Option<String>,
+    pub risk_version: String,
+    pub risks: std::collections::BTreeMap<(usize, String, String), String>,
     pub hover: Option<(usize, usize)>,
 }
 impl Default for Along {
@@ -179,14 +199,21 @@ impl Default for Along {
             report: None,
             error: None,
             done: 0,
-            merge: true,
-            filters: [true; 6],
+            library: Library::default(),
+            config_error: None,
+            risk_version: String::new(),
+            risks: Default::default(),
             hover: None,
         }
     }
 }
 impl Along {
     pub fn clear(&mut self) {
+        self.risk_version.clear();
+        self.risks.clear();
+        self.reset_results();
+    }
+    pub fn reset_results(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.current = 0;
         self.focus = None;
@@ -198,6 +225,12 @@ impl Along {
     }
     pub fn accept(&mut self, mut p: Page) -> Result<(), String> {
         let j = self.job.as_ref().ok_or("计算已取消")?;
+        if p.scope.as_ref().map_or_else(
+            || j.scope != Settings::default().scope(),
+            |scope| *scope != j.scope,
+        ) {
+            return Err("模型服务未应用测量范围，请升级服务后重算".into());
+        }
         let preview = j.snapshot.is_none();
         let end = j
             .offset
@@ -211,10 +244,16 @@ impl Along {
             || p.offset != j.offset
             || p.segments.is_empty()
             || end > p.total
-            || !p
-                .segments
-                .iter()
-                .all(|s| !s.key.is_empty() && s.readings.iter().all(|r| r.valid(preview)))
+            || !p.segments.iter().all(|s| {
+                !s.key.is_empty()
+                    && s.readings.iter().all(|r| r.valid(preview))
+                    && s.references.iter().all(|r| {
+                        parse_id(&r.target).is_some()
+                            && matches!(r.spec, 0 | 5 | 6)
+                            && r.pending == (r.spec == 0 || r.kind == "unclassified")
+                            && KINDS.iter().any(|k| k.0 == r.kind)
+                    })
+            })
         {
             return Err("沿线测量数据无效".into());
         }
@@ -222,6 +261,15 @@ impl Along {
         if preview {
             if p.phase != "preview" || p.total != end || next != Some(0) {
                 return Err("预览结果不完整".into());
+            }
+            let version = format!(
+                "{}|{}",
+                p.branch,
+                p.model_snapshot.as_deref().unwrap_or(&p.snapshot)
+            );
+            if self.risk_version != version {
+                self.risks.clear();
+                self.risk_version = version;
             }
             self.report = Some(p);
         } else {
@@ -237,6 +285,14 @@ impl Along {
                     .any(|(s, t)| s.key != t.key || s.order != t.order)
             {
                 return Err("模型版本或管段已变，请重新测量".into());
+            }
+            for (local, segment) in p.segments.iter().enumerate() {
+                for r in segment.readings.iter().filter(|r| r.intersects) {
+                    self.risks.insert(
+                        (local + j.offset, r.target.clone(), r.kind.clone()),
+                        r.label(),
+                    );
+                }
             }
             q.truncated |= p.truncated;
             q.segments.splice(j.offset..end, p.segments.drain(..));
@@ -255,17 +311,57 @@ impl Along {
         Ok(())
     }
     pub fn visible(&self, r: &Reading) -> bool {
-        KINDS
-            .iter()
-            .position(|p| p.0 == r.kind)
-            .is_some_and(|i| self.filters[i])
+        let cfg = &self.library.current;
+        cfg.rule(&r.kind, r.pending, r.spec)
+            .is_some_and(|rule| rule.measure)
+            && (!cfg.intersections || r.intersects)
     }
-    /// 按显示模式收集测量对象。合并文字或避让折叠不应撤下任一目标实体。
+
+    pub fn annotated(&self, r: &Reading) -> bool {
+        self.visible(r)
+            && self
+                .library
+                .current
+                .rule(&r.kind, r.pending, r.spec)
+                .is_some_and(|rule| rule.label)
+    }
+
+    pub fn scene_models(&self) -> std::collections::HashMap<RefU64, &str> {
+        let mut result = std::collections::HashMap::new();
+        let cfg = &self.library.current;
+        if let Some(p) = &self.report {
+            for (i, s) in p.segments.iter().enumerate() {
+                if self.mode == Mode::Current && self.current != i {
+                    continue;
+                }
+                for r in &s.readings {
+                    if self.visible(r)
+                        && cfg
+                            .rule(&r.kind, r.pending, r.spec)
+                            .is_some_and(|rule| rule.model)
+                        && let Some(id) = parse_id(&r.target)
+                    {
+                        result.insert(id, r.kind.as_str());
+                    }
+                }
+                if !cfg.intersections {
+                    for r in &s.references {
+                        if cfg
+                            .rule(&r.kind, r.pending, r.spec)
+                            .is_some_and(|rule| rule.model && !rule.measure)
+                            && let Some(id) = parse_id(&r.target)
+                        {
+                            result.insert(id, r.kind.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+
     pub fn scene_targets(&self) -> std::collections::HashSet<RefU64> {
-        self.marks()
-            .into_iter()
-            .filter_map(|(_, _, reading)| parse_id(&reading.target))
-            .collect()
+        self.scene_models().into_keys().collect()
     }
 
     pub fn text(&self, i: usize, j: usize, r: &Reading) -> String {
@@ -285,18 +381,45 @@ impl Along {
     pub fn marks(&self) -> Vec<(usize, usize, &Reading)> {
         let mut result: Vec<(usize, usize, &Reading)> = vec![];
         let mut last = std::collections::HashMap::new();
+        let range = self.library.current.label_range;
         if let Some(p) = &self.report {
             for (i, s) in p.segments.iter().enumerate() {
                 if self.mode == Mode::Current && i != self.current {
                     continue;
                 }
                 for (j, r) in s.readings.iter().enumerate() {
-                    if !self.visible(r) {
+                    if !self.annotated(r) {
+                        continue;
+                    }
+                    if range != LabelRange::All {
+                        let tier = |idx: usize, reading: &Reading| {
+                            (
+                                reading.pending,
+                                idx >= self.done
+                                    || p.truncated
+                                    || !p.segments[idx].warnings.is_empty(),
+                            )
+                        };
+                        if let Some(prev) = result
+                            .iter_mut()
+                            .find(|(_, _, old)| range == LabelRange::Nearest || old.kind == r.kind)
+                        {
+                            let order = tier(i, r)
+                                .cmp(&tier(prev.0, prev.2))
+                                .then_with(|| r.distance_mm.total_cmp(&prev.2.distance_mm))
+                                .then_with(|| i.cmp(&prev.0))
+                                .then_with(|| r.target.cmp(&prev.2.target));
+                            if order.is_lt() {
+                                *prev = (i, j, r);
+                            }
+                        } else {
+                            result.push((i, j, r));
+                        }
                         continue;
                     }
                     let key = (&r.target, &r.kind, r.pending, i < self.done, r.intersects);
                     if self.mode == Mode::Smart
-                        && self.merge
+                        && self.library.current.merge
                         && !r.intersects
                         && let Some(&(prev, slot)) = last.get(&key)
                         && prev + 1 == i
@@ -313,14 +436,15 @@ impl Along {
                 }
             }
         }
-        if let Some((i, j)) = self.hover.or(self.focus.map(|m| (m.0, m.1)))
+        if range == LabelRange::All
+            && let Some((i, j)) = self.hover.or(self.focus.map(|m| (m.0, m.1)))
             && (self.mode != Mode::Current || i == self.current)
             && let Some(r) = self
                 .report
                 .as_ref()
                 .and_then(|p| p.segments.get(i))
                 .and_then(|s| s.readings.get(j))
-            && self.visible(r)
+            && self.annotated(r)
             && !result.iter().any(|(x, y, _)| (*x, *y) == (i, j))
         {
             result.push((i, j, r));
@@ -331,9 +455,96 @@ impl Along {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 使用模型服务的真实分页回包验证桌面端，不依赖窗口焦点。
+    #[test]
+    #[ignore = "需要 AMS_ROUTE_FIXTURE_DIR，内含 all、wall、model、civil、long 等分页响应"]
+    fn replay_measured_route_settings() {
+        let dir = std::path::PathBuf::from(std::env::var_os("AMS_ROUTE_FIXTURE_DIR").unwrap());
+        let mut state = Along::default();
+        let load =
+            |name: &str, state: &mut Along| {
+                let pages: Vec<Page> = serde_json::from_slice(
+                    &std::fs::read(dir.join(format!("{name}.json"))).unwrap(),
+                )
+                .unwrap();
+                let first = &pages[0];
+                let scope = first.scope.clone().unwrap();
+                state.reset_results();
+                state.library.current = Settings::default();
+                for (rule, (key, _)) in state.library.current.rules.iter_mut().zip(KINDS) {
+                    rule.change(0, scope.measure_kinds.iter().any(|k| k == key));
+                }
+                for (enabled, key) in state.library.current.disciplines.iter_mut().zip([
+                    "civil",
+                    "structure",
+                    "pending",
+                ]) {
+                    *enabled = scope.disciplines.iter().any(|g| g == key);
+                }
+                state.job = Some(Job {
+                    scope,
+                    source: parse_id(&first.branch).unwrap(),
+                    radius: 5000.,
+                    angle: 5.,
+                    snapshot: None,
+                    offset: 0,
+                });
+                for page in pages {
+                    state.accept(page).unwrap();
+                }
+                assert!(state.job.is_none());
+                assert_eq!(state.report.as_ref().unwrap().total, state.done);
+            };
+        load("all", &mut state);
+        assert_eq!(state.marks().len(), 1);
+        let (i, _, nearest) = state.marks()[0];
+        assert_eq!((i, nearest.target.as_str()), (2, "17496_105912"));
+        assert!((nearest.distance_mm - 128.44).abs() < 0.01);
+        assert_eq!(state.risks.len(), 4);
+        let original = state.scene_targets();
+        assert_eq!(original.len(), 19);
+        state.library.current.label_range = LabelRange::PerKind;
+        assert_eq!(state.marks().len(), 6);
+        assert_eq!(state.scene_targets(), original);
+        state.library.current.label_range = LabelRange::All;
+        state.mode = Mode::All;
+        assert_eq!(state.marks().len(), 63);
+        state.mode = Mode::Current;
+        state.current = 3;
+        state.library.current.label_range = LabelRange::Nearest;
+        assert_eq!(state.marks()[0].0, 3);
+        assert!((state.marks()[0].2.distance_mm - 137.46).abs() < 0.01);
+        state.mode = Mode::Smart;
+        load("wall", &mut state);
+        assert!(
+            state
+                .scene_targets()
+                .contains(&parse_id("17496_72729").unwrap())
+        );
+        assert!(state.marks().iter().all(|(_, _, r)| r.kind == "wall"));
+        state.library.current.rules[0].change(2, false);
+        assert!(state.marks().is_empty());
+        assert_eq!(state.risks.len(), 4);
+        load("civil", &mut state);
+        assert!(state.marks().iter().all(|(_, _, r)| r.spec == 5));
+        assert_eq!(state.risks.len(), 4);
+        load("model", &mut state);
+        assert!(state.marks().is_empty());
+        assert!(!state.scene_targets().is_empty());
+        load("long", &mut state);
+        assert_eq!(state.done, 81);
+        assert_eq!(state.marks().len(), 1);
+        state.library.current.label_range = LabelRange::All;
+        state.mode = Mode::All;
+        assert_eq!(state.marks().len(), 117);
+        state.clear();
+        assert!(state.risks.is_empty() && state.scene_targets().is_empty());
+    }
+
     #[test]
     fn preserve_rows_but_merge_adjacent_dimensions_and_keep_attention_flags() {
         let row = |key: &str, dist: f32, target: &str| Segment {
+            references: vec![],
             excluded: 0,
             key: key.into(),
             noun: "FTUB".into(),
@@ -355,6 +566,8 @@ mod tests {
         };
         let mut a = Along::default();
         a.report = Some(Page {
+            model_snapshot: None,
+            scope: None,
             skipped_members: vec![],
             unit: "mm".into(),
             phase: "exact".into(),
@@ -373,27 +586,46 @@ mod tests {
             ],
         });
         a.done = 4;
+        assert_eq!(a.library.current.label_range, LabelRange::Nearest);
+        assert_eq!(a.marks().len(), 1);
+        assert_eq!(a.marks()[0].0, 3);
+        a.library.current.label_range = LabelRange::PerKind;
+        assert_eq!(a.marks().len(), 1);
+        a.library.current.label_range = LabelRange::All;
         assert_eq!(
             a.marks().iter().map(|(i, _, _)| *i).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
         let target = |n| RefU64::from_two_nums(4, n);
-        assert_eq!(a.scene_targets(), std::collections::HashSet::from([target(1), target(2)]));
+        assert_eq!(
+            a.scene_targets(),
+            std::collections::HashSet::from([target(1), target(2)])
+        );
+        a.library.current.rules[0].label = false;
+        assert_eq!(a.scene_targets().len(), 2);
+        assert!(a.marks().is_empty());
+        a.library.current.rules[0].label = true;
         a.mode = Mode::Current;
         a.current = 2;
-        assert_eq!(a.scene_targets(), std::collections::HashSet::from([target(2)]));
+        assert_eq!(
+            a.scene_targets(),
+            std::collections::HashSet::from([target(2)])
+        );
         a.current = 1;
-        assert_eq!(a.scene_targets(), std::collections::HashSet::from([target(1)]));
+        assert_eq!(
+            a.scene_targets(),
+            std::collections::HashSet::from([target(1)])
+        );
         assert_eq!(a.marks().len(), 1);
         a.mode = Mode::All;
         assert_eq!(a.marks().len(), 4);
         a.mode = Mode::Smart;
-        a.merge = false;
+        a.library.current.merge = false;
         assert_eq!(a.marks().len(), 4);
-        a.filters[0] = false;
+        a.library.current.rules[0].measure = false;
         assert!(a.marks().is_empty());
         assert!(a.scene_targets().is_empty());
-        a.filters[0] = true;
+        a.library.current.rules[0].measure = true;
         a.report.as_mut().unwrap().segments[2].readings[0].pending = true;
         assert!(a.scene_targets().contains(&target(2)));
         a.clear();
@@ -404,6 +636,7 @@ mod tests {
     fn stale_batch_cannot_replace_preview() {
         let mut state = Along::default();
         state.job = Some(Job {
+            scope: Settings::default().scope(),
             source: RefU64::from_two_nums(1, 2),
             radius: 5000.,
             angle: 5.,
@@ -411,6 +644,8 @@ mod tests {
             snapshot: None,
         });
         let mut p = Page {
+            model_snapshot: None,
+            scope: None,
             skipped_members: vec![],
             phase: "preview".into(),
             branch: "1_2".into(),
@@ -422,6 +657,7 @@ mod tests {
             truncated: false,
             warnings: vec![],
             segments: vec![Segment {
+                references: vec![],
                 excluded: 0,
                 key: "a".into(),
                 noun: "TUBI".into(),
