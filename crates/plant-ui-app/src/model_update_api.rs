@@ -1058,7 +1058,20 @@ fn increment_path(query: &plant_ui::increment_view::Query) -> String {
             path.push_str(&format!("&{key}={}", urlencode(value)));
         }
     }
+    if let Some(root) = &query.root_refno {
+        path.push_str(&format!("&root_refno={}", urlencode(root)));
+    }
+    if !query.name_contains.is_empty() {
+        path.push_str(&format!("&name_contains={}", urlencode(&query.name_contains)));
+    }
+    if query.view == plant_ui::increment_view::View::Saves {
+        path.push_str("&view=saves");
+    }
+    if let Some(mark) = &query.continuation {
+        path.push_str(&format!("&continuation={}", urlencode(mark)));
+    }
     match &query.window {
+        Window::All => path.push_str("&all_history=true"),
         Window::Batch(from, b) => path.push_str(&format!("&from={from}&b={b}")),
         Window::Pinned(a, b) => path.push_str(&format!("&a={a}&b={b}")),
         Window::Time { since, until } => {
@@ -1093,7 +1106,7 @@ pub async fn increment_view(
         if query.ignore_coordinate_roundoff && !report.roundoff_applied() {
             anyhow::bail!("坐标尾差筛选未生效，请检查服务版本或取消勾选");
         }
-        anyhow::bail!("增量结果与筛选条件不一致，请重新查询或检查服务版本");
+        anyhow::bail!("模型服务未确认节点、名称、视图或时间范围，请检查服务版本并重新查询");
     }
     Ok(report)
 }
@@ -2347,6 +2360,10 @@ mod tests {
                     mdb: case.mdb.clone(),
                     namespace: case.namespace.clone(),
                     site: case.site.clone(),
+                    view: Default::default(),
+                    root_refno: None,
+                    name_contains: String::new(),
+                    continuation: None,
                     window,
                     by_name,
                     by_unit,
@@ -2377,6 +2394,10 @@ mod tests {
             mdb: "/ALL".into(),
             namespace: "project".into(),
             site: "/S 1".into(),
+            view: Default::default(),
+            root_refno: None,
+            name_contains: String::new(),
+            continuation: None,
             by_name: true,
             by_unit: false,
             ignore_coordinate_roundoff: false,
@@ -2396,6 +2417,16 @@ mod tests {
             until: None,
         };
         assert!(increment_path(&query).ends_with("&since=2026-12-01T10%3A00%3A00%2B08%3A00"));
+        query.site.clear();
+        query.root_refno = Some("24384/10".into());
+        query.name_contains = "/A &B".into();
+        query.view = plant_ui::increment_view::View::Saves;
+        query.cursor = 0;
+        query.window = Window::All;
+        assert!(increment_path(&query).ends_with("&root_refno=24384%2F10&name_contains=%2FA%20%26B&view=saves&all_history=true"));
+        query.window = Window::Pinned(3,13);
+        query.continuation = Some("next+mark".into());
+        assert!(increment_path(&query).ends_with("&continuation=next%2Bmark&a=3&b=13"));
     }
 
     #[test]

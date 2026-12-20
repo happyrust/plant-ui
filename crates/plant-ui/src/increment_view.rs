@@ -1,4 +1,4 @@
-//! 增量记录里的只读净变化。筛选、配对、交付单元归属和分页均由模型服务计算。
+//! 增量记录里的区间净变化和逐次保存。筛选、配对、交付单元归属和分页均由模型服务计算。
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicUsize, Ordering},
@@ -9,6 +9,8 @@ use egui::{ComboBox, RichText, TextEdit, Ui};
 use serde::Deserialize;
 
 mod results;
+mod saves;
+use saves::SaveProgress;
 
 use crate::{
     Cmd, RefU64,
@@ -26,6 +28,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Window {
+    All,
     Time {
         since: Option<String>,
         until: Option<String>,
@@ -34,8 +37,20 @@ pub enum Window {
     Pinned(u32, u32),
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum View {
+    #[default]
+    Net,
+    Saves,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
+    pub root_refno: Option<String>,
+    pub name_contains: String,
+    pub view: View,
+    pub continuation: Option<String>,
     pub id: u64,
     pub project: String,
     pub mdb: String,
@@ -52,6 +67,12 @@ pub struct Query {
 impl Query {
     pub fn matches(&self, report: &Report) -> bool {
         self.dbnum == report.dbnum
+            && self.view == report.view
+            && (self.view == View::Saves) == report.saves.is_some()
+            && self.root_refno == report.root_refno
+            && self.name_contains == report.name_contains.as_deref().unwrap_or_default()
+            && matches!(self.window, Window::All) == report.all_history
+            && report.valid_groups()
             && self.by_name == report.by_name
             && self.by_unit == report.by_unit
             && self.ignore_coordinate_roundoff == report.roundoff_applied()
@@ -60,7 +81,7 @@ impl Query {
                 Window::Batch(from, b) => {
                     report.b == Some(b) && report.a.is_some_and(|a| a > 0 && a < from)
                 }
-                Window::Time { .. } => true,
+                Window::Time { .. } | Window::All => true,
             }
     }
 }
@@ -75,6 +96,9 @@ struct Site {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 struct Row {
+    can_locate: Option<bool>,
+    renamed_from: Option<String>,
+    renamed_to: Option<String>,
     category: String,
     name: String,
     noun: String,
@@ -85,6 +109,13 @@ struct Row {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Report {
+    #[serde(default)]
+    view: View,
+    root_refno: Option<String>,
+    name_contains: Option<String>,
+    #[serde(default)]
+    all_history: bool,
+    saves: Option<SaveProgress>,
     dbnum: u32,
     by_name: bool,
     by_unit: bool,
@@ -113,18 +144,29 @@ impl Report {
 
 #[derive(Default, Debug, Clone)]
 pub struct Response {
+    previous: Option<Report>,
     id: u64,
     result: Option<Result<Report, String>>,
 }
 
 impl Response {
     pub fn start(&mut self, id: u64) {
-        *self = Self { id, result: None };
+        *self = Self {
+            id,
+            ..Self::default()
+        };
     }
 
     pub fn complete(&mut self, id: u64, result: Result<Report, String>) {
         if id == self.id && self.result.is_none() {
-            self.result = Some(result);
+            self.result = Some(result.and_then(|next| {
+                if let Some(prev) = self.previous.as_mut() {
+                    prev.append_page(next)?;
+                    Ok(self.previous.take().unwrap())
+                } else {
+                    Ok(next)
+                }
+            }));
         }
     }
 }
@@ -313,15 +355,23 @@ fn local_stamp(value: Option<&str>) -> String {
 }
 
 #[derive(Debug)]
-struct TreeSite {
+struct TreeNode {
+    noun: String,
     refno: RefU64,
     name: String,
 }
 
 #[derive(Default, Debug)]
 pub(crate) struct State {
-    tree_site: Option<TreeSite>,
-    run_site_query: bool,
+    tree_node: Option<TreeNode>,
+    name_contains: String,
+    view: View,
+    all_history: bool,
+    time_chosen: bool,
+    result_id: u64,
+    // 连续跳过没有命中的扫描段，直到出现下一条匹配、用户取消或已检查完。
+    scan_after: Option<usize>,
+    run_node_query: bool,
     initialized: bool,
     editing: bool,
     results: results::Results,
@@ -344,13 +394,21 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub(crate) fn open_site(&mut self, refno: RefU64, name: &str, dbnum: Option<u32>) {
+    pub(crate) fn open_node(&mut self, refno: RefU64, noun: &str, name: &str, dbnum: Option<u32>) {
         let dbnum = dbnum.filter(|n| *n > 0);
-        // 时间与查看方式可跨 SITE 复用。批次、游标和在途回执属于旧范围。
-        let has_time = !self.since.trim().is_empty() || !self.until.trim().is_empty();
+        // 时间、名称与查看方式可跨节点复用。批次、游标和在途回执属于旧范围。
+        if !self.time_chosen && !self.all_history && self.since.is_empty() && self.until.is_empty()
+        {
+            (self.since, self.until) = recent_days(Local::now().date_naive(), 7);
+        }
         *self = Self {
             initialized: true,
-            tree_site: Some(TreeSite {
+            view: self.view,
+            name_contains: std::mem::take(&mut self.name_contains),
+            all_history: self.all_history,
+            time_chosen: true,
+            tree_node: Some(TreeNode {
+                noun: noun.to_owned(),
                 refno,
                 name: name.trim().to_owned(),
             }),
@@ -362,47 +420,56 @@ impl State {
             units_by_ref: self.units_by_ref,
             ignore_roundoff: self.ignore_roundoff,
             explicit_window: true,
-            run_site_query: dbnum.is_some() && has_time,
+            run_node_query: dbnum.is_some(),
             ..Default::default()
         };
     }
 
-    pub(crate) fn is_tree_site(&self, refno: RefU64) -> bool {
-        self.tree_site
+    pub(crate) fn is_tree_node(&self, refno: RefU64) -> bool {
+        self.tree_node
             .as_ref()
             .is_some_and(|site| site.refno == refno)
     }
 
     pub(crate) fn wants_list_space(&self, vm: &Vm, expanded: bool) -> bool {
+        // 修改条件会立即作废旧请求。保留编辑时的底栏高度，避免输入框在敲字时跳走。
+        if self.editing {
+            return expanded;
+        }
         // 换页、重新配对或切换查看方式时，沿用当前高度直到拿到最终结果。
         let Some(q) = &self.request else {
-            return self.run_site_query && expanded;
+            return self.run_node_query && expanded;
         };
         if q.id != vm.increment.id || vm.increment.result.is_none() {
             return expanded;
+        }
+        if q.continuation.is_some() && vm.increment.previous.is_some() {
+            return true;
         }
         match &vm.increment.result {
             Some(Ok(r)) if q.by_name && q.site == self.site && self.paired_name(r).is_some() => {
                 expanded
             }
-            Some(Ok(r)) => !r.items.is_empty(),
+            Some(Ok(r)) => !r.items.is_empty() || r.continuation().is_some(),
             _ => false,
         }
     }
 
-    pub(crate) fn site_caption(&self) -> Option<String> {
-        let site = self.tree_site.as_ref()?;
-        if site.name.is_empty() {
-            Some(format!("SITE {}", self.site))
+    pub(crate) fn node_caption(&self) -> Option<String> {
+        let node = self.tree_node.as_ref()?;
+        if node.name.is_empty() {
+            Some(format!("{} {}", node.noun, self.site))
         } else {
-            Some(format!("SITE {} · {}", site.name, self.site))
+            Some(format!("{} {} · {}", node.noun, node.name, self.site))
         }
     }
 
     // 同一 SITE 被删后同名重建时，精确参考号只覆盖一端。只有服务端在
     // 同一会话对明确给出唯一配对时，才把树选中的新根扩展到历史旧根。
     fn paired_name<'a>(&self, report: &'a Report) -> Option<&'a str> {
-        self.tree_site.as_ref()?;
+        self.tree_node
+            .as_ref()
+            .filter(|n| n.noun.eq_ignore_ascii_case("SITE"))?;
         let site = report.sites.iter().find(|s| s.refno == self.site)?;
         site.paired_refno.as_ref()?;
         (!site.name.is_empty() && site.name != self.site && site.previous_name.is_none())
@@ -415,6 +482,8 @@ impl State {
 
     fn follows_latest(&self) -> bool {
         self.by_name
+            && self.view == View::Net
+            && !self.all_history
             && !self.explicit_window
             && self.since.trim().is_empty()
             && self.until.trim().is_empty()
@@ -486,6 +555,8 @@ impl State {
             .ok_or("请选择或输入有效的 DB 号")?;
         let window = if let Some((a, b)) = pin {
             Window::Pinned(a, b)
+        } else if self.all_history {
+            Window::All
         } else if let Some((from, b)) = self.batch {
             Window::Batch(from, b)
         } else {
@@ -499,10 +570,23 @@ impl State {
                 until: until.map(|t| t.to_rfc3339()),
             }
         };
+        let root_refno = self
+            .tree_node
+            .as_ref()
+            .filter(|n| !n.noun.eq_ignore_ascii_case("SITE"))
+            .map(|n| n.refno.to_slash_string());
         Ok(Query {
+            site: if root_refno.is_some() {
+                String::new()
+            } else {
+                self.site.trim().to_owned()
+            },
+            root_refno,
+            name_contains: self.name_contains.trim().to_owned(),
+            view: self.view,
+            continuation: None,
             id: NEXT.fetch_add(1, Ordering::Relaxed) as u64,
             dbnum,
-            site: self.site.trim().to_owned(),
             project: vm.project.clone(),
             mdb: vm.mdb.clone(),
             namespace: vm.namespace.clone(),
@@ -531,6 +615,8 @@ impl State {
                 if let Some(name) = paired {
                     q.site = name.to_owned();
                 }
+                self.result_id = q.id;
+                self.scan_after = (q.view == View::Saves).then_some(0);
                 cmds.push(Cmd::LoadIncrementView(q.clone()));
                 self.previous_response = Some(vm.increment.id);
                 self.request = Some(q);
@@ -570,6 +656,7 @@ impl State {
         let first = local_stamp(r.first_save.as_deref());
         let last = local_stamp(r.last_save.as_deref());
         let range = match (self.since.trim(), self.until.trim()) {
+            _ if self.all_history => "全部历史".to_owned(),
             ("", "") if r.a.is_none() => "最近一次保存".to_owned(),
             ("", "") if first == last => format!("实际保存 {first}"),
             ("", "") => format!(
@@ -589,19 +676,23 @@ impl State {
         .on_hover_text(format!("实际保存时间 {first} – {last}"));
         if let Some((a, b)) = r.a.zip(r.b) {
             ui.label(
-                RichText::new(format!("会话 {a} → {b}"))
+                RichText::new(format!("保存 {a} → {b}"))
                     .font(Font::body(d))
                     .color(t.text_secondary),
             );
         }
-        if self.tree_site.is_none() {
+        if self.tree_node.is_none() {
             let site = if self.site.trim().is_empty() {
                 "全部 SITE"
             } else {
                 self.site.trim()
             };
             ui.add(egui::Label::new(RichText::new(site).color(t.accent_strong)).truncate());
-        } else if self.request.as_ref().is_some_and(|q| q.site != self.site) {
+        } else if self
+            .request
+            .as_ref()
+            .is_some_and(|q| q.root_refno.is_none() && q.site != self.site)
+        {
             ui.label(
                 RichText::new("同名 SITE 两端")
                     .font(Font::body(d))
@@ -653,19 +744,36 @@ impl State {
         } else {
             entries
         };
-        let report = result.and_then(|r| r.as_ref().ok());
+        let report = result.and_then(|r| r.as_ref().ok()).or_else(|| {
+            self.request
+                .as_ref()
+                .filter(|q| q.id == vm.increment.id && q.continuation.is_some())
+                .and(vm.increment.previous.as_ref())
+        });
         let pin = self.pin(report);
         let mut edited = false;
-        let mut submit = std::mem::take(&mut self.run_site_query);
+        let mut submit = std::mem::take(&mut self.run_node_query);
         let mut toggle = false;
         let mut roundoff_changed = false;
         let mut retry = false;
+        let mut cancelled = false;
         ui.spacing_mut().item_spacing.y = d.px(space::S1);
         ui.add_space(d.px(space::S1));
-        // 底栏扣除页签后约 160 点高，查到结果后让出空间。换页和切换口径不展开表单。
+        // 查到结果后让出底栏空间。换页和切换口径不展开表单。
         let collapsed =
             !self.editing && (report.is_some() || (self.request.is_some() && result.is_none()));
         if !collapsed {
+            if !self.time_chosen
+                && !self.initialized
+                && self.since.is_empty()
+                && self.until.is_empty()
+                && self.batch.is_none()
+                && !self.all_history
+            {
+                (self.since, self.until) = recent_days(Local::now().date_naive(), 7);
+                self.time_chosen = true;
+                self.explicit_window = true;
+            }
             let dbs = Self::db_options(vm, entries);
             if !self.initialized
                 && let Some(db) = selected
@@ -697,22 +805,36 @@ impl State {
                 if self.db != before {
                     self.initialized = true;
                     edited = true;
-                    if self.tree_site.is_none() {
+                    if self.tree_node.is_none() {
                         self.site.clear();
                     }
                     self.batch = None;
-                    self.explicit_window = self.tree_site.is_some();
+                    self.explicit_window = self.tree_node.is_some();
                 }
-                ui.label("SITE 节点");
+                let tree_scope = self
+                    .tree_node
+                    .as_ref()
+                    .is_some_and(|n| !n.noun.eq_ignore_ascii_case("SITE"));
+                ui.label(if tree_scope {
+                    "当前节点及后代"
+                } else {
+                    "SITE 节点"
+                });
                 if ui
                     .add(
                         TextEdit::singleline(&mut self.site)
+                            .interactive(!tree_scope)
                             .hint_text("全部 · 名称或参考号")
                             .desired_width(d.px(142.0)),
                     )
                     .changed()
                 {
-                    self.tree_site = None;
+                    self.tree_node = None;
+                    edited = true;
+                }
+                if tree_scope && ui.button("清除节点").clicked() {
+                    self.tree_node = None;
+                    self.site.clear();
                     edited = true;
                 }
                 if let Some(r) =
@@ -762,7 +884,7 @@ impl State {
                             }
                         });
                     if self.site != before {
-                        self.tree_site = None;
+                        self.tree_node = None;
                     }
                 }
                 let mut picked = false;
@@ -770,7 +892,9 @@ impl State {
                 let following = self.follows_latest();
                 let label = self.batch.map_or_else(
                     || {
-                        if self.since.is_empty() && self.until.is_empty() {
+                        if self.all_history {
+                            "全部历史"
+                        } else if self.since.is_empty() && self.until.is_empty() {
                             "最近一次保存"
                         } else {
                             "自选时间"
@@ -787,6 +911,7 @@ impl State {
                     })
                     .show_ui(ui, |ui| {
                         if self.by_name
+                            && self.view == View::Net
                             && ui
                                 .selectable_label(following, "跟随最近已入库批次")
                                 .clicked()
@@ -798,6 +923,7 @@ impl State {
                         if ui
                             .selectable_label(
                                 !following
+                                    && !self.all_history
                                     && self.batch.is_none()
                                     && self.since.is_empty()
                                     && self.until.is_empty(),
@@ -829,6 +955,8 @@ impl State {
                         }
                     });
                 if picked {
+                    self.time_chosen = true;
+                    self.all_history = false;
                     self.explicit_window = !auto;
                     self.since.clear();
                     self.until.clear();
@@ -851,11 +979,13 @@ impl State {
                         .changed()
                     {
                         self.batch = None;
-                        self.explicit_window = self.tree_site.is_some();
+                        self.time_chosen = true;
+                        self.all_history = false;
+                        self.explicit_window = self.tree_node.is_some();
                         edited = true;
                     }
                 }
-                if ui.max_rect().width() >= d.px(910.0) {
+                {
                     ui.add_space(d.px(space::S2));
                     for (text, days) in [("今天", 1), ("近 7 天", 7), ("近 30 天", 30)] {
                         if ui
@@ -863,28 +993,73 @@ impl State {
                             .on_hover_text("按本地自然日填写，包含今天")
                             .clicked()
                         {
+                            self.all_history = false;
+                            self.time_chosen = true;
                             (self.since, self.until) = recent_days(Local::now().date_naive(), days);
                             self.batch = None;
                             self.explicit_window = true;
                             edited = true;
                         }
                     }
-                    if ui.button("清空时间").clicked() {
+                    if ui
+                        .selectable_label(self.all_history, "全部历史")
+                        .on_hover_text("从首次可比较的保存查到最新已入库保存")
+                        .clicked()
+                    {
+                        self.all_history = true;
+                        self.time_chosen = true;
                         self.since.clear();
                         self.until.clear();
                         self.batch = None;
-                        self.explicit_window = self.tree_site.is_some();
+                        self.explicit_window = true;
+                        edited = true;
+                    }
+                    if ui.button("清空时间").clicked() {
+                        self.all_history = false;
+                        self.time_chosen = true;
+                        self.since.clear();
+                        self.until.clear();
+                        self.batch = None;
+                        self.explicit_window = self.tree_node.is_some();
                         edited = true;
                     }
                 }
             });
         }
         ui.horizontal_wrapped(|ui| {
+            if !collapsed {
+                ui.label("名称筛选");
+                let name = ui.add(
+                    TextEdit::singleline(&mut self.name_contains)
+                        .hint_text("跨页匹配新旧名称")
+                        .desired_width(d.px(173.)),
+                );
+                edited |= name.changed();
+                submit |= name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if !self.name_contains.is_empty() && ui.button("清空名称").clicked() {
+                    self.name_contains.clear();
+                    edited = true;
+                }
+            }
             if collapsed && ui.add(widgets::button(t, d, "修改筛选")).clicked() {
                 self.editing = true;
             }
+            if collapsed && !self.name_contains.trim().is_empty() {
+                ui.add(
+                    egui::Label::new(format!("名称含「{}」", self.name_contains.trim())).truncate(),
+                )
+                .on_hover_text(&self.name_contains);
+            }
             toggle |= ui
-                .checkbox(&mut self.by_name, "按名称增量更新")
+                .selectable_value(&mut self.view, View::Net, "区间净变化")
+                .on_hover_text("比较首尾两次保存的差异")
+                .changed();
+            toggle |= ui
+                .selectable_value(&mut self.view, View::Saves, "逐次保存")
+                .on_hover_text("按保存时间倒序保留中间变化")
+                .changed();
+            toggle |= ui
+                .checkbox(&mut self.by_name, "按名称配对")
                 .on_hover_text("只读筛选，按名称配对并去掉纯换号，只显示变化的最小交付单元")
                 .changed();
             if self.by_name {
@@ -906,6 +1081,33 @@ impl State {
             }
             let busy = self.waiting_for_window.is_some()
                 || self.request.is_some() && result.is_none() && !self.editing;
+            if busy && ui.button("取消查询").clicked() {
+                self.waiting_for_window = None;
+                self.scan_after = None;
+                if let Some(q) = self.request.take() {
+                    cmds.push(Cmd::CancelIncrementView(q.id));
+                    if q.continuation.is_some() && report.is_some() {
+                        self.request = Some(q);
+                    }
+                }
+                self.error = None;
+                cancelled = true;
+                return;
+            }
+            if !collapsed && ui.button("重置").clicked() {
+                (self.since, self.until) = recent_days(Local::now().date_naive(), 7);
+                self.batch = None;
+                self.time_chosen = true;
+                self.all_history = false;
+                self.explicit_window = true;
+                self.name_contains.clear();
+                self.view = View::Net;
+                self.units_by_ref = false;
+                self.by_name = false;
+                self.ignore_roundoff = false;
+                edited = true;
+                submit = true;
+            }
             if !collapsed || busy {
                 let failed = !edited && matches!(result, Some(Err(_)));
                 let label = if failed { "重试" } else { "查询" };
@@ -924,22 +1126,29 @@ impl State {
                 self.show_range(ui, t, d, r);
             }
         });
+        if cancelled {
+            return;
+        }
         if !collapsed && self.error.is_none() && !matches!(result, Some(Err(_))) {
-            if self.tree_site.is_some() && self.db.trim().is_empty() {
-                ui.colored_label(t.warn, "当前 SITE 缺少库号，请选择或输入所属 DB 号。");
-            } else if self.tree_site.is_some() {
+            if self.tree_node.is_some() && self.db.trim().is_empty() {
+                ui.colored_label(t.warn, "当前节点缺少库号，请选择或输入所属 DB 号。");
+            } else if self.tree_node.is_some() {
                 ui.colored_label(
                     t.text_secondary,
-                    "按本地保存时间查询。按名称仅显示变化的最小交付单元。",
+                    "按本地保存时间查询当前节点及全部后代。名称筛选覆盖全部结果。",
                 );
             } else {
                 ui.colored_label(
                     t.text_secondary,
-                    "按名称只显示变化的最小交付单元，隐藏纯换号。未指定范围时优先看最近已入库批次。",
+                    "名称筛选覆盖全部结果。按名称配对只显示变化的最小交付单元，隐藏纯换号。",
                 );
             }
         }
         if retry && let Some(q) = &self.request {
+            if q.continuation.is_some() {
+                self.repeat_page(vm, cmds);
+                return;
+            }
             self.submit(vm, pin, q.cursor, cmds);
             return;
         }
@@ -1008,7 +1217,18 @@ impl State {
             self.submit(vm, pin, 0, cmds);
             return;
         }
-        let (query_id, cursor) = (q.id, q.cursor);
+        let (query_id, cursor) = (self.result_id, q.cursor);
+        if !self.editing
+            && let Some(Ok(r)) = result
+            && let Some(from) = self.scan_after
+        {
+            if r.items.len() == from && r.continuation().is_some() {
+                self.load_more(vm, r, cmds);
+                ui.spinner();
+                return;
+            }
+            self.scan_after = None;
+        }
         if vm.monitoring_off && self.follows_latest() && !self.editing && report.is_some() {
             self.check_window(vm, now, false, cmds);
             ui.ctx()
@@ -1028,11 +1248,45 @@ impl State {
         }
         match result {
             None => {
-                ui.spinner();
-                ui.label("正在读取历史保存并比较…");
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    if let Some(s) = report.and_then(|r| r.saves.as_ref()) {
+                        ui.label(format!(
+                            "已检查 {} / {} 次保存，正在加载明细…",
+                            s.checked, s.total
+                        ));
+                    } else {
+                        ui.label("正在读取历史保存并比较…");
+                    }
+                });
             }
             Some(Err(e)) => {
-                query_error(ui, t, d, "增量查询失败", e);
+                if let Some(previous) = report {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            t.warn,
+                            format!("续查失败，已保留 {} 条记录", previous.items.len()),
+                        )
+                        .on_hover_text(e);
+                        if ui.button("重试续查").clicked() {
+                            self.repeat_page(vm, cmds);
+                        }
+                        if ui.button("重新查询").clicked() {
+                            self.submit(vm, None, 0, cmds);
+                        }
+                    });
+                    ui.push_id(("increment-query", query_id), |ui| {
+                        if self
+                            .results
+                            .show(ui, t, d, previous, cursor, cmds)
+                            .is_some()
+                        {
+                            self.repeat_page(vm, cmds);
+                        }
+                    });
+                } else {
+                    query_error(ui, t, d, "增量查询失败", e);
+                }
             }
             // 紧凑底栏编辑条件时只显示表单，避免旧结果的工具栏被截在底边。
             Some(Ok(_)) if self.editing && ui.available_height() < d.px(95.) => {}
@@ -1043,7 +1297,12 @@ impl State {
                     })
                     .inner;
                 if let Some(cursor) = page {
-                    self.submit(vm, pin, cursor, cmds);
+                    if r.view == View::Saves {
+                        self.scan_after = Some(r.items.len());
+                        self.load_more(vm, r, cmds);
+                    } else {
+                        self.submit(vm, pin, cursor, cmds);
+                    }
                 }
             }
         }
@@ -1066,9 +1325,12 @@ mod tests {
 
     impl State {
         pub(crate) fn test_loaded_page(&mut self, vm: &mut Vm) {
+            self.db = "8000".into();
+            self.since.clear();
+            self.until.clear();
             self.by_name = true;
             self.explicit_window = true;
-            self.tree_site = None;
+            self.tree_node = None;
             self.site = "/SITE-A".into();
             self.submit(vm, Some((4, 1214)), 0, &mut vec![]);
             let query = self.request.as_ref().unwrap();
@@ -1076,6 +1338,11 @@ mod tests {
             assert!(query.by_name && query.by_unit);
             vm.increment.start(query.id);
             let report = Report {
+                view: View::Net,
+                root_refno: None,
+                name_contains: None,
+                saves: None,
+                all_history: false,
                 dbnum: query.dbnum,
                 by_name: true,
                 by_unit: true,
@@ -1098,6 +1365,9 @@ mod tests {
                 unassigned: 21,
                 warnings: vec!["逐个比较内容".into()],
                 items: vec![Row {
+                    can_locate: None,
+                    renamed_from: None,
+                    renamed_to: None,
                     category: "added".into(),
                     name: "/FIRST-EQUI".into(),
                     noun: "EQUI".into(),
@@ -1112,7 +1382,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_site_does_not_guess_a_missing_db_or_reuse_the_other_sites_batch() {
+    fn tree_node_does_not_guess_a_missing_db_or_reuse_the_other_sites_batch() {
         let site = RefU64::from_two_nums(24384, 103641);
         let mut vm = Vm::default();
         vm.monitoring_off = true;
@@ -1126,12 +1396,12 @@ mod tests {
         state.submit(&vm, None, 100, &mut vec![]);
         let stale = state.request.as_ref().unwrap().id;
         vm.increment.start(stale);
-        state.open_site(site, "/SAME", None);
+        state.open_node(site, "SITE", "/SAME", None);
         assert!(state.initialized && state.db.is_empty() && state.request.is_none());
         assert!(state.query(&vm, None, 0).is_err());
-        assert!(!state.run_site_query && !state.follows_latest());
+        assert!(!state.run_node_query && !state.follows_latest());
         assert_eq!(
-            state.site_caption().as_deref(),
+            state.node_caption().as_deref(),
             Some("SITE /SAME · 24384/103641")
         );
         vm.increment.complete(stale, Err("上一库结果".into()));
@@ -1143,15 +1413,15 @@ mod tests {
         assert!(matches!(
             q.window,
             Window::Time {
-                since: None,
-                until: None
+                since: Some(_),
+                until: Some(_)
             }
         ));
         assert!(q.by_unit && q.by_name && q.cursor == 0);
     }
 
     #[test]
-    fn tree_site_switch_keeps_time_and_comparison_and_drops_old_pagination() {
+    fn tree_node_switch_keeps_time_and_comparison_and_drops_old_pagination() {
         let mut vm = Vm::default();
         vm.project = "P".into();
         vm.mdb = "/ALL".into();
@@ -1168,8 +1438,8 @@ mod tests {
         state.submit(&vm, Some((999, 1945)), 100, &mut vec![]);
         let old_id = state.request.as_ref().unwrap().id;
         vm.increment.start(old_id);
-        state.open_site(RefU64::from_two_nums(24381, 2), "/B", Some(7997));
-        assert!(state.run_site_query && !state.follows_latest());
+        state.open_node(RefU64::from_two_nums(24381, 2), "SITE", "/B", Some(7997));
+        assert!(state.run_node_query && !state.follows_latest());
         assert_eq!(state.pin(None), None);
         state.submit(&vm, None, 0, &mut vec![]);
         let q = state.request.as_ref().unwrap();
@@ -1187,7 +1457,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_site_pairs_only_confirmed_rebuilds_for_the_same_window() {
+    fn tree_node_pairs_only_confirmed_rebuilds_for_the_same_window() {
         let mut vm = Vm::default();
         let mut state = State {
             db: "8000".to_owned(),
@@ -1196,7 +1466,12 @@ mod tests {
         state.test_loaded_page(&mut vm);
         let mut report = vm.increment.result.take().unwrap().unwrap();
         report.sites[0].paired_refno = Some("24384/9".into());
-        state.open_site(RefU64::from_two_nums(24384, 10), "/SITE-A", Some(8000));
+        state.open_node(
+            RefU64::from_two_nums(24384, 10),
+            "SITE",
+            "/SITE-A",
+            Some(8000),
+        );
         state.submit(&vm, None, 0, &mut vec![]);
         let first = state.request.as_ref().unwrap();
         assert_eq!(first.site, "24384/10");
@@ -1220,7 +1495,7 @@ mod tests {
         report.sites[0].paired_refno = None;
         assert!(state.paired_name(&report).is_none());
         report.sites[0].paired_refno = Some("24384/9".into());
-        state.tree_site = None;
+        state.tree_node = None;
         assert!(state.paired_name(&report).is_none());
     }
 
@@ -1617,5 +1892,53 @@ mod tests {
         response.complete(13, Err("新请求".into()));
         response.complete(12, Err("旧请求".into()));
         assert_eq!(response.result.unwrap().unwrap_err(), "新请求");
+    }
+    #[test]
+    fn node_initial_range_and_switch_preserve_explicit_intent_and_reject_old_servers() {
+        let mut state = State::default();
+        let mut vm = Vm::default();
+        let zone = RefU64::from_two_nums(24384, 11);
+        state.open_node(zone, "ZONE", "/Z", Some(8000));
+        assert!(state.run_node_query);
+        assert_eq!(
+            (state.since.clone(), state.until.clone()),
+            recent_days(Local::now().date_naive(), 7)
+        );
+        state.name_contains = "  PUMP A  ".into();
+        state.view = View::Saves;
+        state.all_history = true;
+        state.since.clear();
+        state.until.clear();
+        let q = state.query(&vm, None, 0).unwrap();
+        assert_eq!(q.root_refno.as_deref(), Some("24384/11"));
+        assert!(q.site.is_empty());
+        assert_eq!(q.name_contains, "PUMP A");
+        assert_eq!(q.window, Window::All);
+        let mut dummy = State::default();
+        dummy.test_loaded_page(&mut vm);
+        let old = vm.increment.result.take().unwrap().unwrap();
+        assert!(!q.matches(&old));
+        state.open_node(RefU64::from_two_nums(24384, 13), "VALV", "/V", Some(8000));
+        let next = state.query(&vm, None, 0).unwrap();
+        assert_eq!(next.root_refno.as_deref(), Some("24384/13"));
+        assert_eq!(next.name_contains, q.name_contains);
+        assert_eq!(next.view, View::Saves);
+        assert_eq!(next.window, Window::All);
+        assert!(next.continuation.is_none());
+    }
+    #[test]
+    fn editing_filters_preserves_dock_height_even_after_dropping_the_old_query() {
+        let mut vm = Vm::default();
+        let mut state = State::default();
+        state.test_loaded_page(&mut vm);
+        assert!(state.wants_list_space(&vm, false));
+        state.editing = true;
+        state.request = None;
+        state.name_contains = "LNR".into();
+        assert!(state.wants_list_space(&vm, true));
+        assert!(!state.wants_list_space(&vm, false));
+        state.submit(&vm, None, 0, &mut vec![]);
+        assert!(!state.editing);
+        assert!(state.wants_list_space(&vm, true));
     }
 }

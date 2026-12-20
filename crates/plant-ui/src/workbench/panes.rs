@@ -136,7 +136,7 @@ impl Viewer<'_> {
     // 页签与面板共享同一种拖放。用当前可见区域命中，子控件（如输入框）也能接收。
     fn site_drop(&mut self, painter: &egui::Painter, rect: egui::Rect, tab: bool) {
         let ctx = painter.ctx();
-        let Some(site) = egui::DragAndDrop::payload::<super::tree::SiteDrag>(ctx) else {
+        let Some(node) = egui::DragAndDrop::payload::<super::tree::IncrementDrag>(ctx) else {
             return;
         };
         let rect = rect.intersect(painter.clip_rect());
@@ -172,7 +172,7 @@ impl Viewer<'_> {
             painter.text(
                 banner.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("{action} SITE {} · 增量筛选", site.0.to_slash_string()),
+                format!("{action} 节点 {} · 增量筛选", node.0.to_slash_string()),
                 crate::style::theme_tokens::Font::strong(self.d),
                 if over {
                     self.t.accent_ink
@@ -190,9 +190,9 @@ impl Viewer<'_> {
         if over {
             ctx.set_cursor_icon(egui::CursorIcon::Copy);
             if ctx.input(|i| i.pointer.primary_released())
-                && let Some(dropped) = egui::DragAndDrop::take_payload::<super::tree::SiteDrag>(ctx)
+                && let Some(dropped) = egui::DragAndDrop::take_payload::<super::tree::IncrementDrag>(ctx)
             {
-                self.cmds.push(Cmd::ViewSiteChanges(dropped.0));
+                self.cmds.push(Cmd::ViewNodeChanges(dropped.0));
             }
         }
     }
