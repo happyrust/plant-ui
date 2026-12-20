@@ -16,10 +16,24 @@ pub struct TargetSession {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct IncrementPreview {
+    #[serde(default)]
+    pub room_assignments:Option<AssignmentReport>,
     renamed: Vec<Rename>,
     name_keyed: Option<NameKeyed>,
 }
 
+#[derive(Debug,Clone,Default,PartialEq,Eq,Deserialize)]
+pub struct AssignmentReport {
+    pub revision:String,
+    pub corrections:std::collections::BTreeMap<String,String>,
+    pub values:std::collections::BTreeMap<String,AssignmentValue>,
+}
+#[derive(Debug,Clone,PartialEq,Eq,Deserialize)]
+pub struct AssignmentValue {
+    pub original:Option<String>,
+    pub effective:Option<String>,
+    pub source:String,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct Rename {
     refno: String,
@@ -265,6 +279,19 @@ pub(super) fn show(ui: &mut egui::Ui, t: &Tokens, d: Density, view: Option<&Incr
     egui::ScrollArea::vertical()
         .id_salt("publish-increment")
         .show(ui, |ui| {
+            if let Some(report)=&view.room_assignments {
+                ui.strong(format!("生效房间归属 · {} 个人工指定",report.corrections.len()));
+                for (id,code) in &report.corrections{
+                    let original=report.values.get(id).and_then(|v|v.original.as_deref()).unwrap_or("未指定");
+                    ui.label(format!("{id}    原值 {original} → 人工指定 {code}"));
+                }
+                ui.collapsing("查看专业默认取值",|ui|{
+                    for (id,row) in &report.values{
+                        if row.source!="manual"{ui.label(format!("{}   {}",id,row.effective.as_deref().unwrap_or("无房间码")));}
+                    }
+                });
+                ui.separator();
+            }
             let n = view.name_keyed.as_ref();
             if let Some(report) = n.filter(|r| r.used) {
                 ui.horizontal_wrapped(|ui| {

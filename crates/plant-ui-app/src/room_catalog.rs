@@ -39,6 +39,9 @@ impl Requests {
             vm.fail("数据连接已断开，请重新连接项目。".into());
         }
     }
+    pub fn stamp(&self) -> (u64, Option<String>) {
+        (self.epoch, self.version.clone())
+    }
     pub fn accepts(&self, epoch: u64) -> bool {
         self.epoch == epoch
     }
@@ -59,7 +62,7 @@ impl Requests {
             list.error = Some("成员统计失败，请刷新重试".into());
             return;
         };
-        if self.version != response.definition_version {
+        if self.version.as_deref().map(|v|v.split('@').next().unwrap_or(v))!=response.definition_version.as_deref() {
             list.error = Some("房间清单已变更，请刷新重试".into());
             return;
         }
@@ -92,12 +95,15 @@ impl Requests {
             let item = counts.get(&row.room)?;
             (item.room_num == row.room_num
                 && item.panel_count == row.panel_count
-                && (self.version.is_some() || item.name.as_deref().unwrap_or_default() == row.name))
+                && (self.version.is_some()
+                    || item.name.as_deref().unwrap_or_default() == row.name))
                 .then_some(())?;
             usize::try_from(item.member_count?).ok()
         };
         if list.rows.iter().any(|row| {
-            row.valid_name && row.panel_count > 0 && row.member_count.is_none()
+            row.valid_name
+                && row.panel_count > 0
+                && row.member_count.is_none()
                 && count_for(row).is_none()
         }) {
             list.error = Some("成员统计不完整，请刷新重试".into());
@@ -111,7 +117,7 @@ impl Requests {
     }
 }
 
-fn parse(raw: &str) -> Option<RefU64> {
+pub(crate) fn parse(raw: &str) -> Option<RefU64> {
     let raw = raw.trim().trim_start_matches('=');
     let (hi, lo) = raw.split_once('_').or_else(|| raw.split_once('/'))?;
     let value = RefU64::from_two_nums(hi.parse().ok()?, lo.parse().ok()?);
@@ -120,6 +126,8 @@ fn parse(raw: &str) -> Option<RefU64> {
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Overview {
+    #[serde(default)]
+    pub assignment_revision:Option<String>,
     #[serde(flatten)]
     pub registry: RoomsResponse,
     #[serde(default)]
@@ -135,6 +143,7 @@ pub(crate) struct OverviewDetail {
 #[cfg(test)]
 fn listing(data: RoomsResponse) -> anyhow::Result<Listing> {
     overview(Overview {
+        assignment_revision:None,
         registry: data,
         details: Default::default(),
     })
@@ -142,7 +151,10 @@ fn listing(data: RoomsResponse) -> anyhow::Result<Listing> {
 pub(crate) fn overview(response: Overview) -> anyhow::Result<Listing> {
     let mut data = response.registry;
     // 缺任意候选的明确归属结果都不能冒充完整的 SITE 列表。
-    let legacy = data.rooms.iter().any(|r| !response.details.contains_key(&r.refno));
+    let legacy = data
+        .rooms
+        .iter()
+        .any(|r| !response.details.contains_key(&r.refno));
     anyhow::ensure!(
         matches!(
             data.status.as_str(),
@@ -177,14 +189,25 @@ pub(crate) fn overview(response: Overview) -> anyhow::Result<Listing> {
     }
     let initial_status = data.member_counts.as_ref().map(|c| c.status.as_str());
     let counting = initial_status.is_none()
-        && rows.iter().any(|row| row.panel_count > 0 && row.member_count.is_none());
+        && rows
+            .iter()
+            .any(|row| row.panel_count > 0 && row.member_count.is_none());
     let error = match initial_status {
         None | Some("unknown") => None,
-        Some("ready") if rows.iter().all(|row| !row.valid_name || row.panel_count == 0 || row.member_count.is_some()) => None,
+        Some("ready")
+            if rows.iter().all(|row| {
+                !row.valid_name || row.panel_count == 0 || row.member_count.is_some()
+            }) =>
+        {
+            None
+        }
         _ => Some("成员统计失败，请刷新重试".into()),
     };
     Ok(Listing {
-        version: data.definition_version,
+        version: match (data.definition_version,response.assignment_revision) {
+            (Some(v),Some(rev))=>Some(format!("{v}@{rev}")),
+            (v,_)=>v,
+        },
         list: List {
             rows,
             counting,
@@ -375,6 +398,18 @@ pub(crate) async fn detail(
         return Ok(None);
     };
     let path = spatial_api::room_tree_path(identity, room, None);
+    let tree = fetch_pages(base, &path, registry.definition_version.as_deref()).await?;
+    Ok(Some(room_members(room, item, &tree)?))
+}
+
+pub(crate) fn split_version(token:&str)->(&str,Option<&str>){
+    match token.rsplit_once('@'){Some((v,r))=>(v,Some(r)),None=>(token,None)}
+}
+pub(crate) async fn fetch_pages(
+    base: &str,
+    path: &str,
+    version: Option<&str>,
+) -> anyhow::Result<TreeResponse> {
     let fetch = |page: usize| {
         let url = format!("{path}&leaf_page={page}");
         async move {
@@ -394,15 +429,27 @@ pub(crate) async fn detail(
     };
     let mut first = fetch(1).await?;
     if let (Some(expected), Some(actual)) = (
-        &registry.definition_version,
+        version,
         first
             .room_status
             .as_ref()
             .and_then(|s| s.definition_version.as_ref()),
     ) {
-        anyhow::ensure!(expected == actual, "房间清单已更新，请刷新");
+        let (definition,assignment)=split_version(expected);
+        anyhow::ensure!(definition==actual,"房间清单已更新，请刷新");
+        if let Some(rev)=assignment{anyhow::ensure!(first.tree.tree_revision.as_deref().and_then(|v|split_version(v).1)==Some(rev),"人工归属已变更，请刷新");}
     }
     let pages = first.leaf_pages.unwrap_or(1);
+    anyhow::ensure!(
+        pages > 0 && (first.tree.leaves_inline || first.leaf_pages.is_some()),
+        "模型服务未提供完整分页"
+    );
+    if pages > 1 {
+        anyhow::ensure!(
+            first.tree.inlined.as_deref() == Some("leaf_page:1"),
+            "明细首页标记不一致"
+        );
+    }
     anyhow::ensure!(pages <= first.tree.leaf_count.max(1), "房间明细页数异常");
     for page in 2..=pages {
         let part = fetch(page).await?;
@@ -411,14 +458,23 @@ pub(crate) async fn detail(
                 && part.tree.tree_revision == first.tree.tree_revision
                 && part.tree.match_revision == first.tree.match_revision
                 && part.leaf_pages == first.leaf_pages
-                && part.tree.total_count == first.tree.total_count,
+                && part.tree.total_count == first.tree.total_count
+                && part.tree.leaf_count == first.tree.leaf_count
+                && part.tree.inlined == Some(format!("leaf_page:{page}"))
+                && part
+                    .room_status
+                    .as_ref()
+                    .and_then(|s| s.definition_version.as_ref())
+                    == first
+                        .room_status
+                        .as_ref()
+                        .and_then(|s| s.definition_version.as_ref()),
             "房间明细已更新，请重试"
         );
         first.tree = room_tree::merge_tree_leaves(&first.tree, &part.tree);
     }
-    Ok(Some(room_members(room, item, &first.tree)?))
+    Ok(first.tree)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,9 +537,13 @@ mod tests {
         for (state, blocked) in [("failed", true), ("unknown", false), ("ready", true)] {
             req.publish(&mut vm, listing(sample("a", None)).unwrap());
             let mut reply = sample("a", None);
-            reply.member_counts = Some(room_tree::MemberCountsStatus { status: state.into() });
+            reply.member_counts = Some(room_tree::MemberCountsStatus {
+                status: state.into(),
+            });
             req.counts(0, &mut vm, Some(reply));
-            assert!(matches!(&vm, Vm::Ready(l) if !l.counting && l.error.is_some()==blocked && l.rows[0].member_count.is_none()));
+            assert!(
+                matches!(&vm, Vm::Ready(l) if !l.counting && l.error.is_some()==blocked && l.rows[0].member_count.is_none())
+            );
         }
         req.publish(&mut vm, listing(sample("a", None)).unwrap());
         req.counts(0, &mut vm, None);
@@ -506,7 +566,10 @@ mod tests {
             }
             req.publish(&mut vm, listing(sample("a", None)).unwrap());
             req.counts(0, &mut vm, Some(reply));
-            assert!(matches!(&vm,Vm::Ready(l) if l.error.is_some() && l.rows[0].member_count.is_none()), "{kind}");
+            assert!(
+                matches!(&vm,Vm::Ready(l) if l.error.is_some() && l.rows[0].member_count.is_none()),
+                "{kind}"
+            );
         }
     }
     #[test]
