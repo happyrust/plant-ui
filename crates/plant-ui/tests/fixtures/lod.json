@@ -1,0 +1,6 @@
+{
+  "short": { "lengthMm": 50, "mmPerPixel": 10, "heightMm": 8, "text": "50" },
+  "leader": { "heightMm": 8, "mmPerPixel": 10, "targetMmPerPixel": 0.2, "text": "LV" },
+  "detail": { "heightMm": 1, "below": 8.99, "at": 9 },
+  "mesh": { "enter": 48, "leave": 55.2, "diameters": [60, 48, 47, 49, 55, 56], "levels": [0, 0, 1, 1, 1, 0] }
+}

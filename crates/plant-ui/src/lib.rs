@@ -292,6 +292,8 @@ pub struct ViewportLook {
     pub gradient: bool,
     pub aa: AntiAlias,
     pub colour_scheme: ColourScheme,
+    /// 仅影响视口绘制。未通过性能验收的平台保持关闭。
+    pub mesh_lod: bool,
 }
 
 impl Default for ViewportLook {
@@ -318,6 +320,7 @@ impl ViewportLook {
                 AntiAlias::Off
             },
             colour_scheme: ColourScheme::E3dFactory,
+            mesh_lod: false,
         }
     }
 
@@ -360,6 +363,7 @@ pub struct ViewportLookOverrides {
     pub gradient: Option<bool>,
     pub aa: Option<AntiAlias>,
     pub colour_scheme: Option<ColourScheme>,
+    pub mesh_lod: Option<bool>,
 }
 
 impl ViewportLookOverrides {
@@ -392,6 +396,7 @@ impl ViewportLookOverrides {
                     }
                 }
                 "look_hlr" => out.hlr = flag,
+                "mesh_lod" => out.mesh_lod = flag,
                 "look_ao" => out.ao = flag,
                 "look_gradient" => out.gradient = flag,
                 "look_aa" => {
@@ -429,6 +434,7 @@ impl ViewportLookOverrides {
             gradient: over.gradient.or(self.gradient),
             aa: over.aa.or(self.aa),
             colour_scheme: over.colour_scheme.or(self.colour_scheme),
+            mesh_lod: over.mesh_lod.or(self.mesh_lod),
         }
     }
 
@@ -439,6 +445,9 @@ impl ViewportLookOverrides {
         }
         if let Some(mode) = self.mode {
             look.mode = mode;
+        }
+        if let Some(on) = self.mesh_lod {
+            look.mesh_lod = on;
         }
         if let Some(hlr) = self.hlr {
             look.hlr = hlr;
@@ -1151,6 +1160,10 @@ mod tests {
         assert_eq!(look.mode, LookMode::E3d);
         assert_eq!(look.preset, LookPreset::E3d31Factory);
         assert!(look.hlr && look.ao && look.gradient);
+        assert!(!look.mesh_lod);
+        let on = ViewportLookOverrides::from_query("?mesh_lod=1");
+        assert!(on.apply(look).mesh_lod);
+        assert!(!on.then(ViewportLookOverrides::from_query("?mesh_lod=0")).apply(look).mesh_lod);
         assert_eq!(look.aa, AntiAlias::Ssaa2x2);
         assert_eq!(look.colour_scheme, ColourScheme::E3dFactory);
         assert!(!look.is_modified_from_preset());

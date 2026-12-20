@@ -21,6 +21,22 @@ fn distant(height_mm: f32, px_per_mm: f32) -> bool {
     height_mm.max(LOD_MIN_MM) * px_per_mm < DETAIL_HEIGHT
 }
 
+// 长引线的文字位置可能仍在远处，三维标签实际挂在管端。
+// 细节标签和不足 2 mm 的源文字采用两处较大的投影比例，与 Web 一致。
+fn label_scale(p: &Projector, record: &Record, at: Vec3, spatial: bool) -> Option<f32> {
+    let scale = p.px_per_mm(at);
+    if spatial
+        && (record.detail || record.height_mm.is_some_and(|h| h > 0. && h < LOD_MIN_MM))
+        && let Presentation::Tag {
+            target: Some(end), ..
+        } = record.presentation
+        && let Some(target) = p.px_per_mm(end.into())
+    {
+        return Some(scale.map_or(target, |s| s.max(target)));
+    }
+    scale
+}
+
 fn short_line(length: f32, width: f32, secondary: bool, height: Option<f32>, scale: f32) -> bool {
     let factor = height
         .filter(|&mm| mm > 0. && mm < LOD_MIN_MM && !distant(mm, scale))
@@ -1017,7 +1033,7 @@ fn place_tag(
         && style == TagStyle::Pill
         && record
             .height_mm
-            .zip(p.px_per_mm(label.anchor.into()))
+            .zip(label_scale(p, record, label.anchor.into(), options.spatial))
             .is_some_and(|(h, s)| distant(h, s))
     {
         // 中远景只显示标高。仅含角度或半径的标签连同引线一起隐藏。
@@ -1234,6 +1250,21 @@ pub(super) fn draw(
     };
     let mut tags = vec![];
     let mut other = vec![];
+    // Drawing 对应一条 BRAN。仅当整包只有 ATTA 长度时，次尺寸才可代表这条管。
+    let atta_only = !drawing.records.iter().any(|r| {
+        matches!(
+            r.presentation,
+            Presentation::Linear {
+                secondary: false,
+                ..
+            }
+        )
+    });
+    let representative = |r: &Record| {
+        matches!(r.presentation,
+        Presentation::Linear { running: Some(_), secondary, .. } if !secondary || atta_only)
+    };
+    let mut short_rows = vec![];
     let selected_flow = options
         .selected
         .and_then(|i| drawing.records.get(i))
@@ -1272,7 +1303,7 @@ pub(super) fn draw(
             && !priority(index)
             && r.detail
             && let Some(at) = place
-            && let Some(s) = p.px_per_mm(at.into())
+            && let Some(s) = label_scale(&p, r, at.into(), options.spatial)
             && r.height_mm.is_some_and(|h| distant(h, s))
         {
             out.visibility[index] = Visibility::Distant;
@@ -1298,6 +1329,16 @@ pub(super) fn draw(
         let item = original(&p, painter, r, &options);
         if options.lod && !priority(index) && item.lod {
             out.visibility[index] = Visibility::Short;
+            if options.spatial
+                && representative(r)
+                && item.caption.is_some()
+                && let Some([a, b]) = item.span
+            {
+                let length = a.distance(b);
+                if length > 0. {
+                    short_rows.push((length, (index, r, item)));
+                }
+            }
             continue;
         }
         other.push((index, r, item));
@@ -1310,10 +1351,24 @@ pub(super) fn draw(
             .then_with(|| y.rank.total_cmp(&x.rank))
             .then_with(|| a.id.cmp(&b.id))
     });
+    // 主项先落位，再尝试恢复最长可见线段。附加小字随后沿主项的最终位移排版。
+    let split = other.partition_point(|(i, r, _)| priority(*i) || r.companion_of.is_none());
+    short_rows
+        .sort_by(|(a, (_, x, _)), (b, (_, y, _))| b.total_cmp(a).then_with(|| x.id.cmp(&y.id)));
+    let mut represented = false;
     let mut labels = vec![];
     // 附注随宿主文字的最终位移一起走，隐藏宿主也隐藏附注。
     let mut shifts: HashMap<&str, (Vec2, std::ops::Range<usize>)> = HashMap::new();
-    for (index, r, mut item) in other {
+    let companions = other.split_off(split);
+    for (index, r, mut item) in other
+        .into_iter()
+        .chain(short_rows.into_iter().map(|(_, row)| row))
+        .chain(companions)
+    {
+        let recovering = out.visibility[index] == Visibility::Short;
+        if recovering && represented {
+            continue;
+        }
         let selected = options.selected == Some(index)
             || selected_flow.is_some() && r.flow_arrow() == selected_flow;
         let mut shift = Vec2::ZERO;
@@ -1365,6 +1420,7 @@ pub(super) fn draw(
                 priority(index),
                 angle_lines,
             ) {
+                represented |= representative(r);
                 let start = obstacles.strokes.len();
                 let count = if r.kind == Kind::Angle {
                     item.lines.len()
@@ -2402,8 +2458,20 @@ mod tests {
             text.presentation = Presentation::Plain;
             text.label.as_mut().unwrap().anchor = [0., -0.12, 0.5];
             text.lines.clear();
+            let mut long = dimension();
+            long.id = "long".into();
+            if let Presentation::Linear {
+                running: Some(run), ..
+            } = &mut long.presentation
+            {
+                run.roots = [[-0.18, 0.16, 0.5], [0.18, 0.16, 0.5]];
+            }
             let drawing = Drawing {
-                records: vec![in_millimetres(short), in_millimetres(text)],
+                records: vec![
+                    in_millimetres(short),
+                    in_millimetres(text),
+                    in_millimetres(long),
+                ],
                 ..Default::default()
             };
             let render = |scale: f32, lod: bool| {
@@ -2424,10 +2492,158 @@ mod tests {
             };
             assert_eq!(
                 render(1., true).visibility,
-                [Visibility::Short, Visibility::Distant]
+                [Visibility::Short, Visibility::Distant, Visibility::Drawn]
             );
-            assert_eq!(render(1., false).counts().drawn, 2);
-            assert_eq!(render(4., true).counts().drawn, 2);
+            assert_eq!(render(1., false).counts().drawn, 3);
+            assert_eq!(render(4., true).counts().drawn, 3);
+        });
+    }
+
+    #[test]
+    fn branch_recovers_one_reading_without_overriding_visibility() {
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/lod.json")).unwrap();
+        let row = &data["short"];
+        let n = |key: &str| row[key].as_f64().unwrap() as f32;
+        with_context(|ctx| {
+            let view = Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.));
+            let scale = 1. / (200. * n("mmPerPixel"));
+            let proj = Projection {
+                clip_from_mm: Mat4::from_scale(Vec3::new(scale, scale, 0.001)).to_cols_array_2d(),
+                ..projection()
+            };
+            let make = |id: &str, length: f32, secondary: bool| {
+                let mut r = dimension();
+                r.height_mm = Some(n("heightMm"));
+                r.id = id.into();
+                r.label = Some(Label {
+                    anchor: [0., 20., 10.],
+                    text: row["text"].as_str().unwrap().into(),
+                });
+                r.lines = vec![Line {
+                    from: [-length / 2., 20., 10.],
+                    to: [length / 2., 20., 10.],
+                }];
+                r.presentation = Presentation::Linear {
+                    running: Some(Running {
+                        roots: [[-length / 2., 0., 10.], [length / 2., 0., 10.]],
+                        direction: [0., 1., 0.],
+                        surface_mm: 0.,
+                        row: 0.,
+                        height_mm: n("heightMm"),
+                    }),
+                    arrow_count: 0,
+                    small: false,
+                    secondary,
+                };
+                r
+            };
+            let render = |records, options, avoid: &[Rect]| {
+                draw(
+                    &THEME,
+                    &Drawing {
+                        records,
+                        ..Default::default()
+                    },
+                    &proj,
+                    &ctx.debug_painter(),
+                    view,
+                    uv(),
+                    avoid,
+                    options,
+                )
+            };
+            let a = make("a", n("lengthMm"), false);
+            let b = make("b", n("lengthMm"), false);
+            let c = make("c", 25., false);
+            let one = render(vec![a.clone()], Options::default(), &[]);
+            assert_eq!(one.visibility, [Visibility::Drawn]);
+            assert!(
+                one.shapes
+                    .iter()
+                    .any(|s| matches!(s,Shape::Text(t) if t.galley.text() == "50"))
+            );
+            assert_eq!(
+                render(vec![b.clone(), c, a.clone()], Options::default(), &[]).visibility,
+                [Visibility::Short, Visibility::Short, Visibility::Drawn]
+            );
+            assert_eq!(
+                render(vec![a.clone(), b], Options::default(), &[]).visibility,
+                [Visibility::Drawn, Visibility::Short]
+            );
+            let atta = make("atta", 55., true);
+            assert_eq!(
+                render(vec![atta.clone()], Options::default(), &[]).visibility,
+                [Visibility::Drawn]
+            );
+            let hidden = Options {
+                hidden: Arc::new([0].into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                render(vec![a.clone(), atta], hidden, &[]).visibility,
+                [Visibility::Suppressed, Visibility::Short]
+            );
+            assert_eq!(
+                render(vec![a], Options::default(), &[view]).counts().drawn,
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn pipe_detail_uses_the_near_end_of_a_long_leader() {
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/lod.json")).unwrap();
+        let row = &data["leader"];
+        let n = |key: &str| row[key].as_f64().unwrap() as f32;
+        with_context(|ctx| {
+            let mut r = dimension();
+            r.kind = Kind::Tag;
+            r.category = Kind::Tag;
+            r.id = "p:tag:branch-name".into();
+            r.detail = true;
+            r.height_mm = Some(n("heightMm"));
+            r.label = Some(Label {
+                anchor: [50., 0., 200. * n("mmPerPixel")],
+                text: row["text"].as_str().unwrap().into(),
+            });
+            r.lines.clear();
+            r.presentation = Presentation::Tag {
+                style: TagStyle::Pill,
+                target: Some([0., 0., 200. * n("targetMmPerPixel")]),
+                away: None,
+                weld_point: None,
+            };
+            let view = Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.));
+            let proj = Projection {
+                clip_from_mm: [
+                    [1., 0., 0., 0.],
+                    [0., 1., 0., 0.],
+                    [0., 0., 0.5, 1.],
+                    [0., 0., 0., 0.],
+                ],
+                ..projection()
+            };
+            let out = draw(
+                &THEME,
+                &Drawing {
+                    records: vec![r],
+                    ..Default::default()
+                },
+                &proj,
+                &ctx.debug_painter(),
+                view,
+                uv(),
+                &[],
+                Options::default(),
+            );
+            assert_eq!(out.visibility, [Visibility::Drawn]);
+            assert!(
+                out.shapes
+                    .iter()
+                    .any(|s| matches!(s,Shape::Text(t) if t.galley.text()=="LV"))
+            );
         });
     }
 

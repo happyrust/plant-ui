@@ -20,6 +20,46 @@ pub fn asset_path(geo_hash: &str) -> String {
     format!("{SOURCE_NAME}://{geo_hash}.mesh")
 }
 
+// 粗网格沿用 L0 的键，策略版本只在资产源内部解析。
+pub(crate) const LOD_DIR: &str = "lod1-v1";
+
+pub(crate) fn coarse_path(key: &str) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    let key = format!("{}-{key}", native::generation());
+    format!("{SOURCE_NAME}://{LOD_DIR}/{key}.mesh")
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn coarse_url(base: &str, key: &str, service: &str) -> String {
+    if matches!(base, "assets/meshes" | "/assets/meshes") {
+        return format!("/api/v1/meshes/{key}.mesh?lod=1");
+    }
+    if !service.is_empty() && base == format!("{}/assets/meshes", service.trim_end_matches('/')) {
+        return format!(
+            "{}/api/v1/meshes/{key}.mesh?lod=1",
+            service.trim_end_matches('/')
+        );
+    }
+    format!("{base}/{LOD_DIR}/{key}.mesh")
+}
+
+#[cfg(test)]
+#[test]
+fn coarse_urls_keep_custom_assets_on_their_own_origin() {
+    assert_eq!(
+        coarse_url("assets/meshes", "abc", ""),
+        "/api/v1/meshes/abc.mesh?lod=1"
+    );
+    assert_eq!(
+        coarse_url("/site/assets/meshes", "abc", "/site"),
+        "/site/api/v1/meshes/abc.mesh?lod=1"
+    );
+    assert_eq!(
+        coarse_url("/custom/meshes", "abc", "/site"),
+        "/custom/meshes/lod1-v1/abc.mesh"
+    );
+}
+
 /// 目录里有没有至少一个 `.mesh`。
 ///
 /// 只求「有没有」不求「有几个」：设置窗要抓的是**选错一层**——指到了资产根而不是它
@@ -48,6 +88,12 @@ mod native {
         AssetReader, AssetReaderError, AssetSourceBuilder, PathStream, Reader, VecReader,
     };
 
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    pub(super) fn generation() -> u64 {
+        GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn root() -> &'static RwLock<PathBuf> {
         static ROOT: OnceLock<RwLock<PathBuf>> = OnceLock::new();
         ROOT.get_or_init(|| RwLock::new(PathBuf::new()))
@@ -63,7 +109,12 @@ mod native {
     /// 已经加载成功的网格不用管：文件名是内容哈希，换个目录取到的是同一份内容。
     /// 要重来的只有上一轮失败的那些，那件事由 `View3d::retry_failed_meshes` 发起。
     pub fn set_mesh_dir(dir: impl Into<PathBuf>) {
-        *root().write().unwrap_or_else(|err| err.into_inner()) = dir.into();
+        let mut current = root().write().unwrap_or_else(|err| err.into_inner());
+        let dir = dir.into();
+        if dir != *current {
+            *current = dir;
+            GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// 注册到 `App::register_asset_source` 的源定义。必须在 `AssetPlugin` 之前注册。
@@ -75,7 +126,17 @@ mod native {
 
     impl SwappableMeshReader {
         fn resolve(path: &Path) -> PathBuf {
-            mesh_dir().join(path)
+            let dir = mesh_dir();
+            if path.parent() == Some(Path::new(super::LOD_DIR))
+                && let Some((_, file)) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|name| name.split_once('-'))
+                && file.ends_with(".mesh")
+            {
+                return dir.join(super::LOD_DIR).join(file);
+            }
+            dir.join(path)
         }
 
         /// 同步读整个文件。
@@ -189,6 +250,7 @@ mod web {
         asset_root: &str,
         concurrency: Option<usize>,
         batch_read: BatchRead,
+        service: fn() -> String,
     ) -> AssetSourceBuilder {
         let base: Arc<str> = super::web_mesh_base(asset_root).into();
         // 通道在这里建好、各个 reader 共用：名额和「服务还通不通」的账只能有一份。
@@ -203,6 +265,7 @@ mod web {
                 base: Arc::clone(&base),
                 fetcher: Arc::clone(&fetcher),
                 batch_read,
+                service,
             })
         })
     }
@@ -212,17 +275,26 @@ mod web {
     struct WebMeshReader {
         base: Arc<str>,
         batch_read: BatchRead,
+        service: fn() -> String,
         fetcher: Arc<Fetcher<Browser>>,
     }
 
     impl AssetReader for WebMeshReader {
         async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
-            if let Some(name) = path.to_str().and_then(|name| name.strip_suffix(".mesh"))
-                && let Some(bytes) = (self.batch_read)(&self.base, name).await
-            {
-                return Ok(VecReader::new(bytes));
-            }
-            let url = format!("{}/{}", self.base, path.to_string_lossy());
+            let url = if path.parent() == Some(Path::new(super::LOD_DIR)) {
+                let key = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| AssetReaderError::NotFound(path.to_owned()))?;
+                super::coarse_url(&self.base, key, &(self.service)())
+            } else {
+                if let Some(name) = path.to_str().and_then(|name| name.strip_suffix(".mesh"))
+                    && let Some(bytes) = (self.batch_read)(&self.base, name).await
+                {
+                    return Ok(VecReader::new(bytes));
+                }
+                format!("{}/{}", self.base, path.to_string_lossy())
+            };
             match self.fetcher.fetch(&url).await {
                 Ok(bytes) => Ok(VecReader::new(bytes)),
                 Err(FetchError::NotFound) => Err(AssetReaderError::NotFound(PathBuf::from(url))),
@@ -370,13 +442,13 @@ mod web {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// 网格根是进程级的，动它的测试必须排队——`cargo test` 默认并行跑，
     /// 两个测试各设各的根就会互相看到对方那一份。
     #[cfg(not(target_arch = "wasm32"))]
-    fn root_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn root_guard() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|err| err.into_inner())
     }
@@ -529,6 +601,55 @@ mod tests {
             "换过网格目录之后，先前失败的那个应当读得出来"
         );
 
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lod_copy_is_read_separately_and_invalid_copies_stay_optional() {
+        use aios_core::shape::pdms_shape::PlantMesh;
+        use bevy::asset::{AssetApp, AssetPlugin, AssetServer, LoadState};
+        use bevy::prelude::*;
+
+        let _guard = root_guard();
+        let base = scratch_dir("lod-files");
+        let copies = base.join(LOD_DIR);
+        std::fs::create_dir_all(&copies).unwrap();
+        let original = PlantMesh {
+            indices: vec![0, 1, 2, 2, 1, 0],
+            vertices: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            normals: vec![Vec3::Z; 3],
+            ..Default::default()
+        };
+        let mut copy = original.clone();
+        copy.indices.truncate(3);
+        std::fs::write(base.join("pair.mesh"), original.ser_to_bytes()).unwrap();
+        std::fs::write(copies.join("pair.mesh"), copy.ser_to_bytes()).unwrap();
+        std::fs::write(copies.join("bad.mesh"), b"incomplete").unwrap();
+        set_mesh_dir(&base);
+        let mut app = App::new();
+        app.register_asset_source(SOURCE_NAME, source_builder())
+            .add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset_loader::<crate::MeshLoader>();
+        let server = app.world().resource::<AssetServer>().clone();
+        let fine: Handle<Mesh> = server.load(asset_path("pair"));
+        let coarse: Handle<Mesh> = server.load(coarse_path("pair"));
+        for key in ["bad", "missing"] {
+            let absent: Handle<Mesh> = server.load(asset_path(&format!("{LOD_DIR}/{key}")));
+            assert!(settles(&mut app, &absent, |s| matches!(
+                s,
+                Some(LoadState::Failed(_))
+            )));
+        }
+        for (handle, n) in [(&fine, 6), (&coarse, 3)] {
+            assert!(settles(&mut app, handle, |s| matches!(
+                s,
+                Some(LoadState::Loaded)
+            )));
+            let mesh = app.world().resource::<Assets<Mesh>>().get(handle).unwrap();
+            assert_eq!(mesh.indices().unwrap().len(), n);
+        }
         std::fs::remove_dir_all(base).unwrap();
     }
 
