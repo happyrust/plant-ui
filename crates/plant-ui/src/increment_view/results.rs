@@ -1,4 +1,4 @@
-//! 分类、页内搜索和展开只影响已加载结果。跨页名称筛选由服务端处理。
+//! 分类、页内搜索和展开只影响已加载结果。跨页组合筛选由服务端处理。
 use std::{collections::HashSet, str::FromStr};
 
 use egui::{
@@ -392,6 +392,8 @@ fn empty_message(r: &Report, paged: bool) -> &'static str {
         "所选范围没有可比较的保存记录"
     } else if r.continuation().is_some() {
         "已检查的保存中没有匹配项，点击「加载更早」继续查询"
+    } else if r.noun.is_some() || r.change_type.is_some() {
+        "没有符合条件的变化，请调整构件类型或变化筛选"
     } else if r.name_contains.is_some() {
         "没有符合名称的变化，请修改名称筛选"
     } else if r.saves.is_some() {
@@ -411,10 +413,10 @@ fn notes(r: &Report, paged: bool) -> Vec<String> {
             r.added, r.modified, r.deleted
         ));
     }
-    if r.name_contains.is_some()
+    if (r.name_contains.is_some() || r.noun.is_some() || r.change_type.is_some())
         && (r.hidden_renumbered > 0 || r.hidden_coordinate_roundoff.is_some() || r.unassigned > 0)
     {
-        notes.push("隐藏及未归属数量按名称筛选前的范围统计".into());
+        notes.push("隐藏及未归属数量按跨页筛选前的范围统计".into());
     }
     if r.hidden_renumbered > 0 {
         notes.push(format!("已隐藏纯换号 {} 条", r.hidden_renumbered));

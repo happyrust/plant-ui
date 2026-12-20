@@ -73,6 +73,8 @@ impl Report {
             || self.dbnum != next.dbnum
             || self.root_refno != next.root_refno
             || self.name_contains != next.name_contains
+            || self.noun != next.noun
+            || self.change_type != next.change_type
             || self.by_name != next.by_name
             || self.by_unit != next.by_unit
             || self.roundoff_applied() != next.roundoff_applied()
