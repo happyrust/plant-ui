@@ -45,10 +45,38 @@ pub enum View {
     Saves,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeType {
+    Added,
+    Modified,
+    Deleted,
+}
+
+impl ChangeType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Modified => "modified",
+            Self::Deleted => "deleted",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Added => "新增",
+            Self::Modified => "修改",
+            Self::Deleted => "删除",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
     pub root_refno: Option<String>,
     pub name_contains: String,
+    pub noun: String,
+    pub change_type: Option<ChangeType>,
     pub view: View,
     pub continuation: Option<String>,
     pub id: u64,
@@ -71,6 +99,8 @@ impl Query {
             && (self.view == View::Saves) == report.saves.is_some()
             && self.root_refno == report.root_refno
             && self.name_contains == report.name_contains.as_deref().unwrap_or_default()
+            && self.noun == report.noun.as_deref().unwrap_or_default()
+            && self.change_type == report.change_type
             && matches!(self.window, Window::All) == report.all_history
             && report.valid_groups()
             && self.by_name == report.by_name
@@ -113,6 +143,8 @@ pub struct Report {
     view: View,
     root_refno: Option<String>,
     name_contains: Option<String>,
+    noun: Option<String>,
+    change_type: Option<ChangeType>,
     #[serde(default)]
     all_history: bool,
     saves: Option<SaveProgress>,
@@ -365,6 +397,8 @@ struct TreeNode {
 pub(crate) struct State {
     tree_node: Option<TreeNode>,
     name_contains: String,
+    noun: String,
+    change_type: Option<ChangeType>,
     view: View,
     all_history: bool,
     time_chosen: bool,
@@ -405,6 +439,8 @@ impl State {
             initialized: true,
             view: self.view,
             name_contains: std::mem::take(&mut self.name_contains),
+            noun: std::mem::take(&mut self.noun),
+            change_type: self.change_type,
             all_history: self.all_history,
             time_chosen: true,
             tree_node: Some(TreeNode {
@@ -583,6 +619,8 @@ impl State {
             },
             root_refno,
             name_contains: self.name_contains.trim().to_owned(),
+            noun: self.noun.trim().to_ascii_uppercase(),
+            change_type: self.change_type,
             view: self.view,
             continuation: None,
             id: NEXT.fetch_add(1, Ordering::Relaxed) as u64,
@@ -1036,8 +1074,67 @@ impl State {
                 );
                 edited |= name.changed();
                 submit |= name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if !self.name_contains.is_empty() && ui.button("清空名称").clicked() {
+                ui.label("构件类型");
+                let noun = ui
+                    .add(
+                        TextEdit::singleline(&mut self.noun)
+                            .hint_text("全部类型")
+                            .desired_width(d.px(84.)),
+                    )
+                    .on_hover_text("按完整类型匹配，例如 EQUI、PIPE 或 BRAN");
+                edited |= noun.changed();
+                submit |= noun.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ComboBox::from_id_salt("increment-nouns")
+                    .width(d.px(32.))
+                    .selected_text("")
+                    .show_ui(ui, |ui| {
+                        let mut nouns: BTreeSet<&str> = [
+                            "EQUI", "PIPE", "BRAN", "HANG", "SUPPO", "BOX", "VALV", "ELBO", "ZONE",
+                            "SITE",
+                        ]
+                        .into_iter()
+                        .collect();
+                        if let Some(r) = report {
+                            nouns.extend(
+                                r.items
+                                    .iter()
+                                    .map(|row| row.noun.as_str())
+                                    .filter(|s| !s.is_empty()),
+                            );
+                        }
+                        edited |= ui
+                            .selectable_value(&mut self.noun, String::new(), "全部类型")
+                            .changed();
+                        for noun in nouns {
+                            edited |= ui
+                                .selectable_value(&mut self.noun, noun.to_owned(), noun)
+                                .changed();
+                        }
+                    })
+                    .response
+                    .on_hover_text("选择常用类型或本次结果中的类型");
+                ui.label("变化");
+                ComboBox::from_id_salt("increment-change-type")
+                    .width(d.px(80.))
+                    .selected_text(self.change_type.map_or("全部", ChangeType::label))
+                    .show_ui(ui, |ui| {
+                        edited |= ui
+                            .selectable_value(&mut self.change_type, None, "全部")
+                            .changed();
+                        for kind in [ChangeType::Added, ChangeType::Modified, ChangeType::Deleted] {
+                            edited |= ui
+                                .selectable_value(&mut self.change_type, Some(kind), kind.label())
+                                .changed();
+                        }
+                    });
+                if (!self.name_contains.is_empty()
+                    || !self.noun.is_empty()
+                    || self.change_type.is_some())
+                    && ui.button("清空条件").clicked()
+                {
                     self.name_contains.clear();
+                    self.noun.clear();
+                    self.change_type = None;
                     edited = true;
                 }
             }
@@ -1049,6 +1146,14 @@ impl State {
                     egui::Label::new(format!("名称含「{}」", self.name_contains.trim())).truncate(),
                 )
                 .on_hover_text(&self.name_contains);
+            }
+            if collapsed {
+                if !self.noun.trim().is_empty() {
+                    ui.label(format!("类型 {}", self.noun.trim().to_ascii_uppercase()));
+                }
+                if let Some(kind) = self.change_type {
+                    ui.label(kind.label());
+                }
             }
             toggle |= ui
                 .selectable_value(&mut self.view, View::Net, "区间净变化")
@@ -1101,6 +1206,8 @@ impl State {
                 self.all_history = false;
                 self.explicit_window = true;
                 self.name_contains.clear();
+                self.noun.clear();
+                self.change_type = None;
                 self.view = View::Net;
                 self.units_by_ref = false;
                 self.by_name = false;
@@ -1135,12 +1242,12 @@ impl State {
             } else if self.tree_node.is_some() {
                 ui.colored_label(
                     t.text_secondary,
-                    "按本地保存时间查询当前节点及全部后代。名称筛选覆盖全部结果。",
+                    "按本地保存时间查询当前节点及全部后代。名称、类型和变化筛选覆盖全部结果。",
                 );
             } else {
                 ui.colored_label(
                     t.text_secondary,
-                    "名称筛选覆盖全部结果。按名称配对只显示变化的最小交付单元，隐藏纯换号。",
+                    "名称、类型和变化筛选覆盖全部结果。按名称配对只显示变化的最小交付单元，隐藏纯换号。",
                 );
             }
         }
@@ -1341,6 +1448,8 @@ mod tests {
                 view: View::Net,
                 root_refno: None,
                 name_contains: None,
+                noun: None,
+                change_type: None,
                 saves: None,
                 all_history: false,
                 dbnum: query.dbnum,
@@ -1905,6 +2014,8 @@ mod tests {
             recent_days(Local::now().date_naive(), 7)
         );
         state.name_contains = "  PUMP A  ".into();
+        state.noun = " equi ".into();
+        state.change_type = Some(ChangeType::Modified);
         state.view = View::Saves;
         state.all_history = true;
         state.since.clear();
@@ -1922,6 +2033,8 @@ mod tests {
         let next = state.query(&vm, None, 0).unwrap();
         assert_eq!(next.root_refno.as_deref(), Some("24384/13"));
         assert_eq!(next.name_contains, q.name_contains);
+        assert_eq!(next.noun, "EQUI");
+        assert_eq!(next.change_type, Some(ChangeType::Modified));
         assert_eq!(next.view, View::Saves);
         assert_eq!(next.window, Window::All);
         assert!(next.continuation.is_none());
@@ -1940,5 +2053,22 @@ mod tests {
         state.submit(&vm, None, 0, &mut vec![]);
         assert!(!state.editing);
         assert!(state.wants_list_space(&vm, true));
+    }
+    #[test]
+    fn rejects_unfiltered_and_mismatched_replies() {
+        let mut vm = Vm::default();
+        let mut state = State::default();
+        state.test_loaded_page(&mut vm);
+        let mut query = state.request.clone().unwrap();
+        let mut report = vm.increment.result.take().unwrap().unwrap();
+        query.noun = "EQUI".into();
+        query.change_type = Some(ChangeType::Modified);
+        assert!(!query.matches(&report));
+        report.noun = Some("EQUI".into());
+        assert!(!query.matches(&report));
+        report.change_type = Some(ChangeType::Modified);
+        assert!(query.matches(&report));
+        query.change_type = Some(ChangeType::Deleted);
+        assert!(!query.matches(&report));
     }
 }
