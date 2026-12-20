@@ -674,6 +674,7 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
         F::Ambient => "增强管口和接触面的明暗层次。",
         F::Gradient => "使用 E3D 灰色背景时，叠加明暗渐变。",
         F::AntiAlias => "超采样保留更多细节，FXAA 开销较低。",
+        F::MeshLod => "远处优先使用已有粗网格。拾取保留原始精度，缺少副本时继续显示原网格。",
         F::Stats => "在视口中显示绘制数量和帧率。",
         F::SelectionToolbar => "在所选构件旁显示定位、隔离、隐藏等操作。",
         F::FollowSelection => "选中构件后在模型树中展开原路径。筛选、输入或滚动时暂停。",
@@ -847,6 +848,9 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
                         PENDING_HINT
                     });
                 }
+            }
+            F::MeshLod => {
+                ui.add(widgets::toggle(t, d, &mut look.mesh_lod));
             }
             F::Stats => {
                 ui.add(widgets::toggle(t, d, &mut draft.viewport_stats));

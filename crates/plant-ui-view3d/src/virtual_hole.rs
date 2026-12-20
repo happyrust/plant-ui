@@ -179,6 +179,10 @@ pub(crate) struct HolePreview {
 }
 
 impl HolePreview {
+    pub(super) fn needs_exact_meshes(&self) -> bool {
+        !self.pending.is_empty() || !self.previews.is_empty()
+    }
+
     fn new() -> Self {
         Self {
             layer: None,

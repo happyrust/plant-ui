@@ -48,6 +48,8 @@ use plant_ui::{
 
 pub mod e3d_look;
 mod look_materials;
+mod mesh_lod;
+mod mesh_lod_decode;
 pub mod model_lines;
 pub use model_lines::ModelLinesOp;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -210,6 +212,21 @@ impl Plugin for View3dPlugin {
             .add_plugins(selection_outline::SelectionOutlinePlugin)
             .add_plugins(ExtractResourcePlugin::<ViewportResizeSync>::default())
             .init_asset_loader::<MeshLoader>()
+            .init_resource::<mesh_lod::DisplayMeshes>()
+            .add_systems(
+                Update,
+                mesh_lod::restore_before_edits
+                    .after(track_tube_segments)
+                    .before(room_clip::apply_room_clip_ops),
+            )
+            .add_systems(
+                PostUpdate,
+                mesh_lod::select
+                    .after(publish_camera)
+                    .after(VisibilitySystems::VisibilityPropagate)
+                    .after(VisibilitySystems::CalculateBounds)
+                    .before(render_gate::gate_viewport_render),
+            )
             .add_systems(
                 Startup,
                 (
@@ -1531,10 +1548,14 @@ impl AssetLoader for MeshLoader {
         &self,
         reader: &mut dyn Reader,
         _settings: &Self::Settings,
-        _load_context: &mut LoadContext<'_>,
+        load_context: &mut LoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
+        if load_context.path().path().parent() == Some(std::path::Path::new(mesh_source::LOD_DIR)) {
+            return mesh_lod_decode::decode(&bytes)
+                .ok_or_else(|| anyhow::anyhow!("invalid display mesh"));
+        }
         Ok(PlantMesh::des_from_bytes(&bytes)?.gen_bevy_mesh())
     }
 
@@ -2552,6 +2573,7 @@ fn load_models(
                             handle: handle.clone(),
                         });
                         let mut mesh_entity = element.spawn((
+                            mesh_lod::DisplayMesh::new(handle.clone()),
                             Mesh3d(handle),
                             inst.transform,
                             ModelMesh {

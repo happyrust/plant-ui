@@ -525,6 +525,7 @@ fn run(
             &asset_root,
             mesh_fetch_requested(),
             mesh_batch::read,
+            model_update_api::base_url,
         );
         app.register_asset_source(plant_ui_view3d::mesh_source::SOURCE_NAME, source);
     }
