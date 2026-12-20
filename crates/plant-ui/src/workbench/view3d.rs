@@ -210,16 +210,6 @@ fn show_with_panels(
     axis_labels(ui, t, d, rect, view);
     // 净距与虚拟孔洞保留各自的投影锚点；管道文字避开它们。
     let mut label_bounds = Vec::new();
-    dimension_labels(
-        ui,
-        t,
-        d,
-        rect,
-        view,
-        &view.dimension_labels,
-        &mut label_bounds,
-    );
-    dimension_labels(ui, t, d, rect, view, &view.hole_labels, &mut label_bounds);
     // 浮层先画完再判拾取：工具栏、立方体、HUD、底部导航、渲染统计盖住的这几片是控件与读数，不是模型。
     let hud_bottom = if hud[1].is_positive() {
         hud[1].bottom()
@@ -301,6 +291,8 @@ fn show_with_panels(
         super::publish_view_region(ui.ctx(), rect, &occupied);
     }
     let free = |p: egui::Pos2| rect.contains(p) && !occupied.iter().any(|r| r.contains(p));
+    dimension_labels(ui,t,d,rect,view,&view.hole_labels,&mut label_bounds);
+    route_labels(ui,t,d,rect,view,&vm.room_range.along,&occupied,&mut label_bounds);
     let over_label = panel.is_some_and(|panel| {
         label_bounds.extend_from_slice(&occupied);
         crate::mbd::overlay(
@@ -561,6 +553,9 @@ fn axis_labels(ui: &mut Ui, t: &Tokens, d: Density, view: Rect, vm3d: &View3dVm)
         );
     }
 }
+
+mod route_layout;
+use route_layout::route_labels;
 
 /// 空间净距与虚拟孔洞的投影文字，记录实际绘制的区域，供 MBD 排版避让。
 fn dimension_labels(

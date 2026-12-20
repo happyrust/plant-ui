@@ -1,5 +1,6 @@
 use super::*;
 use crate::branch_structure::{Event, Job, KINDS};
+use crate::branch_structure::{Mark, Mode, folded_key};
 
 pub(super) struct Panel {
     active: bool,
@@ -137,6 +138,19 @@ impl Panel {
         if a.job.is_some() {
             ui.spinner();
         }
+        let mut mode = a.mode;
+        ui.horizontal_wrapped(|ui| {
+            for (value, name) in [
+                (Mode::Smart, "智能显示"),
+                (Mode::All, "全部显示"),
+                (Mode::Current, "当前管段"),
+            ] {
+                ui.selectable_value(&mut mode, value, name);
+            }
+        });
+        if mode != a.mode {
+            send(cmds, Event::Display(mode));
+        }
         let mut f = a.filters;
         let mut merge = a.merge;
         ui.horizontal_wrapped(|ui| {
@@ -144,7 +158,9 @@ impl Panel {
                 ui.checkbox(&mut f[i], *name);
             }
         });
-        ui.checkbox(&mut merge, "合并连续重复标注");
+        if mode == Mode::Smart {
+            ui.checkbox(&mut merge, "合并连续重复标注");
+        }
         if f != a.filters || merge != a.merge {
             send(cmds, Event::Filter(f, merge));
         }
@@ -160,6 +176,70 @@ impl Panel {
             "已排除其他专业 {} 项次（按段累计）",
             p.segments.iter().map(|s| s.excluded).sum::<usize>()
         ));
+        if mode == Mode::Current {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(a.current > 0, egui::Button::new("上一段"))
+                    .clicked()
+                {
+                    send(cmds, Event::Current(a.current.saturating_sub(1)))
+                }
+                ui.label(format!("第 {} 段", a.current + 1));
+                if ui
+                    .add_enabled(a.current + 1 < p.total, egui::Button::new("下一段"))
+                    .clicked()
+                {
+                    send(cmds, Event::Current(a.current + 1))
+                }
+            });
+        }
+        if mode != Mode::All {
+            let folded = ui
+                .data(|d| d.get_temp::<Vec<Mark>>(folded_key()))
+                .unwrap_or_default();
+            let rows = folded
+                .into_iter()
+                .filter_map(|m| Some((m, p.segments.get(m.0)?.readings.get(m.1)?)))
+                .filter(|(_, r)| a.visible(r))
+                .collect::<Vec<_>>();
+            if !rows.is_empty() {
+                let risks = rows.iter().filter(|(_, r)| r.intersects).count();
+                ui.collapsing(
+                    format!("另有 {} 项 · 含 {risks} 处相交", rows.len()),
+                    |ui| {
+                        for (m, r) in rows {
+                            if button(
+                                ui,
+                                &format!("第 {} 段 · {} {}", m.0 + 1, r.label(), r.target),
+                            ) {
+                                send(cmds, Event::Focus(m));
+                                if let (Some(target), Some(br)) =
+                                    (parse_id(&r.target), parse_id(&p.branch))
+                                {
+                                    let min = std::array::from_fn(|i| {
+                                        f64::from(r.from[i].min(r.to[i])) - 500.
+                                    });
+                                    let max = std::array::from_fn(|i| {
+                                        f64::from(r.from[i].max(r.to[i])) + 500.
+                                    });
+                                    scene(
+                                        cmds,
+                                        Op::Locate,
+                                        vec![target, br],
+                                        Some(Aabb { min, max }),
+                                    );
+                                }
+                            }
+                        }
+                    },
+                );
+            }
+        }
+        if let Some(m) = a.focus
+            && let Some(row) = p.segments.get(m.0).and_then(|s| s.readings.get(m.1))
+        {
+            ui.weak(row.detail());
+        }
         let mut ids: Vec<_> = p
             .segments
             .iter()
@@ -183,13 +263,31 @@ impl Panel {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            for (i, name) in ["正式结果", "待核实项", "计算异常"].iter().enumerate() {
+            for (i, name) in ["正式结果", "待核实项", "计算异常", "已跳过成员"]
+                .iter()
+                .enumerate()
+            {
                 ui.selectable_value(&mut self.tab, i, *name);
             }
         });
         let mut hover = None;
+        let skipped = |w: &String| p.skipped_members.contains(w) || w.contains("零长度");
+        if self.tab == 3 {
+            let mut shown = 0;
+            for w in p.warnings.iter().filter(|w| skipped(w)) {
+                ui.label(w);
+                shown += 1;
+            }
+            if shown == 0 {
+                ui.weak("无跳过成员");
+            }
+            if a.hover.is_some() {
+                send(cmds, Event::Hover(None));
+            }
+            return true;
+        }
         if self.tab == 2 {
-            for w in &p.warnings {
+            for w in p.warnings.iter().filter(|w| !skipped(w)) {
                 ui.label(w);
             }
             if p.truncated {
@@ -228,12 +326,14 @@ impl Panel {
                     false,
                     RichText::new(format!("{}  {}", r.label(), r.target)).color(color),
                 );
+                let resp = resp.on_hover_text(r.detail());
                 if resp.hovered() {
                     hover = Some((i, j));
                 }
                 if resp.clicked()
                     && let Some(target) = parse_id(&r.target)
                 {
+                    send(cmds, Event::Focus(Mark(i, j)));
                     let min = std::array::from_fn(|k| f64::from(r.from[k].min(r.to[k])) - 500.);
                     let max = std::array::from_fn(|k| f64::from(r.from[k].max(r.to[k])) + 500.);
                     scene(

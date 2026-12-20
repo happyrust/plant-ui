@@ -4,6 +4,10 @@ use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Reading {
+    #[serde(default)]
+    pub classification_basis: Option<Basis>,
+    #[serde(default)]
+    pub pending_reason: Option<String>,
     pub kind: String,
     pub target: String,
     pub spec: i64,
@@ -14,6 +18,27 @@ pub struct Reading {
     pub intersects: bool,
     pub witness: String,
 }
+#[derive(Debug, Clone, Deserialize)]
+pub struct Basis {
+    pub site: Option<String>,
+    pub zone: Option<String>,
+    pub source: String,
+    pub axis_from_vertical_deg: Option<f64>,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Smart,
+    All,
+    Current,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Mark(pub usize, pub usize);
+
+pub fn folded_key() -> egui::Id {
+    egui::Id::new("spatial-along-folded")
+}
+
 pub const KINDS: [(&str, &str); 6] = [
     ("wall", "墙"),
     ("column", "柱"),
@@ -23,12 +48,41 @@ pub const KINDS: [(&str, &str); 6] = [
     ("unclassified", "类别待核实"),
 ];
 impl Reading {
+    pub fn detail(&self) -> String {
+        let mut parts = vec![
+            match self.spec {
+                5 => "土建",
+                6 => "结构",
+                _ => "专业未知",
+            }
+            .to_owned(),
+        ];
+        if let Some(b) = &self.classification_basis {
+            if let Some(name) = &b.site {
+                parts.push(format!("SITE {name}"));
+            }
+            if let Some(name) = &b.zone {
+                parts.push(format!("ZONE {name}"));
+            }
+            parts.push(b.source.clone());
+            if let Some(deg) = b.axis_from_vertical_deg {
+                parts.push(format!("距竖直 {deg:.2}°"));
+            }
+        }
+        if let Some(reason) = &self.pending_reason {
+            parts.push(reason.clone());
+        }
+        if self.witness == "aabb-overlap-center" {
+            parts.push("重叠盒中心仅供定位".into());
+        }
+        parts.join(" · ")
+    }
     pub fn label(&self) -> String {
         let kind = KINDS
             .iter()
             .find(|p| p.0 == self.kind)
             .map_or("未分类", |p| p.1);
-        let status = if self.pending { "待核实 " } else { "" };
+        let status = if self.pending && self.kind != "unclassified" { "待核实 " } else { "" };
         let mm = if self.intersects {
             "相交".into()
         } else {
@@ -68,6 +122,8 @@ pub struct Segment {
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct Page {
+    #[serde(default)]
+    pub skipped_members: Vec<String>,
     pub unit: String,
     pub phase: String,
     pub branch: String,
@@ -89,6 +145,9 @@ pub struct Job {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    Display(Mode),
+    Current(usize),
+    Focus(Mark),
     Run(Job),
     Clear,
     Stop,
@@ -97,6 +156,9 @@ pub enum Event {
 }
 #[derive(Clone, Debug)]
 pub struct Along {
+    pub mode: Mode,
+    pub current: usize,
+    pub focus: Option<Mark>,
     pub epoch: u64,
     pub job: Option<Job>,
     pub report: Option<Page>,
@@ -109,6 +171,9 @@ pub struct Along {
 impl Default for Along {
     fn default() -> Self {
         Self {
+            mode: Mode::Smart,
+            current: 0,
+            focus: None,
             epoch: 0,
             job: None,
             report: None,
@@ -123,6 +188,8 @@ impl Default for Along {
 impl Along {
     pub fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+        self.current = 0;
+        self.focus = None;
         self.report = None;
         self.job = None;
         self.done = 0;
@@ -173,6 +240,9 @@ impl Along {
             }
             q.truncated |= p.truncated;
             q.segments.splice(j.offset..end, p.segments.drain(..));
+            if self.focus.is_some_and(|m| m.0 >= j.offset && m.0 < end) {
+                self.focus = None;
+            }
             self.done = end;
         }
         self.hover = None;
@@ -190,17 +260,35 @@ impl Along {
             .position(|p| p.0 == r.kind)
             .is_some_and(|i| self.filters[i])
     }
+    pub fn text(&self, i: usize, j: usize, r: &Reading) -> String {
+        let active = self.hover == Some((i, j)) || self.focus == Some(Mark(i, j));
+        let incomplete = self
+            .report
+            .as_ref()
+            .is_some_and(|p| p.truncated || !p.segments[i].warnings.is_empty());
+        format!(
+            "{}第{}段 {}{}",
+            if active { "▶ " } else { "" },
+            i + 1,
+            if incomplete { "覆盖不全 " } else { "" },
+            r.label()
+        )
+    }
     pub fn marks(&self) -> Vec<(usize, usize, &Reading)> {
         let mut result: Vec<(usize, usize, &Reading)> = vec![];
         let mut last = std::collections::HashMap::new();
         if let Some(p) = &self.report {
             for (i, s) in p.segments.iter().enumerate() {
+                if self.mode == Mode::Current && i != self.current {
+                    continue;
+                }
                 for (j, r) in s.readings.iter().enumerate() {
                     if !self.visible(r) {
                         continue;
                     }
                     let key = (&r.target, &r.kind, r.pending, i < self.done, r.intersects);
-                    if self.merge
+                    if self.mode == Mode::Smart
+                        && self.merge
                         && !r.intersects
                         && let Some(&(prev, slot)) = last.get(&key)
                         && prev + 1 == i
@@ -217,7 +305,8 @@ impl Along {
                 }
             }
         }
-        if let Some((i, j)) = self.hover
+        if let Some((i, j)) = self.hover.or(self.focus.map(|m| (m.0, m.1)))
+            && (self.mode != Mode::Current || i == self.current)
             && let Some(r) = self
                 .report
                 .as_ref()
@@ -243,6 +332,8 @@ mod tests {
             order: 0,
             warnings: vec![],
             readings: vec![Reading {
+                classification_basis: None,
+                pending_reason: None,
                 kind: "wall".into(),
                 target: target.into(),
                 spec: 5,
@@ -256,6 +347,7 @@ mod tests {
         };
         let mut a = Along::default();
         a.report = Some(Page {
+            skipped_members: vec![],
             unit: "mm".into(),
             phase: "exact".into(),
             branch: "1_2".into(),
@@ -277,6 +369,12 @@ mod tests {
             a.marks().iter().map(|(i, _, _)| *i).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
+        a.mode = Mode::Current;
+        a.current = 1;
+        assert_eq!(a.marks().len(), 1);
+        a.mode = Mode::All;
+        assert_eq!(a.marks().len(), 4);
+        a.mode = Mode::Smart;
         a.merge = false;
         assert_eq!(a.marks().len(), 4);
         a.filters[0] = false;
@@ -295,6 +393,7 @@ mod tests {
             snapshot: None,
         });
         let mut p = Page {
+            skipped_members: vec![],
             phase: "preview".into(),
             branch: "1_2".into(),
             offset: 0,

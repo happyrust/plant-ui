@@ -334,10 +334,6 @@ impl App {
             let from = r.from;
             let to = r.to;
             let selected = along.hover == Some((i, j));
-            let incomplete = along
-                .report
-                .as_ref()
-                .is_some_and(|p| p.truncated || !p.segments[i].warnings.is_empty());
             if r.distance_mm > 0. && !r.intersects {
                 batch.lines.push(DimensionLine { from, to });
             }
@@ -352,13 +348,7 @@ impl App {
             }
             batch.labels.push(DimensionLabel {
                 anchor: std::array::from_fn(|n| (from[n] + to[n]) * 0.5),
-                text: format!(
-                    "{}第{}段 {}{}",
-                    if selected { "▶ " } else { "" },
-                    i + 1,
-                    if incomplete { "覆盖不全 " } else { "" },
-                    r.label()
-                ),
+                text: along.text(i,j,r),
             });
         }
         if let Some(a) = self.spatial.proxy {
@@ -880,6 +870,9 @@ impl App {
                 use plant_ui::branch_structure::Event;
                 let a = &mut self.vm.room_range.along;
                 match event {
+                    Event::Display(mode)=>{a.mode=mode;a.hover=None;}
+                    Event::Focus(mark)=>{a.focus=Some(mark);a.current=mark.0;}
+                    Event::Current(index)=>{a.current=index;a.focus=None;a.hover=None;}
                     Event::Run(job) => {
                         self.spatial.along_retried = false;
                         a.clear();
