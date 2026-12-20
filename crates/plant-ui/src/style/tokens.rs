@@ -149,6 +149,60 @@ impl Tokens {
         }
     }
 
+    pub fn room_shadow(self) -> egui::epaint::Shadow {
+        egui::epaint::Shadow {
+            offset: [0, 5],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(if self.dark { 76 } else { 26 }),
+        }
+    }
+    pub fn room_backdrop(self) -> Color32 {
+        Color32::from_black_alpha(if self.dark { 86 } else { 32 })
+    }
+
+    /// 工程属性窗口与房间表单沿用工作台的色彩语义。浅色与深色的表面、边线、
+    /// 主按钮和选中状态按 SolidCraft 的 form / dialog / selected 配色对齐。
+    pub const fn room_form(self) -> Self {
+        if self.dark {
+            Self {
+                bg_panel: rgb(0x24, 0x28, 0x31),
+                bg_header: rgb(0x2f, 0x34, 0x3e),
+                bg_input: rgb(0x1c, 0x1f, 0x26),
+                bg_elevated: rgb(0x24, 0x28, 0x31),
+                bg_hover: rgb(0x32, 0x3d, 0x4b),
+                border: rgb(0x3f, 0x45, 0x52),
+                border_strong: rgb(0x53, 0x5c, 0x70),
+                text_primary: rgb(0xde, 0xe2, 0xe8),
+                text_secondary: rgb(0xb4, 0xbb, 0xc8),
+                text_muted: rgb(0xab, 0xb5, 0xc4),
+                accent: rgb(0x8c, 0xbe, 0xf5),
+                accent_ink: rgb(0x12, 0x20, 0x32),
+                accent_bg: rgb(0x2a, 0x46, 0x6e),
+                accent_strong: rgb(0xb3, 0xd5, 0xfc),
+                ..self
+            }
+        } else {
+            Self {
+                bg_panel: rgb(255, 255, 255),
+                bg_header: rgb(0xf4, 0xf6, 0xf9),
+                bg_input: rgb(255, 255, 255),
+                bg_elevated: rgb(255, 255, 255),
+                bg_hover: rgb(0xf0, 0xf5, 0xfa),
+                border: rgb(0xd5, 0xdb, 0xe3),
+                border_strong: rgb(0xc3, 0xcb, 0xd6),
+                text_primary: rgb(0x1b, 0x24, 0x30),
+                text_secondary: rgb(0x4a, 0x58, 0x68),
+                text_muted: rgb(0x5a, 0x69, 0x79),
+                accent: rgb(0x23, 0x6e, 0xad),
+                accent_ink: rgb(255, 255, 255),
+                accent_bg: rgb(0xe8, 0xf1, 0xfa),
+                accent_strong: rgb(0x1a, 0x50, 0x7f),
+                ..self
+            }
+        }
+    }
+
     /// 顶栏在两种主题下都使用深底。弹出的菜单仍取当前工作台主题。
     pub const fn app_bar(self) -> Self {
         Self {

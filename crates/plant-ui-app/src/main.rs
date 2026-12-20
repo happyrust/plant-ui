@@ -13823,7 +13823,8 @@ impl App {
             .shortcuts
             .clone_from(&self.settings_state.saved.shortcuts);
         self.vm.hole_picking = self.hole_pick.is_some();
-        self.vm.shortcuts_blocked = self.settings_state.open
+        self.vm.shortcuts_blocked = self.assignment.is_open()
+            || self.settings_state.open
             || self.project_picker_state.open
             || self.room_browser_state.open
             || self.model_update_state.open
@@ -13962,7 +13963,7 @@ impl App {
         if let Some(message) = self.room_export.poll() {
             self.room_browser_state.export_finished(message);
         }
-        self.assignment.show(ui.ctx(),&self.bridge.req);
+        self.assignment.show(ui.ctx(), &t.room_form(), d, &self.bridge.req);
         cmds.extend(room_browser::show(
             ui.ctx(),
             &t,

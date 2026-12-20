@@ -3,6 +3,7 @@
 pub mod theme_tokens;
 pub mod tokens;
 pub mod widgets;
+pub mod room_controls;
 
 pub(crate) fn group_number(value: i64) -> String {
     let negative = value < 0;

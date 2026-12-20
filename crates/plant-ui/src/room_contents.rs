@@ -1,5 +1,6 @@
 //! 房间明细。使用与房间树相同的专业和交付单元，非单元构件按类型展开。
 use super::*;
+use crate::style::room_controls as ctrl;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
@@ -514,101 +515,161 @@ pub(super) fn details(
         .on_hover_text(&stats);
     let s = &mut state.inspector;
     let boxline = block(ui, d.px(44.)).shrink2(vec2(pad, d.px(6.)));
-    let mut line_ui = ui.new_child(
+    let mut bar = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(boxline)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    line_ui.spacing_mut().item_spacing.x = d.px(5.);
+    bar.spacing_mut().item_spacing.x = d.px(7.);
+    let field_width = (boxline.width() - d.px(if small { 95. } else { 355. })).max(d.px(64.));
     let search = egui::TextEdit::singleline(&mut s.query)
         .hint_text(if small {
-            "专业、单元或构件"
+            "专业、类型或参考号"
         } else {
-            "查找专业、最小交付单元、构件类型或参考号"
+            "搜索专业、最小交付单元、类型或参考号"
         })
-        .desired_width((boxline.width() - d.px(if small { 154. } else { 382. })).max(d.px(72.)));
-    if line_ui.add(search).changed() {
+        .desired_width(field_width)
+        .min_size(vec2(0., d.input_h()));
+    if bar.add(search).changed() {
         s.checked.clear();
         s.folded.clear();
-        s.reset_scroll = true;
-    }
-    if line_ui
-        .button("展开")
-        .on_hover_text("展开全部构件")
-        .clicked()
-    {
-        s.folded.clear();
-        s.expanded.extend(0..data.units.len());
-        s.reset_scroll = true;
-    }
-    if line_ui.button("收起").on_hover_text("收起到专业").clicked() {
-        s.expanded.clear();
-        s.folded = data.units.iter().map(|u| Node::Spec(u.spec)).collect();
-        s.reset_scroll = true;
-    }
-    if line_ui.button("重置").clicked() {
-        s.query.clear();
-        s.source = 0;
-        s.checked.clear();
-        s.folded = data
-            .units
-            .iter()
-            .map(|unit| Node::Category(unit.spec, unit.id.is_some()))
-            .collect();
-        s.expanded.clear();
         s.reset_scroll = true;
     }
     if !small {
-        if line_ui.button("聚焦房间").clicked() {
+        if ctrl::button(&mut bar, t, d, "聚焦房间", "", false, true).clicked() {
             cmds.push(Cmd::FocusRoom(row.room));
             state.open = false;
         }
-        if list.service && line_ui.button("在房间树中查看").clicked() {
+        if list.service && ctrl::button(&mut bar, t, d, "在房间树中查看", "", false, true).clicked()
+        {
             cmds.push(Cmd::RevealRoomInTree(row.room));
             state.open = false;
         }
     }
-    if list.service && !list.legacy {
-        ui.horizontal_wrapped(|ui| {
-            if data.revision.is_some() {
-                let filters = ["全部归属", "自动计算", "人工指定", "待复核或失效"];
-                egui::ComboBox::from_id_salt("room-attribution")
-                    .selected_text(filters[s.source])
-                    .show_ui(ui, |ui| {
-                        for (i, name) in filters.iter().enumerate() {
-                            if ui.selectable_value(&mut s.source, i, *name).changed() {
-                                s.checked.clear();
-                                s.folded.clear();
-                                s.reset_scroll = true;
-                            }
-                        }
-                    });
-            } else {
-                ui.weak("仅自动计算");
+    bar.menu_button("视图 ▾", |ui| {
+        if ui.button("展开全部").clicked() {
+            s.folded.clear();
+            s.expanded.extend(0..data.units.len());
+            s.reset_scroll = true;
+            ui.close();
+        }
+        if ui.button("收起到专业").clicked() {
+            s.expanded.clear();
+            s.folded = data.units.iter().map(|u| Node::Spec(u.spec)).collect();
+            s.reset_scroll = true;
+            ui.close();
+        }
+        if ui.button("重置筛选和展开状态").clicked() {
+            s.query.clear();
+            s.source = 0;
+            s.checked.clear();
+            s.folded = data
+                .units
+                .iter()
+                .map(|u| Node::Category(u.spec, u.id.is_some()))
+                .collect();
+            s.expanded.clear();
+            s.reset_scroll = true;
+            ui.close();
+        }
+        if small {
+            if ui.button("聚焦房间").clicked() {
+                cmds.push(Cmd::FocusRoom(row.room));
+                state.open = false;
+                ui.close();
             }
-            if ui.button("选中匹配项").clicked() {
-                s.checked = s.matching(&data, None).into_iter().collect();
+            if list.service && ui.button("在房间树中查看").clicked() {
+                cmds.push(Cmd::RevealRoomInTree(row.room));
+                state.open = false;
+                ui.close();
             }
-            if ui.button("清空").clicked() {
-                s.checked.clear();
-            }
-            if ui
-                .add_enabled(
-                    !s.checked.is_empty() && !state.exporting && list.error.is_none(),
-                    egui::Button::new(format!("批量调整（{}）", s.checked.len())),
-                )
-                .clicked()
+        }
+    });
+    let selectable = list.service && !list.legacy && data.revision.is_some();
+    if selectable {
+        let tight = width < d.px(550.);
+        let strip = block(ui, d.px(if tight { 76. } else { 43. })).shrink2(vec2(pad, d.px(4.)));
+        let mut tools = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(strip)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        tools.spacing_mut().item_spacing = vec2(d.px(10.), d.px(5.));
+        let primary = |ui: &mut Ui, s: &mut Inspector, cmds: &mut Vec<Cmd>| {
+            if ctrl::button(
+                ui,
+                t,
+                d,
+                &format!("批量调整 ({})", s.checked.len()),
+                "",
+                true,
+                !s.checked.is_empty() && !state.exporting && list.error.is_none() && !list.counting,
+            )
+            .clicked()
             {
                 let mut ids: Vec<_> = s.checked.iter().copied().collect();
                 ids.sort_unstable();
                 cmds.push(Cmd::EditRoomAssignments(ids, Some(row.room)));
             }
-            if ui.button("纠正记录").clicked() {
-                cmds.push(Cmd::RoomAssignmentHistory);
+        };
+        tools.horizontal(|ui| {
+            ui.set_height(d.btn_h());
+            let filters = ["全部归属", "自动计算", "人工指定", "待复核或失效"];
+            egui::ComboBox::from_id_salt("room-attribution")
+                .width(d.px(125.))
+                .selected_text(filters[s.source])
+                .show_ui(ui, |ui| {
+                    for (i, name) in filters.iter().enumerate() {
+                        if ui.selectable_value(&mut s.source, i, *name).changed() {
+                            s.checked.clear();
+                            s.folded.clear();
+                            s.reset_scroll = true;
+                        }
+                    }
+                });
+            if ctrl::link(
+                ui,
+                t,
+                d,
+                if tight { "全选" } else { "选中匹配项" },
+                ph::CHECK_SQUARE,
+            )
+            .clicked()
+            {
+                s.checked = s.matching(&data, None).into_iter().collect();
+            }
+            if !s.checked.is_empty() && ui.button("清空").clicked() {
+                s.checked.clear();
+            }
+            if !tight {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    primary(ui, s, cmds);
+                    if ctrl::link(ui, t, d, "纠正记录", ph::CLOCK_COUNTER_CLOCKWISE).clicked() {
+                        cmds.push(Cmd::RoomAssignmentHistory);
+                    }
+                });
             }
         });
+        if tight {
+            tools.horizontal(|ui| {
+                if ctrl::link(ui, t, d, "纠正记录", ph::CLOCK_COUNTER_CLOCKWISE).clicked() {
+                    cmds.push(Cmd::RoomAssignmentHistory);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    primary(ui, s, cmds)
+                });
+            });
+        }
     } else {
-        ui.label("当前数据源仅支持查看自动计算结果，未核对人工纠正。");
+        let info = block(ui, d.px(28.)).shrink2(vec2(pad, 0.));
+        paint(
+            ui,
+            info,
+            Align2::LEFT_CENTER,
+            "当前服务仅显示自动计算结果",
+            Font::meta(d),
+            t.text_secondary,
+        );
     }
     let lines = s.lines(&data);
     let head = block(ui, d.px(31.));
@@ -727,7 +788,7 @@ pub(super) fn details(
                 }
             };
             let mut r = block(ui, h);
-            if list.service && !list.legacy {
+            if selectable {
                 let ids = s.matching(&data, Some(node));
                 let selected = ids.iter().filter(|id| s.checked.contains(*id)).count();
                 let mut all = selected > 0 && selected == ids.len();

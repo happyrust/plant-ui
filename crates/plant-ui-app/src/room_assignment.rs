@@ -1,6 +1,7 @@
 //! 归属编辑和复核。编辑草稿与预览绑定，提交使用服务端返回的版本。
 use crate::{data::Req, model_update_api, spatial_api::Identity};
 use plant_ui::RefU64;
+mod view;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::mpsc::Sender, time::Duration};
 
@@ -83,7 +84,9 @@ pub struct Editor {
     from: String,
     to: String,
     primary: String,
-    query: String,
+    search: [String;3],
+    records_tab: usize,
+    return_to: Option<Box<Editor>>,
     reason: String,
     action: usize,
     allow_empty: bool,
@@ -138,45 +141,6 @@ fn group(rooms: &Value, v: &Value) -> String {
         parts.join("，")
     }
 }
-fn picker(
-    ui: &mut egui::Ui,
-    rooms: &Value,
-    field: &str,
-    value: &mut String,
-    query: &str,
-    choices: Option<&BTreeSet<String>>,
-) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(field);
-        egui::ComboBox::from_id_salt(field)
-            .width(ui.available_width().clamp(150., 410.))
-            .selected_text(label(rooms, value))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(value, String::new(), "请选择");
-                let options: BTreeSet<String> = choices.cloned().unwrap_or_else(|| {
-                    rooms
-                        .as_object()
-                        .into_iter()
-                        .flat_map(|o| o.keys().cloned())
-                        .collect()
-                });
-                for k in options {
-                    let text = label(rooms, &k);
-                    let detail = format!(
-                        "{}  {}",
-                        text,
-                        rooms[&k]["name"].as_str().unwrap_or_default()
-                    );
-                    if format!("{detail} {k}")
-                        .to_lowercase()
-                        .contains(&query.trim().to_lowercase())
-                    {
-                        ui.selectable_value(value, k, text).on_hover_text(detail);
-                    }
-                }
-            });
-    });
-}
 fn batch(seq: u64) -> String {
     #[cfg(target_arch = "wasm32")]
     let t = (js_sys::Date::now() * 1000. + js_sys::Math::random() * 1000.) as u64;
@@ -194,6 +158,7 @@ impl Editor {
             ..Default::default()
         };
     }
+    pub fn is_open(&self) -> bool { self.visible }
     fn dispatch(&mut self, op: &'static str, body: Value, tx: &Sender<Req>) {
         self.seq = self.seq.wrapping_add(1);
         self.busy = true;
@@ -279,6 +244,7 @@ impl Editor {
                 _ => {
                     if value["committed"] == true {
                         self.success = true;
+                        self.return_to = None;
                         self.preview = Value::Null;
                         self.notice = format!(
                             "已保存 · 批次 {}",
@@ -307,378 +273,6 @@ impl Editor {
             "primary":if matches!(action,"add"|"replace"|"remove"){optional(&self.primary)}else{None},"allow_empty":self.allow_empty});
         self.request = json!({"edit":edit,"reason":self.reason.trim(),"batch":batch(self.seq)});
         self.dispatch("preview", self.request.clone(), tx);
-    }
-    fn show_preview(&mut self, ui: &mut egui::Ui, tx: &Sender<Req>) {
-        let rooms = &self.preview["rooms"];
-        ui.strong(format!(
-            "变更预览 · {} 个构件",
-            self.preview["changes"].as_array().map_or(0, Vec::len)
-        ));
-        ui.label(format!(
-            "已校验 SITE  {}",
-            self.preview["sites"]
-                .as_object()
-                .into_iter()
-                .flat_map(|o| o.iter())
-                .map(|(k, v)| format!("{} ({k})", v.as_str().unwrap_or("")))
-                .collect::<Vec<_>>()
-                .join("、")
-        ));
-        ui.label(format!("原因  {}", self.reason));
-        if let Some(rows) = self.preview["changes"].as_array() {
-            egui::ScrollArea::vertical()
-                .id_salt("preview")
-                .max_height(300.)
-                .show(ui, |ui| {
-                    for row in rows {
-                        let a = &row["after"];
-                        ui.label(format!(
-                            "{}   {} → {}",
-                            a["refno"].as_str().unwrap_or(""),
-                            group(rooms, &row["before"]["effective"]),
-                            group(rooms, &a["effective"])
-                        ));
-                        ui.weak(format!(
-                            "主房间  {}   {}",
-                            a["primary"]
-                                .as_str()
-                                .map(|s| label(rooms, s))
-                                .unwrap_or_else(|| "无".into()),
-                            status(&a["status"])
-                        ));
-                        ui.separator();
-                    }
-                });
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("返回修改").clicked() {
-                self.preview = Value::Null;
-                self.notice.clear();
-            }
-            if ui.button("确认保存整批变更").clicked() {
-                let op = match self.request["edit"]["action"].as_str() {
-                    Some("reset" | "undo") => "revert",
-                    Some("confirm") => "review",
-                    _ => "apply",
-                };
-                self.dispatch(op, self.request.clone(), tx);
-            }
-        });
-    }
-    fn form(&mut self, ui: &mut egui::Ui, tx: &Sender<Req>) {
-        if let Some(b) = &self.undo {
-            ui.heading(format!("撤销整个批次 {b}"));
-        } else {
-            ui.strong(format!("已选 {} 个构件 · 仅修改自身归属", self.ids.len()));
-            let rooms = &self.info["rooms"];
-            let mut choices = BTreeSet::new();
-            let mut jump = None;
-            egui::ScrollArea::vertical()
-                .id_salt("targets")
-                .max_height(158.)
-                .show(ui, |ui| {
-                    for row in self.info["rows"].as_array().into_iter().flatten() {
-                        let id = row["refno"].as_str().unwrap_or("");
-                        if !self.ids.contains(id) {
-                            if ui.button(format!("来自成员 {id} · 转到成员纠正")).clicked()
-                            {
-                                jump = crate::room_catalog::parse(id);
-                            }
-                            continue;
-                        }
-                        ui.label(format!(
-                            "{id}  {}   {}",
-                            row["name"].as_str().unwrap_or_default(),
-                            status(&row["status"])
-                        ));
-                        ui.weak(format!("自动计算  {}", group(rooms, &row["automatic"])));
-                        if !row["correction"].is_null() {
-                            ui.label(format!(
-                                "人工指定  {}",
-                                group(rooms, &row["correction"]["rooms"])
-                            ));
-                        }
-                        ui.label(format!(
-                            "生效  {}   主房间  {}",
-                            group(rooms, &row["effective"]),
-                            row["primary"]
-                                .as_str()
-                                .map(|s| label(rooms, s))
-                                .unwrap_or_else(|| "无".into())
-                        ));
-                        choices.extend(
-                            ids(&row["effective"])
-                                .chain(ids(&row["correction"]["rooms"]))
-                                .map(String::from),
-                        );
-                        ui.separator();
-                    }
-                });
-            if let Some(id) = jump {
-                self.open(vec![id], None, tx);
-                return;
-            }
-            ui.horizontal_wrapped(|ui| {
-                for (i, (_, name)) in OPS.iter().enumerate() {
-                    if ui.selectable_value(&mut self.action, i, *name).changed() {
-                        self.primary.clear();
-                        self.allow_empty = false;
-                    }
-                }
-            });
-            if self.action < 4 {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("搜索 SITE、房号、名称或参考号")
-                        .desired_width(f32::INFINITY),
-                );
-                if matches!(self.action, 0 | 2) {
-                    picker(
-                        ui,
-                        rooms,
-                        "移出房间",
-                        &mut self.from,
-                        &self.query,
-                        Some(&choices),
-                    );
-                }
-                if matches!(self.action, 0 | 1 | 3) {
-                    picker(ui, rooms, "目标房间", &mut self.to, &self.query, None);
-                }
-                if self.action != 3 {
-                    picker(
-                        ui,
-                        rooms,
-                        "主房间（多房必选）",
-                        &mut self.primary,
-                        &self.query,
-                        None,
-                    );
-                }
-                if self.action == 2 {
-                    ui.checkbox(
-                        &mut self.allow_empty,
-                        "确认允许移除最后一个房间，相关提资将被拦截",
-                    );
-                }
-            }
-            if self.action == 4 {
-                ui.label("恢复到最近一次计算结果，人工修改历史仍会保留。");
-            }
-            if self.action == 5 {
-                ui.label("确认保留现有人工归属，并以最新计算结果为复核基准。");
-            }
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.reason)
-                .hint_text("填写修改或复核原因（必填）")
-                .char_limit(500)
-                .desired_width(f32::INFINITY),
-        );
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !self.reason.trim().is_empty(),
-                    egui::Button::new("预览变更并校验权限"),
-                )
-                .clicked()
-            {
-                self.stage(tx);
-            }
-            if ui.button("查看纠正记录").clicked() {
-                self.history(0, tx);
-            }
-        });
-    }
-    fn records(&mut self, ui: &mut egui::Ui, tx: &Sender<Req>) {
-        let Some(data) = &self.history else { return };
-        let rooms = &self.info["rooms"];
-        ui.add(
-            egui::TextEdit::singleline(&mut self.filter)
-                .hint_text("按 SITE、房号、专业、参考号、操作人或状态筛选本页")
-                .desired_width(f32::INFINITY),
-        );
-        let q = self.filter.trim().to_lowercase();
-        let mut go = None;
-        let mut undo = None;
-        ui.strong("当前人工归属");
-        egui::ScrollArea::vertical()
-            .id_salt("pending")
-            .max_height(170.)
-            .show(ui, |ui| {
-                for row in self.info["rows"].as_array().into_iter().flatten() {
-                    let id = row["refno"].as_str().unwrap_or("");
-                    let spec = row["spec"]
-                        .as_i64()
-                        .map(plant_ui::room_tree::spec_name)
-                        .unwrap_or_default();
-                    let text = format!(
-                        "{}   {id}   {spec}   {}",
-                        status(&row["status"]),
-                        group(rooms, &row["correction"]["rooms"])
-                    );
-                    if !text.to_lowercase().contains(&q) {
-                        continue;
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        let mut on = self.selected.contains(id);
-                        if ui.checkbox(&mut on, &text).changed() {
-                            if on {
-                                self.selected.insert(id.to_owned());
-                            } else {
-                                self.selected.remove(id);
-                            }
-                        }
-                        if ui.button("查看 / 复核").clicked() {
-                            go = crate::room_catalog::parse(id).map(|v| vec![v]);
-                        }
-                    });
-                }
-            });
-        if !self.selected.is_empty()
-            && ui
-                .button(format!("批量处理已选 {} 个构件", self.selected.len()))
-                .clicked()
-        {
-            go = Some(
-                self.selected
-                    .iter()
-                    .filter_map(|v| crate::room_catalog::parse(v))
-                    .collect(),
-            );
-        }
-        ui.separator();
-        ui.strong("历史批次");
-        egui::ScrollArea::vertical()
-            .id_salt("history")
-            .max_height(216.)
-            .show(ui, |ui| {
-                for item in data["rows"].as_array().into_iter().flatten() {
-                    let b = item["batch"].as_str().unwrap_or("");
-                    let text = format!(
-                        "{}   {}   {}   {b}",
-                        item["time"].as_str().unwrap_or(""),
-                        item["actor"].as_str().unwrap_or(""),
-                        item["reason"].as_str().unwrap_or("")
-                    );
-                    let changes = item["changes"]
-                        .as_array()
-                        .map(Vec::as_slice)
-                        .unwrap_or_default();
-                    if !text.to_lowercase().contains(&q)
-                        && !changes.iter().any(|c| {
-                            format!(
-                                "{} {} {}",
-                                c["before"]["refno"],
-                                group(rooms, &c["before"]["effective"]),
-                                group(rooms, &c["after"]["effective"])
-                            )
-                            .to_lowercase()
-                            .contains(&q)
-                        })
-                    {
-                        continue;
-                    }
-                    ui.collapsing(format!("{text}   · {} 件", changes.len()), |ui| {
-                        if ui.button("撤销整批").clicked() {
-                            undo = Some(b.to_owned());
-                        }
-                        for c in changes {
-                            ui.label(format!(
-                                "{}   {} → {}",
-                                c["before"]["refno"].as_str().unwrap_or(""),
-                                group(rooms, &c["before"]["effective"]),
-                                group(rooms, &c["after"]["effective"])
-                            ));
-                        }
-                    });
-                }
-            });
-        let more = data["more"] == true;
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(self.start > 0, egui::Button::new("上一页"))
-                .clicked()
-            {
-                self.history(self.start.saturating_sub(15), tx);
-            }
-            ui.label(format!("第 {} 页", self.start / 15 + 1));
-            if ui.add_enabled(more, egui::Button::new("下一页")).clicked() {
-                self.history(self.start + 15, tx);
-            }
-        });
-        if let Some(b) = undo {
-            self.history = None;
-            self.undo = Some(b);
-        }
-        if let Some(items) = go {
-            self.open(items, None, tx);
-        }
-    }
-    pub fn show(&mut self, ctx: &egui::Context, tx: &Sender<Req>) {
-        if !self.visible {
-            return;
-        }
-        if self.history.as_ref().is_some_and(Value::is_null)
-            && self.op == "resolve"
-            && !self.busy
-            && !self.info.is_null()
-        {
-            self.dispatch("history", Value::Null, tx);
-        }
-        let mut visible = true;
-        let title = if self.history.is_some() {
-            "房间归属纠正记录"
-        } else {
-            "修改所属房间"
-        };
-        egui::Window::new(title)
-            .id(egui::Id::unique("assignment-editor"))
-            .open(&mut visible)
-            .order(egui::Order::Foreground)
-            .default_pos(ctx.content_rect().center() - egui::vec2(322., 288.))
-            .default_width((ctx.content_rect().width() - 36.).clamp(280., 644.))
-            .default_height((ctx.content_rect().height() - 56.).clamp(260., 594.))
-            .max_height((ctx.content_rect().height() - 50.).max(240.))
-            .collapsible(false)
-            .resizable(true)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                if !self.notice.is_empty() {
-                    ui.label(&self.notice);
-                }
-                if self.busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("正在核对房间归属…");
-                    });
-                    return;
-                }
-                if self.success {
-                    if ui.button("查看记录").clicked() {
-                        self.history(0, tx);
-                    }
-                    return;
-                }
-                if self.info.is_null() {
-                    if ui.button("重新读取").clicked() {
-                        self.dispatch(
-                            "resolve",
-                            json!({"refnos":self.ids,"all_corrections":self.history.is_some()}),
-                            tx,
-                        );
-                    }
-                    return;
-                }
-                if self.history.is_some() {
-                    self.records(ui, tx);
-                } else if !self.preview.is_null() {
-                    self.show_preview(ui, tx);
-                } else {
-                    self.form(ui, tx);
-                }
-            });
-        self.visible = visible || self.busy;
     }
 }
 

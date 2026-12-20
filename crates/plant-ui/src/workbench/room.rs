@@ -13,6 +13,7 @@ use aios_core::RefU64;
 use egui::{Align2, CursorIcon, RichText, ScrollArea, Sense, Ui, vec2};
 use egui_phosphor::regular as ph;
 
+use crate::style::room_controls as ctrl;
 use crate::style::theme_tokens::Font;
 use crate::style::tokens::{Density, Tokens, space};
 use crate::style::widgets::{self, PaneNote, PaneState, PropRow, prop_row_ui};
@@ -41,7 +42,9 @@ fn edit_button(
     scope: Vec<RefU64>,
     unavailable: Option<&str>,
     explain: bool,
-) {
+    t: &Tokens,
+    d: Density,
+) -> Option<String> {
     let reason = unavailable.or_else(|| match vm.room_edit_access.checks.get(&scope) {
         None => {
             cmds.push(Cmd::CheckRoomEdit(scope.clone()));
@@ -51,42 +54,95 @@ fn edit_button(
         Some(Some(Err(message))) => Some(message.as_str()),
         Some(Some(Ok(()))) => None,
     });
-    let button = ui.add_enabled(reason.is_none(), egui::Button::new(title));
+    let button = ctrl::button(
+        ui,
+        t,
+        d,
+        title,
+        ph::PENCIL_SIMPLE,
+        explain,
+        reason.is_none(),
+    );
     if let Some(reason) = reason {
         button.on_disabled_hover_text(reason);
-        if explain {
-            ui.label(egui::RichText::new(reason).small());
+        Some(reason.to_owned())
+    } else {
+        if button
+            .on_hover_text("编辑此构件的归属，保存前将再次校验 SITE 权限")
+            .clicked()
+        {
+            cmds.push(Cmd::EditViewedRoom(scope));
         }
-    } else if button
-        .on_hover_text("仅修改当前构件。目标房间将在预览与保存时再次校验。")
-        .clicked()
-    {
-        cmds.push(Cmd::EditViewedRoom(scope));
+        None
     }
 }
 
 pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    let t = &t.room_form();
     if let Some(id) = vm.selection.primary() {
         let (relations, current) = match &vm.rooms {
             RoomVm::Ready(data) if data.refno == id => (data.relations.as_slice(), true),
             RoomVm::Pending { refno, partial, .. } if *refno == id => (partial.as_slice(), true),
             _ => (&[][..], false),
         };
-        ui.horizontal_wrapped(|ui| {
-            let scope = edit_scope(id, relations, true);
-            let child_only = !relations.is_empty() && relations.iter().all(|r| r.via_member);
-            let unavailable = if child_only {
-                Some("仅有成员归属，请选择下方的实际成员")
-            } else if !current {
-                Some("请等归属读取完成，或重试查询")
-            } else {
-                None
-            };
-            edit_button(ui, vm, cmds, "编辑所属房间", scope, unavailable, true);
-            if ui.button("纠正记录").clicked() {
-                cmds.push(Cmd::RoomAssignmentHistory);
-            }
-        });
+        let scope = edit_scope(id, relations, true);
+        let child_only = !relations.is_empty() && relations.iter().all(|r| r.via_member);
+        let unavailable = if child_only {
+            Some("请选择下方实际命中的成员")
+        } else if !current {
+            Some("等待构件归属，读取失败时请重试")
+        } else {
+            None
+        };
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(d.px(12.) as i8, d.px(10.) as i8))
+            .fill(t.bg_panel)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(d.px(8.), d.px(7.));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(ph::CUBE)
+                            .font(Font::icon(d, 17.))
+                            .color(t.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(id.to_slash_string())
+                            .font(Font::strong(d))
+                            .color(t.text_primary),
+                    );
+                    if let Some(noun) = vm.selection_noun.as_deref().filter(|v| !v.is_empty()) {
+                        ui.label(
+                            RichText::new(noun)
+                                .font(Font::meta(d))
+                                .color(t.text_secondary),
+                        );
+                    }
+                });
+                let mut blocked = None;
+                ui.horizontal_wrapped(|ui| {
+                    blocked =
+                        edit_button(ui, vm, cmds, "编辑所属房间", scope, unavailable, true, t, d);
+                    if ctrl::link(ui, t, d, "纠正记录", ph::CLOCK_COUNTER_CLOCKWISE).clicked() {
+                        cmds.push(Cmd::RoomAssignmentHistory);
+                    }
+                });
+                if let Some(msg) = blocked {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(ph::LOCK_SIMPLE)
+                                .font(Font::icon(d, 14.))
+                                .color(t.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(msg)
+                                .font(Font::body(d))
+                                .color(t.text_secondary),
+                        );
+                    });
+                }
+            });
+        ctrl::rule(ui, t);
     }
     match &vm.rooms {
         RoomVm::Uninit => {
@@ -239,7 +295,7 @@ fn list(
                     RoomVm::Pending { refno, .. } => vm.selection.primary() == Some(*refno),
                     _ => false,
                 };
-                edit_button(
+                let _ = edit_button(
                     ui,
                     vm,
                     cmds,
@@ -247,6 +303,8 @@ fn list(
                     edit_scope(id, relations, false),
                     (!current).then_some("构件已变化，请重新查看"),
                     false,
+                    t,
+                    d,
                 );
             }
         }
@@ -356,7 +414,7 @@ fn summary(
     cmds: &mut Vec<Cmd>,
 ) {
     match detail {
-        RoomDetailVm::Uninit => hint_row(ui, t, d, "单击查看详情，进入房间后切换视角"),
+        RoomDetailVm::Uninit => hint_row(ui, t, d, "单击房间查看详情"),
         RoomDetailVm::Loading(None) => hint_row(ui, t, d, "房间详情加载中…"),
         RoomDetailVm::Failed(reason) => {
             egui::Frame::new()
