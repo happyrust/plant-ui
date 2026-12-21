@@ -18,6 +18,7 @@ window.fetch=(a,b)=>{
 };
 function finish(error){
  if(done)return;done=true;
+ stopCpu?.();
  if(error)result.error=String(error).slice(0,1200);
  Object.assign(result,{last:frame(),expected:window.__plantExpected,merged:window.__plantMerged,culled:window.__plantCulled,slices:window.__plantSlices,summary:window.__plantStats,lod:window.__plantLod,auto:window.__plantAuto});
  result.active=[...seen].filter(n=>n>=warm&&n<end).length;
@@ -74,7 +75,7 @@ function webgpu(){
  }
  for(const k of ['beginRenderPass','beginComputePass'])wrap(GPUCommandEncoder.prototype,k,function(orig,d){
     const pass=orig(d),name=d?.label||k;
-    if(name==='main_opaque_pass_3d'){seen.add(frame());status()}
+    if(name==='main_opaque_pass_3d'){seen.add(frame());globalThis.__plantCpuMark?.("opaque");status()}
     if(observe()){
         const e=enc.get(this)??{passes:[],pipelines:[],draws:[]};enc.set(this,e);e.passes.push(name);
         passes.set(pass,{e,name});if(name==='main_opaque_pass_3d')e.main=true;
@@ -146,7 +147,13 @@ function webgl(){
     }return ret;
  });
 }
+let stopCpu;
 async function start(){
+ if(q.get("cpu_profile")==="1"){
+    if(api!=="webgpu"||audit||clock)throw Error("CPU profiling requires WebGPU with audit=0 and gpu=0");
+    const {installCpuProbe}=await import("./cpu_probe.js");
+    stopCpu=installCpuProbe(result,warm,count);
+ }
  if(api==='webgpu')webgpu();else webgl();
  const scene=q.get('scene');if(!/^[a-z0-9_-]+$/.test(scene))throw Error('bad snapshot name');
  const [mod,records]=await Promise.all([import('./pkg/rs-plant-'+api+'.js'),native('./'+scene+'.json').then(r=>r.text())]);

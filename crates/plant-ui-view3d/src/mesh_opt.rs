@@ -95,9 +95,15 @@ impl AssetLoader for MeshLoader {
                     .ok_or_else(|| anyhow::anyhow!("invalid display mesh"));
             }
             ensure!(bytes.len() >= 60, "short PlantMesh archive");
+            #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+            cpu_probe::mark("assetStart");
             let mut data = PlantMesh::des_from_bytes(&bytes)?;
+            #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+            cpu_probe::mark("assetRead");
             let before = data.vertices.len();
             prepare(&mut data, self.options.dedup)?;
+            #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+            cpu_probe::mark("assetPrepared");
             if self.options.diagnostics {
                 use std::hash::{Hash, Hasher};
                 let mut digest = std::collections::hash_map::DefaultHasher::new();
@@ -115,7 +121,10 @@ impl AssetLoader for MeshLoader {
                     },
                 );
             }
-            Ok(data.gen_bevy_mesh())
+            let mesh = data.gen_bevy_mesh();
+            #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+            cpu_probe::mark("assetDone");
+            Ok(mesh)
         };
         #[cfg(target_arch = "wasm32")]
         {

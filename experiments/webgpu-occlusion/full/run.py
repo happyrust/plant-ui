@@ -22,7 +22,7 @@ def deploy(build, site, api):
     package = build / "pkg"
     target = site / "pkg"
     target.mkdir(exist_ok=True)
-    for name in ("app.js", "index.html"):
+    for name in ("app.js", "index.html", "cpu_probe.js"):
         shutil.copyfile(Path(__file__).with_name(name), site / name)
     if (package / "snippets").is_dir():
         shutil.copytree(package / "snippets", target / "snippets", dirs_exist_ok=True)
@@ -86,6 +86,12 @@ def measure(site, build, folder, options, timeout=185):
             )
         ):
             raise ValueError("missing GPU timestamps")
+    if options.get("cpu_profile"):
+        from cpu_report import summarize
+        report = summarize(d, options["warm"], n)
+        (folder / "cpu-summary.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8"
+        )
     if options["audit"] and len(d["captures"]) != 4:
         raise ValueError("missing diagnostic images")
     return d
@@ -111,5 +117,10 @@ if __name__ == "__main__":
         par.add_argument("--" + switch, type=int, choices=[0, 1], default=0)
     for switch in ("scene_scheduling", "scene_blocks"):
         par.add_argument("--" + switch, type=int, choices=[0, 1], default=1)
+    par.add_argument("--cpu_profile", type=int, choices=[0, 1], default=0)
     args = vars(par.parse_args())
+    if args["cpu_profile"]:
+        if args["backend"] != "webgpu":
+            par.error("CPU profiling requires the WebGPU replay")
+        args.update(audit=0, gpu=0)
     print(measure(args.pop("site"), args.pop("build"), args.pop("out"), args)["fps"])

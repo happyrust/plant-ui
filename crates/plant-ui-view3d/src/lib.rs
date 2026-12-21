@@ -69,6 +69,8 @@ pub mod mesh_source;
 mod render_gate;
 #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
 mod replay;
+#[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+mod cpu_probe;
 mod room_clip;
 mod selection_outline;
 mod stats;
@@ -209,7 +211,10 @@ fn parse_indirect_draw_flag(value: Option<&str>) -> bool {
 impl Plugin for View3dPlugin {
     fn build(&self, app: &mut bevy::prelude::App) {
         #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
-        replay::install(app);
+        {
+            replay::install(app);
+            cpu_probe::install(app);
+        }
         embedded_asset!(app, "e3d_look/sgl_look.wesl");
         if scene_hints::enabled("scene_scheduling", true) {
             app.insert_resource(bevy::render::render_asset::RenderAssetBytesPerFrame::new(
