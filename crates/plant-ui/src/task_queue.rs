@@ -517,6 +517,10 @@ pub struct HealthCapabilities {
     /// PMB1 网格批读的键数上限。旧服务没有这一项。
     #[serde(default, deserialize_with = "lenient_u64")]
     pub mesh_batch_max_keys: Option<u64>,
+    #[serde(default)]
+    pub mesh_batch_lod_version: Option<u32>,
+    #[serde(default)]
+    pub scene_manifest_version: Option<u32>,
     /// 独立 3D 线框端点 `POST /api/v1/model/lines` 是否可用（2026-11-27 全链路线框计划 D2/D3）。
     /// 老后端缺此格或非布尔 → `None`（客户端自动跳过，不报错）。
     #[serde(default, deserialize_with = "lenient_bool")]

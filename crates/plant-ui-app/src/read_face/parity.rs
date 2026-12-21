@@ -1538,6 +1538,7 @@ pub async fn run(options: &Options) -> anyhow::Result<Report> {
         let one = [root.refno];
         // 对拍不拆 SITE：两面都按整根问，比的是同一条祖先查询。
         let req = ModelInstancesReq {
+            preview: None,
             roots: &one,
             scope_roots: &one,
             split_sites: &[],

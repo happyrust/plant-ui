@@ -18,12 +18,19 @@ use std::sync::OnceLock;
 
 use web_time::{Duration, Instant};
 
-/// `PLANT_UI_LOAD_TIMING` 开了没有。只读一次；浏览器端没有环境变量，恒 `false`。
+/// 浏览器只在本次地址栏指定 load_timing=1 时采集。
 pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("PLANT_UI_LOAD_TIMING")
-            .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "on"))
+        #[cfg(target_arch = "wasm32")]
+        {
+            super::query_value(&super::location_search(), "load_timing").as_deref() == Some("1")
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::env::var("PLANT_UI_LOAD_TIMING")
+                .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "on"))
+        }
     })
 }
 
@@ -35,6 +42,8 @@ pub struct LoadTiming {
     first_records: Option<Instant>,
     all_records: Option<Instant>,
     first_spawned: Option<Instant>,
+    first_visible: Option<Instant>,
+    baseline: plant_ui_view3d::SceneCounters,
     settled: Option<Instant>,
     /// 这次点击的目标们一共发了几发 `model/records`、收了多少字节、多少条记录（回包带来的数）。
     requests: usize,
@@ -43,6 +52,7 @@ pub struct LoadTiming {
     last_frame: Instant,
     longest_frame: Duration,
     frames: u32,
+    intervals: Vec<u32>,
 }
 
 impl LoadTiming {
@@ -54,6 +64,8 @@ impl LoadTiming {
             first_records: None,
             all_records: None,
             first_spawned: None,
+            first_visible: None,
+            baseline: Default::default(),
             settled: None,
             requests: 0,
             bytes: 0,
@@ -61,6 +73,7 @@ impl LoadTiming {
             last_frame: now,
             longest_frame: Duration::ZERO,
             frames: 0,
+            intervals: Vec::new(),
         }
     }
 
@@ -101,6 +114,32 @@ impl LoadTiming {
         }
     }
 
+    pub fn start_counters(&mut self, counters: plant_ui_view3d::SceneCounters) {
+        self.baseline = counters;
+    }
+
+    pub fn needs_visibility_report(&self) -> bool {
+        self.first_spawned.is_some() && self.first_visible.is_none() && self.settled.is_some()
+    }
+
+    pub fn note_visibility_report(
+        &mut self,
+        finished: plant_ui_view3d::SceneCounters,
+        observed: plant_ui_view3d::SceneCounters,
+    ) {
+        if finished.generation == observed.generation {
+            self.note_visible(observed.visible_ready_at);
+        }
+    }
+
+    pub fn note_visible(&mut self, at: Option<Instant>) {
+        if let Some(at) = at
+            && at >= self.clicked
+        {
+            self.first_visible.get_or_insert(at);
+        }
+    }
+
     /// 每帧一次：量帧间隔，记最长的那一帧。
     pub fn tick_frame(&mut self, now: Instant) {
         let frame = now.saturating_duration_since(self.last_frame);
@@ -109,9 +148,39 @@ impl LoadTiming {
         }
         self.last_frame = now;
         self.frames += 1;
+        self.intervals
+            .push(frame.as_micros().min(u128::from(u32::MAX)) as u32);
     }
 
     /// 日志面板那一行。没到的时刻写「—」，一眼看出链路停在哪一段。
+    pub fn report(&self, counters: plant_ui_view3d::SceneCounters) -> String {
+        let mut samples = self.intervals.clone();
+        samples.sort_unstable();
+        let p95 = samples
+            .get((samples.len() * 95).div_ceil(100).saturating_sub(1))
+            .copied()
+            .unwrap_or(0);
+        let ms = |t: Option<Instant>| {
+            t.map(|x| x.saturating_duration_since(self.clicked).as_secs_f64() * 1000.)
+        };
+        let start = self.baseline;
+        serde_json::json!({
+            "first_visible_ready_ms": ms(self.first_visible),
+            "scene_slices": counters.slices.saturating_sub(start.slices),
+            "instances_created":counters.created.saturating_sub(start.created),
+            "spawn_cpu_ms":counters.spawn_micros.saturating_sub(start.spawn_micros) as f64 / 1000.,
+            "completed_assets":counters.assets.saturating_sub(start.assets), "peak_render_asset_bytes":counters.peak_render_asset_bytes,"estimated_peak_pending_bytes":counters.peak_pending_bytes,
+            "preview_requests":counters.lod_previews.saturating_sub(start.lod_previews),"merged_instances":counters.merged,
+            "batch_count":counters.batches,"culled_instances":counters.culled,
+            "targets": self.targets, "first_records_ms": ms(self.first_records),
+            "all_records_ms": ms(self.all_records), "first_spawn_ms": ms(self.first_spawned),
+            "settled_ms": ms(self.settled), "records":self.records, "requests":self.requests,
+            "bytes":self.bytes, "frame_count":self.frames, "load_p95_ms":p95 as f64 / 1000.,
+            "max_ms": self.longest_frame.as_secs_f64() * 1000.
+        })
+        .to_string()
+    }
+
     pub fn summary(&self) -> String {
         let since = |at: Option<Instant>| match at {
             Some(at) => format!(
@@ -205,5 +274,30 @@ mod tests {
         let parse = |value: &str| matches!(value.trim(), "1" | "true" | "on");
         assert!(parse("1") && parse(" true ") && parse("on"));
         assert!(!parse("0") && !parse("") && !parse("yes"));
+    }
+
+    #[test]
+    fn cached_mesh_can_be_visible_after_settlement_without_leaking_into_next_load() {
+        let clicked = Instant::now();
+        let mut t = LoadTiming::start(clicked, 1);
+        assert!(!t.needs_visibility_report());
+        let done = clicked + Duration::from_millis(10);
+        t.note_mesh_progress(Some(done), Some(done));
+        assert!(t.needs_visibility_report());
+        let counters = plant_ui_view3d::SceneCounters {
+            generation: 42,
+            ..Default::default()
+        };
+        let mut late = counters;
+        late.generation += 1;
+        late.visible_ready_at = Some(clicked + Duration::from_millis(15));
+        t.note_visibility_report(counters, late);
+        assert!(t.first_visible.is_none());
+        late.generation = counters.generation;
+        t.note_visibility_report(counters, late);
+        let report: serde_json::Value = serde_json::from_str(&t.report(counters)).unwrap();
+        assert_eq!(report["first_visible_ready_ms"], 15.);
+        assert_eq!(report["settled_ms"], 10.);
+        assert!(!t.needs_visibility_report());
     }
 }

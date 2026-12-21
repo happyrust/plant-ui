@@ -12,6 +12,8 @@ mod model_record_union;
 /// [`records_fetch::RecordsTransport`]，逻辑层单测用假应答跑。
 #[path = "model_records_fetch.rs"]
 mod records_fetch;
+#[path = "scene_stream.rs"]
+mod scene_stream;
 
 pub(crate) use records_fetch::{FetchOptions, MAX_MODEL_RECORDS_ROOTS, ModelRecordsRequest};
 
@@ -1847,7 +1849,26 @@ pub async fn model_records(
     base: &str,
     req: &ModelRecordsRequest<'_>,
     progress: &mut (dyn FnMut(usize, usize) + Send),
+    preview: Option<&crate::read_face::PreviewSink>,
 ) -> anyhow::Result<ModelRecords> {
+    if req.scope_roots.len() == 1
+        && req.split_sites.contains(&req.scope_roots[0])
+        && model_capabilities(base).scene_manifest_version == Some(1)
+        && plant_ui_view3d::scene_hints::enabled("scene_stream", false)
+    {
+        match scene_stream::collect(base, req, progress, preview).await {
+            Ok(records) => return Ok(records),
+            Err(error) => {
+                if let Some(send) = preview {
+                    send(None);
+                }
+                #[cfg(target_arch = "wasm32")]
+                web_sys::console::warn_1(&format!("[scene] {error}，改用分根读取").into());
+                #[cfg(not(target_arch = "wasm32"))]
+                eprintln!("[scene] {error}，改用分根读取");
+            }
+        }
+    }
     let transport = records_fetch::HttpRecordsTransport::new(base);
     records_fetch::collect(&transport, req, &FetchOptions::from_env(), progress).await
 }

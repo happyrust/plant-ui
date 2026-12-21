@@ -296,6 +296,8 @@ pub struct WorkbenchVm {
     pub virtual_holes: VirtualHolesVm,
     /// eye 查询和增量 mesh 装载的短状态；完成/失败由宿主延时清除。
     pub model_load: Option<ModelLoadVm>,
+    /// 任何目标还在查询或装载时可停止，和当前选集无关。
+    pub scene_loading: bool,
     /// 任务队列在状态栏上的那一格。
     pub queue: QueueStatusVm,
     /// 当前项目接入点（状态栏那枚数据库芯片点开后的内容）。

@@ -82,8 +82,12 @@ async function chooseRenderer(loadWasm, forceWebGl2, signal) {
 
 function initialize(create) {
   if (!initializing) {
-    initializing = create();
-    initializing.catch(() => { initializing = undefined; });
+    monitorFrames();
+    initializing = create().then(output => {
+      globalThis.__plantFrameStats?.setMemory?.(output?.memory);
+      return output;
+    });
+    initializing.catch(() => { globalThis.__plantFrameStats?.dispose?.(); initializing = undefined; });
   }
   return initializing;
 }
@@ -112,9 +116,142 @@ export function initSync(input) {
 }
 
 export function start(canvas, configJson) {
+  globalThis.__plantFrameStats?.setCanvas?.(canvas);
   selected.start(canvas, configJson);
 }
 
 export function preload_font(bytes) {
   selected.preload_font(bytes);
+}
+
+// 仅在显式启用计时时追踪本应用的画布及其设备。所有结果只写入当前页面。
+function monitorFrames() {
+  if (typeof window === "undefined" || globalThis.__plantFrameStats ||
+      new URLSearchParams(location.search).get("load_timing") !== "1" ||
+      typeof requestAnimationFrame !== "function") return;
+  const counters = () => ({ draws: 0, instances: 0, indirect: 0, renderPasses: 0, submitted: 0, bytesWritten: 0 });
+  const undo = [], encoders = new WeakSet(), passes = new WeakMap();
+  let device, queue, canvas, memory, timer, frame = counters(), frames = [], byPass = new Map();
+  let on = false, stopped = false, last = 0, next = 0, lastInput = null;
+  const stats = { latest: null, dispose, setMemory: value => { memory = value; }, setCanvas: value => { canvas = value; } };
+  const ours = value => value && (value === canvas || value.id === (typeof canvas === "string" ? canvas.replace(/^#/, "") : "rs-plant"));
+  function wrap(proto, name, handler) {
+    const raw = proto?.[name];
+    if (typeof raw !== "function") return;
+    function instrumented(...args) {
+      const result = raw.apply(this, args);
+      if (!stopped) handler(this, args, result);
+      return result;
+    }
+    try {
+      proto[name] = instrumented;
+      undo.push(() => { if (proto[name] === instrumented) proto[name] = raw; });
+    } catch { /* 部分平台禁止改写原型方法。 */ }
+  }
+  function draw(count, indirect, kind) {
+    if (!on) return;
+    frame.draws++;
+    if (indirect) frame.indirect++;
+    else frame.instances += count;
+    byPass.set(kind, (byPass.get(kind) ?? 0) + 1);
+  }
+  wrap(globalThis.GPUCanvasContext?.prototype, "configure", (context, [config]) => {
+    if (ours(context.canvas)) {
+      device = config.device;
+      queue = device.queue;
+    }
+  });
+  wrap(globalThis.GPUDevice?.prototype, "createCommandEncoder", (owner, args, encoder) => {
+    if (device && owner === device) encoders.add(encoder);
+  });
+  wrap(globalThis.GPUCommandEncoder?.prototype, "beginRenderPass", (encoder, [descriptor], pass) => {
+    if (!encoders.has(encoder)) return;
+    if (on) frame.renderPasses++;
+    const label = descriptor?.label || "";
+    const kind = /prepass/i.test(label) ? "prepass" : /opaque/i.test(label) ? "opaque"
+      : /transparent/i.test(label) ? "transparent" : /egui/i.test(label) ? "egui" : "unclassified";
+    passes.set(pass, kind);
+  });
+  const pass = globalThis.GPURenderPassEncoder?.prototype;
+  for (const name of ["draw", "drawIndexed", "drawIndirect", "drawIndexedIndirect"]) {
+    wrap(pass, name, (p, args) => {
+      if (passes.has(p)) draw(args[1] ?? 1, name.endsWith("Indirect"), passes.get(p));
+    });
+  }
+  wrap(globalThis.GPUQueue?.prototype, "submit", q => { if (on && q === queue) frame.submitted++; });
+  wrap(globalThis.GPUQueue?.prototype, "writeBuffer", (q, args) => {
+    if (!on || q !== queue) return;
+    const source = args[2];
+    const unit = source?.BYTES_PER_ELEMENT ?? 1;
+    frame.bytesWritten += args[4] === undefined ? Math.max(0, (source?.byteLength ?? 0) - (args[3] ?? 0) * unit) : args[4] * unit;
+  });
+  for (const name of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced"]) {
+    wrap(globalThis.WebGL2RenderingContext?.prototype, name, (gl, args) => {
+      if (ours(gl.canvas)) draw(name.endsWith("Instanced") ? args.at(-1) : 1, false, "webgl2");
+    });
+  }
+  function input(e) {
+    if (on && lastInput == null && ours(e.target)) lastInput = performance.now();
+  }
+  function reset() {
+    last = 0;
+    lastInput = null;
+    frames = [];
+    frame = counters();
+    byPass.clear();
+  }
+  function measure() {
+    if (stopped) return;
+    const now = performance.now();
+    if (document.hidden) reset();
+    else if (frame.draws > 0) {
+      if (last) frames.push({ ...frame, intervalMs: now - last, inputMs: lastInput == null ? null : now - lastInput });
+      lastInput = null;
+      last = now;
+    }
+    frame = counters();
+    if (now >= next) {
+      if (frames.length) {
+        const p95 = values => values.length ? values.sort((a, b) => a - b)[Math.ceil(values.length * .95) - 1] : null;
+        const average = name => frames.reduce((sum, v) => sum + v[name], 0) / frames.length;
+        const report = {
+          frames: frames.length, intervalP95Ms: p95(frames.map(v => v.intervalMs)),
+          inputToDrawCallbackP95Ms: p95(frames.map(v => v.inputMs).filter(v => v != null)),
+          meanDraws: average("draws"), meanInstancesDirect: average("instances"),
+          meanIndirect: average("indirect"), meanPasses: average("renderPasses"),
+          meanSubmits: average("submitted"), meanWebGpuWriteBufferBytes: average("bytesWritten"),
+          drawsByPass: Object.fromEntries(byPass), gpuTimeMs: null,
+          jsHeapBytes: performance.memory?.usedJSHeapSize ?? null,
+          wasmBytes: memory?.buffer?.byteLength ?? null,
+        };
+        stats.latest = report;
+        console.info("[plant-frame]", JSON.stringify(report));
+      }
+      next = now + 1000;
+      frames = [];
+      byPass = new Map();
+    }
+    timer = requestAnimationFrame(measure);
+  }
+  function start() {
+    on = true;
+    next = performance.now() + 1000;
+    timer = requestAnimationFrame(measure);
+  }
+  function dispose() {
+    stopped = true;
+    if (timer != null) cancelAnimationFrame(timer);
+    for (const restore of undo) restore();
+    window.removeEventListener("rs-plant-first-frame", start);
+    window.removeEventListener("pagehide", dispose);
+    for (const type of ["pointermove", "wheel", "pointerdown"]) window.removeEventListener(type, input, true);
+    document.removeEventListener("visibilitychange", reset);
+    device = queue = memory = canvas = null;
+    if (globalThis.__plantFrameStats === stats) delete globalThis.__plantFrameStats;
+  }
+  globalThis.__plantFrameStats = stats;
+  window.addEventListener("rs-plant-first-frame", start, { once: true });
+  window.addEventListener("pagehide", dispose, { once: true });
+  for (const type of ["pointermove", "wheel", "pointerdown"]) window.addEventListener(type, input, { capture: true, passive: true });
+  document.addEventListener("visibilitychange", reset);
 }
