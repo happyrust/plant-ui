@@ -408,6 +408,7 @@ enum Field {
     Ambient,
     Gradient,
     AntiAlias,
+    MeshLod,
     Stats,
     SelectionToolbar,
     FollowSelection,
@@ -422,7 +423,7 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::Theme,
         Self::Density,
         Self::Background,
@@ -438,6 +439,7 @@ impl Field {
         Self::Ambient,
         Self::Gradient,
         Self::AntiAlias,
+        Self::MeshLod,
         Self::Stats,
         Self::FullNames,
         Self::Generate,
@@ -463,6 +465,7 @@ impl Field {
             | Self::Ambient
             | Self::Gradient
             | Self::AntiAlias
+            | Self::MeshLod
             | Self::Stats => Page::Graphics,
             Self::FollowSelection | Self::FullNames | Self::Generate | Self::MeshDir => Page::Model,
             Self::ModelUrl | Self::DataUrl | Self::ReadFace | Self::TreeSource => Page::Services,
@@ -485,6 +488,7 @@ impl Field {
             Self::Ambient => "伪阴影",
             Self::Gradient => "背景渐变",
             Self::AntiAlias => "抗锯齿",
+            Self::MeshLod => "远景粗网格",
             Self::Stats => "渲染统计",
             Self::SelectionToolbar => "选中浮动工具栏",
             Self::FollowSelection => "模型树跟随选择",
@@ -514,6 +518,7 @@ impl Field {
             Self::Ambient => "遮蔽 AO HBAO",
             Self::Gradient => "灰色 视口",
             Self::AntiAlias => "超采样 FXAA SSAA",
+            Self::MeshLod => "LOD 远景 三维 性能 精度",
             Self::Stats => "性能 帧率 FPS 视口",
             Self::SelectionToolbar => "就近 浮条 toolbar",
             Self::FollowSelection => "自动定位 展开 跟随 follow",

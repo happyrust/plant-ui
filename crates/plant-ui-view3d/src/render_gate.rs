@@ -117,12 +117,17 @@ pub(crate) struct SceneChanges<'w, 's> {
     sgl_events: MessageReader<'w, 's, AssetEvent<SglLookMaterial>>,
     image_events: MessageReader<'w, 's, AssetEvent<Image>>,
     ambient: Option<Res<'w, GlobalAmbientLight>>,
+    uploads: Option<Res<'w, crate::scene_upload::Uploads>>,
+    batches: Option<Res<'w, crate::scene_batches::SpatialBatches>>,
 }
 
 impl SceneChanges<'_, '_> {
     fn any(&mut self) -> bool {
         // 全部求值、不短路：读取器都要读空。
         let mut changed = !self.entities.is_empty() || !self.cameras.is_empty();
+        changed |= self.uploads.as_ref().is_some_and(|u| !u.arrived.is_empty());
+        // 最后一帧交互可能早于降级期结束。强制重画以恢复暂缓的细小构件。
+        changed |= self.batches.as_ref().is_some_and(|b| b.redraw);
         changed |= drain_removed(&mut self.removed_meshes);
         changed |= drain_removed(&mut self.removed_pbr);
         changed |= drain_removed(&mut self.removed_sgl);
@@ -159,10 +164,8 @@ fn drain_assets<A: Asset>(events: &mut MessageReader<AssetEvent<A>>) -> bool {
 /// `prepared_resize` 尤其不能停：`ViewportResizeSync` 的回执跟着 render world 的每一帧走、不问相机画没画，
 /// 新图预热期间相机一停，回执照样到达，egui 就会换上一张从没画过的空图。
 fn view_busy(view: &View3d) -> bool {
-    !view.pending_models.is_empty()
-        || !view.loading_meshes.is_empty()
-        || !view.retrying_meshes.is_empty()
-        || view.pending_resize.is_some()
+    // Waiting on I/O alone does not change a pixel. Asset and entity changes wake the camera.
+    view.pending_resize.is_some()
         || view.prepared_resize.is_some()
         || view.image_scale != view.render_scale
         || !view.room_clip_ops.is_empty()

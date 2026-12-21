@@ -38,7 +38,7 @@ pub(super) fn collect(
     mut previous: Local<Option<(u64, usize, usize, usize)>>,
     mut tick: Local<u32>,
 ) {
-    if !options.diagnostics || !view.loading_meshes.is_empty() || !view.pending_models.is_empty() {
+    if !options.diagnostics || view.has_pending_scene() {
         return;
     }
     *tick = tick.wrapping_add(1);

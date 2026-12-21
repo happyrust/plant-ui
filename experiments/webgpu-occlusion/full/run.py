@@ -107,5 +107,9 @@ if __name__ == "__main__":
     par.add_argument("--batch_stats", type=int, choices=[0, 1], default=1)
     par.add_argument("--lod", choices=["off", "auto", "0", "1", "2"], default="off")
     par.add_argument("--gpu_occlusion", choices=["off", "on", "auto"], default="off")
+    for switch in ("interact", "scene_batch", "scene_cull", "mesh_lod"):
+        par.add_argument("--" + switch, type=int, choices=[0, 1], default=0)
+    for switch in ("scene_scheduling", "scene_blocks"):
+        par.add_argument("--" + switch, type=int, choices=[0, 1], default=1)
     args = vars(par.parse_args())
     print(measure(args.pop("site"), args.pop("build"), args.pop("out"), args)["fps"])

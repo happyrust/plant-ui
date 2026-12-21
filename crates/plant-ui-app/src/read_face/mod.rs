@@ -83,6 +83,9 @@ pub struct ServiceIdentity<'a> {
     pub namespace: &'a str,
 }
 
+/// 候选预览的接收端，None 撤销未提交的快照。
+pub type PreviewSink = dyn Fn(Option<plant_ui_view3d::ScenePreview>) + Sync;
+
 /// 一次三维实例读取要的东西。两面要的根不一样，所以两份都带，各取各的；两面都是
 /// **按祖先查已生成的产物**（ADR-0030 D1），从不生成：
 ///
@@ -96,8 +99,9 @@ pub struct ServiceIdentity<'a> {
 ///   `tree/children` 拿 ZONE，再按成员有界并发取（成员多时打包，计划 T1 / T2）；`tree/children`
 ///   失败或没有成员退回整根取法。不在这里的目标一个祖先一发，请求形状与从前逐字节相同。
 ///   库供数不看它。
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct ModelInstancesReq<'a> {
+    pub preview: Option<&'a PreviewSink>,
     pub roots: &'a [RefU64],
     pub scope_roots: &'a [RefU64],
     pub split_sites: &'a [RefU64],
@@ -322,6 +326,7 @@ mod tests {
         let scope_roots = [RefU64::from(7), RefU64::from(20), RefU64::from(42)];
         let split_sites = [RefU64::from(7)];
         let req = ModelInstancesReq {
+            preview: None,
             roots: &roots,
             scope_roots: &scope_roots,
             split_sites: &split_sites,

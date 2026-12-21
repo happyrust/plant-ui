@@ -1049,6 +1049,7 @@ pub async fn along(
         }
     }
     let mut body = serde_json::json!({
+        "measure_kinds":job.scope.measure_kinds,"disciplines":job.scope.disciplines,
         "source_refno":job.source.to_slash_string(),"radius_mm":job.radius,"angle_deg":job.angle,
         "phase":if job.snapshot.is_some(){"exact"}else{"preview"},"snapshot":job.snapshot,"offset":job.offset
     });

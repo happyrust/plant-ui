@@ -18,6 +18,7 @@ pub mod pbs_tree;
 pub mod project_picker;
 pub mod room_browser;
 pub mod branch_structure;
+pub mod route_settings;
 pub mod room_range;
 pub mod room_tree;
 pub mod settings;
@@ -292,6 +293,8 @@ pub struct ViewportLook {
     pub gradient: bool,
     pub aa: AntiAlias,
     pub colour_scheme: ColourScheme,
+    /// 仅影响视口绘制。未通过性能验收的平台保持关闭。
+    pub mesh_lod: bool,
 }
 
 impl Default for ViewportLook {
@@ -318,6 +321,7 @@ impl ViewportLook {
                 AntiAlias::Off
             },
             colour_scheme: ColourScheme::E3dFactory,
+            mesh_lod: false,
         }
     }
 
@@ -360,6 +364,7 @@ pub struct ViewportLookOverrides {
     pub gradient: Option<bool>,
     pub aa: Option<AntiAlias>,
     pub colour_scheme: Option<ColourScheme>,
+    pub mesh_lod: Option<bool>,
 }
 
 impl ViewportLookOverrides {
@@ -392,6 +397,7 @@ impl ViewportLookOverrides {
                     }
                 }
                 "look_hlr" => out.hlr = flag,
+                "mesh_lod" => out.mesh_lod = flag,
                 "look_ao" => out.ao = flag,
                 "look_gradient" => out.gradient = flag,
                 "look_aa" => {
@@ -429,6 +435,7 @@ impl ViewportLookOverrides {
             gradient: over.gradient.or(self.gradient),
             aa: over.aa.or(self.aa),
             colour_scheme: over.colour_scheme.or(self.colour_scheme),
+            mesh_lod: over.mesh_lod.or(self.mesh_lod),
         }
     }
 
@@ -439,6 +446,9 @@ impl ViewportLookOverrides {
         }
         if let Some(mode) = self.mode {
             look.mode = mode;
+        }
+        if let Some(on) = self.mesh_lod {
+            look.mesh_lod = on;
         }
         if let Some(hlr) = self.hlr {
             look.hlr = hlr;
@@ -914,6 +924,8 @@ pub enum Cmd {
     /// 只碰失败的那些：网格文件名是内容哈希，已经加载成功的换个目录取到的还是
     /// 同一份内容。由宿主在设置保存之后发出，界面上没有对应的按钮。
     RetryFailedMeshes,
+    /// 终止当前显示请求，保留已经就绪的模型。
+    StopSceneLoad,
     /// 对当前选择中失败的范围重新只读查询，或仅补取其网格文件。
     RetrySelection(Vec<RefU64>),
     /// 再点一次「显示」时，把早先没取到、**再试可能就成**的网格重取一遍：连接断过、服务报过错的那些。
@@ -1151,6 +1163,10 @@ mod tests {
         assert_eq!(look.mode, LookMode::E3d);
         assert_eq!(look.preset, LookPreset::E3d31Factory);
         assert!(look.hlr && look.ao && look.gradient);
+        assert!(!look.mesh_lod);
+        let on = ViewportLookOverrides::from_query("?mesh_lod=1");
+        assert!(on.apply(look).mesh_lod);
+        assert!(!on.then(ViewportLookOverrides::from_query("?mesh_lod=0")).apply(look).mesh_lod);
         assert_eq!(look.aa, AntiAlias::Ssaa2x2);
         assert_eq!(look.colour_scheme, ColourScheme::E3dFactory);
         assert!(!look.is_modified_from_preset());

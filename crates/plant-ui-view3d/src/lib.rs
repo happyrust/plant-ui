@@ -50,6 +50,17 @@ pub mod e3d_look;
 mod batch_stats;
 mod look_materials;
 mod mesh_opt;
+mod scene_load;
+mod scene_preview;
+pub use scene_preview::{PreviewBudget, ScenePreview};
+mod scene_upload;
+mod scene_batches;
+mod scene_blocks;
+pub use scene_load::Counters as SceneCounters;
+pub mod scene_hints;
+pub mod scene_decode;
+mod mesh_lod;
+mod mesh_lod_decode;
 pub mod model_lines;
 pub use model_lines::ModelLinesOp;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -200,7 +211,12 @@ impl Plugin for View3dPlugin {
         #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
         replay::install(app);
         embedded_asset!(app, "e3d_look/sgl_look.wesl");
-        let options=mesh_opt::Options::startup();
+        if scene_hints::enabled("scene_scheduling", true) {
+            app.insert_resource(bevy::render::render_asset::RenderAssetBytesPerFrame::new(
+                4 * 1024 * 1024,
+            ));
+        }
+        let options = mesh_opt::Options::startup();
         app.insert_resource(options)
             .init_resource::<mesh_opt::Inventory>()
             .init_resource::<ViewportResizeSync>()
@@ -210,7 +226,9 @@ impl Plugin for View3dPlugin {
             .init_resource::<render_gate::PipelinesPending>()
             .init_resource::<room_clip::RoomClip>()
             // 选中配色启动时读一次环境变量（`PLANT_UI_SELECTION_PALETTE`），进程内不变。
-            .insert_resource(LookMaterials::with_palette(SelectionPalette::from_env()).enable_reuse(options.batches))
+            .insert_resource(
+                LookMaterials::with_palette(SelectionPalette::from_env()).enable_reuse(options.batches),
+            )
             // E3D 外观的实体材质（prepass 开、阴影关，见它的 `Material` 实现）。
             .add_plugins(MaterialPlugin::<SglLookMaterial>::default())
             // 边线 / 伪阴影后处理（阶段二）：只对挂了生效 `SglLookPost` 的视图跑。
@@ -219,6 +237,45 @@ impl Plugin for View3dPlugin {
             .add_plugins(selection_outline::SelectionOutlinePlugin)
             .add_plugins(ExtractResourcePlugin::<ViewportResizeSync>::default())
             .init_asset_loader::<MeshLoader>()
+            .init_resource::<mesh_lod::DisplayMeshes>()
+            .init_resource::<scene_batches::SpatialBatches>()
+            .add_systems(
+                PostUpdate,
+                scene_load::observe_visible.after(scene_batches::filter_draws),
+            )
+            .add_systems(Update, scene_preview::display.before(load_models))
+            .add_systems(
+                PostUpdate,
+                scene_batches::filter_draws
+                    .after(VisibilitySystems::CheckVisibility)
+                    .before(stats::collect_view_stats),
+            )
+            .add_systems(
+                PostUpdate,
+                scene_batches::prepare
+                    .after(mesh_lod::select)
+                    .before(render_gate::gate_viewport_render),
+            )
+            .add_systems(
+                Update,
+                mesh_lod::preview
+                    .after(load_models)
+                    .before(mesh_lod::restore_before_edits),
+            )
+            .add_systems(
+                Update,
+                mesh_lod::restore_before_edits
+                    .after(track_tube_segments)
+                    .before(room_clip::apply_room_clip_ops),
+            )
+            .add_systems(
+                PostUpdate,
+                mesh_lod::select
+                    .after(publish_camera)
+                    .after(VisibilitySystems::VisibilityPropagate)
+                    .after(VisibilitySystems::CalculateBounds)
+                    .before(render_gate::gate_viewport_render),
+            )
             .add_systems(
                 Startup,
                 (
@@ -302,6 +359,7 @@ impl Plugin for View3dPlugin {
             .world()
             .resource::<render_gate::PipelinesPending>()
             .clone();
+        scene_upload::install(app);
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app.insert_resource(pipelines_pending).add_systems(
                 Render,
@@ -392,6 +450,7 @@ pub struct View3d {
     commands: VecDeque<ViewCommand>,
     pending_models: VecDeque<ModelBatch>,
     loading_meshes: Vec<LoadingMesh>,
+    load_tracker: scene_load::LoadTracker,
     /// 加载失败的网格，**一直留到重试成功为止**。
     ///
     /// 与 `loading_meshes` 那份「装完即清」的账不同：换过网格目录之后要重来的正是
@@ -508,8 +567,27 @@ pub struct View3d {
 mod framing;
 
 impl View3d {
+    fn reconcile_queued(&mut self) {
+        self.load_tracker.reserved.clear();
+        self.load_tracker.remaining_instances = 0;
+        for batch in &self.pending_models {
+            if let ModelBatch::Continue(records) = batch {
+                for r in records {
+                    *self
+                        .load_tracker
+                        .reserved
+                        .entry(r.refno.refno())
+                        .or_default() += 1;
+                    self.load_tracker.remaining_instances +=
+                        r.insts.iter().filter(|i| !i.is_invalid_tubi).count();
+                }
+            }
+        }
+    }
+
     pub fn load(&mut self, models: Vec<ModelRecord>) {
         self.pending_models.clear();
+        self.reconcile_queued();
         self.desired_visibility.clear();
         self.pending_models.push_back(ModelBatch::Replace(models));
     }
@@ -557,6 +635,7 @@ impl View3d {
         }
         self.desired_visibility
             .retain(|refno, _| !stale.contains(refno));
+        self.reconcile_queued();
         self.pending_models
             .push_back(ModelBatch::Refresh { stale, models });
     }
@@ -662,6 +741,7 @@ impl View3d {
                         && !removed.contains(&model.owner.refno())
                 });
             }
+            self.reconcile_queued();
         }
         record_model_visibility(&action, &mut self.desired_visibility);
         // 同帧同向的连续显隐只遍历一次场景。反向、隔离、取景等命令始终保留原来的顺序。
@@ -963,9 +1043,65 @@ impl View3d {
             .push(MeshRetryEvent::Finished { recovered, errors });
     }
 
-    /// 取一拍 mesh 文件加载进度；终态只交付一次。
+    pub fn precise_ready(&self, ids: &[RefU64]) -> bool {
+        !ids.is_empty()
+            && ids.iter().all(|id| {
+                !self.load_tracker.reserved.contains_key(id)
+                    && self
+                        .render_states
+                        .get(id)
+                        .is_some_and(|s| s.settled() && s.mesh_failed == 0)
+            })
+    }
+
+    /// 测量时保持精确模型和完整绘制列表。
+    pub fn set_measuring(&mut self, measuring: bool) {
+        self.load_tracker.measuring = measuring;
+    }
+
+    pub fn scene_counters(&self) -> SceneCounters {
+        self.load_tracker.counters
+    }
+
+    /// 取消只移除尚未交付的根。已有可见几何继续留在场景中。
+    pub fn stop_scene_load(&mut self) -> Vec<RefU64> {
+        let mut cancelled = HashSet::new();
+        for batch in self.pending_models.drain(..) {
+            for item in batch.into_models() {
+                cancelled.insert(item.refno.refno());
+            }
+        }
+        cancelled.extend(self.load_tracker.pending_ids());
+        cancelled.extend(self.loading_meshes.iter().map(|v| v.refno));
+        self.loading_meshes.clear();
+        self.load_tracker.reset();
+        self.mesh_progress = None;
+        self.retry_requested = None;
+        self.retry_paths.clear();
+        self.render_dirty.retain(|k| !cancelled.contains(k));
+        // 只撤掉未完成的精确 RefNo。正式 Unload 还会匹配 owner，会误撤独立完成的成员。
+        self.load_tracker.discard.extend(cancelled.iter().copied());
+        cancelled.into_iter().collect()
+    }
+
+    pub fn has_pending_scene(&self) -> bool {
+        !self.pending_models.is_empty()
+            || self.mesh_progress.as_ref().is_some_and(|p| !p.finished())
+    }
+
+    /// 只交付一次终态。正在创建的记录也计入总数。
     pub fn take_mesh_progress(&mut self) -> Option<MeshLoadProgress> {
-        let progress = self.mesh_progress.clone();
+        let mut progress = self.mesh_progress.clone();
+        if let Some(p) = &mut progress {
+            p.total += self.load_tracker.remaining_instances;
+            if !self.pending_models.is_empty()
+                || !self.load_tracker.reserved.is_empty()
+                || self.load_tracker.remaining_instances != 0
+                || !self.loading_meshes.is_empty()
+            {
+                p.settled_at = None;
+            }
+        }
         if progress.as_ref().is_some_and(MeshLoadProgress::finished) {
             self.mesh_progress = None;
         }
@@ -983,10 +1119,12 @@ impl View3d {
         let Self {
             render_states,
             render_dirty,
+            load_tracker,
             ..
         } = self;
         let mut settled = Vec::with_capacity(render_dirty.len());
         render_dirty.retain(|refno| {
+            if load_tracker.reserved.contains_key(refno) {return true;}
             let Some(state) = render_states.get(refno) else {
                 // 模型已经被整场替换掉了，这一条没有对应的实体，丢掉。
                 return false;
@@ -1016,7 +1154,9 @@ impl View3d {
             ..
         } = self;
         let mut out = Vec::new();
+        let reserved=&self.load_tracker.reserved;
         tube_dirty.retain(|bran| {
+            if reserved.contains_key(bran){return true;}
             let Some(state) = render_states.get(bran) else {
                 return false;
             };
@@ -1086,8 +1226,7 @@ struct RenderState {
     visible: bool,
     mesh_total: usize,
     /// 当场绑定共享内存网格的数量（无效 TUBI 的屏幕空间虚线带）。它们不走 `AssetServer`，
-    /// 没有加载事件可等，所以要单独记一笔：`update_mesh_progress` 每帧从
-    /// `loading_meshes` 重算的只是外部文件那一半，得把这一笔加回去才是全部。
+    /// 内存线段创建时即入账，后续外部文件到达只累加对应的实例。
     mesh_immediate: usize,
     mesh_loaded: usize,
     mesh_failed: usize,
@@ -1124,7 +1263,7 @@ pub struct MeshLoadProgress {
 
 impl MeshLoadProgress {
     pub fn finished(&self) -> bool {
-        self.done == self.total
+        self.done == self.total && self.settled_at.is_some()
     }
 }
 
@@ -1264,6 +1403,7 @@ impl RetryRound {
 }
 
 enum ModelBatch {
+    Continue(VecDeque<ModelRecord>),
     Replace(Vec<ModelRecord>),
     Append {
         models: Vec<ModelRecord>,
@@ -1285,12 +1425,13 @@ impl ModelBatch {
     fn take_stale(&mut self) -> HashSet<RefU64> {
         match self {
             Self::Refresh { stale, .. } => std::mem::take(stale),
-            Self::Replace(_) | Self::Append { .. } => HashSet::new(),
+            Self::Replace(_) | Self::Append { .. } | Self::Continue(_) => HashSet::new(),
         }
     }
 
     fn into_models(self) -> Vec<ModelRecord> {
         match self {
+            Self::Continue(models) => models.into(),
             Self::Replace(models) | Self::Append { models, .. } | Self::Refresh { models, .. } => {
                 models
             }
@@ -1299,6 +1440,7 @@ impl ModelBatch {
 
     fn retain(&mut self, keep: impl FnMut(&ModelRecord) -> bool) {
         match self {
+            Self::Continue(models) => models.retain(keep),
             Self::Replace(models) | Self::Append { models, .. } | Self::Refresh { models, .. } => {
                 models.retain(keep)
             }
@@ -1631,6 +1773,7 @@ fn setup(
         commands: VecDeque::new(),
         pending_models: VecDeque::new(),
         loading_meshes: Vec::new(),
+        load_tracker: scene_load::LoadTracker::configured(),
         failed_meshes: Vec::new(),
         retrying_meshes: Vec::new(),
         retry_requested: None,
@@ -2356,6 +2499,15 @@ fn forget_model_state(view: &mut View3d, removed: &HashSet<RefU64>) {
     view.tube_states.retain(|refno, _| !removed.contains(refno));
     view.tube_dirty.retain(|refno| !removed.contains(refno));
     view.remove_bounds(removed);
+    let cancelled = view.load_tracker.forget(removed)
+        + view
+            .loading_meshes
+            .iter()
+            .filter(|job| removed.contains(&job.refno))
+            .count();
+    if let Some(p) = &mut view.mesh_progress {
+        p.total = p.total.saturating_sub(cancelled).max(p.done);
+    }
     view.loading_meshes
         .retain(|mesh| !removed.contains(&mesh.refno));
     view.failed_meshes
@@ -2398,6 +2550,32 @@ fn load_models(
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
+    if !view.load_tracker.discard.is_empty() {
+        let discarded = std::mem::take(&mut view.load_tracker.discard);
+        for (entity, root) in &scene_models {
+            if discarded.contains(&root.refno) {
+                commands.entity(entity).try_despawn();
+            }
+        }
+        forget_model_state(&mut view, &discarded);
+        view.pick_revision = view.pick_revision.wrapping_add(1);
+    }
+    let tracker = &mut view.load_tracker;
+    if tracker.pending_bytes >= 64 * 1024 * 1024 {
+        tracker.throttled = true;
+    }
+    if tracker.pending_bytes <= 32 * 1024 * 1024 {
+        tracker.throttled = false;
+    }
+    if tracker.scheduling
+        && tracker.throttled
+        && matches!(
+            view.pending_models.front(),
+            Some(ModelBatch::Continue(_) | ModelBatch::Append { .. })
+        )
+    {
+        return;
+    }
     let Some(mut batch) = view.pending_models.pop_front() else {
         return;
     };
@@ -2415,12 +2593,17 @@ fn load_models(
         removed.extend(stale);
         forget_model_state(&mut view, &removed);
     }
-    let frame = should_frame_batch(&batch, roots.is_empty());
-    let models = batch.into_models();
+    let continuation = matches!(batch, ModelBatch::Continue(_));
+    let frame = !continuation && should_frame_batch(&batch, roots.is_empty());
+    let mut models: VecDeque<_> = match batch {
+        ModelBatch::Continue(q) => q,
+        other => other.into_models().into(),
+    };
+    let slice_start = Instant::now();
     if replace {
         view.clear_bounds();
         view.loading_meshes.clear();
-        // 整场换掉，上一场的失败连同它指向的实体一起作废。
+        view.load_tracker.reset();
         view.failed_meshes.clear();
         view.retrying_meshes.clear();
         view.retry_paths.clear();
@@ -2430,17 +2613,52 @@ fn load_models(
         view.tube_states.clear();
         view.tube_dirty.clear();
     }
+    if !continuation {
+        // Reserve all record identities before exposing partial slices. A BRAN can
+        // contain many coincident straight segments with the same RefNo.
+        for model in &models {
+            *view
+                .load_tracker
+                .reserved
+                .entry(model.refno.refno())
+                .or_default() += 1;
+        }
+        view.load_tracker.remaining_instances += models
+            .iter()
+            .map(|r| r.insts.iter().filter(|i| !i.is_invalid_tubi).count())
+            .sum::<usize>();
+    }
+    if !continuation && view.load_tracker.spatial {
+        scene_load::prioritize(models.make_contiguous(), &view);
+    }
     let scene_transform = scene_transform();
+    if !continuation {
+        for model in &models {
+            let aabb = &model.world_aabb;
+            let Some((min, max)) = scene_bounds_from_mm(
+                [aabb.mins.x, aabb.mins.y, aabb.mins.z],
+                [aabb.maxs.x, aabb.maxs.y, aabb.maxs.z],
+            ) else {
+                continue;
+            };
+            view.extend_model_bounds(model.refno.refno(), min, max);
+            view.extend_model_bounds(model.owner.refno(), min, max);
+        }
+    }
+    let batch_limit = view.load_tracker.allowance(view.interacting());
+    let mut rest = models;
+    let models = scene_load::take_slice(&mut rest, batch_limit);
+    if !rest.is_empty() {
+        view.pending_models.push_front(ModelBatch::Continue(rest));
+    }
     for model in &models {
-        let aabb = &model.world_aabb;
-        let Some((min, max)) = scene_bounds_from_mm(
-            [aabb.mins.x, aabb.mins.y, aabb.mins.z],
-            [aabb.maxs.x, aabb.maxs.y, aabb.maxs.z],
-        ) else {
-            continue;
-        };
-        view.extend_model_bounds(model.refno.refno(), min, max);
-        view.extend_model_bounds(model.owner.refno(), min, max);
+        let key = model.refno.refno();
+        if let Some(left) = view.load_tracker.reserved.get_mut(&key) {
+            *left -= 1;
+            if *left == 0 {
+                view.load_tracker.reserved.remove(&key);
+            }
+        }
     }
     if frame
         && let Some((all_min, all_max)) = view.scene_aabb()
@@ -2470,8 +2688,14 @@ fn load_models(
     // 模型网格出生时不带材质：材质由同帧的 `apply_materials` 按外观 × 配色方案 × 状态从
     // `LookMaterials` 取（一色一枚），这里只记类型色字节。
     let mut fallback_line_mesh_cache: HashMap<u32, Handle<Mesh>> = HashMap::new();
-    let desired_visibility = view.desired_visibility.clone();
+    let desired_visibility = &view.desired_visibility;
+    let coarse_first = view.look.mesh_lod && view.load_tracker.spatial;
+    let mut previews = 0;
     let mut loading_meshes = Vec::new();
+    let record_visibility = view.load_tracker.timing
+        && (view.load_tracker.counters.visible_ready_at.is_none()
+            || view.mesh_progress.as_ref().is_none_or(MeshLoadProgress::finished));
+    let mut candidates = Vec::new();
     let mut spawned: Vec<(RefU64, bool, usize, usize)> = Vec::new();
     commands.entity(scene).with_children(|scene| {
         for record in models {
@@ -2480,7 +2704,7 @@ fn load_models(
             let owner = model.owner.refno();
             let colour = type_color(&model.generic).to_srgba().to_u8_array();
             let room_shell = is_room_shell(&model.generic);
-            let visible = initial_model_visibility(&desired_visibility, refno, owner);
+            let visible = initial_model_visibility(desired_visibility, refno, owner);
             let visibility = if visible {
                 Visibility::Visible
             } else {
@@ -2543,13 +2767,35 @@ fn load_models(
                         ));
                     } else {
                         let path = mesh_source::asset_path(&inst.geo_hash);
-                        let handle = assets.load(path.clone());
+                        let preview = coarse_first
+                            && !view.selected.contains(&refno)
+                            && !view.selected.contains(&owner)
+                            && scene_hints::get(&inst.geo_hash)
+                                .is_some_and(|(_, available)| available)
+                            && scene_load::small_for_preview(
+                                [
+                                    model.world_aabb.mins.x,
+                                    model.world_aabb.mins.y,
+                                    model.world_aabb.mins.z,
+                                ],
+                                [
+                                    model.world_aabb.maxs.x,
+                                    model.world_aabb.maxs.y,
+                                    model.world_aabb.maxs.z,
+                                ],
+                                &view,
+                            );
+                        let coarse = preview
+                            .then(|| assets.load::<Mesh>(mesh_source::coarse_path(&inst.geo_hash)));
+                        let handle = assets.load::<Mesh>(path.clone());
+                        let original_id = handle.id();
                         loading_meshes.push(LoadingMesh {
                             refno,
                             path,
                             handle: handle.clone(),
                         });
                         let mut mesh_entity = element.spawn((
+                            mesh_lod::DisplayMesh::new(handle.clone()),
                             Mesh3d(handle),
                             inst.transform,
                             ModelMesh {
@@ -2561,7 +2807,14 @@ fn load_models(
                             },
                             pick.clone(),
                         ));
-                        // 直段与直管件：房间视图截断时从这里记下的原样出发（直段截断计划 M3）。
+                        if record_visibility {
+                            candidates.push((mesh_entity.id(), original_id));
+                        }
+                        if let Some(coarse) = coarse {
+                            previews += 1;
+                            mesh_entity.insert(mesh_lod::Preview(coarse));
+                        }
+                        // 截断一直使用原始直段和管件。
                         if inst.is_tubi || tube_record {
                             mesh_entity.insert(room_clip::TubeBody::solid(
                                 inst.transform,
@@ -2580,6 +2833,8 @@ fn load_models(
     });
     // 新模型先记账再等 mesh：`settled()` 在这一刻还是 false，所以宿主取不到它，
     // eye 停在原来的样子直到网格真的有了结果。零网格的那些当场就是终态。
+    view.load_tracker.counters.lod_previews += previews;
+    let spawned_count = spawned.iter().map(|entry| entry.2).sum::<usize>();
     for (refno, visible, mesh_total, mesh_immediate) in spawned {
         let state = view.render_states.entry(refno).or_insert(RenderState {
             visible,
@@ -2592,13 +2847,42 @@ fn load_models(
         state.mesh_total += mesh_total;
         state.mesh_immediate += mesh_immediate;
         state.mesh_loaded += mesh_immediate;
-        view.render_dirty.insert(refno);
+        if state.settled() {
+            view.render_dirty.insert(refno);
+        }
     }
+    let added = loading_meshes.len();
     view.loading_meshes.extend(loading_meshes);
     // Even an empty replacement is observable only after this system has cleared the old
     // scene. Reporting a terminal 0/0 batch here lets the host publish its refresh generation
     // on the following frame instead of doing so before `View3d::load` is consumed.
-    view.mesh_progress = Some(begin_mesh_progress(view.loading_meshes.len()));
+    view.load_tracker.remaining_instances =
+        view.load_tracker.remaining_instances.saturating_sub(added);
+    let busy = view.interacting();
+    let elapsed = slice_start.elapsed();
+    view.load_tracker.note_slice(elapsed, spawned_count, busy);
+    view.load_tracker.counters.slices += 1;
+    view.load_tracker.counters.created += spawned_count;
+    view.load_tracker.counters.spawn_micros += elapsed.as_micros() as u64;
+
+    if view
+        .mesh_progress
+        .as_ref()
+        .is_none_or(MeshLoadProgress::finished)
+    {
+        view.load_tracker.start_progress();
+        view.mesh_progress = Some(begin_mesh_progress(added));
+    } else if let Some(progress) = &mut view.mesh_progress {
+        progress.total += added;
+    }
+    if record_visibility && view.load_tracker.counters.visible_ready_at.is_none() {
+        view.load_tracker.candidates.extend(candidates);
+    }
+    if !view.pending_models.is_empty()
+        && let Some(progress) = &mut view.mesh_progress
+    {
+        progress.settled_at = None;
+    }
 }
 
 fn begin_mesh_progress(total: usize) -> MeshLoadProgress {
@@ -2613,98 +2897,30 @@ fn begin_mesh_progress(total: usize) -> MeshLoadProgress {
     }
 }
 
-fn update_mesh_progress(mut view: ResMut<View3d>, assets: Res<AssetServer>) {
-    if view.loading_meshes.is_empty() {
-        return;
-    }
-    let mut done = 0;
-    let mut errors = Vec::new();
-    let mut failed_paths = HashSet::new();
-    // 逐模型的成功 / 失败数是**重算**出来的而不是累加的：这张表在整批装完之前
-    // 一直留着，每帧从头数一遍才不会因为多跑几帧就把同一个网格记两次。
-    let mut counts: HashMap<RefU64, (usize, usize)> = HashMap::new();
-    for mesh in &view.loading_meshes {
-        match assets.get_load_state(&mesh.handle) {
-            Some(LoadState::Loaded) => {
-                done += 1;
-                counts.entry(mesh.refno).or_default().0 += 1;
-            }
-            Some(LoadState::Failed(error)) => {
-                done += 1;
-                counts.entry(mesh.refno).or_default().1 += 1;
-                if failed_paths.insert(&mesh.path) {
-                    errors.push(format!("{}: {error}", mesh.path));
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut settled_now = Vec::new();
-    for (refno, (loaded, failed)) in counts {
-        let Some(state) = view.render_states.get_mut(&refno) else {
-            continue;
-        };
-        let was_settled = state.settled();
-        // 重算的只是外部文件那一半；内存里的共享虚线带没有加载事件，
-        // 直接赋值会把它们抹掉，那个模型就再也等不到终态。
-        state.mesh_loaded = state.mesh_immediate + loaded;
-        state.mesh_failed = failed;
-        if !was_settled && state.settled() {
-            settled_now.push(refno);
-        }
-    }
-    if !settled_now.is_empty() {
-        view.pick_revision = view.pick_revision.wrapping_add(1);
-    }
-    view.render_dirty.extend(settled_now);
-    let total = view.loading_meshes.len();
-    // 生成时刻随上一拍带下来；终态那一拍补上落定时刻（计划 T0 的两个回报点）。
-    let spawned_at = view
-        .mesh_progress
-        .as_ref()
-        .and_then(|progress| progress.spawned_at);
-    view.mesh_progress = Some(MeshLoadProgress {
-        done,
-        total,
-        errors,
-        spawned_at,
-        settled_at: (done == total).then(Instant::now),
-    });
-    if done == total {
-        // 整批有了结果：失败的那些挑出来留着。换过网格目录之后要重来的就是它们，
-        // 跟着 `loading_meshes` 一起清掉就无从下手了。
-        let failed: Vec<LoadingMesh> = view
-            .loading_meshes
-            .drain(..)
-            .filter(|mesh| {
-                matches!(
-                    assets.get_load_state(&mesh.handle),
-                    Some(LoadState::Failed(_))
-                )
-            })
-            .collect();
-        // 失败的里头再试可能就成的有几个文件，告诉宿主一声：那些再点一次「显示」会重取。
-        let retryable = failed
-            .iter()
-            .filter(|mesh| {
-                RetryScope::Recoverable.covers(assets.get_load_state(&mesh.handle).as_ref())
-            })
-            .map(|mesh| mesh.path.as_str())
-            .collect::<HashSet<_>>()
-            .len();
-        if retryable > 0 {
-            view.mesh_retry_events
-                .push(MeshRetryEvent::Retryable { files: retryable });
-        }
-        view.failed_meshes.extend(failed);
-    }
+fn update_mesh_progress(
+    mut view: ResMut<View3d>,
+    assets: Res<AssetServer>,
+    events: Option<Res<bevy::ecs::message::Messages<AssetEvent<Mesh>>>>,
+    failures: Option<Res<bevy::ecs::message::Messages<bevy::asset::AssetLoadFailedEvent<Mesh>>>>,
+    uploads: Option<Res<scene_upload::Uploads>>,
+) {
+    scene_load::advance(
+        &mut view,
+        &assets,
+        events.as_deref(),
+        failures.as_deref(),
+        uploads.as_deref(),
+    );
 }
 
 /// 重发上一轮失败的网格，并推进正在重试的那些。
 ///
-/// 与 [`update_mesh_progress`] 分开走：那一份每帧从 `loading_meshes` 从头重算整批
-/// 计数，而重试只补个别网格——混进同一份账里会把同一个模型早先成功的那些数抹掉。
-fn retry_meshes(mut view: ResMut<View3d>, assets: Res<AssetServer>) {
+/// 重试仅处理失败后被再次请求的实例，成功、失败仍按文件归并。
+fn retry_meshes(
+    mut view: ResMut<View3d>,
+    assets: Res<AssetServer>,
+    uploads: Option<Res<scene_upload::Uploads>>,
+) {
     if view.retry_requested.is_some() || !view.retry_paths.is_empty() {
         let scope = view.retry_requested.take();
         let paths = std::mem::take(&mut view.retry_paths);
@@ -2751,7 +2967,7 @@ fn retry_meshes(mut view: ResMut<View3d>, assets: Res<AssetServer>) {
     let mut in_flight = Vec::new();
     for mut entry in std::mem::take(&mut view.retrying_meshes) {
         match assets.get_load_state(&entry.mesh.handle) {
-            Some(LoadState::Loaded) => {
+            Some(LoadState::Loaded) if uploads.as_ref().is_none_or(|u| u.prepared(entry.mesh.handle.id())) => {
                 if let Some(state) = view.render_states.get_mut(&entry.mesh.refno) {
                     state.mesh_loaded += 1;
                     state.mesh_failed = state.mesh_failed.saturating_sub(1);
@@ -3413,7 +3629,8 @@ fn apply_materials(
     mut sgl: ResMut<Assets<SglLookMaterial>>,
     env: Res<SglEnvCube>,
     xray: Res<XRayMaterial>,
-    born: Query<(), Added<ModelMesh>>,
+    born: Query<(Entity, &ModelMesh), Added<ModelMesh>>,
+    mut retired: RemovedComponents<ModelMesh>,
     mut meshes: Query<(
         Entity,
         &ModelMesh,
@@ -3423,23 +3640,51 @@ fn apply_materials(
         Has<selection_outline::ThroughOutline>,
     )>,
 ) {
-    // 全场刷的条件：选择集 / 外观脏了，或有新网格要补材质。悬停只脏时不走全场。
-    let full = view.selection_dirty || view.material_dirty || !born.is_empty();
+    let mut changed = HashSet::new();
+    let full = view.material_dirty;
+    let selection = view.selection_dirty;
+    let hover = view.hover_dirty;
+    {
+        let view = &mut *view;
+        let index = &mut view.load_tracker.material_index;
+        for entity in retired.read() {
+            index.remove(entity);
+        }
+        for (entity, mesh) in &born {
+            index.insert(entity, [mesh.refno, mesh.owner]);
+            changed.insert(entity);
+        }
+        let mut add = |id: &RefU64| {
+            if let Some(entries) = index.by_ref.get(id) {
+                changed.extend(entries.iter().copied());
+            }
+        };
+        if hover {
+            for id in [view.hover_applied, view.hovered].into_iter().flatten() {
+                add(&id);
+            }
+        }
+        if selection || full {
+            for id in index
+                .selected
+                .symmetric_difference(&view.selected)
+                .chain(index.xray.symmetric_difference(&view.xray))
+                .chain(index.primary.iter())
+                .chain(view.primary.iter())
+            {
+                add(id);
+            }
+            index.selected.clone_from(&view.selected);
+            index.xray.clone_from(&view.xray);
+            index.primary = view.primary;
+        }
+    }
+    if !full && changed.is_empty() && !hover && !selection {
+        return;
+    }
     if full {
         look_materials.set_selection_style(view.selection_appearance.style);
     }
-    if !full && !view.hover_dirty {
-        return;
-    }
-    // 悬停增量要重挑的 refno：旧目标回常态、新目标上悬停色。全场刷时不用这份（全都刷）。
-    let hover_targets: Vec<RefU64> = if full {
-        Vec::new()
-    } else {
-        [view.hover_applied, view.hovered]
-            .into_iter()
-            .flatten()
-            .collect()
-    };
     view.selection_dirty = false;
     view.material_dirty = false;
     view.hover_dirty = false;
@@ -3451,14 +3696,11 @@ fn apply_materials(
         env: env.0.clone(),
         xray: xray.0.clone(),
     };
-    for (entity, mesh, pbr, sgl_material, masked, through) in &mut meshes {
-        if !full
-            && !hover_targets
-                .iter()
-                .any(|target| *target == mesh.refno || *target == mesh.owner)
-        {
-            continue;
-        }
+    let mut update = |entity: Entity,
+                      mesh: &ModelMesh,
+                      pbr: Option<Mut<MeshMaterial3d<StandardMaterial>>>,
+                      sgl_material: Option<Mut<MeshMaterial3d<SglLookMaterial>>>,
+                      masked: bool, through: bool| {
         let state = material_state(
             &view.selected,
             view.primary,
@@ -3506,6 +3748,17 @@ fn apply_materials(
                     .insert(selection_outline::selected_layers());
             } else {
                 commands.entity(entity).remove::<RenderLayers>();
+            }
+        }
+    };
+    if full {
+        for (id, mesh, pbr, sgl, masked, through) in &mut meshes {
+            update(id, mesh, pbr, sgl, masked, through);
+        }
+    } else {
+        for entity in changed {
+            if let Ok((id, mesh, pbr, sgl, masked, through)) = meshes.get_mut(entity) {
+                update(id, mesh, pbr, sgl, masked, through);
             }
         }
     }
@@ -3783,6 +4036,7 @@ pub(crate) fn blank_view() -> View3d {
         pending_models: VecDeque::new(),
         model_line_ops: VecDeque::new(),
         loading_meshes: Vec::new(),
+        load_tracker: scene_load::LoadTracker::configured(),
         failed_meshes: Vec::new(),
         retrying_meshes: Vec::new(),
         retry_requested: None,
@@ -5239,6 +5493,194 @@ mod tests {
             date: None,
         }
         .into()
+    }
+    #[test]
+    fn queue_keeps_coincident_tubes_and_prunes_only_unloaded_records() {
+        let mut view = test_view();
+        let a = RefU64(41);
+        let b = RefU64(42);
+        let mut q = VecDeque::from([test_tube(a, 1), test_tube(a, 2), test_tube(b, 3)]);
+        let one = scene_load::take_slice(&mut q, 1);
+        assert_eq!(one[0].tube.as_ref().unwrap().ordinal, 1);
+        view.pending_models.push_back(ModelBatch::Continue(q));
+        view.reconcile_queued();
+        assert_eq!(view.load_tracker.reserved.len(), 2);
+        view.model(ModelAction::Unload { refnos: vec![b] });
+        assert_eq!(view.load_tracker.reserved.len(), 1);
+        assert!(view.load_tracker.reserved.contains_key(&a));
+        assert_eq!(
+            view.pending_models.pop_front().unwrap().into_models()[0]
+                .tube
+                .as_ref()
+                .unwrap()
+                .ordinal,
+            2
+        );
+    }
+
+    #[test]
+    fn visible_mark_requires_a_real_model_on_an_active_camera_and_a_render_receipt() {
+        use bevy::camera::visibility::VisibleEntities;
+        let mut app = App::new();
+        let mut view = test_view();
+        let id = RefU64(17);
+        view.load_tracker.timing = true;
+        view.mesh_progress = Some(begin_mesh_progress(1));
+        view.render_dirty.insert(id);
+        view.render_states.insert(
+            id,
+            RenderState {
+                visible: true,
+                mesh_total: 1,
+                mesh_immediate: 0,
+                mesh_loaded: 1,
+                mesh_failed: 0,
+            },
+        );
+        let handle = Handle::<Mesh>::default();
+        let model = app
+            .world_mut()
+            .spawn((
+                ModelMesh {
+                    refno: id,
+                    owner: id,
+                    colour: [255; 4],
+                    line: false,
+                    room_shell: false,
+                },
+                Mesh3d(handle.clone()),
+            ))
+            .id();
+        view.load_tracker.candidates.insert(model, handle.id());
+        let mut visible = VisibleEntities::default();
+        visible
+            .get_mut(std::any::TypeId::of::<Mesh3d>())
+            .push(model);
+        let camera = app
+            .world_mut()
+            .spawn((ViewCamera, Camera::default(), visible))
+            .id();
+        app.insert_resource(view)
+            .init_resource::<scene_upload::Uploads>()
+            .add_systems(Update, scene_load::observe_visible);
+        app.update();
+        assert!(
+            app.world()
+                .resource::<View3d>()
+                .scene_counters()
+                .visible_ready_at
+                .is_none()
+        );
+        app.world_mut()
+            .resource_mut::<scene_upload::Uploads>()
+            .prepared
+            .insert(handle.id());
+        app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = false;
+        app.update();
+        assert!(
+            app.world()
+                .resource::<View3d>()
+                .scene_counters()
+                .visible_ready_at
+                .is_none()
+        );
+        app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = true;
+        {
+            let mut view = app.world_mut().resource_mut::<View3d>();
+            view.mesh_progress = Some(begin_mesh_progress(0));
+            assert_eq!(view.take_render_states().len(), 1);
+            assert!(view.take_mesh_progress().unwrap().finished());
+            assert!(view.mesh_progress.is_none());
+        }
+        app.update();
+        let view = app.world().resource::<View3d>();
+        assert!(view.scene_counters().visible_ready_at.is_some());
+        assert!(view.load_tracker.candidates.is_empty());
+    }
+
+    #[test]
+    fn integration_many_tube_segments_finish_once_across_frames() {
+        let mut app = App::new();
+        let mut view = test_view();
+        view.load_tracker.scheduling = true;
+        let bran = RefU64(17);
+        view.load((0..1001).map(|n| test_tube(bran, n)).collect());
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .insert_resource(view)
+            .insert_resource(OrbitCamera {
+                focus: Vec3::ZERO,
+                motion: None,
+                anim: None,
+            })
+            .add_systems(Update, (load_models, update_mesh_progress).chain());
+        let mut complete = 0;
+        for _ in 0..1002 {
+            app.update();
+            let mut view = app.world_mut().resource_mut::<View3d>();
+            let finished = view.take_mesh_progress().is_some_and(|p| p.finished());
+            complete += usize::from(finished);
+            if complete > 0 {
+                break;
+            }
+            if complete == 0 {
+                assert!(view.take_render_states().is_empty());
+            }
+        }
+        let world = app.world_mut();
+        assert_eq!(world.query::<&TubeSegmentRoot>().iter(world).count(), 1001);
+        assert_eq!(complete, 1);
+        assert_eq!(world.resource_mut::<View3d>().take_render_states().len(), 1);
+    }
+
+    #[test]
+    fn scheduled_instances_drain_without_early_completion() {
+        let mut view = test_view();
+        let id = RefU64::from(17);
+        view.load_tracker.reserved.insert(id, 1);
+        view.load_tracker.remaining_instances = 1;
+        view.mesh_progress = Some(begin_mesh_progress(0));
+        view.render_states.insert(
+            id,
+            RenderState {
+                visible: true,
+                mesh_total: 1,
+                mesh_immediate: 1,
+                mesh_loaded: 1,
+                mesh_failed: 0,
+            },
+        );
+        view.render_dirty.insert(id);
+        assert!(view.take_render_states().is_empty());
+        assert!(!view.precise_ready(&[id]));
+        assert!(!view.take_mesh_progress().unwrap().finished());
+        view.load_tracker.reserved.clear();
+        view.load_tracker.remaining_instances = 0;
+        assert!(view.precise_ready(&[id]));
+        assert_eq!(view.take_render_states().len(), 1);
+        assert!(view.take_mesh_progress().unwrap().finished());
+        assert!(view.take_mesh_progress().is_none());
+    }
+
+    #[test]
+    fn stop_does_not_unload_an_already_completed_reference() {
+        let mut view = test_view();
+        let old = RefU64::from(71);
+        let next = RefU64::from(72);
+        view.render_states.insert(
+            old,
+            RenderState {
+                visible: true,
+                mesh_total: 1,
+                mesh_immediate: 1,
+                mesh_loaded: 1,
+                mesh_failed: 0,
+            },
+        );
+        view.append(vec![test_model(next, next)]);
+        assert_eq!(view.stop_scene_load(), vec![next]);
+        assert!(view.pending_models.is_empty());
+        assert!(view.precise_ready(&[old]));
     }
 
     /// 一条带身份的直段记录（服务供数的 `generic = TUBI`，refno = 所属 BRAN）。

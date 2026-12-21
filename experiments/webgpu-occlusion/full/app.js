@@ -19,7 +19,7 @@ window.fetch=(a,b)=>{
 function finish(error){
  if(done)return;done=true;
  if(error)result.error=String(error).slice(0,1200);
- Object.assign(result,{last:frame(),expected:window.__plantExpected,summary:window.__plantStats,lod:window.__plantLod,auto:window.__plantAuto});
+ Object.assign(result,{last:frame(),expected:window.__plantExpected,merged:window.__plantMerged,culled:window.__plantCulled,slices:window.__plantSlices,summary:window.__plantStats,lod:window.__plantLod,auto:window.__plantAuto});
  result.active=[...seen].filter(n=>n>=warm&&n<end).length;
  result.idle=[...seen].filter(n=>n>=end+20&&n<end+still).length;
  result.resumed=[...seen].some(n=>n>=end+still);
@@ -150,6 +150,7 @@ async function start(){
  if(api==='webgpu')webgpu();else webgl();
  const scene=q.get('scene');if(!/^[a-z0-9_-]+$/.test(scene))throw Error('bad snapshot name');
  const [mod,records]=await Promise.all([import('./pkg/rs-plant-'+api+'.js'),native('./'+scene+'.json').then(r=>r.text())]);
+ window.__plantInteract=q.get('interact')==='1';
  window.__plantRecords=records;wasm=await mod.default();
  if(api==='webgpu')await mod.prepare_webgpu();
  loadStart=performance.now();

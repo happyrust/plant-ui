@@ -256,6 +256,7 @@ impl ServiceReadFace {
                 namespace: identity.namespace,
             },
             progress,
+            req.preview,
         )
         .await?;
         // 能力探测门控的 3D 线框拉取：老后端静默跳过，失败不阻塞实体显示。

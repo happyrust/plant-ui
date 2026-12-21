@@ -713,6 +713,17 @@ fn model_load_progress(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cm
         }
         return;
     }
+    if matches!(
+        state,
+        ModelLoadVm::Loading { .. } | ModelLoadVm::Resolving(_)
+    ) && vm.scene_loading
+        && ui
+            .small_button("停止")
+            .on_hover_text("停止加载，保留已就绪的模型")
+            .clicked()
+    {
+        cmds.push(Cmd::StopSceneLoad);
+    }
     let fraction = state.fraction();
     let text = match state {
         ModelLoadVm::Loading {

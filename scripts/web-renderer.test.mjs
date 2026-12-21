@@ -236,3 +236,56 @@ test("配置取消时不允许迟到的适配器覆盖错误或触发下载", as
   await assert.rejects(pending, /配置不可用/);
   assert.deepEqual(files, []);
 });
+
+test("不启用计时就不安装绘制探针", async t => {
+  const { renderer } = await setup(t);
+  assert.equal(await renderer.default(), "gpu");
+  assert.equal(globalThis.__plantFrameStats, undefined);
+});
+
+test("打开帧探针时只统计应用画布，关闭后归还方法并停止采样", async t => {
+  const { renderer, loadWasm } = await setup(t);
+  const previous = new Map();
+  let now = 1, tick;
+  class GL {
+    constructor(id) { this.canvas = { id }; }
+    drawElementsInstanced() { return "drawn"; }
+  }
+  const original = GL.prototype.drawElementsInstanced;
+  for (const [name, value] of Object.entries({
+    WebGL2RenderingContext: GL,
+    requestAnimationFrame: callback => { tick = callback; return 2; },
+    cancelAnimationFrame: () => { tick = undefined; },
+    performance: { now: () => now },
+  })) {
+    previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+  }
+  t.after(() => {
+    globalThis.__plantFrameStats?.dispose();
+    for (const [name, old] of previous) {
+      if (old) Object.defineProperty(globalThis, name, old);
+      else delete globalThis[name];
+    }
+  });
+  location.search = "?load_timing=1&renderer=webgl2";
+  await renderer.initRenderer({loadWasm});
+  renderer.start("#rs-plant", "{}");
+  assert.equal(tick, undefined);
+  window.dispatchEvent(new Event("rs-plant-first-frame"));
+  const app = new GL("rs-plant"), other = new GL("foreign");
+  for (const time of [5, 25, 1025]) {
+    now = time;
+    other.drawElementsInstanced(99);
+    assert.equal(app.drawElementsInstanced(3), "drawn");
+    tick();
+  }
+  const report = globalThis.__plantFrameStats.latest;
+  assert.equal(report.meanInstancesDirect, 3);
+  assert.equal(report.meanDraws, 1);
+  assert.equal(report.gpuTimeMs, null);
+  window.dispatchEvent(new Event("pagehide"));
+  assert.equal(globalThis.__plantFrameStats, undefined);
+  assert.equal(tick, undefined);
+  assert.equal(GL.prototype.drawElementsInstanced, original);
+});

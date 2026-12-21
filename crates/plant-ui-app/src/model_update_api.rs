@@ -12,6 +12,8 @@ mod model_record_union;
 /// [`records_fetch::RecordsTransport`]，逻辑层单测用假应答跑。
 #[path = "model_records_fetch.rs"]
 mod records_fetch;
+#[path = "scene_stream.rs"]
+mod scene_stream;
 
 pub(crate) use records_fetch::{FetchOptions, MAX_MODEL_RECORDS_ROOTS, ModelRecordsRequest};
 
@@ -1062,7 +1064,16 @@ fn increment_path(query: &plant_ui::increment_view::Query) -> String {
         path.push_str(&format!("&root_refno={}", urlencode(root)));
     }
     if !query.name_contains.is_empty() {
-        path.push_str(&format!("&name_contains={}", urlencode(&query.name_contains)));
+        path.push_str(&format!(
+            "&name_contains={}",
+            urlencode(&query.name_contains)
+        ));
+    }
+    if !query.noun.is_empty() {
+        path.push_str(&format!("&noun={}", urlencode(&query.noun)));
+    }
+    if let Some(kind) = query.change_type {
+        path.push_str(&format!("&change_type={}", kind.as_str()));
     }
     if query.view == plant_ui::increment_view::View::Saves {
         path.push_str("&view=saves");
@@ -1838,7 +1849,26 @@ pub async fn model_records(
     base: &str,
     req: &ModelRecordsRequest<'_>,
     progress: &mut (dyn FnMut(usize, usize) + Send),
+    preview: Option<&crate::read_face::PreviewSink>,
 ) -> anyhow::Result<ModelRecords> {
+    if req.scope_roots.len() == 1
+        && req.split_sites.contains(&req.scope_roots[0])
+        && model_capabilities(base).scene_manifest_version == Some(1)
+        && plant_ui_view3d::scene_hints::enabled("scene_stream", false)
+    {
+        match scene_stream::collect(base, req, progress, preview).await {
+            Ok(records) => return Ok(records),
+            Err(error) => {
+                if let Some(send) = preview {
+                    send(None);
+                }
+                #[cfg(target_arch = "wasm32")]
+                web_sys::console::warn_1(&format!("[scene] {error}，改用分根读取").into());
+                #[cfg(not(target_arch = "wasm32"))]
+                eprintln!("[scene] {error}，改用分根读取");
+            }
+        }
+    }
     let transport = records_fetch::HttpRecordsTransport::new(base);
     records_fetch::collect(&transport, req, &FetchOptions::from_env(), progress).await
 }
@@ -2363,6 +2393,8 @@ mod tests {
                     view: Default::default(),
                     root_refno: None,
                     name_contains: String::new(),
+                    noun: String::new(),
+                    change_type: None,
                     continuation: None,
                     window,
                     by_name,
@@ -2397,6 +2429,8 @@ mod tests {
             view: Default::default(),
             root_refno: None,
             name_contains: String::new(),
+            noun: String::new(),
+            change_type: None,
             continuation: None,
             by_name: true,
             by_unit: false,
@@ -2420,11 +2454,13 @@ mod tests {
         query.site.clear();
         query.root_refno = Some("24384/10".into());
         query.name_contains = "/A &B".into();
+        query.noun = "EQUI".to_owned();
+        query.change_type = Some(plant_ui::increment_view::ChangeType::Deleted);
         query.view = plant_ui::increment_view::View::Saves;
         query.cursor = 0;
         query.window = Window::All;
-        assert!(increment_path(&query).ends_with("&root_refno=24384%2F10&name_contains=%2FA%20%26B&view=saves&all_history=true"));
-        query.window = Window::Pinned(3,13);
+        assert!(increment_path(&query).ends_with("&root_refno=24384%2F10&name_contains=%2FA%20%26B&noun=EQUI&change_type=deleted&view=saves&all_history=true"));
+        query.window = Window::Pinned(3, 13);
         query.continuation = Some("next+mark".into());
         assert!(increment_path(&query).ends_with("&continuation=next%2Bmark&a=3&b=13"));
     }

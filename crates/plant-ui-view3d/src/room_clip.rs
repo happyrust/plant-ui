@@ -693,6 +693,12 @@ pub(crate) struct RoomClip {
     prisms: HashMap<AssetId<Mesh>, Prisms>,
 }
 
+impl RoomClip {
+    pub(super) fn needs_exact_meshes(&self) -> bool {
+        self.active.as_ref().is_some_and(|room| room.truncate)
+    }
+}
+
 /// 路由成员里不是直段的网格子实体（管件、阀门、支架件）：只读它在哪，只改它画不画。
 type Parts<'w, 's> = Query<
     'w,

@@ -1,8 +1,14 @@
-//! 按浏览器同一轮的实际资产缺页合并请求。缓存命中的文件不进入队列，
-//! 批量流缺项、超时或损坏时由原来的单文件读取器处理重试和错误提示。
+//! Coalesce readers of the same content key, including readers arriving in flight.
 use std::collections::{HashMap, HashSet};
+#[derive(Debug, PartialEq)]
+enum Frame {
+    Found(Vec<u8>),
+    Missing,
+    ReadFailed,
+    Deferred,
+}
 
-fn decode(bytes: &[u8], keys: &[String]) -> Option<HashMap<String, Vec<u8>>> {
+fn decode(bytes: &[u8], keys: &[String]) -> Option<HashMap<String, Frame>> {
     let (header, mut rest) = bytes.split_at_checked(8)?;
     let count = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
     if &header[..4] != b"PMB1" || count != keys.len() {
@@ -13,7 +19,7 @@ fn decode(bytes: &[u8], keys: &[String]) -> Option<HashMap<String, Vec<u8>>> {
     for _ in 0..count {
         let (frame, data) = rest.split_at_checked(8)?;
         let status = frame[0];
-        let name_len = usize::from(frame[1]);
+        let name_len = frame[1] as usize;
         let size = u32::from_le_bytes(frame[4..].try_into().ok()?) as usize;
         if status > 3 || frame[2..4] != [0, 0] || (status == 0) != (size > 0) {
             return None;
@@ -24,9 +30,15 @@ fn decode(bytes: &[u8], keys: &[String]) -> Option<HashMap<String, Vec<u8>>> {
             return None;
         }
         let (payload, tail) = data.split_at_checked(size.checked_next_multiple_of(8)?)?;
-        if status == 0 {
-            found.insert(key.to_owned(), payload[..size].to_vec());
-        }
+        found.insert(
+            key.to_owned(),
+            match status {
+                0 => Frame::Found(payload[..size].to_vec()),
+                1 => Frame::Missing,
+                2 => Frame::ReadFailed,
+                _ => Frame::Deferred,
+            },
+        );
         rest = tail;
     }
     (rest.len() == 8 && &rest[..4] == b"PMBE" && rest[4..] == header[4..]).then_some(found)
@@ -38,104 +50,168 @@ fn eligible(assets: &str, base: &str, key: &str) -> bool {
         && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+fn retry_limit(n: usize) -> Option<usize> {
+    (n > 8).then_some(n.div_ceil(2).max(8))
+}
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::read;
-
 #[cfg(target_arch = "wasm32")]
 mod web {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    use std::pin::Pin;
-    use std::time::Duration;
-
-    use futures::StreamExt as _;
-    use futures::channel::oneshot;
-    use wasm_bindgen_futures::spawn_local;
-
+    use super::{Frame, decode, retry_limit};
     use crate::model_update_api::{base_url, model_capabilities, post_bytes};
-
-    type Reply = oneshot::Sender<Option<Vec<u8>>>;
-    type Requests = HashMap<String, Vec<Reply>>;
-    thread_local! {
-        // 同一时刻每个服务最多一组调度器，切换服务不会让迟到回包串到新来源。
-        static PENDING: RefCell<HashMap<String, Requests>> = RefCell::default();
+    use futures::{
+        channel::oneshot,
+        stream::{FuturesUnordered, StreamExt},
+    };
+    use plant_ui_view3d::mesh_source::BatchResult;
+    use std::{
+        cell::RefCell,
+        collections::{HashMap, VecDeque},
+        pin::Pin,
+        time::Duration,
+    };
+    type Reply = oneshot::Sender<BatchResult>;
+    type Source = (String, bool);
+    #[derive(Default)]
+    struct Queue {
+        keys: VecDeque<String>,
+        listeners: HashMap<String, Vec<Reply>>,
     }
-
-    pub(crate) fn read(assets: &str, key: &str) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>>>> {
+    thread_local! {static PENDING:RefCell<HashMap<Source,Queue>>=RefCell::new(HashMap::new());}
+    pub(crate) fn read(
+        assets: &str,
+        key: &str,
+        lod: bool,
+    ) -> Pin<Box<dyn Future<Output = BatchResult>>> {
         let base = base_url();
-        let limit = model_capabilities(&base)
-            .mesh_batch_max_keys
-            .unwrap_or(0)
-            .min(128) as usize;
-        if limit < 2 || !super::eligible(assets, &base, key) {
-            return Box::pin(async { None });
+        let capabilities = model_capabilities(&base);
+        let limit = capabilities.mesh_batch_max_keys.unwrap_or(0).min(128) as usize;
+        if limit < 2
+            || !super::eligible(assets, &base, key)
+            || (lod && capabilities.mesh_batch_lod_version != Some(1))
+        {
+            return Box::pin(async { BatchResult::Fallback });
         }
+        let source = (base, lod);
         let (tx, rx) = oneshot::channel();
-        let first = PENDING.with_borrow_mut(|pending| {
-            let first = !pending.contains_key(&base);
-            pending
-                .entry(base.clone())
-                .or_default()
-                .entry(key.to_owned())
-                .or_default()
-                .push(tx);
+        let first = PENDING.with_borrow_mut(|all| {
+            let first = !all.contains_key(&source);
+            let q = all.entry(source.clone()).or_default();
+            let listeners = q.listeners.entry(key.to_owned()).or_default();
+            if listeners.is_empty() {
+                q.keys.push_back(key.to_owned());
+            }
+            listeners.push(tx);
             first
         });
         if first {
-            // spawn_local 推迟至下一微任务，让 Bevy 本轮的其余网格先登记。
-            spawn_local(flush(base, limit));
+            wasm_bindgen_futures::spawn_local(flush(source, limit));
         }
-        Box::pin(async move { rx.await.ok().flatten() })
+        Box::pin(async move { rx.await.unwrap_or(BatchResult::Fallback) })
     }
-
-    async fn flush(base: String, limit: usize) {
-        loop {
-            let mut requests = PENDING.with_borrow_mut(|pending| {
-                let queued = pending.get_mut(&base)?;
-                if queued.is_empty() {
-                    pending.remove(&base);
-                    None
-                } else {
-                    Some(std::mem::take(queued))
-                }
-            });
-            let Some(ref mut requests) = requests else {
-                break;
-            };
-            let keys: Vec<_> = requests.keys().cloned().collect();
-            if keys.len() < 2 {
-                // 关闭发送端，单文件立即回到原有的 GET 调度。
-                continue;
+    fn reply(source: &Source, key: &str, data: BatchResult) {
+        let mut waiters = PENDING
+            .with_borrow_mut(|all| all.get_mut(source).and_then(|q| q.listeners.remove(key)))
+            .unwrap_or_default();
+        if let Some(last) = waiters.pop() {
+            for tx in waiters {
+                let _ = tx.send(data.clone());
             }
-            let endpoint = base.as_str();
-            let mut batches = futures::stream::iter(keys.chunks(limit))
-                .map(|chunk| async move {
-                    let body = serde_json::json!({ "keys": chunk }).to_string();
-                    let found = post_bytes(
-                        endpoint,
-                        "/api/v1/meshes/batch",
-                        body,
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|bytes| super::decode(&bytes, chunk))
-                    .unwrap_or_default();
-                    (chunk, found)
-                })
-                .buffer_unordered(3);
-            while let Some((chunk, mut found)) = batches.next().await {
-                for key in chunk {
-                    if let Some(mut waiters) = requests.remove(key) {
-                        let bytes = found.remove(key);
-                        if let Some(last) = waiters.pop() {
-                            for tx in waiters {
-                                let _ = tx.send(bytes.clone());
-                            }
-                            let _ = last.send(bytes);
-                        }
+            let _ = last.send(data);
+        }
+    }
+    fn pop(source: &Source, limit: usize) -> Vec<String> {
+        PENDING.with_borrow_mut(|all| {
+            let mut keys = Vec::new();
+            let mut bytes = 0u64;
+            if let Some(q) = all.get_mut(source) {
+                while let Some(k) = q.keys.front() {
+                    let size = plant_ui_view3d::scene_hints::get(k).map_or(32 * 1024, |x| x.0);
+                    if keys.len() >= limit
+                        || (!keys.is_empty() && bytes.saturating_add(size) > 4 * 1024 * 1024)
+                    {
+                        break;
                     }
+                    bytes = bytes.saturating_add(size);
+                    keys.push(q.keys.pop_front().unwrap());
                 }
+            }
+            keys
+        })
+    }
+    async fn request(
+        source: &Source,
+        keys: Vec<String>,
+        tries: u8,
+    ) -> (Vec<String>, u8, Option<HashMap<String, Frame>>) {
+        let mut body = serde_json::json!({"keys":keys});
+        if source.1 {
+            body["lod"] = 1.into();
+            body["lod_version"] = 1.into();
+        }
+        let frames = post_bytes(
+            &source.0,
+            "/api/v1/meshes/batch",
+            body.to_string(),
+            Duration::from_secs(5),
+        )
+        .await
+        .ok()
+        .and_then(|b| decode(&b, &keys));
+        (keys, tries, frames)
+    }
+    async fn flush(source: Source, limit: usize) {
+        let mut running = FuturesUnordered::new();
+        let mut retry = VecDeque::new();
+        let mut lanes = 3usize;
+        let mut wins = 0;
+        loop {
+            while running.len() < lanes {
+                let (keys, tries) = retry
+                    .pop_front()
+                    .unwrap_or_else(|| (pop(&source, limit), 0));
+                if keys.is_empty() {
+                    break;
+                }
+                if keys.len() == 1 && tries == 0 {
+                    reply(&source, &keys[0], BatchResult::Fallback);
+                    continue;
+                }
+                running.push(request(&source, keys, tries));
+            }
+            let Some((keys, tries, mut frames)) = running.next().await else {
+                PENDING.with_borrow_mut(|all| {
+                    all.remove(&source);
+                });
+                return;
+            };
+            let mut again = Vec::new();
+            if frames.is_none() {
+                lanes = lanes.saturating_sub(1).max(1);
+                wins = 0;
+            } else {
+                wins += 1;
+                if wins >= 4 {
+                    lanes = (lanes + 1).min(3);
+                    wins = 0;
+                }
+            }
+            for key in &keys {
+                let value = frames.as_mut().and_then(|m| m.remove(key));
+                match value {
+                    Some(Frame::Found(v)) => reply(&source, key, BatchResult::Found(v)),
+                    Some(Frame::Missing) => reply(&source, key, BatchResult::Missing),
+                    Some(Frame::Deferred) if tries < 6 => again.push(key.clone()),
+                    Some(Frame::ReadFailed) if tries < 2 => again.push(key.clone()),
+                    None if tries < 5 && retry_limit(keys.len()).is_some() => {
+                        again.push(key.clone())
+                    }
+                    _ => reply(&source, key, BatchResult::Fallback),
+                }
+            }
+            let size = retry_limit(keys.len()).unwrap_or(8);
+            for chunk in again.chunks(size) {
+                retry.push_back((chunk.to_vec(), tries + 1));
             }
         }
     }
@@ -173,9 +249,14 @@ mod tests {
             ("e", 1, b""),
         ]);
         let decoded = decode(&bytes, &keys).unwrap();
-        assert_eq!(decoded.len(), 2);
-        assert_eq!(decoded["a"], b"123456789");
-        assert_eq!(decoded["b"], b"xyz");
+        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded["c"], Frame::ReadFailed);
+        assert_eq!(decoded["e"], Frame::Missing);
+        assert_eq!(decoded["d"], Frame::Deferred);
+        assert_eq!(retry_limit(128), Some(64));
+        assert_eq!(retry_limit(8), None);
+        assert_eq!(decoded["a"], Frame::Found(b"123456789".to_vec()));
+        assert_eq!(decoded["b"], Frame::Found(b"xyz".to_vec()));
         for end in 0..bytes.len() {
             assert!(decode(&bytes[..end], &keys).is_none());
         }

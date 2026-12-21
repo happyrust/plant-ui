@@ -525,6 +525,7 @@ fn run(
             &asset_root,
             mesh_fetch_requested(),
             mesh_batch::read,
+            model_update_api::base_url,
         );
         app.register_asset_source(plant_ui_view3d::mesh_source::SOURCE_NAME, source);
     }
@@ -885,6 +886,16 @@ fn show_app(
         }
     }
     // 装载计时（T0）：帧间隔在取网格进度之前量，落定那一帧也算进「期间」。
+    app.scene_counters = view3d.scene_counters();
+    // 等前一帧的相机名单，业务完成和模型树回执不为诊断等待。
+    if let Some((mut timing, counters)) = app.deferred_load_report.take() {
+        timing.note_visibility_report(counters, app.scene_counters);
+        app.publish_load_timing(timing, counters);
+    }
+    let visible_at = app.scene_counters.visible_ready_at;
+    if let Some(timing) = app.load_timing.as_mut() {
+        timing.note_visible(visible_at);
+    }
     app.tick_load_timing();
     // 同帧的终态必须先入账，随后才能判断哪一个加载范围缺少网格。
     let render_states = view3d.take_render_states();
@@ -893,6 +904,9 @@ fn show_app(
         app.sync_render_states(render_states);
     }
     if let Some(progress) = view3d.take_mesh_progress() {
+        if render_changed && !progress.finished() {
+            app.settle_ready_targets(&view3d);
+        }
         app.sync_mesh_progress(progress);
     }
     // 排在进度后面：「其中几个再点一次显示会重取」那一行要跟在「加载失败」那一行下面。
@@ -993,6 +1007,7 @@ fn show_app(
     }));
     view3d.set_selection_appearance(appearance.selection_appearance);
     view3d.set_selection(app.vm.selection.to_vec(), app.vm.selection.primary());
+    view3d.set_measuring(app.vm.measuring);
     // 屏幕缩放一并下发：选中描边的宽度按逻辑点定，高分屏上要乘它。
     view3d.set_pixels_per_point(ctx.pixels_per_point());
     view3d.set_work_area(workbench::view_region(ctx));
@@ -1011,6 +1026,22 @@ fn show_app(
             app.clear_pipe_dimensions();
         }
     }
+    if app.stop_scene_requested {
+        app.stop_scene_requested = false;
+        if !app.model_scope_pending.is_empty() || !app.model_show_waiting.is_empty() {
+            let interrupted = view3d.stop_scene_load();
+            app.stop_loading(interrupted);
+        }
+    }
+    if app.early_scene.is_some_and(|target| {
+        !app.model_scope_pending.contains(&target)
+            || app.tree.pending_direction.get(&target) == Some(&false)
+            || !app.loaded_models.is_empty()
+    }) {
+        app.early_scene = None;
+        app.early_tiles.clear();
+    }
+    view3d.preview_tiles(app.early_scene, std::mem::take(&mut app.early_tiles));
     if let Some(models) = app.pending_models.take() {
         view3d.load(models);
     }
@@ -1979,6 +2010,11 @@ struct App {
     model_scopes: HashMap<RefU64, Vec<RefU64>>,
     model_scope_pending: HashSet<RefU64>,
     model_scope_epoch: u64,
+    stop_scene_requested: bool,
+    early_scene: Option<RefU64>,
+    early_tiles: Vec<plant_ui_view3d::ScenePreview>,
+    scene_counters: plant_ui_view3d::SceneCounters,
+    deferred_load_report: Option<(load_timing::LoadTiming, plant_ui_view3d::SceneCounters)>,
     /// 「这个库有没有按当前源生成的模型」的会话级结论：`GET /dbnums/{n}/model/roots`
     /// 探针说有（`DbnumModelRoots::has_model`：进程投影与落盘的账任一本有数），或该库的目标
     /// 真查出过 records、刚生成成功（正写）。`false` 不压已确认的 `true`——探针晚回的空结论
@@ -3220,6 +3256,11 @@ impl App {
             model_scopes: HashMap::new(),
             model_scope_pending: HashSet::new(),
             model_scope_epoch: 0,
+            stop_scene_requested: false,
+            early_scene: None,
+            early_tiles: Vec::new(),
+            scene_counters: Default::default(),
+            deferred_load_report: None,
             dbnum_model_known: HashMap::new(),
             dbnum_model_probing: HashSet::new(),
             auto_generate_attempted: HashSet::new(),
@@ -3313,6 +3354,21 @@ impl App {
             .or_else(|| self.bridge.evt.try_recv().ok())
         {
             match evt {
+                data::Evt::SceneTile(epoch, target, tile) => {
+                    if epoch == self.model_scope_epoch
+                        && self.model_scope_pending.contains(&target)
+                        && self.loaded_models.is_empty()
+                        && !self.regenerate_refresh.contains(&target)
+                    {
+                        if let Some(tile) = tile {
+                            self.early_scene = Some(target);
+                            self.early_tiles.push(tile);
+                        } else {
+                            self.early_scene = None;
+                            self.early_tiles.clear();
+                        }
+                    }
+                }
                 data::Evt::ModelScopeBatch(epoch, batch) => {
                     if epoch == self.model_scope_epoch {
                         scope_epoch = epoch;
@@ -5435,7 +5491,25 @@ impl App {
         let Some(timing) = self.load_timing.take() else {
             return;
         };
+        if timing.needs_visibility_report() {
+            self.deferred_load_report = Some((timing, self.scene_counters));
+        } else {
+            self.publish_load_timing(timing, self.scene_counters);
+        }
+    }
+
+    fn publish_load_timing(
+        &mut self,
+        timing: load_timing::LoadTiming,
+        counters: plant_ui_view3d::SceneCounters,
+    ) {
         let line = timing.summary();
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::info_1(
+            &format!("[plant-load] {}", timing.report(counters)).into(),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        eprintln!("[plant-load] {}", timing.report(counters));
         eprintln!("[plant-ui 装载计时] {line}");
         self.logs.info(&mut self.vm.logs, line);
     }
@@ -5445,6 +5519,62 @@ impl App {
         if let Some(timing) = self.load_timing.as_mut() {
             timing.tick_frame(Instant::now());
         }
+    }
+
+    fn stop_loading(&mut self, interrupted: Vec<RefU64>) {
+        self.model_scope_epoch = self.model_scope_epoch.wrapping_add(1);
+        self.bridge.scene_stop.cancel_before(self.model_scope_epoch);
+        self.early_scene = None;
+        self.early_tiles.clear();
+        let mut removed: HashSet<_> = interrupted.into_iter().collect();
+        for (rows, _) in self.pending_incremental_models.drain(..) {
+            removed.extend(rows.iter().map(|r| r.refno.refno()));
+        }
+        for (stale, rows) in self.pending_refreshes.drain(..) {
+            removed.extend(stale);
+            removed.extend(rows.iter().map(|r| r.refno.refno()));
+        }
+        let mut cancelled = std::mem::take(&mut self.model_scope_pending);
+        cancelled.extend(self.model_show_waiting.drain());
+        for target in &cancelled {
+            self.tree.pending_visibility.remove(target);
+            self.tree.pending_direction.remove(target);
+            self.readonly_retries.remove(target);
+            self.pipe_model.queries.remove(target);
+            self.spatial.readonly.remove(target);
+            self.deployment_preview.readonly.remove(target);
+            self.pbs.readonly_targets.remove(target);
+            self.regenerate_refresh.remove(target);
+            self.regenerate_previous_scopes.remove(target);
+            self.scope_targets.remove(target);
+            self.model_scopes.remove(target);
+        }
+        if !cancelled.is_empty() {
+            self.pending_model_lines
+                .push(plant_ui_view3d::ModelLinesOp::ClearScopes(
+                    cancelled.into_iter().collect(),
+                ));
+        }
+        self.model_scopes.retain(|id, members| {
+            !removed.contains(id) && !members.iter().any(|m| removed.contains(m))
+        });
+        self.loaded_models.retain(|id| !removed.contains(id));
+        self.model_owner.retain(|id, _| !removed.contains(id));
+        self.tree.visibility.retain(|id, _| !removed.contains(id));
+        self.tube_visibility.retain(|id, _| !removed.contains(id));
+        self.tube_pending.retain(|id, _| !removed.contains(id));
+        self.scope_targets
+            .retain(|id| self.model_scopes.contains_key(id));
+        self.dbnum_model_probing.clear();
+        self.pending_room_frame = None;
+        self.model_scope_failures = 0;
+        self.scope_batch = None;
+        self.load_timing = None;
+        self.latest_mesh_progress = None;
+        self.empty_scopes = Default::default();
+        self.rebuild_tree();
+        self.sync_selection_branch();
+        self.succeed_model_progress("已停止加载，保留已就绪模型");
     }
 
     fn tick_model_progress(&mut self) {
@@ -5483,6 +5613,31 @@ impl App {
         );
     }
 
+    fn settle_ready_targets(&mut self, scene: &plant_ui_view3d::View3d) {
+        if self.model_show_waiting.len() < 2 {
+            return;
+        }
+        let done: Vec<_> = self
+            .model_show_waiting
+            .iter()
+            .copied()
+            .filter(|id| {
+                !self.model_scope_pending.contains(id)
+                    && self
+                        .model_scopes
+                        .get(id)
+                        .is_some_and(|members| scene.precise_ready(members))
+            })
+            .collect();
+        for id in done {
+            if self.model_show_waiting.len() == 1 {
+                break;
+            }
+            self.model_show_waiting.remove(&id);
+        }
+        self.sync_selection_branch();
+    }
+
     fn sync_mesh_progress(&mut self, progress: plant_ui_view3d::MeshLoadProgress) {
         // 装载计时（T0）：view3d 经回执带来的两个时刻——首批实体生成、网格全部落定。
         if let Some(timing) = self.load_timing.as_mut() {
@@ -5518,7 +5673,7 @@ impl App {
         }
         self.model_progress_until = None;
         self.vm.model_load = Some(ModelLoadVm::Loading {
-            label: "加载模型网格".into(),
+            label: "加载精确模型".into(),
             done: progress.done,
             total: progress.total,
         });
@@ -6151,6 +6306,10 @@ impl App {
                 }
                 Cmd::RefreshModelUpdate => self.refresh_model_update(),
                 // 只放弃客户端等待：服务端没有 cancel 接口，扫描照跑完。
+                Cmd::StopSceneLoad => {
+                    self.stop_scene_requested = true;
+                    ctx.request_repaint();
+                }
                 Cmd::CancelModelUpdatePreview => {
                     self.model_update = ModelUpdateVm::Idle;
                     self.logs.info(
@@ -8882,10 +9041,9 @@ impl App {
                     .is_ok();
                 // 装载计时（T0）：显示方向的一次点击开一本账；途中再点就另开一本（量的是最近那一下）。
                 if sent && visible && load_timing::enabled() {
-                    self.load_timing = Some(load_timing::LoadTiming::start(
-                        Instant::now(),
-                        targets.len(),
-                    ));
+                    let mut timing = load_timing::LoadTiming::start(Instant::now(), targets.len());
+                    timing.start_counters(self.scene_counters);
+                    self.load_timing = Some(timing);
                 }
                 if !sent {
                     for target in targets {
@@ -9052,6 +9210,10 @@ impl App {
         // 在途账一并摘掉，不然这一库就再也探不动了；已问出的结论（known）仍有效。
         self.focus_bounds_request.cancel();
         self.model_scope_epoch = self.model_scope_epoch.wrapping_add(1);
+        self.bridge.scene_stop.cancel_before(self.model_scope_epoch);
+        self.early_scene = None;
+        self.early_tiles.clear();
+        plant_ui_view3d::scene_hints::clear();
         self.dbnum_model_probing.clear();
         // 排着队等默认重新生成的目标说的也是清场前那个世界，点过的方向下面一并清掉：队列作废。
         self.discard_auto_generate_queue("三维场景重载");
@@ -9262,6 +9424,10 @@ impl App {
         self.room_panel_cache.clear();
         self.focus_bounds_request.cancel();
         self.model_scope_epoch = self.model_scope_epoch.wrapping_add(1);
+        self.bridge.scene_stop.cancel_before(self.model_scope_epoch);
+        self.early_scene = None;
+        self.early_tiles.clear();
+        plant_ui_view3d::scene_hints::clear();
         self.model_scopes.clear();
         self.regenerate_refresh.clear();
         self.regenerate_previous_scopes.clear();
@@ -13971,6 +14137,8 @@ impl App {
             self.finish_camera_move();
         }
         self.pump_events(ui.ctx());
+        self.vm.scene_loading =
+            !self.model_scope_pending.is_empty() || !self.model_show_waiting.is_empty();
         if !self.settings_state.saved.follow_selection {
             self.follow_target = None;
         }

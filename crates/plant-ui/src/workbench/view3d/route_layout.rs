@@ -69,7 +69,7 @@ pub(super) fn route_labels(
         .unwrap_or_default();
     let mut next = HashMap::new();
     let mut folded = vec![];
-    if along.mode == Mode::All || along.report.is_none() {
+    if along.mode == Mode::All || along.library.current.label_range == crate::route_settings::LabelRange::Nearest || along.report.is_none() {
         dimension_labels(ui, t, d, rect, view, &view.dimension_labels, label_bounds);
     } else {
         let marks = along.marks();

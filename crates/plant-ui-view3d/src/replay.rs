@@ -16,6 +16,8 @@ struct Replay {
     frames: u32,
     still: u32,
     total: u32,
+    expected: Vec<RefU64>,
+    interact: bool,
 }
 pub(super) fn install(app: &mut App) {
     if get("__plantRecords").is_string() {
@@ -48,16 +50,23 @@ fn begin(mut s: ResMut<Replay>, mut v: ResMut<View3d>) {
     s.warm = get("__plantWarm").as_f64().unwrap_or(90.) as u32;
     s.frames = (get("__plantCount").as_f64().unwrap_or(240.) as u32).max(12);
     s.still = get("__plantStill").as_f64().unwrap_or(40.) as u32;
+    s.expected = rows
+        .iter()
+        .map(|r| r.model.refno.refno())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    s.interact = get("__plantInteract").as_bool().unwrap_or(false);
     v.load(rows);
     publish("__plantExpected", s.total);
 }
 fn drive(
     mut s: ResMut<Replay>,
-    v: Res<View3d>,
+    mut v: ResMut<View3d>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<ViewCamera>>,
     pending: Res<render_gate::PipelinesPending>,
 ) {
-    if !s.loaded || s.total == 0 || !v.pending_models.is_empty() || !v.loading_meshes.is_empty() {
+    if !s.loaded || s.total == 0 || v.has_pending_scene() {
         return;
     }
     if v.failed_mesh_count() > 0 {
@@ -71,7 +80,8 @@ fn drive(
         return;
     };
     if !s.active {
-        if pending.get() {
+        // Readiness includes the renderer's L0 upload receipt for every source.
+        if pending.get() || !v.precise_ready(&s.expected) {
             return;
         }
         s.active = true;
@@ -83,7 +93,18 @@ fn drive(
     if i > end + s.still + 8 {
         return;
     }
-    if i < end || i >= end + s.still {
+    let moving = i < end || i >= end + s.still;
+    if s.interact {
+        // Direct camera transforms alone do not activate interaction-only systems.
+        v.interacting_until = moving.then(|| Instant::now() + INTERACTION_QUALITY_HOLD);
+    }
+    if i == end {
+        let counters = v.scene_counters();
+        publish("__plantMerged", counters.merged as f64);
+        publish("__plantCulled", counters.culled as f64);
+        publish("__plantSlices", counters.slices as f64);
+    }
+    if moving {
         let phase = if i < end {
             (i + n - s.warm % n) % n
         } else {

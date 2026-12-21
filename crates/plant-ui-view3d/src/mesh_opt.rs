@@ -89,28 +89,42 @@ impl AssetLoader for MeshLoader {
     ) -> Result<Mesh, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        ensure!(bytes.len() >= 60, "short PlantMesh archive");
-        let mut data = PlantMesh::des_from_bytes(&bytes)?;
-        let before = data.vertices.len();
-        prepare(&mut data, self.options.dedup)?;
-        if self.options.diagnostics {
-            use std::hash::{Hash, Hasher};
-            let mut digest = std::collections::hash_map::DefaultHasher::new();
-            for v in data.vertices.iter().chain(&data.normals) {
-                v.to_array().map(f32::to_bits).hash(&mut digest);
+        let decode = || {
+            if ctx.path().path().parent() == Some(std::path::Path::new(mesh_source::LOD_DIR)) {
+                return mesh_lod_decode::decode(&bytes)
+                    .ok_or_else(|| anyhow::anyhow!("invalid display mesh"));
             }
-            data.indices.hash(&mut digest);
-            self.inventory.note(
-                ctx.path().path().to_string_lossy().into_owned(),
-                MeshInfo {
-                    before,
-                    after: data.vertices.len(),
-                    indices: data.indices.len(),
-                    fingerprint: digest.finish(),
-                },
-            );
+            ensure!(bytes.len() >= 60, "short PlantMesh archive");
+            let mut data = PlantMesh::des_from_bytes(&bytes)?;
+            let before = data.vertices.len();
+            prepare(&mut data, self.options.dedup)?;
+            if self.options.diagnostics {
+                use std::hash::{Hash, Hasher};
+                let mut digest = std::collections::hash_map::DefaultHasher::new();
+                for v in data.vertices.iter().chain(&data.normals) {
+                    v.to_array().map(f32::to_bits).hash(&mut digest);
+                }
+                data.indices.hash(&mut digest);
+                self.inventory.note(
+                    ctx.path().path().to_string_lossy().into_owned(),
+                    MeshInfo {
+                        before,
+                        after: data.vertices.len(),
+                        indices: data.indices.len(),
+                        fingerprint: digest.finish(),
+                    },
+                );
+            }
+            Ok(data.gen_bevy_mesh())
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            scene_decode::mesh(decode).await
         }
-        Ok(data.gen_bevy_mesh())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            decode()
+        }
     }
     fn extensions(&self) -> &[&str] {
         &["mesh"]
