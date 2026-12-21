@@ -56,6 +56,7 @@ mod scene_batches;
 mod scene_blocks;
 pub use scene_load::Counters as SceneCounters;
 pub mod scene_hints;
+pub mod scene_decode;
 mod mesh_lod;
 mod mesh_lod_decode;
 pub mod model_lines;
@@ -1683,11 +1684,21 @@ impl AssetLoader for MeshLoader {
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        if load_context.path().path().parent() == Some(std::path::Path::new(mesh_source::LOD_DIR)) {
-            return mesh_lod_decode::decode(&bytes)
-                .ok_or_else(|| anyhow::anyhow!("invalid display mesh"));
+        let decode = || {
+            if load_context.path().path().parent() == Some(std::path::Path::new(mesh_source::LOD_DIR)) {
+                return mesh_lod_decode::decode(&bytes)
+                    .ok_or_else(|| anyhow::anyhow!("invalid display mesh"));
+            }
+            Ok(PlantMesh::des_from_bytes(&bytes)?.gen_bevy_mesh())
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            scene_decode::mesh(decode).await
         }
-        Ok(PlantMesh::des_from_bytes(&bytes)?.gen_bevy_mesh())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            decode()
+        }
     }
 
     fn extensions(&self) -> &[&str] {

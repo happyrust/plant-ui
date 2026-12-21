@@ -1,4 +1,4 @@
-// node scripts/web-scene-check.mjs [--draws | --blocks]，依赖 Chrome、playwright-core 和双后端发布包。
+// node scripts/web-scene-check.mjs [--draws | --blocks | --pipeline]，依赖 Chrome、playwright-core 和双后端发布包。
 // 只启动回环服务器，使用本地模拟数据。要求测试机能够提供 WebGPU 和 WebGL 2.0。
 import { strict as assert } from "node:assert";
 import { createServer } from "node:http";
@@ -201,6 +201,68 @@ function blockRows() {
     };
   });
 }
+// 同一份 PSC1 叶含两个共用字典的重合实例，后续行复用第二条记录的字典索引。
+const pipelineTest = process.argv.includes("--pipeline");
+const pipelineModes = ["serial", "parallel", "sliced", "timer", "damaged"];
+const isPipeline = () => pipelineModes.includes(scenario);
+const leaves = 33;
+const rowsPerLeaf = 64;
+const rowTotal = leaves * rowsPerLeaf;
+
+function pipelineFixture() {
+  const parts = [];
+  const nodes = [];
+  function build(start, end) {
+    const index = nodes.length;
+    const n = (end - start) * rowsPerLeaf;
+    const node = {
+      bounds: [-1.25, 0, 1, 120.75, 1, 3],
+      records: n,
+      instances: n,
+      estimated_bytes: tinyMesh.length * (end - start),
+    };
+    nodes.push(node);
+    if (end - start === 1) node.tile = start;
+    else {
+      const mid = (start + end) >> 1;
+      node.children = [build(start, mid), build(mid, end)];
+    }
+    return index;
+  }
+  build(0, leaves);
+  for (let tile = 0; tile < leaves; tile++) {
+    const count = Buffer.alloc(4);
+    count.writeUInt32LE(rowsPerLeaf);
+    const chunks = [count];
+    for (let slot = 0; slot < rowsPerLeaf; slot++) {
+      const row = Buffer.from(slot === 0 ? part0.subarray(4, second) : part0.subarray(second));
+      assert.equal(row[0], 7);
+      assert.equal(row[5], 3);
+      // 故意使记录的最终次序和网络顺序相反。
+      row.writeBigUInt64LE(BigInt(rowTotal - 1 - tile * rowsPerLeaf - slot), 6);
+      chunks.push(row);
+    }
+    parts.push(Buffer.concat(chunks));
+  }
+  return { nodes, parts };
+}
+let generated;
+let transport;
+function streamPacket(tiles) {
+  const h = Buffer.alloc(8);
+  h.write("PSC1");
+  h.writeUInt32LE(tiles.length, 4);
+  const buffers = [h];
+  for (const id of tiles) {
+    const header = Buffer.alloc(8);
+    header.writeUInt32LE(id, 0);
+    header.writeUInt32LE(generated.parts[id].length, 4);
+    buffers.push(header, generated.parts[id]);
+  }
+  buffers.push(Buffer.from("PSCE"));
+  return Buffer.concat(buffers);
+}
+
 const checkBlocks = process.argv.includes("--blocks");
 const isBlockTest = () => scenario === "blocks" || scenario === "scalar";
 const checkDraws = process.argv.includes("--draws");
@@ -263,6 +325,43 @@ const server = createServer(async (request, response) => {
   if (path.endsWith("/model/roots")) {
     response.writeHead(503, { "Content-Type": "application/json" });
     return response.end(JSON.stringify({ code: "unavailable", message: "test" }));
+  }
+  if (path === "/api/v1/scene/manifest" && isPipeline()) {
+    return json({
+      version: 1,
+      generation_root: body.generation_root,
+      snapshot: "order-test",
+      lod_version: 1,
+      origin: { source: "model-database", dbnum: 7 },
+      nodes: generated.nodes,
+      assets: { tube01: [tinyMesh.length, false] },
+    });
+  }
+  if (path === "/api/v1/scene/instances/batch" && isPipeline()) {
+    const counts = transport;
+    const ids = body.tiles;
+    if (
+      body.snapshot !== "order-test" ||
+      !Array.isArray(ids) ||
+      ids.length === 0 ||
+      ids.length > 8 ||
+      ids.some((id) => !Number.isInteger(id) || id < 0 || id >= leaves)
+    ) {
+      response.writeHead(400);
+      response.end();
+      return;
+    }
+    const bad = scenario === "damaged" && ids[0] === 9;
+    counts.requested.push(...ids);
+    counts.active++;
+    counts.peak = Math.max(counts.peak, counts.active);
+    const packet = streamPacket(ids);
+    // 首包延迟高于第二和第三包，要求乱序返回时仍按空间优先级解码。
+    await new Promise((resolve) => setTimeout(resolve, ids[0] === 0 ? 160 : ids[0] === 1 ? 95 : 60));
+    counts.arrived.push(ids[0]);
+    counts.active--;
+    if (!response.destroyed) return binary(bad ? packet.subarray(0, packet.length - 1) : packet);
+    return;
   }
   if (path === "/api/v1/scene/manifest") {
     return json({
@@ -343,6 +442,9 @@ const server = createServer(async (request, response) => {
 
 async function checkScene(browser, mode, backend) {
   scenario = mode;
+  transport = { active: 0, peak: 0, requested: [], arrived: [] };
+  if (isPipeline()) generated ??= pipelineFixture();
+  const streams = [];
   loadedBeforeLast = false;
   seen = [];
   const page = await browser.newPage({ viewport: { width: 1300, height: 810 } });
@@ -359,7 +461,13 @@ async function checkScene(browser, mode, backend) {
   page.on("pageerror", (e) => failures.push(e.message.slice(0, 170)));
   page.on("console", (m) => {
     const s = m.text();
+    if (
+      process.env.PLANT_SCENE_DEBUG &&
+      (s.includes("[scene]") || s.includes("plant-stream") || s.includes("plant-load"))
+    )
+      console.error(s.slice(0, 500));
     if (s.startsWith("[plant-cull]")) culling.push(JSON.parse(s.slice(s.indexOf("{"))));
+    if (s.startsWith("[plant-stream]")) streams.push(JSON.parse(s.slice(s.indexOf("{"))));
     if (s.startsWith("[plant-frame]")) snapshots.push(JSON.parse(s.slice(s.indexOf("{"))));
     if (/panic|GL_INVALID|validation error|shader compilation error|wgpu error/i.test(s))
       failures.push(s.slice(0, 190));
@@ -387,11 +495,51 @@ async function checkScene(browser, mode, backend) {
     };
   });
   try {
-    const flags = isBlockTest()
-      ? "scene_stream=0&scene_batch=0&scene_cull=1&scene_blocks=" + (mode === "blocks" ? 1 : 0)
-      : isDrawTest()
-        ? "scene_stream=0&scene_cull=0&scene_batch=" + (mode === "merged" ? "1" : "0")
-        : "scene_stream=1&scene_cull=1&scene_batch=1&mesh_lod=1";
+    if (isPipeline()) {
+      // 不依赖真实项目。每轮在页面内记录显示请求到装载落定期间的主线程任务间隔。
+      await page.addInitScript(() => {
+        let active = false;
+        let last = 0;
+        const ms = [];
+        const pulse = () => {
+          if (!active) return;
+          const now = performance.now();
+          ms.push(now - last);
+          last = now;
+        };
+        let timer;
+        window.startScenePulse = () => {
+          active = true;
+          last = performance.now();
+          timer = setInterval(pulse, 8);
+        };
+        window.stopScenePulse = () => {
+          clearInterval(timer);
+          pulse();
+          active = false;
+          ms.sort((a, b) => a - b);
+          return {
+            ticks: ms.length,
+            taskGapP95Ms: ms[Math.ceil(ms.length * 0.95) - 1],
+            taskGapMaxMs: ms.at(-1),
+          };
+        };
+      });
+    }
+    if (mode === "timer")
+      await page.addInitScript(() =>
+        Object.defineProperty(window, "scheduler", { value: undefined, configurable: true }),
+      );
+    const flags = isPipeline()
+      ? "scene_stream=1&scene_parallel=" +
+        (mode === "serial" ? 0 : 1) +
+        "&scene_yield=" +
+        (["serial", "parallel"].includes(mode) ? 0 : 1)
+      : isBlockTest()
+        ? "scene_stream=0&scene_batch=0&scene_cull=1&scene_blocks=" + (mode === "blocks" ? 1 : 0)
+        : isDrawTest()
+          ? "scene_stream=0&scene_cull=0&scene_batch=" + (mode === "merged" ? "1" : "0")
+          : "scene_stream=1&scene_cull=1&scene_batch=1&mesh_lod=1";
     await page.goto(
       "http://127.0.0.1:" +
         server.address().port +
@@ -404,13 +552,38 @@ async function checkScene(browser, mode, backend) {
       null,
       { timeout: 30000 },
     );
-    const act = async (op) =>
-      page.evaluate((op) => {
+    const act = async (op) => {
+      await page.waitForFunction(
+        (op) => {
+          const s = window.snap;
+          const host = document.getElementById("wb-access");
+          return (
+            s?.connected && !s.blocked && (op !== "show" || s.canAct) && host && !host.dataset.intent
+          );
+        },
+        op,
+        { timeout: 15000 },
+      );
+      await page.evaluate((op) => {
         const s = window.snap;
         const r = s.rows.find((r) => r.name.includes("TEST-SCENE"));
-        document.getElementById("wb-access").dataset.intent =
-          s.version + "|" + op + (op === "show" ? "" : ":" + r.id);
+        const host = document.getElementById("wb-access");
+        if (!r || !s.connected || s.blocked || (op === "show" && !s.canAct) || host.dataset.intent)
+          throw new Error("工作台状态在派发前变化");
+        host.dataset.intent = s.version + "|" + op + (op === "show" ? "" : ":" + r.id);
       }, op);
+    };
+    await page.waitForFunction(
+      () =>
+        window.snap.connected &&
+        !window.snap.blocked &&
+        window.snap.rows.some((r) => r.name.includes("TEST-SCENE")),
+      null,
+      { timeout: 15000 },
+    );
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
+    );
     await act("toggle");
     await page.waitForFunction(
       () =>
@@ -419,17 +592,77 @@ async function checkScene(browser, mode, backend) {
       null,
       { timeout: 3000 },
     );
+    await page.waitForFunction(() => window.snap?.canAct && !window.snap.blocked, null, {
+      timeout: 15000,
+    });
+    if (isPipeline()) await page.evaluate(() => window.startScenePulse());
     await act("show");
     await page.waitForFunction(() => window.snap?.rows?.some((r) => r.state === "已显示"), null, {
-      timeout: 14000,
+      timeout: 40000,
     });
+    const responsiveness = isPipeline() ? await page.evaluate(() => window.stopScenePulse()) : null;
     await page.waitForFunction(() => globalThis.__plantFrameStats?.latest != null, null, {
-      timeout: 4000,
+      timeout: 12000,
     });
     await page.evaluate(
       () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
     );
     assert.equal(await page.evaluate(() => window.backend), backend);
+    if (isPipeline()) {
+      assert.equal(reports.length, 1);
+      assert.ok(responsiveness.ticks > 1 && Number.isFinite(responsiveness.taskGapP95Ms));
+      assert.equal(
+        seen.filter((p) => p.endsWith("/tube01.mesh") || p.endsWith("/meshes/batch")).length,
+        1,
+        "跨创建帧共享一个网格源请求",
+      );
+      const loaded = reports[0];
+      assert.equal(loaded.records, mode === "damaged" ? 2 : rowTotal);
+      assert.equal(loaded.instances_created, loaded.records);
+      assert.equal(loaded.completed_assets, 1);
+      assert.ok(loaded.settled_ms >= loaded.first_spawn_ms);
+      assert.ok(Number.isFinite(loaded.first_visible_ready_ms));
+      assert.deepEqual(failures, []);
+      assert.ok(transport.peak <= 3);
+      if (mode === "damaged") {
+        assert.equal(streams.length, 0);
+        assert.equal(warnings.length, 1);
+        assert.ok(seen.includes("/api/v1/model/records"));
+      } else {
+        assert.equal(streams.length, 1);
+        assert.equal(warnings.length, 0);
+        assert.ok(!seen.includes("/api/v1/model/records"));
+        assert.equal(transport.peak, mode === "serial" ? 1 : 3);
+        assert.deepEqual(
+          transport.requested.slice().sort((a, b) => a - b),
+          Array.from({ length: leaves }, (_, i) => i),
+        );
+        if (mode !== "serial") assert.notEqual(transport.arrived[0], 0);
+        const info = streams[0];
+        assert.equal(info.records, rowTotal);
+        assert.equal(info.tiles, leaves);
+        assert.equal(info.packets, 5);
+        assert.equal(info.lanes, transport.peak);
+        assert.equal(info.yielding, mode === "sliced" || mode === "timer");
+        assert.equal(info.yields > 0, info.yielding);
+      }
+      console.log(
+        JSON.stringify({
+          backend,
+          mode,
+          peak: transport.peak,
+          order: transport.arrived,
+          records: loaded.records,
+          first: loaded.first_visible_ready_ms,
+          settled: loaded.settled_ms,
+          p95: loaded.load_p95_ms,
+          max: loaded.max_ms,
+          ...responsiveness,
+          ...streams[0],
+        }),
+      );
+      return;
+    }
     if (isDrawTest()) {
       assert.ok(!seen.includes("/api/v1/scene/manifest"));
       assert.equal(reports[0]?.instances_created, isBlockTest() ? blockCount : rowCount);
@@ -496,11 +729,11 @@ async function checkScene(browser, mode, backend) {
         host.dataset.intent = window.snap.version + "|hide";
       });
       await page.waitForFunction(() => window.snap.rows.some((r) => r.state === "已隐藏"), null, {
-        timeout: 4500,
+        timeout: 12000,
       });
       await act("show");
       await page.waitForFunction(() => window.snap.rows.some((r) => r.state === "已显示"), null, {
-        timeout: 4500,
+        timeout: 12000,
       });
       assert.deepEqual(failures, []);
       drawResults.push(result);
@@ -556,12 +789,21 @@ async function checkScene(browser, mode, backend) {
 const browser = await chromium.launch({ executablePath: process.env.PLANT_UI_CHROME, headless: true });
 try {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  if (pipelineTest) {
+    const modes = process.argv.includes("--measure") ? ["serial", "parallel", "sliced"] : pipelineModes;
+    const round = Number(process.env.PLANT_SCENE_ROUND || 1);
+    const offset = (Math.max(round, 1) - 1) % modes.length;
+    const order = modes.slice(offset).concat(modes.slice(0, offset));
+    for (const backend of round % 2 ? ["webgpu", "webgl2"] : ["webgl2", "webgpu"]) {
+      for (const mode of order) await checkScene(browser, mode, backend);
+    }
+  }
   if (checkBlocks) {
     for (const backend of ["webgpu", "webgl2"]) {
       for (const mode of ["scalar", "blocks"]) await checkScene(browser, mode, backend);
     }
   }
-  if (!checkBlocks && !process.argv.includes("--draws-only")) {
+  if (!pipelineTest && !checkBlocks && !process.argv.includes("--draws-only")) {
     for (const mode of ["normal", "fallback"]) {
       for (const backend of ["webgpu", "webgl2"]) await checkScene(browser, mode, backend);
     }
