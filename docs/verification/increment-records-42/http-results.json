@@ -1,0 +1,262 @@
+{
+  "write": {
+    "archive": {
+      "pages": 1,
+      "limit": 100,
+      "rows": 3,
+      "first_ms": 315.54,
+      "max_ms": 315.54,
+      "p95_ms": 315.54,
+      "sha256": "400459db31e34ee75f2b52af5e08550dbd5fd33e98451756c75dfd548decdd6b"
+    },
+    "one_each": {
+      "pages": 3,
+      "limit": 1,
+      "rows": 3,
+      "first_ms": 15.24,
+      "max_ms": 15.24,
+      "p95_ms": 15.24,
+      "sha256": "400459db31e34ee75f2b52af5e08550dbd5fd33e98451756c75dfd548decdd6b"
+    },
+    "archive_filtered": {
+      "pages": 2,
+      "limit": 1,
+      "rows": 1,
+      "first_ms": 7.96,
+      "max_ms": 15.39,
+      "p95_ms": 15.39,
+      "sha256": "fd397a8a02e1dba4a78e7035bbedadc84b16d881c2f31be8ec3e9fdbba479772"
+    },
+    "rejected_fields": [
+      "name_contains",
+      "noun",
+      "change_type"
+    ],
+    "big_first_100_ms": 55.95,
+    "combo": {
+      "pages": 10,
+      "limit": 100,
+      "rows": 937,
+      "first_ms": 109.95,
+      "max_ms": 138.43,
+      "p95_ms": 138.43,
+      "sha256": "f5dd932a18ea6a7a83fe7ef3dc1c4cab230446832221b9ce4d35c855a0970091"
+    },
+    "combo_137": {
+      "pages": 7,
+      "limit": 137,
+      "rows": 937,
+      "first_ms": 129.88,
+      "max_ms": 171.96,
+      "p95_ms": 171.96,
+      "sha256": "f5dd932a18ea6a7a83fe7ef3dc1c4cab230446832221b9ce4d35c855a0970091"
+    },
+    "combo_257": {
+      "pages": 4,
+      "limit": 257,
+      "rows": 937,
+      "first_ms": 166.39,
+      "max_ms": 166.39,
+      "p95_ms": 166.39,
+      "sha256": "f5dd932a18ea6a7a83fe7ef3dc1c4cab230446832221b9ce4d35c855a0970091"
+    },
+    "unfiltered": {
+      "pages": 78,
+      "limit": 1000,
+      "rows": 77864,
+      "first_ms": 154.81,
+      "max_ms": 1082.83,
+      "p95_ms": 977.8,
+      "sha256": "aabdedc1d00af50c922df5c9731c6ec7f809d44562ec57577c646f9064b7fd67"
+    },
+    "match_independent_filter": true
+  },
+  "read": {
+    "archive": {
+      "pages": 1,
+      "limit": 100,
+      "rows": 3,
+      "first_ms": 41.0,
+      "max_ms": 41.0,
+      "p95_ms": 41.0,
+      "sha256": "400459db31e34ee75f2b52af5e08550dbd5fd33e98451756c75dfd548decdd6b"
+    },
+    "one_each": {
+      "pages": 3,
+      "limit": 1,
+      "rows": 3,
+      "first_ms": 11.09,
+      "max_ms": 19.1,
+      "p95_ms": 19.1,
+      "sha256": "400459db31e34ee75f2b52af5e08550dbd5fd33e98451756c75dfd548decdd6b"
+    },
+    "archive_filtered": {
+      "pages": 2,
+      "limit": 1,
+      "rows": 1,
+      "first_ms": 11.4,
+      "max_ms": 11.74,
+      "p95_ms": 11.74,
+      "sha256": "fd397a8a02e1dba4a78e7035bbedadc84b16d881c2f31be8ec3e9fdbba479772"
+    },
+    "rejected_fields": [
+      "name_contains",
+      "noun",
+      "change_type"
+    ],
+    "big_first_100_ms": 60.46,
+    "combo": {
+      "pages": 10,
+      "limit": 100,
+      "rows": 937,
+      "first_ms": 134.68,
+      "max_ms": 147.7,
+      "p95_ms": 147.7,
+      "sha256": "f5dd932a18ea6a7a83fe7ef3dc1c4cab230446832221b9ce4d35c855a0970091"
+    },
+    "combo_137": {
+      "pages": 7,
+      "limit": 137,
+      "rows": 937,
+      "first_ms": 146.56,
+      "max_ms": 146.56,
+      "p95_ms": 146.56,
+      "sha256": "f5dd932a18ea6a7a83fe7ef3dc1c4cab230446832221b9ce4d35c855a0970091"
+    },
+    "combo_257": {
+      "pages": 4,
+      "limit": 257,
+      "rows": 937,
+      "first_ms": 134.37,
+      "max_ms": 170.69,
+      "p95_ms": 170.69,
+      "sha256": "f5dd932a18ea6a7a83fe7ef3dc1c4cab230446832221b9ce4d35c855a0970091"
+    },
+    "unfiltered": {
+      "pages": 78,
+      "limit": 1000,
+      "rows": 77864,
+      "first_ms": 141.95,
+      "max_ms": 278.41,
+      "p95_ms": 256.37,
+      "sha256": "aabdedc1d00af50c922df5c9731c6ec7f809d44562ec57577c646f9064b7fd67"
+    },
+    "match_independent_filter": true
+  },
+  "browsers": [
+    {
+      "version": "d4fcae6a",
+      "renderer": "webgl2",
+      "wasm_sha256": "be099a79585b94d6e14fe333bf23a974625215c141da7d31354f1b74c47ca152",
+      "http_statuses": [
+        200,
+        200,
+        200
+      ],
+      "save_view_rows": [
+        3,
+        1
+      ]
+    },
+    {
+      "version": "da40f578",
+      "renderer": "webgl2",
+      "wasm_sha256": "be7c0e81bb29bf1bbffa18ff3fd7b74ba72d49c02f2689ac17c5cb4575859d7f",
+      "http_statuses": [
+        200,
+        200,
+        200
+      ],
+      "save_view_rows": [
+        3,
+        1
+      ]
+    },
+    {
+      "version": "d4fcae6a",
+      "renderer": "webgpu",
+      "wasm_sha256": "e661c0e72ce12b7e8a822df46616de19e92c21be9dcf29dc45d4a5b8c3003395",
+      "http_statuses": [
+        200,
+        200,
+        200
+      ],
+      "save_view_rows": [
+        3,
+        1
+      ]
+    },
+    {
+      "version": "da40f578",
+      "renderer": "webgpu",
+      "wasm_sha256": "b330681c780e9433bf5023df5ffc192a6b900446066007a47e4910dd657f975b",
+      "http_statuses": [
+        200,
+        200,
+        200
+      ],
+      "save_view_rows": [
+        3,
+        1
+      ]
+    }
+  ],
+  "webgl2_pagination": {
+    "rows_per_page": [
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      37
+    ],
+    "offsets": [
+      0,
+      100,
+      200,
+      300,
+      400,
+      500,
+      600,
+      700,
+      800,
+      900
+    ],
+    "last_continuation": null,
+    "sha256": "f5dd932a18ea6a7a83fe7ef3dc1c4cab230446832221b9ce4d35c855a0970091"
+  },
+  "webgpu_pagination": {
+    "rows_per_page": [
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      37
+    ],
+    "offsets": [
+      0,
+      100,
+      200,
+      300,
+      400,
+      500,
+      600,
+      700,
+      800,
+      900
+    ],
+    "last_continuation": null,
+    "sha256": "f5dd932a18ea6a7a83fe7ef3dc1c4cab230446832221b9ce4d35c855a0970091"
+  },
+  "backend_commit": "29bad66d34b01b99903ee9c0e920f8d0d72e16ff",
+  "scope": "本机隔离 HTTP，DB8000 归档 24 至 26，DB7997 只读副本 65 至 66。write 为回填期间的首轮，read 为数据库与 HTTP 服务重启后的复测。"
+}
