@@ -11,6 +11,8 @@ pub(super) struct LoadTracker {
     checks: HashSet<AssetId<Mesh>>,
     retryable: HashSet<String>,
     errors: HashSet<String>,
+    // 同一原型可能在多个创建帧中被再次命中。只在本轮首次准备成功时累计资产数。
+    completed: HashSet<AssetId<Mesh>>,
     costs: HashMap<AssetId<Mesh>, u64>,
     slice: usize,
     tick: u32,
@@ -93,6 +95,7 @@ impl LoadTracker {
         self.counters.visible_ready_at = None;
         self.retryable.clear();
         self.errors.clear();
+        self.completed.clear();
     }
 
     pub(super) fn pending_ids(&self) -> impl Iterator<Item = RefU64> + '_ {
@@ -228,7 +231,7 @@ pub(super) fn advance(
         };
         if let Some(bytes) = tracker.costs.remove(&id) {
             tracker.pending_bytes = tracker.pending_bytes.saturating_sub(bytes);
-            if error.is_none() {
+            if error.is_none() && tracker.completed.insert(id) {
                 tracker.counters.assets += 1;
             }
         }
@@ -452,5 +455,18 @@ mod tests {
         assert!(!p.finished());
         p.settled_at = Some(Instant::now());
         assert!(p.finished());
+    }
+
+    #[test]
+    fn repeated_asset_is_unique_until_next_load() {
+        let mut tracker = LoadTracker::default();
+        let id = AssetId::<Mesh>::default();
+        tracker.start_progress();
+        assert!(tracker.completed.insert(id));
+        assert!(!tracker.completed.insert(id));
+        tracker.start_progress();
+        assert!(tracker.completed.insert(id));
+        tracker.reset();
+        assert!(tracker.completed.is_empty());
     }
 }

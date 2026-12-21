@@ -4,6 +4,8 @@ use super::{
     ModelRecords, ModelRecordsPage, ModelRecordsRequest, model_capabilities, post_bytes, post_text,
 };
 use anyhow::{Result, anyhow, ensure};
+use futures::{StreamExt, stream::FuturesOrdered};
+use plant_ui_view3d::scene_decode::DecodeBudget;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -116,11 +118,12 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn decode(
+async fn decode_packet(
     bytes: &[u8],
     expected: &[(usize, usize)],
     seen: &mut HashSet<u32>,
     records: &mut Vec<(u32, plant_ui::ModelRecord)>,
+    budget: &mut DecodeBudget,
 ) -> Result<()> {
     ensure!(
         bytes.len() <= 32 * 1024 * 1024 && expected.len() <= 32,
@@ -141,6 +144,7 @@ fn decode(
                 serde_json::from_value(tile.read(0)?)?;
             ensure!(seen.insert(ordinal), "重复的场景记录");
             records.push((ordinal, model));
+            budget.record().await;
         }
         ensure!(tile.bytes.is_empty(), "分块包含多余数据");
     }
@@ -148,6 +152,50 @@ fn decode(
         r.take(4)? == b"PSCE" && r.bytes.is_empty(),
         "实例包尾不匹配"
     );
+    Ok(())
+}
+
+#[cfg(test)]
+fn decode(
+    bytes: &[u8],
+    expected: &[(usize, usize)],
+    seen: &mut HashSet<u32>,
+    records: &mut Vec<(u32, plant_ui::ModelRecord)>,
+) -> Result<()> {
+    use futures::FutureExt;
+    decode_packet(
+        bytes,
+        expected,
+        seen,
+        records,
+        &mut DecodeBudget::new(false),
+    )
+    .now_or_never()
+    .expect("同步解码测试")
+}
+
+/// 首叶单发，后面每包最多八叶。并发与串行对照使用相同的请求分组。
+fn windows(schedule: &[(usize, usize)]) -> impl Iterator<Item = &[(usize, usize)]> {
+    let (head, tail) = schedule.split_at(schedule.len().min(1));
+    std::iter::once(head)
+        .filter(|s| !s.is_empty())
+        .chain(tail.chunks(8))
+}
+
+/// 在候选快照内就地复原原查询顺序。每次交换至少归位一条记录。
+async fn restore_order<T>(rows: &mut [(u32, T)], budget: &mut DecodeBudget) -> Result<()> {
+    for i in 0..rows.len() {
+        while rows[i].0 as usize != i {
+            let next = rows[i].0 as usize;
+            ensure!(
+                next < rows.len() && rows[next].0 as usize != next,
+                "场景序号缺失或重复"
+            );
+            rows.swap(i, next);
+            budget.reorder().await;
+        }
+        budget.reorder().await;
+    }
     Ok(())
 }
 
@@ -216,6 +264,16 @@ fn leaves(nodes: &[Node]) -> Result<Vec<(usize, usize)>> {
         .collect())
 }
 
+async fn fetch_window(
+    base: String,
+    body: String,
+    length: usize,
+    timeout: Duration,
+) -> Result<(usize, Vec<u8>)> {
+    let payload = post_bytes(&base, "/api/v1/scene/instances/batch", body, timeout).await?;
+    Ok((length, payload))
+}
+
 pub(super) async fn collect(
     base: &str,
     req: &ModelRecordsRequest<'_>,
@@ -233,6 +291,7 @@ pub(super) async fn collect(
     );
     let schedule = leaves(&manifest.nodes)?;
     let mut bytes = text.len();
+    drop(text);
     let mut assets = manifest.assets;
     if manifest.lod_version != 1 || model_capabilities(base).mesh_batch_lod_version != Some(1) {
         for (_, coarse) in assets.values_mut() {
@@ -240,61 +299,102 @@ pub(super) async fn collect(
         }
     }
     plant_ui_view3d::scene_hints::remember(&assets);
+    drop(assets);
     let mut requests = 1;
     let mut records = vec![];
     let mut seen = HashSet::new();
     body.as_object_mut().unwrap().remove("generation_root");
     body["snapshot"] = json!(manifest.snapshot);
     let mut finished = 0;
-    // 首个叶单发，首批网格传输可以与其余叶并行。
-    let mut rest = schedule.as_slice();
-    let mut budget = plant_ui_view3d::PreviewBudget::default();
-    while !rest.is_empty() {
-        let n = if finished == 0 && preview.is_some() {
-            1
-        } else {
-            8.min(rest.len())
+    let mut preview_budget = plant_ui_view3d::PreviewBudget::default();
+    let lanes = if plant_ui_view3d::scene_hints::enabled("scene_parallel", true) {
+        3
+    } else {
+        1
+    };
+    let yielding =
+        cfg!(target_arch = "wasm32") && plant_ui_view3d::scene_hints::enabled("scene_yield", true);
+    let timing = plant_ui_view3d::scene_hints::enabled("load_timing", false);
+    let mut budget = DecodeBudget::new(yielding);
+    let total = manifest.nodes.first().map_or(0, |node| node.records);
+    records.reserve(total);
+    seen.reserve(total);
+    let started = web_time::Instant::now();
+    let mut first: Option<Duration> = None;
+    let mut max_packet = 0;
+    let mut instance_count = 0usize;
+    // 只有空出窗口才组装下一包。请求独立持有小型参数，丢弃队列即停止后续调度。
+    let mut pending = FuturesOrdered::new();
+    let mut chunks = windows(&schedule);
+    loop {
+        while pending.len() < lanes {
+            let Some(chunk) = chunks.next() else { break };
+            let mut query = body.clone();
+            query["tiles"] = json!(chunk.iter().map(|v| v.0).collect::<Vec<_>>());
+            pending.push_back(fetch_window(
+                base.to_owned(),
+                query.to_string(),
+                chunk.len(),
+                timeout,
+            ));
+        }
+        let Some(reply) = pending.next().await else {
+            break;
         };
-        let (chunk, tail) = rest.split_at(n);
-        rest = tail;
-        body["tiles"] = json!(chunk.iter().map(|v| v.0).collect::<Vec<_>>());
-        let payload = post_bytes(
-            base,
-            "/api/v1/scene/instances/batch",
-            body.to_string(),
-            timeout,
-        )
-        .await?;
+        let (length, payload) = reply?;
+        let chunk = &schedule[finished..finished + length];
+        let start = records.len();
+        max_packet = max_packet.max(payload.len());
         bytes += payload.len();
         requests += 1;
-        let start = records.len();
-        decode(&payload, chunk, &mut seen, &mut records)?;
-        let total = manifest.nodes[0].records;
-        ensure!(
-            records[start..].iter().all(|(i, _)| (*i as usize) < total),
-            "记录序号越界"
-        );
+        budget.begin();
+        decode_packet(&payload, chunk, &mut seen, &mut records, &mut budget).await?;
+        drop(payload);
+        for (ordinal, row) in &records[start..] {
+            ensure!((*ordinal as usize) < total, "记录序号越界");
+            instance_count = instance_count
+                .checked_add(row.insts.len())
+                .ok_or_else(|| anyhow!("实例数量溢出"))?;
+        }
         if let Some(send) = preview
-            && let Some(tile) = budget.stage(
+            && let Some(tile) = preview_budget.stage(
                 manifest.nodes[0].bounds,
-                records[start..].iter().map(|(_, r)| r),
+                records[start..].iter().map(|(_, row)| row),
             )
         {
             send(Some(tile));
         }
+        budget.end();
+        first.get_or_insert_with(|| started.elapsed());
         finished += chunk.len();
         progress(finished, schedule.len());
     }
     ensure!(
-        records.iter().all(|(i, _)| (*i as usize) < records.len()),
-        "记录序号越界"
+        records.len() == total && finished == schedule.len(),
+        "场景覆盖不完整"
     );
     ensure!(
-        records.iter().map(|(_, m)| m.insts.len()).sum::<usize>()
-            == manifest.nodes.first().map_or(0, |n| n.instances),
+        instance_count == manifest.nodes.first().map_or(0, |node| node.instances),
         "实例数量不一致"
     );
-    records.sort_unstable_by_key(|v| v.0);
+    drop(seen);
+    budget.begin();
+    restore_order(&mut records, &mut budget).await?;
+    budget.end();
+    if timing {
+        let report = json!({
+           "lanes":lanes,"tiles":finished,"packets":requests-1,"records":total,
+           "max_packet_bytes":max_packet,"yielding":yielding,"yields":budget.yields,
+           "first_packet_ms":first.map(|d|d.as_secs_f64()*1000.),
+           "stream_ms":started.elapsed().as_secs_f64()*1000.,
+           "decode_active_ms":budget.active.as_secs_f64()*1000.,
+           "max_slice_ms":budget.maximum.as_secs_f64()*1000.
+        });
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::info_1(&format!("[plant-stream] {report}").into());
+        #[cfg(not(target_arch = "wasm32"))]
+        eprintln!("[plant-stream] {report}");
+    }
     let origin = manifest.origin.scope();
     Ok(ModelRecords {
         records: records.into_iter().map(|x| x.1).collect(),
@@ -397,5 +497,44 @@ mod tests {
         );
         assert!(budget.stage([0.; 6], std::iter::once(&row)).is_some());
         assert!(budget.stage([0.; 6], std::iter::once(&row)).is_none());
+    }
+
+    #[test]
+    fn windows_cover_every_tile_once_without_truncating_large_sites() {
+        for n in [0, 1, 2, 3, 7, 8, 19, 512, 50001] {
+            let tiles: Vec<_> = (0..n).map(|i| (i, 1)).collect();
+            let schedule: Vec<_> = windows(&tiles).collect();
+            if n > 0 {
+                assert_eq!(schedule[0].len(), 1);
+            }
+            assert!(
+                schedule
+                    .iter()
+                    .all(|packet| !packet.is_empty() && packet.len() <= 8)
+            );
+            assert_eq!(schedule.concat(), tiles);
+        }
+    }
+    #[test]
+    fn reordering_keeps_coincident_instances_and_rejects_bad_permutations() {
+        use futures::FutureExt;
+        let mut budget = DecodeBudget::new(false);
+        let mut rows = [(4, "same"), (2, "b"), (1, "a"), (0, "same"), (3, "c")];
+        restore_order(&mut rows, &mut budget)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [(0, "same"), (1, "a"), (2, "b"), (3, "c"), (4, "same")]
+        );
+        for mut bad in [[(1, ()), (1, ())], [(0, ()), (3, ())], [(0, ()), (0, ())]] {
+            assert!(
+                restore_order(&mut bad, &mut budget)
+                    .now_or_never()
+                    .unwrap()
+                    .is_err()
+            );
+        }
     }
 }
