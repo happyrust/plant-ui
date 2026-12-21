@@ -11,8 +11,13 @@ MARKS = (
     "commands",
     "updated",
     "post",
+    "transformed",
+    "checkStart",
+    "checkEnd",
     "visible",
     "last",
+    "extractApplied",
+    "prepared",
     "opaque",
     "lastSubmit",
     "next",
@@ -57,6 +62,27 @@ def summarize(data, warm, count):
             spans.setdefault(tag, []).append(row[b] - row[a])
         spans.setdefault("submitCalls", []).append(row["submitMs"])
     timing = {k: distribution(v) for k, v in spans.items()}
+    from bisect import bisect_left
+
+    raf = [entry[1] for entry in cpu.get("animationFrames", [])]
+    if not all(math.isfinite(t) for t in raf) or raf != sorted(raf):
+        raise ValueError("Invalid animation callback timeline")
+    before, after = [], []
+    for row in rows:
+        i = bisect_left(raf, row["lastSubmit"])
+        if i < len(raf) and raf[i] <= row["next"]:
+            before.append(raf[i] - row["lastSubmit"])
+            after.append(row["next"] - raf[i])
+    delays = []
+    before_next = 0
+    for event in cpu.get("fences", []):
+        if event.get("failed") or "callback" not in event:
+            continue
+        idx = event["tick"] - warm
+        if not 0 <= idx < count:
+            raise ValueError("Completion sample outside the frame window")
+        delays.append(event["callback"] - event["submitted"])
+        before_next += int(event["callback"] <= rows[idx]["next"])
     loads = cpu.get("loads", [])
     costs = {}
     for a, b in [
@@ -74,6 +100,12 @@ def summarize(data, warm, count):
         "frames": count,
         "fps": 1000 * count / (stop - start),
         "timing": timing,
+        "callbackSamples": len(before),
+        "beforeAnimationCallback": distribution(before) if before else None,
+        "afterAnimationCallback": distribution(after) if after else None,
+        "completionSamples": len(delays),
+        "completionBeforeNextFrame": before_next,
+        "completionUpperMs": distribution(delays) if delays else None,
         "assets": len(loads),
         "assetTimes": costs,
         "longTasks": sum(start <= t < stop for t, d in cpu.get("events", [])),

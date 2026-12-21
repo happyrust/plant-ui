@@ -45,5 +45,42 @@ pub(super) fn install(app: &mut App) {
             PostUpdate,
             (|| mark("visible")).after(stats::collect_view_stats),
         )
+        .add_systems(
+            PostUpdate,
+            (|| mark("transformed"))
+                .after(TransformSystems::Propagate)
+                .before(VisibilitySystems::CalculateBounds)
+                .before(VisibilitySystems::VisibilityPropagate),
+        )
+        .add_systems(
+            PostUpdate,
+            (|| mark("checkStart"))
+                .after(render_gate::gate_viewport_render)
+                .after(VisibilitySystems::CalculateBounds)
+                .before(VisibilitySystems::CheckVisibility),
+        )
+        .add_systems(
+            PostUpdate,
+            (|| mark("checkEnd"))
+                .after(VisibilitySystems::CheckVisibility)
+                .before(VisibilitySystems::MarkNewlyHiddenEntitiesInvisible)
+                .before(scene_batches::filter_draws),
+        )
         .add_systems(Last, || mark("last"));
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render
+            .add_systems(
+                Render,
+                (|| mark("extractApplied"))
+                    .after(RenderSystems::ExtractCommands)
+                    .before(RenderSystems::PrepareAssets)
+                    .before(RenderSystems::CreateViews),
+            )
+            .add_systems(
+                Render,
+                (|| mark("prepared"))
+                    .after(RenderSystems::Prepare)
+                    .before(RenderSystems::Render),
+            );
+    }
 }

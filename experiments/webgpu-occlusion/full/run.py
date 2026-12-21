@@ -118,7 +118,10 @@ if __name__ == "__main__":
     for switch in ("scene_scheduling", "scene_blocks"):
         par.add_argument("--" + switch, type=int, choices=[0, 1], default=1)
     par.add_argument("--cpu_profile", type=int, choices=[0, 1], default=0)
+    par.add_argument("--queue_probe", type=int, choices=[0,1], default=0)
     args = vars(par.parse_args())
+    if args["queue_probe"] and not args["cpu_profile"]:
+        par.error("--queue_probe requires --cpu_profile 1")
     if args["cpu_profile"]:
         if args["backend"] != "webgpu":
             par.error("CPU profiling requires the WebGPU replay")

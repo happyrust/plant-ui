@@ -56,6 +56,23 @@ class Timing(unittest.TestCase):
         self.assertAlmostEqual(sum(t[k]["mean"] for k in ["app", "render", "gap"]), 20)
         self.assertEqual(t["submitCalls"]["mean"], 0.2)
 
+    def test_callback_and_queue_samples(self):
+        sample = fixture()
+        sample["cpu"]["animationFrames"] = [[0, 118], [1, 139], [2, 159], [3, 180]]
+        sample["cpu"]["fences"] = [
+            {"tick": 2, "submitted": 115, "callback": 118},
+            {"tick": 3, "submitted": 135, "callback": 150},
+            {"tick": 4, "submitted": 155, "failed": True},
+        ]
+        result = summarize(sample, 2, 4)
+        self.assertEqual(result["completionBeforeNextFrame"], 1)
+        self.assertEqual(result["completionSamples"], 2)
+        self.assertEqual(result["completionUpperMs"]["median"], 9)
+        self.assertEqual(result["callbackSamples"], 4)
+        sample["cpu"]["animationFrames"].reverse()
+        with self.assertRaises(ValueError):
+            summarize(sample, 2, 4)
+
     def test_bad_timeline(self):
         for key, value in [
             ("tick", 2),

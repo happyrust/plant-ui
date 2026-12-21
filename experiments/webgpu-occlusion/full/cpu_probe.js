@@ -13,6 +13,18 @@ export function installCpuProbe(target, warm, count) {
     const old = GPUQueue.prototype.submit;
     const buckets = { first: 0, opaque: 0 };
     const events = [];
+    const animationFrames = [];
+    let fencePending = false;
+    // Sparse, non-blocking completion probes. A promise callback is an upper
+    // bound on GPU completion. It can itself be delayed by the browser.
+    const fences = [];
+    const sampleCompletion = new URLSearchParams(location.search).get("queue_probe") === "1";
+    let rafId;
+    function onFrame(stamp) {
+        animationFrames.push([stamp, now()]);
+        rafId = requestAnimationFrame(onFrame);
+    }
+    rafId = requestAnimationFrame(onFrame);
     let observer;
     if (globalThis.PerformanceObserver?.supportedEntryTypes.includes("longtask")) {
         observer = new PerformanceObserver(list => {
@@ -54,6 +66,18 @@ export function installCpuProbe(target, warm, count) {
             current.submitMs += at - begin;
             current.submits++;
             current.lastSubmit = at;
+            const tick = globalThis.__plantTick;
+            if (sampleCompletion && !fencePending && tick >= warm && tick < end &&
+                (tick - warm) % 8 === 0 && current.opaque !== undefined) {
+                const sample = {tick, submitted: at};
+                fences.push(sample);
+                fencePending = true;
+                this.onSubmittedWorkDone().then(() => {
+                    sample.callback = now();
+                }, () => {
+                    sample.failed = true;
+                }).finally(() => { fencePending = false; });
+            }
         }
         return value;
     };
@@ -64,6 +88,7 @@ export function installCpuProbe(target, warm, count) {
             for (const e of observer.takeRecords()) events.push([e.startTime, e.duration]);
             observer.disconnect();
         }
-        target.cpu = { frames, loads, events, buckets, start, finish: now() };
+        cancelAnimationFrame(rafId);
+        target.cpu = { frames, loads, events, animationFrames, fences, buckets, start, finish: now() };
     };
 }
