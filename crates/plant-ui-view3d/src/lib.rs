@@ -48,6 +48,7 @@ use plant_ui::{
 
 pub mod e3d_look;
 mod look_materials;
+mod mesh_opt;
 pub mod model_lines;
 pub use model_lines::ModelLinesOp;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -198,7 +199,9 @@ impl Plugin for View3dPlugin {
         #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
         replay::install(app);
         embedded_asset!(app, "e3d_look/sgl_look.wesl");
-        app.init_resource::<ViewportResizeSync>()
+        app.insert_resource(mesh_opt::Options::startup())
+            .init_resource::<mesh_opt::Inventory>()
+            .init_resource::<ViewportResizeSync>()
             .init_resource::<WorldAxesEnabled>()
             .init_resource::<IndirectDrawing>()
             .init_resource::<render_gate::ViewportRenderGate>()
@@ -1532,29 +1535,7 @@ struct OrbitCamera {
     anim: Option<SnapAnim>,
 }
 
-#[derive(Default, TypePath)]
-struct MeshLoader;
-
-impl AssetLoader for MeshLoader {
-    type Asset = Mesh;
-    type Settings = ();
-    type Error = anyhow::Error;
-
-    async fn load(
-        &self,
-        reader: &mut dyn Reader,
-        _settings: &Self::Settings,
-        _load_context: &mut LoadContext<'_>,
-    ) -> Result<Self::Asset, Self::Error> {
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).await?;
-        Ok(PlantMesh::des_from_bytes(&bytes)?.gen_bevy_mesh())
-    }
-
-    fn extensions(&self) -> &[&str] {
-        &["mesh"]
-    }
-}
+use mesh_opt::MeshLoader;
 
 /// 离屏图的物理尺寸：逻辑尺寸 × 超采样倍数，再夹进设备的纹理边长上限（夹到了那一轴就不再是整数倍，
 /// egui 照样拉伸铺满，只是超采样打了折）。
