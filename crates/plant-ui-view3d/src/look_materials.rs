@@ -212,6 +212,7 @@ struct MaterialKey {
 /// 按外观缓存的模型材质句柄表。
 #[derive(Resource, Default)]
 pub(crate) struct LookMaterials {
+    merge_equivalent: bool,
     /// 表是按哪份外观建的；外观一变整表作废——光照常量、配色都可能变了，旧句柄没人引用就随资产回收。
     look: Option<ViewportLook>,
     /// 选中配色可以随偏好修改。缓存键包含最终颜色与材质状态，切换时沿用缓存。
@@ -222,6 +223,20 @@ pub(crate) struct LookMaterials {
 }
 
 impl LookMaterials {
+    pub(crate) fn enable_reuse(mut self,enabled:bool)->Self{self.merge_equivalent=enabled;self}
+    pub(crate) fn len(&self)->usize{self.standard.len()+self.sgl.len()}
+    pub(crate) fn duplicate_count(&self)->usize{
+        let standard=self.standard.keys().map(|k|(k.colour,k.line,!k.line&&k.state==MaterialState::Hover)).collect::<std::collections::HashSet<_>>();
+        let sgl=self.sgl.keys().map(|(k,sel)|(k.colour,*sel,Self::sgl_state(k.state))).collect::<std::collections::HashSet<_>>();
+        self.len()-standard.len()-sgl.len()
+    }
+    fn sgl_state(state:MaterialState)->MaterialState{
+        match state {
+            MaterialState::Ce|MaterialState::Highlight|MaterialState::Hover=>MaterialState::Highlight,
+            MaterialState::XRay|MaterialState::XraySelected=>MaterialState::XRay,
+            MaterialState::Base=>MaterialState::Base,
+        }
+    }
     pub(crate) fn with_palette(palette: SelectionPalette) -> Self {
         Self {
             palette,
@@ -334,7 +349,7 @@ impl LookMaterials {
         let key = MaterialKey {
             colour: colour.to_srgba().to_u8_array(),
             line,
-            state,
+            state:if self.merge_equivalent && (line || state!=MaterialState::Hover) {MaterialState::Base}else{state},
         };
         self.standard
             .entry(key)
@@ -364,7 +379,7 @@ impl LookMaterials {
         let key = MaterialKey {
             colour: [r, g, b, alpha],
             line: false,
-            state,
+            state:if self.merge_equivalent {Self::sgl_state(state)} else {state},
         };
         self.sgl
             .entry((key, selected))
@@ -990,5 +1005,17 @@ mod tests {
             first,
             "切回来也是重建，不缓存旧表"
         );
+    }
+}
+#[cfg(test)]
+mod reuse_tests{
+    use super::*;
+    #[test]
+    fn equivalent_shading_keeps_flat_and_tinted_groups_distinct(){
+        use MaterialState::*;
+        assert_eq!(LookMaterials::sgl_state(Ce),LookMaterials::sgl_state(Highlight));
+        assert_eq!(LookMaterials::sgl_state(XRay),LookMaterials::sgl_state(XraySelected));
+        assert_ne!(LookMaterials::sgl_state(Base),LookMaterials::sgl_state(Hover));
+        assert_ne!(LookMaterials::sgl_state(Hover),LookMaterials::sgl_state(XRay));
     }
 }

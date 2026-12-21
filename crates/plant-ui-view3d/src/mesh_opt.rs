@@ -263,6 +263,6 @@ mod tests {
         }
         println!("source vertex tuples {counts:?}");
         assert_eq!(counts.0, 13476);
-        assert!(counts.1 < counts.0);
+        assert_eq!(counts.1, 5548);
     }
 }

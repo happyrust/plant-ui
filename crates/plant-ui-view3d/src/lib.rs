@@ -47,6 +47,7 @@ use plant_ui::{
 };
 
 pub mod e3d_look;
+mod batch_stats;
 mod look_materials;
 mod mesh_opt;
 pub mod model_lines;
@@ -199,7 +200,8 @@ impl Plugin for View3dPlugin {
         #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
         replay::install(app);
         embedded_asset!(app, "e3d_look/sgl_look.wesl");
-        app.insert_resource(mesh_opt::Options::startup())
+        let options=mesh_opt::Options::startup();
+        app.insert_resource(options)
             .init_resource::<mesh_opt::Inventory>()
             .init_resource::<ViewportResizeSync>()
             .init_resource::<WorldAxesEnabled>()
@@ -208,7 +210,7 @@ impl Plugin for View3dPlugin {
             .init_resource::<render_gate::PipelinesPending>()
             .init_resource::<room_clip::RoomClip>()
             // 选中配色启动时读一次环境变量（`PLANT_UI_SELECTION_PALETTE`），进程内不变。
-            .insert_resource(LookMaterials::with_palette(SelectionPalette::from_env()))
+            .insert_resource(LookMaterials::with_palette(SelectionPalette::from_env()).enable_reuse(options.batches))
             // E3D 外观的实体材质（prepass 开、阴影关，见它的 `Material` 实现）。
             .add_plugins(MaterialPlugin::<SglLookMaterial>::default())
             // 边线 / 伪阴影后处理（阶段二）：只对挂了生效 `SglLookPost` 的视图跑。
@@ -285,6 +287,7 @@ impl Plugin for View3dPlugin {
                         .before(VisibilitySystems::CheckVisibility),
                     // 渲染统计（关着时进门就走）：排在可见性检查收口之后，数的是这一帧定下来的可见性；也排在闸门
                     // 之后，相机这一帧画不画已经定了。
+                    batch_stats::collect.after(stats::collect_view_stats),
                     stats::collect_view_stats
                         .after(render_gate::gate_viewport_render)
                         .after(VisibilitySystems::MarkNewlyHiddenEntitiesInvisible),

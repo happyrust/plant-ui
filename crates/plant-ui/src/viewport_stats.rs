@@ -74,6 +74,7 @@ pub struct FrameStats {
     pub frame_ms: f32,
     /// 这一窗里最长的一帧（毫秒）。平均数好看、这一格很大，就是有卡顿。
     pub longest_ms: f32,
+    pub p95_ms: f32,
     /// 这一窗里三维离屏相机真画了的帧，折成每秒。`0` = 三维这一窗里一直闲着（场景没变，不重画）。
     pub viewport_fps: f32,
 }
@@ -93,6 +94,22 @@ pub struct SceneStats {
     pub meshes: u64,
 }
 
+/// CPU-side inventory for loaded model assets. Native draw counts are only
+/// reported when an instrumented renderer supplies them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BatchStats {
+    pub source_vertices: u64,
+    pub vertices: u64,
+    pub indices: u64,
+    pub materials: u64,
+    pub groups: u64,
+    pub singletons: u64,
+    pub duplicate_meshes: u64,
+    pub duplicate_materials: u64,
+    pub main_draws: Option<u32>,
+    pub gpu_ms: Option<f32>,
+}
+
 /// 宿主交给绘制层的一份渲染统计。刚打开、还没量满一个窗口时只有显卡与渲染目标两样有数，其余是 `None`。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ViewportStats {
@@ -106,6 +123,7 @@ pub struct ViewportStats {
     pub target: [u32; 2],
     /// 超采样倍数：离屏图每条边是视口的几倍。1 = 不超采样。
     pub target_scale: u32,
+    pub batches: Option<BatchStats>,
 }
 
 /// 面板上的一行：左边的名字、右边的读数，悬停说清这一行数的是什么。
@@ -150,6 +168,21 @@ impl ViewportStats {
                     None => gpu.backend.clone(),
                 },
                 hint: detail,
+            });
+        }
+        if let Some(b)=&self.batches {
+            rows.push(StatRow {
+                label:"几何",
+                value:format!("顶点 {} → {} · 索引 {}", b.source_vertices,b.vertices,b.indices),
+                hint:format!("{} 种材质，{} 个网格与材质组合，其中 {} 个单实例。组合数为 CPU 估计。",b.materials,b.groups,b.singletons),
+            });
+            rows.push(StatRow{
+                label:"绘制",
+                value:format!("P95 {} · 主绘制 {} · GPU {}",
+                    self.frames.map_or_else(||"—".to_owned(),|x|format!("{:.1} ms",x.p95_ms)),
+                    b.main_draws.map_or_else(||"—".to_owned(),|x|x.to_string()),
+                    b.gpu_ms.map_or_else(||"—".to_owned(),|x|format!("{x:.2} ms"))),
+                hint:"主绘制统计不透明阶段的实际提交次数。未启用采样或设备不支持时显示 —。".to_owned(),
             });
         }
         if let Some(bytes) = self.gpu_memory_bytes {
@@ -293,6 +326,7 @@ mod tests {
                 fps: 59.84,
                 frame_ms: 16.71,
                 longest_ms: 21.26,
+                p95_ms: 21.26,
                 viewport_fps: 59.84,
             }),
             scene: Some(SceneStats {
@@ -304,6 +338,7 @@ mod tests {
             }),
             target: [2448, 1532],
             target_scale: 2,
+            batches: None,
         }
     }
 
@@ -357,6 +392,7 @@ mod tests {
         let rows = ViewportStats {
             target: [1200, 700],
             target_scale: 1,
+            batches: None,
             ..Default::default()
         }
         .rows();

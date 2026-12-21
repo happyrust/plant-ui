@@ -1555,6 +1555,7 @@ mod tests {
                 fps: 59.8,
                 frame_ms: 16.7,
                 longest_ms: 21.3,
+                p95_ms: 21.3,
                 viewport_fps: 59.8,
             }),
             scene: Some(SceneStats {
@@ -1566,6 +1567,7 @@ mod tests {
             }),
             target: [2448, 1532],
             target_scale: 2,
+            batches: None,
         }
     }
 
