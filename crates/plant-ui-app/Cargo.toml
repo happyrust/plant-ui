@@ -8,6 +8,7 @@ edition.workspace = true
 default = ["webgl2"]
 webgl2 = ["bevy/webgl2"]
 webgpu = ["bevy/webgpu", "dep:wgpu"]
+viewport-bench = ["plant-ui-view3d/viewport-bench"]
 # `--look-demo` / `?look_demo=1` 的演示厂：debug 构建总带着，release 构建要它时开这个。
 look-demo = ["plant-ui-view3d/look-demo"]
 

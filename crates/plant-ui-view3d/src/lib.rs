@@ -54,6 +54,8 @@ pub use model_lines::ModelLinesOp;
 mod mesh_fetch;
 pub mod mesh_source;
 mod render_gate;
+#[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+mod replay;
 mod room_clip;
 mod selection_outline;
 mod stats;
@@ -193,6 +195,8 @@ fn parse_indirect_draw_flag(value: Option<&str>) -> bool {
 
 impl Plugin for View3dPlugin {
     fn build(&self, app: &mut bevy::prelude::App) {
+        #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+        replay::install(app);
         embedded_asset!(app, "e3d_look/sgl_look.wesl");
         app.init_resource::<ViewportResizeSync>()
             .init_resource::<WorldAxesEnabled>()
