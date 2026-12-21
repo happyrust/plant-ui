@@ -235,6 +235,7 @@ pub(crate) fn collect_view_stats(
     mut scratch: Local<StatsScratch>,
     cameras: Query<(&Camera, &VisibleEntities), With<ViewportRenderCamera>>,
     instances: Query<&Mesh3d, With<ModelMesh>>,
+    proxies: Query<&super::scene_batches::PresentationBatch>,
     meshes: Res<Assets<Mesh>>,
     device: Option<Res<RenderDevice>>,
 ) {
@@ -274,10 +275,18 @@ pub(crate) fn collect_view_stats(
             .iter()
             .next()
             .map_or(&[], |(_, visible)| visible.get(TypeId::of::<Mesh3d>()));
+        // 展开代理的来源，保持屏幕统计与工程实例数同一口径。
+        let originals = in_view.iter().flat_map(|id| {
+            proxies
+                .get(*id)
+                .ok()
+                .into_iter()
+                .flat_map(|p| p.sources.iter().map(|v| v.0))
+        });
         let scene = count_scene(
             instances.iter().map(|mesh| mesh.0.id()),
             instances
-                .iter_many(in_view)
+                .iter_many(in_view.iter().copied().chain(originals))
                 .flatten()
                 .map(|mesh| mesh.0.id()),
             &meshes,

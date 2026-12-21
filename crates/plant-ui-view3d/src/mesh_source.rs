@@ -13,6 +13,13 @@
 
 /// 资产路径里的源名——`meshes://24381_46952.mesh` 里的 `meshes`。
 pub const SOURCE_NAME: &str = "meshes";
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+pub enum BatchResult {
+    Found(Vec<u8>),
+    Missing,
+    Fallback,
+}
 
 /// 一个网格实例的资产路径。两端都经 `meshes` 源：桌面端读可换根的本地目录，浏览器端
 /// 向站点资产根底下的 `meshes/` 取。
@@ -270,7 +277,8 @@ mod web {
         })
     }
 
-    type BatchRead = fn(&str, &str) -> std::pin::Pin<Box<dyn Future<Output = Option<Vec<u8>>>>>;
+    use super::BatchResult;
+    type BatchRead = fn(&str, &str, bool) -> std::pin::Pin<Box<dyn Future<Output = BatchResult>>>;
 
     struct WebMeshReader {
         base: Arc<str>,
@@ -281,18 +289,23 @@ mod web {
 
     impl AssetReader for WebMeshReader {
         async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
-            let url = if path.parent() == Some(Path::new(super::LOD_DIR)) {
-                let key = path
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| AssetReaderError::NotFound(path.to_owned()))?;
+            let lod = path.parent() == Some(Path::new(super::LOD_DIR));
+            let key = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if lod || path.parent() == Some(Path::new("")) {
+                match (self.batch_read)(&self.base, key, lod).await {
+                    BatchResult::Found(bytes) => return Ok(VecReader::new(bytes)),
+                    BatchResult::Missing => {
+                        return Err(AssetReaderError::NotFound(path.to_path_buf()));
+                    }
+                    BatchResult::Fallback => {}
+                }
+            }
+            let url = if lod {
                 super::coarse_url(&self.base, key, &(self.service)())
             } else {
-                if let Some(name) = path.to_str().and_then(|name| name.strip_suffix(".mesh"))
-                    && let Some(bytes) = (self.batch_read)(&self.base, name).await
-                {
-                    return Ok(VecReader::new(bytes));
-                }
                 format!("{}/{}", self.base, path.to_string_lossy())
             };
             match self.fetcher.fetch(&url).await {

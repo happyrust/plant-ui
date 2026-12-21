@@ -672,6 +672,8 @@ pub enum Evt {
         u64,
         Vec<(RefU64, anyhow::Result<crate::model_update_api::ModelRecords>)>,
     ),
+    /// 提前显示的首批空间块，撤销时传 None。只有 ModelScope 能提交正式记录。
+    SceneTile(u64, RefU64, Option<plant_ui_view3d::ScenePreview>),
     /// 范围查询进度。多目标服务查询按协议批次汇报，组装完毕再交付模型。
     ModelScopeProgress {
         epoch: u64,
@@ -902,11 +904,44 @@ pub enum Evt {
 }
 
 pub struct Bridge {
+    pub scene_stop: SceneStop,
     pub req: mpsc::Sender<Req>,
     pub evt: mpsc::Receiver<Evt>,
     /// 给数据线程之外的生产者用（现在只有那条 WebSocket）。UI 每帧只认一个收端，
     /// 长连接自己另开一条 channel 的话就得在 `pump_events` 里再轮询一次。
     pub evt_tx: mpsc::Sender<Evt>,
+}
+
+/// 停止当前代次的显示读取，不影响后台更新任务或之后的显示。
+#[derive(Default, Clone)]
+pub struct SceneStop(std::sync::Arc<std::sync::Mutex<StopState>>);
+#[derive(Default)]
+struct StopState {
+    before: u64,
+    active: Option<(u64, futures::future::AbortHandle)>,
+}
+impl SceneStop {
+    pub fn cancel_before(&self, next: u64) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.before = next;
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|(epoch, _)| *epoch < next)
+            && let Some((_, handle)) = state.active.take()
+        {
+            handle.abort();
+        }
+    }
+    fn register(&self, epoch: u64) -> Option<futures::future::AbortRegistration> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if epoch < state.before {
+            return None;
+        }
+        let (handle, registration) = futures::future::AbortHandle::new_pair();
+        state.active = Some((epoch, handle));
+        Some(registration)
+    }
 }
 
 enum ModelLoad {
@@ -1128,6 +1163,7 @@ async fn room_volume_records(
     let loaded = face
         .model_instances(
             &ModelInstancesReq {
+                preview: None,
                 roots: &[room],
                 scope_roots: &[room],
                 split_sites: &[],
@@ -2349,6 +2385,8 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
     let evt_tx_out = evt_tx.clone();
     let face = Arc::new(ReadFace::new(kind));
     let model_face = Arc::clone(&face);
+    let scene_stop = SceneStop::default();
+    let stop = scene_stop.clone();
     let model_evt_tx = evt_tx.clone();
     let model_ctx = ctx.clone();
     let model_worker = move |mut task_ctx: bevy_wasm_tasks::TaskContext| async move {
@@ -2391,6 +2429,7 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
                             let result = model_face
                                 .model_instances(
                                     &ModelInstancesReq {
+                                        preview: None,
                                         roots: &roots,
                                         scope_roots: &scope_roots,
                                         split_sites: &split_sites,
@@ -2454,7 +2493,17 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
                                         model_ctx.request_repaint();
                                     }
                                 };
-                                let results = service.model_scopes(chunk, identity, &mut progress).await;
+                                let Some(registration) = stop.register(epoch) else {
+                                    break;
+                                };
+                                let Ok(results) = futures::future::Abortable::new(
+                                    service.model_scopes(chunk, identity, &mut progress),
+                                    registration,
+                                )
+                                .await
+                                else {
+                                    break;
+                                };
                                 let batch = chunk.iter().copied().zip(results).collect();
                                 if model_evt_tx.send(Evt::ModelScopeBatch(epoch, batch)).is_err() {
                                     return;
@@ -2487,9 +2536,19 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
                             // 按祖先回答（ADR-086）。不持锁、不写模型库；查空就是空。
                             let progress_tx = model_evt_tx.clone();
                             let progress_ctx = model_ctx.clone();
-                            let result = model_face
-                                .model_instances(
+                            let Some(registration) = stop.register(epoch) else {
+                                break;
+                            };
+                            let tx = model_evt_tx.clone();
+                            let ctx = model_ctx.clone();
+                            let publish = move |tile| {
+                                let _ = tx.send(Evt::SceneTile(epoch, target, tile));
+                                ctx.request_repaint();
+                            };
+                            let Ok(result) = futures::future::Abortable::new(
+                                model_face.model_instances(
                                     &ModelInstancesReq {
+                                        preview: Some(&publish),
                                         roots: &[target],
                                         scope_roots: &[target],
                                         split_sites: split,
@@ -2509,8 +2568,13 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
                                         });
                                         progress_ctx.request_repaint();
                                     },
-                                )
-                                .await;
+                                ),
+                                registration,
+                            )
+                            .await
+                            else {
+                                break;
+                            };
                             let _ = model_evt_tx.send(Evt::ModelScopeProgress {
                                 epoch,
                                 target,
@@ -2667,6 +2731,7 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
         tasks.spawn_tokio(worker);
     }
     Bridge {
+        scene_stop,
         req: req_tx,
         evt: evt_rx,
         evt_tx: evt_tx_out,
@@ -3650,5 +3715,20 @@ mod tests {
             production.contains("SpoolGeometry(RefU64, anyhow::Result<Vec<RefU64>>),"),
             "Evt 变体必须是「refno + 几何集结果」"
         );
+    }
+}
+
+#[cfg(test)]
+mod scene_stop_tests {
+    #[test]
+    fn cancels_only_old_reads_and_rejects_stale_jobs() {
+        let stop = super::SceneStop::default();
+        let reg = stop.register(7).unwrap();
+        stop.cancel_before(8);
+        let job = futures::future::Abortable::new(std::future::pending::<()>(), reg);
+        use futures::FutureExt;
+        assert!(job.now_or_never().unwrap().is_err());
+        assert!(stop.register(7).is_none());
+        assert!(stop.register(8).is_some());
     }
 }

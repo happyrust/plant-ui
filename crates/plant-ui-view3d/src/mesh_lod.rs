@@ -43,6 +43,7 @@ pub(super) struct DisplayMeshes {
     keys: HashMap<AssetId<Mesh>, String>,
     loading: HashSet<AssetId<Mesh>>,
     last: Option<(Mat4, f32)>,
+    selection: HashSet<plant_ui::RefU64>,
     #[cfg(not(target_arch = "wasm32"))]
     directory: std::path::PathBuf,
 }
@@ -219,6 +220,7 @@ pub(super) fn select(
     changes: Query<(), (With<DisplayMesh>, Changes)>,
     mut removed: RemovedComponents<DisplayMesh>,
     mut events: MessageReader<AssetEvent<Mesh>>,
+    owners: Query<&super::ModelMesh>,
     mut models: Models,
 ) {
     let removed = removed.read().count() > 0;
@@ -229,7 +231,10 @@ pub(super) fn select(
             source_changed = true;
         }
     }
-    let enabled = view.look.mesh_lod && !clip.needs_exact_meshes() && !holes.needs_exact_meshes();
+    let enabled = view.look.mesh_lod
+        && !view.load_tracker.measuring
+        && !clip.needs_exact_meshes()
+        && !holes.needs_exact_meshes();
     #[cfg(not(target_arch = "wasm32"))]
     let changed_source = enabled && cache.directory != mesh_source::mesh_dir();
     #[cfg(target_arch = "wasm32")]
@@ -258,7 +263,12 @@ pub(super) fn select(
         view.size.y as f32 / view.pixels_per_point.max(0.01),
     );
     let arrived = cache.poll(&assets, &meshes);
-    if cache.last == Some(frame) && !removed && !source_changed && changes.is_empty() {
+    if cache.last == Some(frame)
+        && cache.selection == view.selected
+        && !removed
+        && !source_changed
+        && changes.is_empty()
+    {
         for key in arrived {
             for entity in cache.waiting.remove(&key).unwrap_or_default() {
                 if let Ok((_, mut state, mut mesh, _, visible, Some(bounds))) =
@@ -282,6 +292,7 @@ pub(super) fn select(
         return;
     }
     cache.last = Some(frame);
+    cache.selection.clone_from(&view.selected);
     let mut retained = HashSet::new();
     cache.queue.clear();
     cache.waiting.clear();
@@ -302,7 +313,11 @@ pub(super) fn select(
         let Some(bounds) = aabb else {
             continue;
         };
-        let want = visible.get()
+        let selected = owners.get(entity).is_ok_and(|model| {
+            view.selected.contains(&model.refno) || view.selected.contains(&model.owner)
+        });
+        let want = !selected
+            && visible.get()
             && projected(frame.0, frame.1, transform, bounds)
                 .is_some_and(|px| level(state.coarse, px));
         if !want {
@@ -562,5 +577,57 @@ mod tests {
                 .contains(&fine.id())
         );
         assert_eq!(app.world().get::<Mesh3d>(entity).unwrap().0.id(), fine.id());
+    }
+}
+
+/// An optional preview may arrive before its precise source. It never participates
+/// in completion, editing or picking.
+#[derive(Component)]
+pub(super) struct Preview(pub Handle<Mesh>);
+
+pub(super) fn preview(
+    mut commands: Commands,
+    view: Res<View3d>,
+    clip: Res<RoomClip>,
+    holes: Res<HolePreview>,
+    assets: Res<AssetServer>,
+    meshes: Res<Assets<Mesh>>,
+    mut query: Query<(
+        Entity,
+        &Preview,
+        &super::ModelMesh,
+        &mut DisplayMesh,
+        &mut Mesh3d,
+    )>,
+) {
+    let exact = view.load_tracker.measuring
+        || !view.look.mesh_lod
+        || !view.room_clip_ops.is_empty()
+        || !view.virtual_hole_ops.is_empty()
+        || clip.needs_exact_meshes()
+        || holes.needs_exact_meshes();
+    for (entity, preview, model, mut display, mut mesh) in &mut query {
+        let source = display.original.id();
+        if exact
+            || view.selected.contains(&model.refno)
+            || view.selected.contains(&model.owner)
+            || meshes.contains(source)
+            || matches!(assets.get_load_state(source), Some(LoadState::Failed(_)))
+            || matches!(
+                assets.get_load_state(preview.0.id()),
+                Some(LoadState::Failed(_))
+            )
+        {
+            if mesh.0.id() == preview.0.id() {
+                restore(&mut commands, entity, &mut display, &mut mesh);
+            }
+            commands.entity(entity).remove::<Preview>();
+        } else if mesh.0.id() == source && meshes.contains(preview.0.id()) {
+            mesh.0 = preview.0.clone();
+            display.coarse = true;
+            commands
+                .entity(entity)
+                .insert(SimplifiedMesh(display.original.clone()));
+        }
     }
 }
