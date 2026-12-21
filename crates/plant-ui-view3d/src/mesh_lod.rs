@@ -21,6 +21,45 @@ use levels::{Level, Mode};
 
 type Job = (AssetId<Mesh>, Level);
 
+#[derive(Clone, Copy, Debug)]
+struct ZoomBand {
+    low: f32,
+    high: f32,
+}
+
+impl Default for ZoomBand {
+    fn default() -> Self {
+        Self {
+            low: 0.,
+            high: f32::INFINITY,
+        }
+    }
+}
+
+impl ZoomBand {
+    fn include(&mut self, mode: Mode, level: Level, pixels: f32, scale: f32, active: bool) {
+        if !pixels.is_finite() || pixels <= 0. || !scale.is_finite() || scale <= 0. {
+            self.high = 0.;
+            return;
+        }
+        let (lower, upper) = match (mode, level) {
+            (Mode::Auto, Level::Full) => (102., f32::INFINITY),
+            (Mode::Auto, Level::One) => (25.5, 138.),
+            (Mode::Auto, Level::Two) => (0., 34.5),
+            // 旧版只有已显示的低模才沿用退出阈值。等待上传时仍按进入阈值选档。
+            (Mode::Scene, Level::One) => (0., if active { LEAVE } else { ENTER }),
+            (Mode::Scene, _) => (ENTER, f32::INFINITY),
+            (Mode::Fixed(_), _) => return,
+        };
+        self.low = self.low.max(lower * (scale / pixels));
+        self.high = self.high.min(upper * (scale / pixels));
+    }
+
+    fn contains(self, scale: f32) -> bool {
+        scale.is_finite() && scale > self.low * 1.00001 && scale < self.high * 0.99999
+    }
+}
+
 #[derive(Clone, Copy)]
 struct MeshFacts {
     triangles: u64,
@@ -60,11 +99,13 @@ pub(super) struct DisplayMeshes {
     generate: VecDeque<Job>,
     // None 表示本次源版本无法生成，无需在下一次相机移动时重试。
     ready: HashMap<Job, Option<Proxy>>,
+    pending_upload: HashSet<Job>,
     bounds: HashMap<AssetId<Mesh>, Aabb>,
     facts: HashMap<AssetId<Mesh>, MeshFacts>,
     keys: HashMap<AssetId<Mesh>, String>,
     loading: HashSet<AssetId<Mesh>>,
     last: Option<(Mat4, f32)>,
+    band: Option<ZoomBand>,
     preview_changed: bool,
     selection: HashSet<plant_ui::RefU64>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -142,6 +183,14 @@ fn valid_key(key: &str) -> bool {
 }
 
 impl DisplayMeshes {
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "viewport-bench")))]
+    pub(super) fn busy(&self) -> bool {
+        !self.queue.is_empty()
+            || !self.loading.is_empty()
+            || !self.generate.is_empty()
+            || !self.pending_upload.is_empty()
+    }
+
     pub(super) fn enabled(&self, legacy: bool) -> bool {
         self.mode.enabled(legacy)
     }
@@ -245,6 +294,34 @@ impl DisplayMeshes {
         }
     }
 
+    fn invalidate_proxies(
+        &mut self,
+        changed: &HashSet<AssetId<Mesh>>,
+        meshes: &Assets<Mesh>,
+    ) -> bool {
+        if changed.is_empty() {
+            return false;
+        }
+        // 缓存由原网格和档位索引。副本自身的变更需要按句柄反查，重新校验包围盒和上传回执。
+        let before = self.ready.len();
+        self.ready.retain(|_, proxy| {
+            !proxy
+                .as_ref()
+                .is_some_and(|p| changed.contains(&p.handle.id()))
+        });
+        let mut invalid = before != self.ready.len();
+        self.requested.retain(|source, handle| {
+            if changed.contains(&handle.id()) && !meshes.contains(handle.id()) {
+                self.loading.remove(source);
+                self.failed.insert(*source);
+                invalid = true;
+                return false;
+            }
+            true
+        });
+        invalid
+    }
+
     fn invalidate(&mut self, id: AssetId<Mesh>, meshes: &Assets<Mesh>) {
         self.facts.remove(&id);
         self.bounds.remove(&id);
@@ -253,6 +330,7 @@ impl DisplayMeshes {
         self.loading.remove(&id);
         for level in [Level::One, Level::Two] {
             self.ready.remove(&(id, level));
+            self.pending_upload.remove(&(id, level));
         }
         // 源内容已被替换，原路径的旧副本也不可再用。
         if let Some(fine) = meshes.get(id)
@@ -318,18 +396,22 @@ pub(super) fn select(
     mut cache: ResMut<DisplayMeshes>,
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
+    uploads: Option<Res<super::scene_upload::Uploads>>,
     mut access: ParamSet<(Query<(), (With<DisplayMesh>, Changes)>, Models)>,
     mut removed: RemovedComponents<DisplayMesh>,
     mut events: MessageReader<AssetEvent<Mesh>>,
     #[cfg(target_arch = "wasm32")] options: Option<Res<super::mesh_opt::Options>>,
     owners: Query<&super::ModelMesh>,
 ) {
-    let unchanged = cache.last.is_some() && access.p0().is_empty();
+    let unchanged =
+        cache.last.is_some() && cache.mode.enabled(view.look.mesh_lod) && access.p0().is_empty();
     let mut models = access.p1();
     let removed = removed.read().count() > 0;
     let mut source_changed = false;
+    let mut changed = HashSet::new();
     for event in events.read() {
         if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = event {
+            changed.insert(*id);
             if cache.facts.contains_key(id)
                 || cache.bounds.contains_key(id)
                 || cache.requested.contains_key(id)
@@ -344,6 +426,7 @@ pub(super) fn select(
             }
         }
     }
+    source_changed |= cache.invalidate_proxies(&changed, &meshes);
     let enabled = cache.mode.enabled(view.look.mesh_lod)
         && !view.load_tracker.measuring
         && !clip.needs_exact_meshes()
@@ -372,7 +455,7 @@ pub(super) fn select(
         }
         if !enabled {
             #[cfg(target_arch = "wasm32")]
-            if options.as_ref().is_some_and(|o| o.diagnostics) {
+            if options.as_ref().is_some_and(|o| o.diagnostics) && !view.has_pending_scene() {
                 report(&mut models, &meshes);
             }
             return;
@@ -387,36 +470,42 @@ pub(super) fn select(
         view.size.y as f32 / view.pixels_per_point.max(0.01),
     );
     let arrived = cache.poll(&assets, &meshes);
-    let signature = if frame.0.row(3) == Vec4::W {
-        let mut signature = Mat4::IDENTITY;
-        signature.y_axis.y = frame.0.row(1).truncate().length();
-        (signature, frame.1)
-    } else {
-        frame
+    let ortho = frame.0.row(3) == Vec4::W;
+    let scale = frame.0.row(1).truncate().length() * frame.1;
+    let unchanged_projection = match (cache.band, ortho) {
+        (Some(band), true) => band.contains(scale),
+        _ => cache.last == Some(frame),
     };
     let rescan = std::mem::take(&mut cache.preview_changed)
-        || cache.last != Some(signature)
+        || cache.last.is_none()
+        || !unchanged_projection
         || cache.selection != view.selected
         || removed
         || source_changed
         || !unchanged;
+    let prepared = |id| {
+        uploads
+            .as_deref()
+            .is_none_or(|u| !changed.contains(&id) && u.prepared(id))
+    };
     let mut completed = Vec::new();
     if rescan {
-        cache.last = Some(signature);
+        cache.last = Some(frame);
+        let mut band = ZoomBand::default();
         cache.selection.clone_from(&view.selected);
         let mut retained = HashSet::new();
         cache.queue.clear();
         cache.waiting.clear();
+        cache.pending_upload.clear();
         cache.generate.clear();
         for (entity, mut state, mut mesh, transform, visible, aabb) in &mut models {
             let id = state.original.id();
             if removed {
                 retained.insert(id);
             }
-            if state
-                .active
-                .is_some_and(|(_, handle)| handle != mesh.0.id())
-            {
+            if state.active.is_some_and(|(_, handle)| {
+                handle != mesh.0.id() || changed.contains(&id) || changed.contains(&handle)
+            }) {
                 restore(&mut commands, entity, &mut state, &mut mesh);
             }
             if state.active.is_none() && mesh.0.id() != id {
@@ -462,6 +551,9 @@ pub(super) fn select(
             };
             let want = pixels.map(|px| cache.mode.choose(px, previous));
             let job = (id, want.unwrap_or(Level::Full));
+            if ortho && let Some(px) = pixels {
+                band.include(cache.mode, job.1, px, scale, previous == Some(Level::One));
+            }
             if job.1 != Level::Full && !cache.ready.contains_key(&job) {
                 let first = !cache.waiting.contains_key(&job);
                 cache.waiting.entry(job).or_default().push(entity);
@@ -483,6 +575,17 @@ pub(super) fn select(
             }) {
                 continue;
             }
+            if cache
+                .ready
+                .get(&job)
+                .and_then(Option::as_ref)
+                .is_some_and(|proxy| !prepared(proxy.handle.id()))
+            {
+                cache.pending_upload.insert(job);
+                cache.waiting.entry(job).or_default().push(entity);
+                state.previous = want;
+                continue;
+            }
             if let Some(Some(proxy)) = cache.ready.get(&job)
                 && meshes.contains(proxy.handle.id())
             {
@@ -494,6 +597,7 @@ pub(super) fn select(
                 state.previous = want;
             }
         }
+        cache.band = ortho.then_some(band);
         if removed {
             cache.keys.retain(|id, _| retained.contains(id));
             cache.bounds.retain(|id, _| retained.contains(id));
@@ -504,6 +608,19 @@ pub(super) fn select(
             cache.ready.retain(|(id, _), _| retained.contains(id));
         }
     } else {
+        let mut pending = std::mem::take(&mut cache.pending_upload);
+        pending.retain(|job| {
+            let Some(Some(proxy)) = cache.ready.get(job) else {
+                return false;
+            };
+            if prepared(proxy.handle.id()) {
+                completed.push(*job);
+                false
+            } else {
+                true
+            }
+        });
+        cache.pending_upload = pending;
         for id in arrived {
             let job = (id, Level::One);
             if cache.waiting.contains_key(&job) {
@@ -530,6 +647,16 @@ pub(super) fn select(
     }
     // 相机静止时只处理本帧有副本到达的实体。
     for job in &completed {
+        // 收到渲染世界的网格上传回执后再切换 Mesh3d。
+        if cache
+            .ready
+            .get(job)
+            .and_then(Option::as_ref)
+            .is_some_and(|proxy| !prepared(proxy.handle.id()))
+        {
+            cache.pending_upload.insert(*job);
+            continue;
+        }
         let waiting = cache.waiting.remove(job).unwrap_or_default();
         let Some(Some(proxy)) = cache.ready.get(job) else {
             continue;
@@ -954,6 +1081,182 @@ mod tests {
     }
 
     #[test]
+    fn coarse_geometry_is_not_used_until_its_upload_is_acknowledged() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        let (mut app, entity, fine, coarse) = scene();
+        app.init_resource::<crate::scene_upload::Uploads>();
+        app.update();
+        assert_eq!(app.world().get::<Mesh3d>(entity).unwrap().0.id(), fine.id());
+        assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+        app.world_mut()
+            .resource_mut::<crate::scene_upload::Uploads>()
+            .prepared
+            .insert(coarse.id());
+        app.update();
+        assert_eq!(
+            app.world().get::<Mesh3d>(entity).unwrap().0.id(),
+            coarse.id()
+        );
+        assert_eq!(
+            app.world().get::<SimplifiedMesh>(entity).unwrap().0.id(),
+            fine.id()
+        );
+    }
+
+    #[test]
+    fn removing_a_proxy_cancels_its_upload_and_restores_the_original() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        for uploaded in [false, true] {
+            let (mut app, entity, fine, coarse) = scene();
+            app.init_resource::<crate::scene_upload::Uploads>();
+            if uploaded {
+                app.world_mut()
+                    .resource_mut::<crate::scene_upload::Uploads>()
+                    .prepared
+                    .insert(coarse.id());
+            }
+            app.update();
+            assert_eq!(
+                shown(&app, entity),
+                if uploaded { coarse.id() } else { fine.id() }
+            );
+            assert_eq!(app.world().resource::<DisplayMeshes>().busy(), !uploaded);
+            app.world_mut()
+                .resource_mut::<Assets<Mesh>>()
+                .remove(coarse.id());
+            app.update();
+            app.update();
+            assert!(!app.world().resource::<DisplayMeshes>().busy());
+            assert_eq!(shown(&app, entity), fine.id());
+            assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+            assert!(app.world().get::<NoAutoAabb>(entity).is_none());
+        }
+    }
+
+    #[test]
+    fn modified_proxy_waits_for_a_new_upload_and_refreshes_bounds() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        let (mut app, entity, fine, coarse) = scene();
+        app.init_resource::<crate::scene_upload::Uploads>();
+        app.world_mut()
+            .resource_mut::<crate::scene_upload::Uploads>()
+            .prepared
+            .insert(coarse.id());
+        app.update();
+        assert_eq!(shown(&app, entity), coarse.id());
+        *app.world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .get_mut(&coarse)
+            .unwrap() = Mesh::from(Cuboid::new(8., 1., 1.));
+        app.world_mut()
+            .resource_mut::<crate::scene_upload::Uploads>()
+            .prepared
+            .remove(&coarse.id());
+        app.update();
+        app.update();
+        assert_eq!(shown(&app, entity), fine.id());
+        assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+        app.world_mut()
+            .resource_mut::<crate::scene_upload::Uploads>()
+            .prepared
+            .insert(coarse.id());
+        app.update();
+        assert_eq!(shown(&app, entity), coarse.id());
+        assert_eq!(app.world().get::<Aabb>(entity).unwrap().half_extents.x, 4.);
+        assert_eq!(
+            app.world().get::<SimplifiedMesh>(entity).unwrap().0.id(),
+            fine.id()
+        );
+    }
+
+    #[test]
+    fn pending_scene_proxy_does_not_acquire_hysteresis_before_install() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        let (mut app, entity, fine, coarse) = scene();
+        app.init_resource::<crate::scene_upload::Uploads>();
+        let radius = app
+            .world()
+            .get::<Aabb>(entity)
+            .unwrap()
+            .half_extents
+            .length();
+        let zoom = |app: &mut App, pixels: f32| {
+            let r = 800. * radius / pixels;
+            app.world_mut().resource_mut::<View3d>().clip_from_world =
+                bevy::math::proj::orthographic(-r, r, -r, r, 0.01, 1000.);
+            app.update();
+        };
+        zoom(&mut app, 47.);
+        assert!(app.world().resource::<DisplayMeshes>().busy());
+        zoom(&mut app, 52.);
+        assert!(!app.world().resource::<DisplayMeshes>().busy());
+        app.world_mut()
+            .resource_mut::<crate::scene_upload::Uploads>()
+            .prepared
+            .insert(coarse.id());
+        app.update();
+        assert_eq!(shown(&app, entity), fine.id());
+        zoom(&mut app, 47.);
+        assert_eq!(shown(&app, entity), coarse.id());
+        zoom(&mut app, 52.);
+        assert_eq!(shown(&app, entity), coarse.id());
+        zoom(&mut app, 56.);
+        assert_eq!(shown(&app, entity), fine.id());
+    }
+
+    #[test]
+    fn replacing_an_active_source_waits_for_the_new_local_proxy() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        let (mut app, entity, fine, _) = scene();
+        app.world_mut().resource_mut::<DisplayMeshes>().mode = Mode::Fixed(Level::Two);
+        app.update();
+        let old = shown(&app, entity);
+        assert_ne!(old, fine.id());
+        app.init_resource::<crate::scene_upload::Uploads>();
+        app.world_mut()
+            .resource_mut::<crate::scene_upload::Uploads>()
+            .prepared
+            .insert(old);
+        *app.world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .get_mut(&fine)
+            .unwrap() = Sphere::new(2.).mesh().uv(32, 24);
+        app.update();
+        app.update();
+        assert_eq!(shown(&app, entity), fine.id());
+        assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+        assert!(app.world().resource::<DisplayMeshes>().busy());
+    }
+
+    #[test]
+    fn scale_range_only_skips_zoom_that_keeps_every_instance_in_its_current_level() {
+        for mode in [Mode::Scene, Mode::Auto, Mode::Fixed(Level::Two)] {
+            for pixels in [8., 23., 29., 30., 31., 46., 80., 120., 131., 400.] {
+                let previous = mode.choose(pixels, None);
+                let mut band = ZoomBand::default();
+                band.include(mode, previous, pixels, 2., true);
+                for step in 1..=800 {
+                    let scale = step as f32 / 100.;
+                    if band.contains(scale) {
+                        assert_eq!(mode.choose(pixels * scale / 2., Some(previous)), previous);
+                    }
+                }
+            }
+        }
+        let mut band = ZoomBand::default();
+        band.include(Mode::Auto, Level::Full, 120., 1., true);
+        band.include(Mode::Auto, Level::Two, 30., 1., true);
+        assert!(band.contains(1.));
+        assert!(!band.contains(0.8));
+        assert!(!band.contains(1.2));
+    }
+
+    #[test]
     fn same_size_copy_cannot_replace_the_original() {
         #[cfg(not(target_arch = "wasm32"))]
         let _root = crate::mesh_source::tests::root_guard();
@@ -980,6 +1283,7 @@ pub(super) struct Preview(pub Handle<Mesh>);
 
 pub(super) fn preview(
     mut commands: Commands,
+    uploads: Option<Res<super::scene_upload::Uploads>>,
     view: Res<View3d>,
     clip: Res<RoomClip>,
     holes: Res<HolePreview>,
@@ -1024,7 +1328,19 @@ pub(super) fn preview(
                 restore(&mut commands, entity, &mut display, &mut mesh);
             }
             commands.entity(entity).remove::<Preview>();
-        } else if mesh.0.id() == source && meshes.contains(preview.0.id()) {
+        } else if mesh.0.id() == preview.0.id()
+            && (!meshes.contains(preview.0.id())
+                || uploads
+                    .as_deref()
+                    .is_some_and(|u| !u.prepared(preview.0.id())))
+        {
+            restore(&mut commands, entity, &mut display, &mut mesh);
+        } else if mesh.0.id() == source
+            && meshes.contains(preview.0.id())
+            && uploads
+                .as_deref()
+                .is_none_or(|u| u.prepared(preview.0.id()))
+        {
             mesh.0 = preview.0.clone();
             display.active = Some((Level::One, preview.0.id()));
             display.previous = None;

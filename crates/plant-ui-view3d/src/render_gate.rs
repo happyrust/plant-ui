@@ -124,7 +124,7 @@ pub(crate) struct SceneChanges<'w, 's> {
 impl SceneChanges<'_, '_> {
     fn any(&mut self) -> bool {
         // 全部求值、不短路：读取器都要读空。
-        let mut changed = !self.entities.is_empty() || !self.cameras.is_empty();
+        let mut changed = !self.cameras.is_empty() || !self.entities.is_empty();
         changed |= self.uploads.as_ref().is_some_and(|u| !u.arrived.is_empty());
         // 最后一帧交互可能早于降级期结束。强制重画以恢复暂缓的细小构件。
         changed |= self.batches.as_ref().is_some_and(|b| b.redraw);

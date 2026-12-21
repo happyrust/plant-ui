@@ -223,18 +223,44 @@ pub(crate) struct LookMaterials {
 }
 
 impl LookMaterials {
-    pub(crate) fn enable_reuse(mut self,enabled:bool)->Self{self.merge_equivalent=enabled;self}
-    pub(crate) fn len(&self)->usize{self.standard.len()+self.sgl.len()}
-    pub(crate) fn duplicate_count(&self)->usize{
-        let standard=self.standard.keys().map(|k|(k.colour,k.line,!k.line&&k.state==MaterialState::Hover)).collect::<std::collections::HashSet<_>>();
-        let sgl=self.sgl.keys().map(|(k,sel)|(k.colour,*sel,Self::sgl_state(k.state))).collect::<std::collections::HashSet<_>>();
-        self.len()-standard.len()-sgl.len()
+    pub(crate) fn depth_ids(
+        &self,
+        ids: &mut std::collections::HashSet<bevy::asset::UntypedAssetId>,
+    ) {
+        ids.extend(
+            self.standard
+                .iter()
+                .filter(|(k, _)| !k.line && k.colour[3] == 255)
+                .map(|(_, handle)| handle.id().untyped()),
+        );
     }
-    fn sgl_state(state:MaterialState)->MaterialState{
+    pub(crate) fn enable_reuse(mut self, enabled: bool) -> Self {
+        self.merge_equivalent = enabled;
+        self
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.standard.len() + self.sgl.len()
+    }
+    pub(crate) fn duplicate_count(&self) -> usize {
+        let standard = self
+            .standard
+            .keys()
+            .map(|k| (k.colour, k.line, !k.line && k.state == MaterialState::Hover))
+            .collect::<std::collections::HashSet<_>>();
+        let sgl = self
+            .sgl
+            .keys()
+            .map(|(k, sel)| (k.colour, *sel, Self::sgl_state(k.state)))
+            .collect::<std::collections::HashSet<_>>();
+        self.len() - standard.len() - sgl.len()
+    }
+    fn sgl_state(state: MaterialState) -> MaterialState {
         match state {
-            MaterialState::Ce|MaterialState::Highlight|MaterialState::Hover=>MaterialState::Highlight,
-            MaterialState::XRay|MaterialState::XraySelected=>MaterialState::XRay,
-            MaterialState::Base=>MaterialState::Base,
+            MaterialState::Ce | MaterialState::Highlight | MaterialState::Hover => {
+                MaterialState::Highlight
+            }
+            MaterialState::XRay | MaterialState::XraySelected => MaterialState::XRay,
+            MaterialState::Base => MaterialState::Base,
         }
     }
     pub(crate) fn with_palette(palette: SelectionPalette) -> Self {
@@ -349,7 +375,11 @@ impl LookMaterials {
         let key = MaterialKey {
             colour: colour.to_srgba().to_u8_array(),
             line,
-            state:if self.merge_equivalent && (line || state!=MaterialState::Hover) {MaterialState::Base}else{state},
+            state: if self.merge_equivalent && (line || state != MaterialState::Hover) {
+                MaterialState::Base
+            } else {
+                state
+            },
         };
         self.standard
             .entry(key)
@@ -379,7 +409,11 @@ impl LookMaterials {
         let key = MaterialKey {
             colour: [r, g, b, alpha],
             line: false,
-            state:if self.merge_equivalent {Self::sgl_state(state)} else {state},
+            state: if self.merge_equivalent {
+                Self::sgl_state(state)
+            } else {
+                state
+            },
         };
         self.sgl
             .entry((key, selected))
@@ -1008,14 +1042,26 @@ mod tests {
     }
 }
 #[cfg(test)]
-mod reuse_tests{
+mod reuse_tests {
     use super::*;
     #[test]
-    fn equivalent_shading_keeps_flat_and_tinted_groups_distinct(){
+    fn equivalent_shading_keeps_flat_and_tinted_groups_distinct() {
         use MaterialState::*;
-        assert_eq!(LookMaterials::sgl_state(Ce),LookMaterials::sgl_state(Highlight));
-        assert_eq!(LookMaterials::sgl_state(XRay),LookMaterials::sgl_state(XraySelected));
-        assert_ne!(LookMaterials::sgl_state(Base),LookMaterials::sgl_state(Hover));
-        assert_ne!(LookMaterials::sgl_state(Hover),LookMaterials::sgl_state(XRay));
+        assert_eq!(
+            LookMaterials::sgl_state(Ce),
+            LookMaterials::sgl_state(Highlight)
+        );
+        assert_eq!(
+            LookMaterials::sgl_state(XRay),
+            LookMaterials::sgl_state(XraySelected)
+        );
+        assert_ne!(
+            LookMaterials::sgl_state(Base),
+            LookMaterials::sgl_state(Hover)
+        );
+        assert_ne!(
+            LookMaterials::sgl_state(Hover),
+            LookMaterials::sgl_state(XRay)
+        );
     }
 }

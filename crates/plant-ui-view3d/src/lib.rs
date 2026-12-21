@@ -50,6 +50,7 @@ pub mod e3d_look;
 mod batch_stats;
 mod look_materials;
 mod mesh_opt;
+mod occlusion;
 mod scene_load;
 mod scene_preview;
 pub use scene_preview::{PreviewBudget, ScenePreview};
@@ -222,6 +223,7 @@ impl Plugin for View3dPlugin {
             ));
         }
         let options = mesh_opt::Options::startup();
+        occlusion::install(app, options);
         app.insert_resource(options)
             .init_resource::<mesh_opt::Inventory>()
             .init_resource::<ViewportResizeSync>()
@@ -498,6 +500,7 @@ pub struct View3d {
     retired_resize: VecDeque<RetiredResize>,
     picked: Option<plant_ui::vm::PickResult>,
     pub pick_revision: u64,
+    geometry_epoch: u64,
     selected: HashSet<RefU64>,
     /// 主选中 = 宿主 `Selection::primary()`（最后一次点中的那一个），E3D 口径的 CE：E3D 外观下
     /// 它染 CE yellow，其余选中染 highlight white；PBR 外观下两者同色。总在 `selected` 里。
@@ -736,6 +739,7 @@ impl View3d {
                 | ModelAction::Isolate { .. }
                 | ModelAction::ExitIsolate
         ) {
+            self.geometry_epoch = self.geometry_epoch.wrapping_add(1);
             self.pick_revision = self.pick_revision.wrapping_add(1);
         }
         if let ModelAction::Unload { refnos } = &action {
@@ -1800,6 +1804,7 @@ fn setup(
         retired_resize: VecDeque::new(),
         picked: None,
         pick_revision: 0,
+        geometry_epoch: 0,
         clip_from_world: Mat4::IDENTITY,
         selected: HashSet::new(),
         primary: None,
@@ -1872,7 +1877,9 @@ fn setup(
         ViewportRenderCamera,
     ));
     // GPU 间接绘制的逃生口（见 `IndirectDrawing`）：挂了 `NoIndirectDrawing` 这个视图就退到直接绘制。
-    if !indirect.0 {
+    let force_direct = cfg!(all(target_arch = "wasm32", feature = "viewport-bench"))
+        && scene_hints::enabled("force_direct", false);
+    if !indirect.0 || force_direct {
         view_camera.insert(NoIndirectDrawing);
     }
     // 选中描边的遮罩相机挂成主相机的子实体；它的两张图只跟视口的屏幕分辨率走，与主相机的超采样倍数无关。
@@ -2547,6 +2554,7 @@ fn forget_model_state(view: &mut View3d, removed: &HashSet<RefU64>) {
 #[allow(clippy::too_many_arguments)]
 fn load_models(
     mut commands: Commands,
+    options: Option<Res<mesh_opt::Options>>,
     mut view: ResMut<View3d>,
     mut orbit: ResMut<OrbitCamera>,
     mut camera: Query<(&mut Transform, &mut Projection), With<ViewCamera>>,
@@ -2586,6 +2594,7 @@ fn load_models(
         return;
     };
     view.pick_revision = view.pick_revision.wrapping_add(1);
+    view.geometry_epoch = view.geometry_epoch.wrapping_add(1);
     let replace = batch.clears_scene();
     let stale = batch.take_stale();
     if !stale.is_empty() {
@@ -2654,6 +2663,9 @@ fn load_models(
     let batch_limit = view.load_tracker.allowance(view.interacting());
     let mut rest = models;
     let models = scene_load::take_slice(&mut rest, batch_limit);
+    let track_occluders = options
+        .as_deref()
+        .is_some_and(|o| o.occlusion == occlusion::Mode::Auto && o.timestamps);
     if !rest.is_empty() {
         view.pending_models.push_front(ModelBatch::Continue(rest));
     }
@@ -2706,6 +2718,7 @@ fn load_models(
     let mut spawned: Vec<(RefU64, bool, usize, usize)> = Vec::new();
     commands.entity(scene).with_children(|scene| {
         for record in models {
+            let candidate = track_occluders && occlusion::is_candidate(&record);
             let ModelRecord { model, tube } = record;
             let refno = model.refno.refno();
             let owner = model.owner.refno();
@@ -2733,6 +2746,9 @@ fn load_models(
             let tube_record = model.generic.eq_ignore_ascii_case("TUBI");
             let straight_component = room_clip::is_straight_component(&model.generic);
             let mut root = scene.spawn((model.world_trans, visibility, ModelRoot { refno, owner }));
+            if candidate {
+                root.insert(occlusion::Occluder);
+            }
             // 带身份的直段根挂上身份：房间树的逐段眼睛按它点名（ADR-0033 阶段四）。
             if let Some(segment) = tube {
                 root.insert(TubeSegmentRoot(segment));
@@ -4063,6 +4079,7 @@ pub(crate) fn blank_view() -> View3d {
         retired_resize: VecDeque::new(),
         picked: None,
         pick_revision: 0,
+        geometry_epoch: 0,
         clip_from_world: Mat4::IDENTITY,
         selected: HashSet::new(),
         primary: None,

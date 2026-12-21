@@ -29,6 +29,7 @@ def run_browser(site, root, query, timeout, exe=None):
     root.mkdir(parents=True, exist_ok=True)
     token = secrets.token_hex(16)
     reply = queue.Queue()
+    log_lock = threading.Lock()
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
@@ -48,7 +49,8 @@ def run_browser(site, root, query, timeout, exe=None):
             reply.put(obj)
 
         def log_message(self, fmt, *args):
-            with (root / "http.log").open("a", encoding="utf-8") as f:
+            # Windows can lose concurrent appends from separate file handles.
+            with log_lock, (root / "http.log").open("a", encoding="utf-8") as f:
                 print(fmt % args, file=f)
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:

@@ -6,6 +6,8 @@ use std::sync::Mutex;
 #[derive(Clone, Copy, Resource, Default)]
 pub(crate) struct Options {
     pub dedup: bool,
+    pub occlusion: occlusion::Mode,
+    pub timestamps: bool,
     pub batches: bool,
     pub diagnostics: bool,
 }
@@ -22,6 +24,8 @@ impl Options {
         };
         Self {
             dedup: param("mesh_opt") == Some("dedup"),
+            occlusion: occlusion::Mode::from_value(param("gpu_occlusion")),
+            timestamps: param("gpu") != Some("0"),
             batches: param("batch_opt") == Some("1"),
             diagnostics: param("batch_stats") == Some("1"),
         }

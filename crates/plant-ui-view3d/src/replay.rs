@@ -18,14 +18,58 @@ struct Replay {
     total: u32,
     expected: Vec<RefU64>,
     interact: bool,
+    stable_frames: u32,
 }
 pub(super) fn install(app: &mut App) {
     if get("__plantRecords").is_string() {
         app.init_resource::<Replay>()
             .add_systems(PreUpdate, begin)
-            .add_systems(PostUpdate, drive.before(TransformSystems::Propagate));
+            // Set projection and pose in Update. PostUpdate computes the camera
+            // matrix, frustum, headlight and visibility from this same pose.
+            .add_systems(Update, drive.after(animate_snap).before(update_grid))
+            .add_systems(PostUpdate, check_display.after(mesh_lod::select))
+            .add_systems(PostUpdate, observe_view.after(scene_batches::filter_draws));
     }
 }
+// The initial camera can settle before a closer view requests another proxy.
+// Refuse to time that first visit, including a pending upload on the last sample.
+fn check_display(s: Res<Replay>, display: Res<mesh_lod::DisplayMeshes>) {
+    // drive advances the counter before transform propagation and LOD selection.
+    if s.active && s.tick > s.warm && s.tick <= s.warm + s.frames && display.busy() {
+        publish(
+            "__plantError",
+            format!("LOD pending at measured frame {}", s.tick - s.warm - 1),
+        );
+    }
+}
+
+// Count only the 3D camera list. The UI camera can see model entities too.
+fn observe_view(
+    s: Res<Replay>,
+    camera: Query<(&Camera, &bevy::camera::visibility::VisibleEntities), With<ViewCamera>>,
+    mut samples: Local<Vec<u32>>,
+) {
+    if !s.active || s.tick <= s.warm || s.tick > s.warm + s.frames {
+        return;
+    }
+    let Ok((camera, visible)) = camera.single() else {
+        publish("__plantError", "missing replay camera");
+        return;
+    };
+    let count = visible.get(std::any::TypeId::of::<Mesh3d>()).len();
+    if !camera.is_active {
+        publish("__plantError", "inactive replay camera");
+        return;
+    }
+    samples.push(count as u32);
+    if s.tick == s.warm + s.frames {
+        publish(
+            "__plantVisible",
+            js_sys::Uint32Array::from(samples.as_slice()),
+        );
+    }
+}
+
 fn begin(mut s: ResMut<Replay>, mut v: ResMut<View3d>) {
     if s.loaded {
         return;
@@ -65,6 +109,7 @@ fn drive(
     mut v: ResMut<View3d>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<ViewCamera>>,
     pending: Res<render_gate::PipelinesPending>,
+    display: Res<mesh_lod::DisplayMeshes>,
 ) {
     if !s.loaded || s.total == 0 || v.has_pending_scene() {
         return;
@@ -81,7 +126,12 @@ fn drive(
     };
     if !s.active {
         // Readiness includes the renderer's L0 upload receipt for every source.
-        if pending.get() || !v.precise_ready(&s.expected) {
+        if pending.get() || display.busy() || !v.precise_ready(&s.expected) {
+            s.stable_frames = 0;
+            return;
+        }
+        s.stable_frames += 1;
+        if s.stable_frames < 4 {
             return;
         }
         s.active = true;

@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$Root,
     [ValidateSet('webgpu','webgl2')][string]$Backend='webgpu',
     [string]$Label='build',
+    [switch]$Backport,
     [switch]$NoBench
 )
 $ErrorActionPreference='Stop'
@@ -58,6 +59,13 @@ if(!$NoBench){$features+=',viewport-bench'}
 Push-Location -LiteralPath $session
 try {
     if((wasm-bindgen --version) -ne 'wasm-bindgen 0.2.130'){throw 'Bindgen version mismatch'}
+    if ($Backport) {
+        if($Backend -ne 'webgpu'){throw 'Backport is only for WebGPU'}
+        $overlay=Join-Path $session 'patched'
+        python.exe -B "$PSScriptRoot\backport.py" $overlay
+        if($LASTEXITCODE -ne 0){throw 'Prepare Bevy backport failed'}
+        $repo=Join-Path $overlay 'plant-ui'
+    }
     forge build --offline --locked --manifest-path "$repo\Cargo.toml" --target wasm32-unknown-unknown --release --no-default-features --features $features -p rs-plant --bin rs-plant --target-dir "$Root\target" -j 6
     if($LASTEXITCODE -ne 0){throw 'Forge build failed'}
     wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir "$Root\$Label\pkg" --out-name "rs-plant-$Backend" "$Root\target\wasm32-unknown-unknown\release\rs-plant.wasm"
