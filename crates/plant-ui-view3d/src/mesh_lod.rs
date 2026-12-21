@@ -21,6 +21,12 @@ use levels::{Level, Mode};
 
 type Job = (AssetId<Mesh>, Level);
 
+#[derive(Clone, Copy)]
+struct MeshFacts {
+    triangles: u64,
+    bounds: Aabb,
+}
+
 #[derive(Component)]
 pub(super) struct DisplayMesh {
     original: Handle<Mesh>,
@@ -55,6 +61,7 @@ pub(super) struct DisplayMeshes {
     // None 表示本次源版本无法生成，无需在下一次相机移动时重试。
     ready: HashMap<Job, Option<Proxy>>,
     bounds: HashMap<AssetId<Mesh>, Aabb>,
+    facts: HashMap<AssetId<Mesh>, MeshFacts>,
     keys: HashMap<AssetId<Mesh>, String>,
     loading: HashSet<AssetId<Mesh>>,
     last: Option<(Mat4, f32)>,
@@ -78,6 +85,11 @@ fn projected(clip: Mat4, height: f32, transform: &GlobalTransform, bounds: &Aabb
         .length();
     let x = clip.row(0).truncate().length() * radius;
     let y = clip.row(1).truncate().length() * radius;
+    if clip.row(3).truncate() == Vec3::ZERO && center.w > 0. && center.is_finite() && height > 0. {
+        // Orthographic motion does not change the projected diameter. Keep the
+        // current proxy when outside the frustum instead of moving archetypes.
+        return Some(height * y / center.w);
+    }
     let w = clip.row(3).truncate().length() * radius;
     let z = clip.row(2).truncate().length() * radius;
     if height <= 0.
@@ -234,6 +246,7 @@ impl DisplayMeshes {
     }
 
     fn invalidate(&mut self, id: AssetId<Mesh>, meshes: &Assets<Mesh>) {
+        self.facts.remove(&id);
         self.bounds.remove(&id);
         self.requested.remove(&id);
         self.failed.remove(&id);
@@ -311,13 +324,14 @@ pub(super) fn select(
     #[cfg(target_arch = "wasm32")] options: Option<Res<super::mesh_opt::Options>>,
     owners: Query<&super::ModelMesh>,
 ) {
-    let unchanged = access.p0().is_empty();
+    let unchanged = cache.last.is_some() && access.p0().is_empty();
     let mut models = access.p1();
     let removed = removed.read().count() > 0;
     let mut source_changed = false;
     for event in events.read() {
         if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = event {
-            if cache.bounds.contains_key(id)
+            if cache.facts.contains_key(id)
+                || cache.bounds.contains_key(id)
                 || cache.requested.contains_key(id)
                 || cache.failed.contains(id)
                 || [Level::One, Level::Two].into_iter().any(|level| {
@@ -373,15 +387,22 @@ pub(super) fn select(
         view.size.y as f32 / view.pixels_per_point.max(0.01),
     );
     let arrived = cache.poll(&assets, &meshes);
+    let signature = if frame.0.row(3) == Vec4::W {
+        let mut signature = Mat4::IDENTITY;
+        signature.y_axis.y = frame.0.row(1).truncate().length();
+        (signature, frame.1)
+    } else {
+        frame
+    };
     let rescan = std::mem::take(&mut cache.preview_changed)
-        || cache.last != Some(frame)
+        || cache.last != Some(signature)
         || cache.selection != view.selected
         || removed
         || source_changed
         || !unchanged;
     let mut completed = Vec::new();
     if rescan {
-        cache.last = Some(frame);
+        cache.last = Some(signature);
         cache.selection.clone_from(&view.selected);
         let mut retained = HashSet::new();
         cache.queue.clear();
@@ -408,15 +429,29 @@ pub(super) fn select(
                 }
                 continue;
             };
-            let selected = owners.get(entity).is_ok_and(|model| {
-                view.selected.contains(&model.refno) || view.selected.contains(&model.owner)
-            });
-            let pixels = if visible.get() && !selected && triangle_count(fine) >= MIN_TRIANGLES {
-                cache
-                    .bounds
-                    .get(&id)
-                    .or(aabb)
-                    .and_then(|bounds| projected(frame.0, frame.1, transform, bounds))
+            let facts = match cache.facts.get(&id).copied() {
+                Some(facts) => facts,
+                None => {
+                    let Some(bounds) = fine.get_aabb().or(aabb.copied()) else {
+                        continue;
+                    };
+                    let facts = MeshFacts {
+                        triangles: triangle_count(fine),
+                        bounds,
+                    };
+                    cache.facts.insert(id, facts);
+                    facts
+                }
+            };
+            if facts.triangles < MIN_TRIANGLES && state.active.is_none() {
+                continue;
+            }
+            let selected = !view.selected.is_empty()
+                && owners.get(entity).is_ok_and(|model| {
+                    view.selected.contains(&model.refno) || view.selected.contains(&model.owner)
+                });
+            let pixels = if visible.get() && !selected && facts.triangles >= MIN_TRIANGLES {
+                projected(frame.0, frame.1, transform, &facts.bounds)
             } else {
                 None
             };
@@ -437,6 +472,17 @@ pub(super) fn select(
                     }
                 }
             }
+            if state.active.is_some_and(|(current, handle)| {
+                current == job.1
+                    && mesh.0.id() == handle
+                    && cache
+                        .ready
+                        .get(&job)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|p| p.handle.id() == handle)
+            }) {
+                continue;
+            }
             if let Some(Some(proxy)) = cache.ready.get(&job)
                 && meshes.contains(proxy.handle.id())
             {
@@ -444,11 +490,14 @@ pub(super) fn select(
             } else if state.active.is_some() {
                 restore(&mut commands, entity, &mut state, &mut mesh);
             }
-            state.previous = want;
+            if state.previous != want {
+                state.previous = want;
+            }
         }
         if removed {
             cache.keys.retain(|id, _| retained.contains(id));
             cache.bounds.retain(|id, _| retained.contains(id));
+            cache.facts.retain(|id, _| retained.contains(id));
             cache.requested.retain(|id, _| retained.contains(id));
             cache.loading.retain(|id| retained.contains(id));
             cache.failed.retain(|id| retained.contains(id));
@@ -547,6 +596,16 @@ mod tests {
         assert!(!level(true, f32::NAN));
         assert!(!level(true, -1.));
         assert!(!valid_key("../missing"));
+    }
+
+    #[test]
+    fn orthographic_pan_does_not_swap_back_to_exact_mesh() {
+        let aabb = Aabb::from_min_max(-Vec3::splat(0.1), Vec3::splat(0.1));
+        let ortho = bevy::math::proj::orthographic(-1., 1., -1., 1., 0.01, 100.);
+        let at = |x| GlobalTransform::from_translation(Vec3::new(x, 0., -2.));
+        let on = projected(ortho, 800., &at(0.), &aabb);
+        assert!(on.is_some());
+        assert_eq!(on, projected(ortho, 800., &at(1_000.), &aabb));
     }
 
     #[test]
