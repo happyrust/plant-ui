@@ -2554,6 +2554,7 @@ fn load_models(
     scene_models: Query<(Entity, &ModelRoot)>,
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
+    lod: Option<Res<mesh_lod::DisplayMeshes>>,
 ) {
     if !view.load_tracker.discard.is_empty() {
         let discarded = std::mem::take(&mut view.load_tracker.discard);
@@ -2694,7 +2695,8 @@ fn load_models(
     // `LookMaterials` 取（一色一枚），这里只记类型色字节。
     let mut fallback_line_mesh_cache: HashMap<u32, Handle<Mesh>> = HashMap::new();
     let desired_visibility = &view.desired_visibility;
-    let coarse_first = view.look.mesh_lod && view.load_tracker.spatial;
+    let coarse_first = view.load_tracker.spatial
+        && lod.as_deref().map_or(view.look.mesh_lod, |state| state.enabled(view.look.mesh_lod));
     let mut previews = 0;
     let mut loading_meshes = Vec::new();
     let record_visibility = view.load_tracker.timing

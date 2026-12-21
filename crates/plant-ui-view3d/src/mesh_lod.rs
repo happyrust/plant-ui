@@ -16,33 +16,49 @@ const LEAVE: f32 = ENTER * 1.15;
 const MIN_TRIANGLES: u64 = 256;
 const MAX_LOADING: usize = 6;
 
-/// 实例只保留原网格和当前档位。粗网格按内容键共用。
+mod levels;
+use levels::{Level, Mode};
+
+type Job = (AssetId<Mesh>, Level);
+
 #[derive(Component)]
 pub(super) struct DisplayMesh {
     original: Handle<Mesh>,
-    coarse: bool,
+    // 区分首次投影和已有滞回状态。等待副本时仍显示 L0。
+    previous: Option<Level>,
+    active: Option<(Level, AssetId<Mesh>)>,
 }
 
 impl DisplayMesh {
     pub(super) fn new(original: Handle<Mesh>) -> Self {
         Self {
             original,
-            coarse: false,
+            previous: None,
+            active: None,
         }
     }
 }
 
+struct Proxy {
+    handle: Handle<Mesh>,
+    bounds: Aabb,
+}
+
 #[derive(Resource, Default)]
 pub(super) struct DisplayMeshes {
+    mode: Mode,
     requested: HashMap<AssetId<Mesh>, Handle<Mesh>>,
     failed: HashSet<AssetId<Mesh>>,
     queue: VecDeque<AssetId<Mesh>>,
-    // 仅记录当前视图等待该副本的实体，单键到达时不必重扫整座厂。
-    waiting: HashMap<AssetId<Mesh>, Vec<Entity>>,
+    waiting: HashMap<Job, Vec<Entity>>,
+    generate: VecDeque<Job>,
+    // None 表示本次源版本无法生成，无需在下一次相机移动时重试。
+    ready: HashMap<Job, Option<Proxy>>,
     bounds: HashMap<AssetId<Mesh>, Aabb>,
     keys: HashMap<AssetId<Mesh>, String>,
     loading: HashSet<AssetId<Mesh>>,
     last: Option<(Mat4, f32)>,
+    preview_changed: bool,
     selection: HashSet<plant_ui::RefU64>,
     #[cfg(not(target_arch = "wasm32"))]
     directory: std::path::PathBuf,
@@ -78,8 +94,14 @@ fn projected(clip: Mat4, height: f32, transform: &GlobalTransform, bounds: &Aabb
 }
 
 fn restore(commands: &mut Commands, entity: Entity, state: &mut DisplayMesh, mesh: &mut Mesh3d) {
-    mesh.0 = state.original.clone();
-    state.coarse = false;
+    if state
+        .active
+        .is_some_and(|(_, handle)| handle == mesh.0.id())
+    {
+        mesh.0 = state.original.clone();
+    }
+    state.active = None;
+    state.previous = None;
     commands
         .entity(entity)
         .remove::<(SimplifiedMesh, NoAutoAabb)>();
@@ -96,7 +118,7 @@ pub(super) fn restore_before_edits(
         return;
     }
     for (entity, mut state, mut mesh) in &mut models {
-        if state.coarse {
+        if state.active.is_some() {
             restore(&mut commands, entity, &mut state, &mut mesh);
         }
     }
@@ -108,6 +130,10 @@ fn valid_key(key: &str) -> bool {
 }
 
 impl DisplayMeshes {
+    pub(super) fn enabled(&self, legacy: bool) -> bool {
+        self.mode.enabled(legacy)
+    }
+
     fn poll(&mut self, assets: &AssetServer, meshes: &Assets<Mesh>) -> Vec<AssetId<Mesh>> {
         let mut ready = Vec::new();
         self.loading.retain(|key| {
@@ -118,7 +144,7 @@ impl DisplayMeshes {
             }
             if matches!(assets.get_load_state(copy.id()), Some(LoadState::Failed(_))) {
                 self.failed.insert(*key);
-                self.waiting.remove(key);
+                ready.push(*key);
                 return false;
             }
             true
@@ -139,6 +165,90 @@ impl DisplayMeshes {
             self.loading.insert(id);
         }
     }
+
+    fn accept(&mut self, job: Job, handle: Handle<Mesh>, meshes: &Assets<Mesh>) -> bool {
+        let (Some(fine), Some(copy)) = (meshes.get(job.0), meshes.get(&handle)) else {
+            return false;
+        };
+        if triangle_count(copy) == 0 || triangle_count(copy) >= triangle_count(fine) {
+            return false;
+        }
+        let (Some(bounds), Some(other)) = (fine.get_aabb(), copy.get_aabb()) else {
+            return false;
+        };
+        self.bounds.insert(job.0, bounds);
+        let union = Aabb::from_min_max(
+            bounds.min().min(other.min()).into(),
+            bounds.max().max(other.max()).into(),
+        );
+        self.ready.insert(
+            job,
+            Some(Proxy {
+                handle,
+                bounds: union,
+            }),
+        );
+        true
+    }
+
+    fn fallback(&mut self, job: Job) {
+        if self.mode == Mode::Scene {
+            self.ready.insert(job, None);
+            self.waiting.remove(&job);
+        } else {
+            self.generate.push_back(job);
+        }
+    }
+
+    fn upstream(&mut self, id: AssetId<Mesh>, meshes: &Assets<Mesh>) {
+        let job = (id, Level::One);
+        if !self.failed.contains(&id)
+            && let Some(handle) = self.requested.get(&id).cloned()
+            && self.accept(job, handle, meshes)
+        {
+            return;
+        }
+        self.failed.insert(id);
+        self.fallback(job);
+    }
+
+    fn request(&mut self, job: Job, original: &Handle<Mesh>, meshes: &Assets<Mesh>) {
+        let (id, level) = job;
+        if level == Level::Two || self.failed.contains(&id) {
+            self.fallback(job);
+        } else if self.loading.contains(&id) {
+            // 正在装载，本帧只更新等待名单。
+        } else if self.requested.contains_key(&id) {
+            self.upstream(id, meshes);
+        } else if let Some(key) = original
+            .path()
+            .and_then(|path| path.path().file_stem())
+            .and_then(|name| name.to_str())
+            .filter(|key| valid_key(key))
+        {
+            self.keys.entry(id).or_insert_with(|| key.to_owned());
+            self.queue.push_back(id);
+        } else {
+            self.fallback(job);
+        }
+    }
+
+    fn invalidate(&mut self, id: AssetId<Mesh>, meshes: &Assets<Mesh>) {
+        self.bounds.remove(&id);
+        self.requested.remove(&id);
+        self.failed.remove(&id);
+        self.loading.remove(&id);
+        for level in [Level::One, Level::Two] {
+            self.ready.remove(&(id, level));
+        }
+        // 源内容已被替换，原路径的旧副本也不可再用。
+        if let Some(fine) = meshes.get(id)
+            && let Some(bounds) = fine.get_aabb()
+        {
+            self.bounds.insert(id, bounds);
+            self.failed.insert(id);
+        }
+    }
 }
 
 fn install(
@@ -146,47 +256,24 @@ fn install(
     entity: Entity,
     state: &mut DisplayMesh,
     mesh: &mut Mesh3d,
-    bounds: Aabb,
-    cache: &mut DisplayMeshes,
-    meshes: &Assets<Mesh>,
+    level: Level,
+    proxy: &Proxy,
 ) {
-    let id = state.original.id();
-    if state.coarse || mesh.0.id() != id || cache.failed.contains(&id) {
+    if mesh.0.id() != state.original.id()
+        && state.active.is_none_or(|(_, handle)| mesh.0.id() != handle)
+    {
         return;
     }
-    let Some(handle) = cache.requested.get(&id) else {
+    if state.active == Some((level, proxy.handle.id())) && mesh.0.id() == proxy.handle.id() {
         return;
-    };
-    let Some(coarse) = meshes.get(handle) else {
-        return;
-    };
-    let union = if let Some(existing) = cache.bounds.get(&id) {
-        *existing
-    } else {
-        let Some(fine) = meshes.get(id) else {
-            return;
-        };
-        if triangle_count(coarse) == 0 || triangle_count(coarse) >= triangle_count(fine) {
-            cache.failed.insert(id);
-            return;
-        }
-        let Some(other) = coarse.get_aabb() else {
-            cache.failed.insert(id);
-            return;
-        };
-        let union = Aabb::from_min_max(
-            bounds.min().min(other.min()).into(),
-            bounds.max().max(other.max()).into(),
-        );
-        cache.bounds.insert(id, union);
-        union
-    };
-    // Bevy 先用 AABB 粗筛，随后优先取 SimplifiedMesh 作为射线用几何。
-    commands
-        .entity(entity)
-        .insert((SimplifiedMesh(state.original.clone()), NoAutoAabb, union));
-    mesh.0 = handle.clone();
-    state.coarse = true;
+    }
+    commands.entity(entity).insert((
+        SimplifiedMesh(state.original.clone()),
+        NoAutoAabb,
+        proxy.bounds,
+    ));
+    mesh.0 = proxy.handle.clone();
+    state.active = Some((level, proxy.handle.id()));
 }
 
 type Models<'w, 's> = Query<
@@ -204,6 +291,7 @@ type Models<'w, 's> = Query<
 
 type Changes = Or<(
     Added<Aabb>,
+    Added<DisplayMesh>,
     Changed<GlobalTransform>,
     Changed<InheritedVisibility>,
 )>;
@@ -216,22 +304,33 @@ pub(super) fn select(
     holes: Res<HolePreview>,
     mut cache: ResMut<DisplayMeshes>,
     assets: Res<AssetServer>,
-    meshes: Res<Assets<Mesh>>,
-    changes: Query<(), (With<DisplayMesh>, Changes)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut access: ParamSet<(Query<(), (With<DisplayMesh>, Changes)>, Models)>,
     mut removed: RemovedComponents<DisplayMesh>,
     mut events: MessageReader<AssetEvent<Mesh>>,
+    #[cfg(target_arch = "wasm32")] options: Option<Res<super::mesh_opt::Options>>,
     owners: Query<&super::ModelMesh>,
-    mut models: Models,
 ) {
+    let unchanged = access.p0().is_empty();
+    let mut models = access.p1();
     let removed = removed.read().count() > 0;
     let mut source_changed = false;
     for event in events.read() {
-        if let AssetEvent::Modified { id } = event {
-            cache.bounds.remove(id);
-            source_changed = true;
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = event {
+            if cache.bounds.contains_key(id)
+                || cache.requested.contains_key(id)
+                || cache.failed.contains(id)
+                || [Level::One, Level::Two].into_iter().any(|level| {
+                    cache.ready.contains_key(&(*id, level))
+                        || cache.waiting.contains_key(&(*id, level))
+                })
+            {
+                cache.invalidate(*id, &meshes);
+                source_changed = true;
+            }
         }
     }
-    let enabled = view.look.mesh_lod
+    let enabled = cache.mode.enabled(view.look.mesh_lod)
         && !view.load_tracker.measuring
         && !clip.needs_exact_meshes()
         && !holes.needs_exact_meshes();
@@ -242,15 +341,26 @@ pub(super) fn select(
     if !enabled || changed_source {
         if cache.last.is_some() {
             for (entity, mut state, mut mesh, ..) in &mut models {
-                if state.coarse {
+                if state.active.is_some() {
                     restore(&mut commands, entity, &mut state, &mut mesh);
                 }
             }
         }
-        if cache.last.is_some() || !cache.requested.is_empty() || changed_source {
-            *cache = DisplayMeshes::default();
+        if cache.last.is_some()
+            || !cache.requested.is_empty()
+            || !cache.ready.is_empty()
+            || changed_source
+        {
+            *cache = DisplayMeshes {
+                mode: cache.mode,
+                ..Default::default()
+            };
         }
         if !enabled {
+            #[cfg(target_arch = "wasm32")]
+            if options.as_ref().is_some_and(|o| o.diagnostics) {
+                report(&mut models, &meshes);
+            }
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -263,110 +373,162 @@ pub(super) fn select(
         view.size.y as f32 / view.pixels_per_point.max(0.01),
     );
     let arrived = cache.poll(&assets, &meshes);
-    if cache.last == Some(frame)
-        && cache.selection == view.selected
-        && !removed
-        && !source_changed
-        && changes.is_empty()
-    {
-        for key in arrived {
-            for entity in cache.waiting.remove(&key).unwrap_or_default() {
-                if let Ok((_, mut state, mut mesh, _, visible, Some(bounds))) =
-                    models.get_mut(entity)
-                    && visible.get()
-                    && state.original.id() == key
-                {
-                    install(
-                        &mut commands,
-                        entity,
-                        &mut state,
-                        &mut mesh,
-                        *bounds,
-                        &mut cache,
-                        &meshes,
-                    );
+    let rescan = std::mem::take(&mut cache.preview_changed)
+        || cache.last != Some(frame)
+        || cache.selection != view.selected
+        || removed
+        || source_changed
+        || !unchanged;
+    let mut completed = Vec::new();
+    if rescan {
+        cache.last = Some(frame);
+        cache.selection.clone_from(&view.selected);
+        let mut retained = HashSet::new();
+        cache.queue.clear();
+        cache.waiting.clear();
+        cache.generate.clear();
+        for (entity, mut state, mut mesh, transform, visible, aabb) in &mut models {
+            let id = state.original.id();
+            if removed {
+                retained.insert(id);
+            }
+            if state
+                .active
+                .is_some_and(|(_, handle)| handle != mesh.0.id())
+            {
+                restore(&mut commands, entity, &mut state, &mut mesh);
+            }
+            if state.active.is_none() && mesh.0.id() != id {
+                continue;
+            }
+            let Some(fine) = meshes.get(id) else {
+                // 源网格尚未到达时，预览由 preview 管理。
+                if state.active.is_some() && state.previous.is_some() {
+                    restore(&mut commands, entity, &mut state, &mut mesh);
+                }
+                continue;
+            };
+            let selected = owners.get(entity).is_ok_and(|model| {
+                view.selected.contains(&model.refno) || view.selected.contains(&model.owner)
+            });
+            let pixels = if visible.get() && !selected && triangle_count(fine) >= MIN_TRIANGLES {
+                cache
+                    .bounds
+                    .get(&id)
+                    .or(aabb)
+                    .and_then(|bounds| projected(frame.0, frame.1, transform, bounds))
+            } else {
+                None
+            };
+            let previous = if cache.mode == Mode::Scene {
+                state.active.map(|(level, _)| level)
+            } else {
+                state.previous
+            };
+            let want = pixels.map(|px| cache.mode.choose(px, previous));
+            let job = (id, want.unwrap_or(Level::Full));
+            if job.1 != Level::Full && !cache.ready.contains_key(&job) {
+                let first = !cache.waiting.contains_key(&job);
+                cache.waiting.entry(job).or_default().push(entity);
+                if first {
+                    cache.request(job, &state.original, &meshes);
+                    if cache.ready.contains_key(&job) {
+                        cache.waiting.remove(&job);
+                    }
+                }
+            }
+            if let Some(Some(proxy)) = cache.ready.get(&job)
+                && meshes.contains(proxy.handle.id())
+            {
+                install(&mut commands, entity, &mut state, &mut mesh, job.1, proxy);
+            } else if state.active.is_some() {
+                restore(&mut commands, entity, &mut state, &mut mesh);
+            }
+            state.previous = want;
+        }
+        if removed {
+            cache.keys.retain(|id, _| retained.contains(id));
+            cache.bounds.retain(|id, _| retained.contains(id));
+            cache.requested.retain(|id, _| retained.contains(id));
+            cache.loading.retain(|id| retained.contains(id));
+            cache.failed.retain(|id| retained.contains(id));
+            cache.ready.retain(|(id, _), _| retained.contains(id));
+        }
+    } else {
+        for id in arrived {
+            let job = (id, Level::One);
+            if cache.waiting.contains_key(&job) {
+                cache.upstream(id, &meshes);
+                if cache.ready.contains_key(&job) {
+                    completed.push(job);
                 }
             }
         }
-        cache.fill(&assets);
-        return;
-    }
-    cache.last = Some(frame);
-    cache.selection.clone_from(&view.selected);
-    let mut retained = HashSet::new();
-    cache.queue.clear();
-    cache.waiting.clear();
-    for (entity, mut state, mut mesh, transform, visible, aabb) in &mut models {
-        let id = state.original.id();
-        if removed {
-            retained.insert(id);
-        }
-        if !state.coarse && mesh.0.id() != id {
-            continue;
-        }
-        let Some(fine) = meshes.get(id) else {
-            continue;
-        };
-        if triangle_count(fine) < MIN_TRIANGLES {
-            continue;
-        }
-        let Some(bounds) = aabb else {
-            continue;
-        };
-        let selected = owners.get(entity).is_ok_and(|model| {
-            view.selected.contains(&model.refno) || view.selected.contains(&model.owner)
-        });
-        let want = !selected
-            && visible.get()
-            && projected(frame.0, frame.1, transform, bounds)
-                .is_some_and(|px| level(state.coarse, px));
-        if !want {
-            if state.coarse {
-                restore(&mut commands, entity, &mut state, &mut mesh);
-            }
-            continue;
-        }
-        if state.coarse || cache.failed.contains(&id) {
-            continue;
-        }
-        if cache.loading.contains(&id) || !cache.requested.contains_key(&id) {
-            if let std::collections::hash_map::Entry::Vacant(entry) = cache.keys.entry(id) {
-                let Some(key) = state
-                    .original
-                    .path()
-                    .and_then(|path| path.path().file_stem())
-                    .and_then(|name| name.to_str())
-                    .filter(|key| valid_key(key))
-                else {
-                    continue;
-                };
-                entry.insert(key.to_owned());
-            }
-            let first = !cache.waiting.contains_key(&id);
-            cache.waiting.entry(id).or_default().push(entity);
-            if first && !cache.loading.contains(&id) {
-                cache.queue.push_back(id);
-            }
-            continue;
-        }
-        install(
-            &mut commands,
-            entity,
-            &mut state,
-            &mut mesh,
-            *bounds,
-            &mut cache,
-            &meshes,
-        );
-    }
-    if removed {
-        cache.keys.retain(|id, _| retained.contains(id));
-        cache.bounds.retain(|id, _| retained.contains(id));
-        cache.requested.retain(|id, _| retained.contains(id));
-        cache.loading.retain(|id| retained.contains(id));
-        cache.failed.retain(|id| retained.contains(id));
     }
     cache.fill(&assets);
+    if let Some(job) = cache.generate.pop_front() {
+        let generated = meshes
+            .get(job.0)
+            .and_then(|mesh| levels::generate(mesh, job.1));
+        if let Some(copy) = generated
+            && cache.accept(job, meshes.add(copy), &meshes)
+        {
+            completed.push(job);
+        } else {
+            cache.ready.insert(job, None);
+            cache.waiting.remove(&job);
+        }
+    }
+    // 相机静止时只处理本帧有副本到达的实体。
+    for job in &completed {
+        let waiting = cache.waiting.remove(job).unwrap_or_default();
+        let Some(Some(proxy)) = cache.ready.get(job) else {
+            continue;
+        };
+        for entity in waiting {
+            if let Ok((_, mut state, mut mesh, _, visible, _)) = models.get_mut(entity)
+                && visible.get()
+                && state.original.id() == job.0
+                && state.previous == Some(job.1)
+            {
+                install(&mut commands, entity, &mut state, &mut mesh, job.1, proxy);
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    if (rescan || !completed.is_empty()) && options.as_ref().is_some_and(|o| o.diagnostics) {
+        report(&mut models, &meshes);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn report(models: &mut Models, meshes: &Assets<Mesh>) {
+    let mut counts = [0u32; 3];
+    let mut displayed = 0u64;
+    let mut original = 0u64;
+    for (_, state, mesh, _, visible, _) in models.iter() {
+        if !visible.get() {
+            continue;
+        }
+        let (Some(fine), Some(current)) = (meshes.get(&state.original), meshes.get(mesh.0.id()))
+        else {
+            continue;
+        };
+        let level = state.active.map_or(Level::Full, |(level, _)| level);
+        counts[level as usize] += 1;
+        displayed += triangle_count(current);
+        original += triangle_count(fine);
+    }
+    // 保持前三项的既有顺序，第四项为当前显示与原网格的三角形总数之比。
+    let stats = js_sys::Array::from_iter(
+        counts
+            .into_iter()
+            .map(|n| wasm_bindgen::JsValue::from_f64(n as f64)),
+    );
+    stats.push(&wasm_bindgen::JsValue::from_f64(
+        displayed as f64 / original.max(1) as f64,
+    ));
+    let _ = js_sys::Reflect::set(&js_sys::global(), &"__plantLod".into(), &stats);
 }
 
 #[cfg(test)]
@@ -426,6 +588,7 @@ mod tests {
         {
             cache.directory = mesh_source::mesh_dir();
         }
+        cache.mode = Mode::Scene;
         cache.requested.insert(fine.id(), coarse.clone());
         let entity = app
             .world_mut()
@@ -560,6 +723,177 @@ mod tests {
         assert!(app.world().resource::<DisplayMeshes>().requested.is_empty());
     }
 
+    fn shown(app: &App, entity: Entity) -> AssetId<Mesh> {
+        app.world().get::<Mesh3d>(entity).unwrap().0.id()
+    }
+
+    #[test]
+    fn auto_uses_logical_pixels_reuses_upstream_and_restores_selected_owners() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        let (mut app, entity, fine, coarse) = scene();
+        app.world_mut().resource_mut::<DisplayMeshes>().mode = Mode::Auto;
+        app.world_mut().resource_mut::<View3d>().look.mesh_lod = false;
+        let owner = plant_ui::RefU64(77);
+        app.world_mut().entity_mut(entity).insert(crate::ModelMesh {
+            refno: plant_ui::RefU64(12),
+            owner,
+            colour: [255; 4],
+            line: false,
+            room_shell: false,
+        });
+        // 远处球体约 25 个逻辑像素，首次选 L2。
+        app.update();
+        let two = shown(&app, entity);
+        assert_ne!(two, fine.id());
+        assert_ne!(two, coarse.id());
+        assert_eq!(
+            app.world().get::<SimplifiedMesh>(entity).unwrap().0.id(),
+            fine.id()
+        );
+        assert!(app.world().get::<NoAutoAabb>(entity).is_some());
+        // 距离 16 时约 159 个物理像素，缩放两倍后为 79 个逻辑像素，复用 L1。
+        app.world_mut().resource_mut::<View3d>().pixels_per_point = 2.;
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(GlobalTransform::from_translation(Vec3::new(0., 0., -16.)));
+        app.update();
+        assert_eq!(shown(&app, entity), coarse.id());
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .selected
+            .insert(owner);
+        app.update();
+        assert_eq!(shown(&app, entity), fine.id());
+        assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+        assert!(app.world().get::<NoAutoAabb>(entity).is_none());
+        app.world_mut().resource_mut::<View3d>().selected.clear();
+        app.update();
+        assert_eq!(shown(&app, entity), coarse.id());
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .load_tracker
+            .measuring = true;
+        app.update();
+        assert_eq!(shown(&app, entity), fine.id());
+        assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+    }
+
+    #[test]
+    fn forced_levels_share_proxies_and_reset_when_source_changes() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        let (mut app, far, fine, _) = scene();
+        let bounds = *app.world().get::<Aabb>(far).unwrap();
+        let near = app
+            .world_mut()
+            .spawn((
+                Mesh3d(fine.clone()),
+                DisplayMesh::new(fine.clone()),
+                GlobalTransform::from_translation(Vec3::new(0., 0., -4.)),
+                InheritedVisibility::VISIBLE,
+                bounds,
+            ))
+            .id();
+        app.world_mut().resource_mut::<DisplayMeshes>().mode = Mode::Fixed(Level::Two);
+        app.update();
+        let proxy = shown(&app, far);
+        assert_ne!(proxy, fine.id());
+        assert_eq!(shown(&app, near), proxy);
+        *app.world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .get_mut(&fine)
+            .unwrap() = Mesh::from(Cuboid::default());
+        // Bevy 从 Assets 在 PostUpdate 发送消息，下一帧之前须消除过期副本。
+        app.update();
+        app.update();
+        for entity in [far, near] {
+            assert_eq!(shown(&app, entity), fine.id());
+            assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+            assert!(app.world().get::<NoAutoAabb>(entity).is_none());
+        }
+    }
+
+    #[test]
+    fn local_generation_is_bounded_and_pending_instances_keep_the_original() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        let (mut app, first, fine, _) = scene();
+        let second_mesh = Sphere::new(1.).mesh().uv(32, 20);
+        let bounds = second_mesh.get_aabb().unwrap();
+        let second_fine = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(second_mesh);
+        let second = app
+            .world_mut()
+            .spawn((
+                Mesh3d(second_fine.clone()),
+                DisplayMesh::new(second_fine.clone()),
+                GlobalTransform::from_translation(Vec3::new(0., 0., -4.)),
+                InheritedVisibility::VISIBLE,
+                bounds,
+            ))
+            .id();
+        let mut cache = app.world_mut().resource_mut::<DisplayMeshes>();
+        cache.mode = Mode::Fixed(Level::One);
+        cache.requested.clear();
+        app.update();
+        let pending = [
+            shown(&app, first) == fine.id(),
+            shown(&app, second) == second_fine.id(),
+        ];
+        assert_ne!(pending[0], pending[1]);
+        app.update();
+        assert_ne!(shown(&app, first), fine.id());
+        assert_ne!(shown(&app, second), second_fine.id());
+        app.world_mut().resource_mut::<DisplayMeshes>().mode = Mode::Fixed(Level::Full);
+        app.update();
+        assert_eq!(shown(&app, first), fine.id());
+        assert_eq!(shown(&app, second), second_fine.id());
+    }
+
+    #[test]
+    fn missing_normals_keep_the_original_without_picking_overrides() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        let (mut app, entity, fine, _) = scene();
+        app.world_mut().resource_mut::<DisplayMeshes>().mode = Mode::Fixed(Level::Two);
+        app.world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .get_mut(&fine)
+            .unwrap()
+            .remove_attribute(Mesh::ATTRIBUTE_NORMAL);
+        app.update();
+        app.update();
+        assert_eq!(shown(&app, entity), fine.id());
+        assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+        assert!(app.world().get::<NoAutoAabb>(entity).is_none());
+    }
+
+    #[test]
+    fn an_edit_that_replaces_an_active_proxy_keeps_ownership() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        let (mut app, entity, _, coarse) = scene();
+        app.update();
+        assert_eq!(shown(&app, entity), coarse.id());
+        let replacement = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::default());
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(Mesh3d(replacement.clone()));
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .set_room_truncation(true);
+        app.world_mut().run_schedule(Update);
+        assert_eq!(shown(&app, entity), replacement.id());
+        assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+        assert!(app.world().get::<NoAutoAabb>(entity).is_none());
+    }
+
     #[test]
     fn same_size_copy_cannot_replace_the_original() {
         #[cfg(not(target_arch = "wasm32"))]
@@ -592,6 +926,7 @@ pub(super) fn preview(
     holes: Res<HolePreview>,
     assets: Res<AssetServer>,
     meshes: Res<Assets<Mesh>>,
+    mut cache: ResMut<DisplayMeshes>,
     mut query: Query<(
         Entity,
         &Preview,
@@ -601,7 +936,7 @@ pub(super) fn preview(
     )>,
 ) {
     let exact = view.load_tracker.measuring
-        || !view.look.mesh_lod
+        || !cache.mode.enabled(view.look.mesh_lod)
         || !view.room_clip_ops.is_empty()
         || !view.virtual_hole_ops.is_empty()
         || clip.needs_exact_meshes()
@@ -618,13 +953,22 @@ pub(super) fn preview(
                 Some(LoadState::Failed(_))
             )
         {
+            cache.preview_changed = true;
+            // 复用先到的 lod1-v1 句柄，避免原网格就绪后重新请求。
+            if !exact && meshes.contains(source) && meshes.contains(preview.0.id()) {
+                cache
+                    .requested
+                    .entry(source)
+                    .or_insert_with(|| preview.0.clone());
+            }
             if mesh.0.id() == preview.0.id() {
                 restore(&mut commands, entity, &mut display, &mut mesh);
             }
             commands.entity(entity).remove::<Preview>();
         } else if mesh.0.id() == source && meshes.contains(preview.0.id()) {
             mesh.0 = preview.0.clone();
-            display.coarse = true;
+            display.active = Some((Level::One, preview.0.id()));
+            display.previous = None;
             commands
                 .entity(entity)
                 .insert(SimplifiedMesh(display.original.clone()));
