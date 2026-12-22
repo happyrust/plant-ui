@@ -13,10 +13,15 @@
 
 /// 资产路径里的源名——`meshes://24381_46952.mesh` 里的 `meshes`。
 pub const SOURCE_NAME: &str = "meshes";
+
+#[cfg(any(target_arch = "wasm32",test))]
+pub(crate) mod payload;
+#[cfg(any(target_arch = "wasm32",test))]
+pub use payload::MeshBytes;
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone)]
 pub enum BatchResult {
-    Found(Vec<u8>),
+    Found(MeshBytes),
     Missing,
     Fallback,
 }
@@ -296,7 +301,7 @@ mod web {
                 .unwrap_or_default();
             if lod || path.parent() == Some(Path::new("")) {
                 match (self.batch_read)(&self.base, key, lod).await {
-                    BatchResult::Found(bytes) => return Ok(VecReader::new(bytes)),
+                    BatchResult::Found(bytes) => return Ok(bytes),
                     BatchResult::Missing => {
                         return Err(AssetReaderError::NotFound(path.to_path_buf()));
                     }
@@ -309,7 +314,7 @@ mod web {
                 format!("{}/{}", self.base, path.to_string_lossy())
             };
             match self.fetcher.fetch(&url).await {
-                Ok(bytes) => Ok(VecReader::new(bytes)),
+                Ok(bytes) => Ok(super::MeshBytes::owned(bytes)),
                 Err(FetchError::NotFound) => Err(AssetReaderError::NotFound(PathBuf::from(url))),
                 Err(FetchError::Rejected(status)) => Err(AssetReaderError::HttpError(status)),
                 Err(error) => Err(std::io::Error::other(error.to_string()).into()),

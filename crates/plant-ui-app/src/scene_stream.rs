@@ -174,14 +174,6 @@ fn decode(
     .expect("同步解码测试")
 }
 
-/// 首叶单发，后面每包最多八叶。并发与串行对照使用相同的请求分组。
-fn windows(schedule: &[(usize, usize)]) -> impl Iterator<Item = &[(usize, usize)]> {
-    let (head, tail) = schedule.split_at(schedule.len().min(1));
-    std::iter::once(head)
-        .filter(|s| !s.is_empty())
-        .chain(tail.chunks(8))
-}
-
 /// 在候选快照内就地复原原查询顺序。每次交换至少归位一条记录。
 async fn restore_order<T>(rows: &mut [(u32, T)], budget: &mut DecodeBudget) -> Result<()> {
     for i in 0..rows.len() {
@@ -264,6 +256,62 @@ fn leaves(nodes: &[Node]) -> Result<Vec<(usize, usize)>> {
         .collect())
 }
 
+/// 只调整还没发出的后缀。已提交包的期望 ID 顺序保持不变，乱序回包仍按原规则校验。
+struct PendingTiles {
+    sent: usize,
+    last: Option<plant_ui_view3d::scene_priority::Lens>,
+    bounds: HashMap<usize, (Option<plant_ui_view3d::scene_priority::Bounds>, usize)>,
+    passes: usize,
+}
+impl PendingTiles {
+    fn new(nodes: &[Node], schedule: &[(usize, usize)], enabled: bool) -> Self {
+        use plant_ui_view3d::scene_priority::Bounds;
+        let bounds = if enabled {
+            let mut index: HashMap<_, _> = nodes
+                .iter()
+                .filter_map(|n| n.tile.map(|id| (id, (Bounds::from_mm(n.bounds), 0))))
+                .collect();
+            for (order, (id, _)) in schedule.iter().enumerate() {
+                if let Some(entry) = index.get_mut(id) {
+                    entry.1 = order;
+                }
+            }
+            index
+        } else {
+            HashMap::new()
+        };
+        Self {
+            sent: 0,
+            last: None,
+            bounds,
+            passes: 0,
+        }
+    }
+    fn next<'a>(
+        &mut self,
+        schedule: &'a mut [(usize, usize)],
+        lens: Option<plant_ui_view3d::scene_priority::Lens>,
+    ) -> Option<&'a [(usize, usize)]> {
+        if self.sent >= schedule.len() {
+            return None;
+        }
+        let count = if self.sent == 0 { 1 } else { 8 };
+        let tail = &mut schedule[self.sent..];
+        if !self.bounds.is_empty() && lens != self.last {
+            self.last = lens;
+            self.passes += 1;
+            // 同级回到清单的原始面积/成本顺序，不能让旧镜头的排序影响下一次平局。
+            tail.sort_by_cached_key(|(id, _)| {
+                let (bounds, order) = self.bounds[id];
+                (lens.map_or(0, |camera| camera.tile_rank(bounds)), order)
+            });
+        }
+        let n = count.min(tail.len());
+        self.sent += n;
+        Some(&tail[..n])
+    }
+}
+
 async fn fetch_window(
     base: String,
     body: String,
@@ -289,7 +337,9 @@ pub(super) async fn collect(
         manifest.version == 1 && manifest.generation_root == root && !manifest.snapshot.is_empty(),
         "清单版本或目标不匹配"
     );
-    let schedule = leaves(&manifest.nodes)?;
+    let mut schedule = leaves(&manifest.nodes)?;
+    let priority = plant_ui_view3d::scene_hints::enabled("scene_priority", false);
+    let mut chunks = PendingTiles::new(&manifest.nodes, &schedule, priority);
     let mut bytes = text.len();
     drop(text);
     let mut assets = manifest.assets;
@@ -325,10 +375,17 @@ pub(super) async fn collect(
     let mut instance_count = 0usize;
     // 只有空出窗口才组装下一包。请求独立持有小型参数，丢弃队列即停止后续调度。
     let mut pending = FuturesOrdered::new();
-    let mut chunks = windows(&schedule);
+
     loop {
         while pending.len() < lanes {
-            let Some(chunk) = chunks.next() else { break };
+            let lens = if priority {
+                plant_ui_view3d::scene_priority::current()
+            } else {
+                None
+            };
+            let Some(chunk) = chunks.next(&mut schedule, lens) else {
+                break;
+            };
             let mut query = body.clone();
             query["tiles"] = json!(chunk.iter().map(|v| v.0).collect::<Vec<_>>());
             pending.push_back(fetch_window(
@@ -384,6 +441,7 @@ pub(super) async fn collect(
     if timing {
         let report = json!({
            "lanes":lanes,"tiles":finished,"packets":requests-1,"records":total,
+           "tile_priority_passes":chunks.passes,
            "max_packet_bytes":max_packet,"yielding":yielding,"yields":budget.yields,
            "first_packet_ms":first.map(|d|d.as_secs_f64()*1000.),
            "stream_ms":started.elapsed().as_secs_f64()*1000.,
@@ -503,7 +561,12 @@ mod tests {
     fn windows_cover_every_tile_once_without_truncating_large_sites() {
         for n in [0, 1, 2, 3, 7, 8, 19, 512, 50001] {
             let tiles: Vec<_> = (0..n).map(|i| (i, 1)).collect();
-            let schedule: Vec<_> = windows(&tiles).collect();
+            let mut unsent = tiles.clone();
+            let mut picker = PendingTiles::new(&[], &unsent, false);
+            let mut schedule = Vec::new();
+            while let Some(chunk) = picker.next(&mut unsent, None) {
+                schedule.push(chunk.to_vec());
+            }
             if n > 0 {
                 assert_eq!(schedule[0].len(), 1);
             }
@@ -536,5 +599,61 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn submitted_windows_are_immutable_and_unsent_windows_cover_all_leaves() {
+        let mut schedule: Vec<_> = (0..26).map(|id| (id, 1)).collect();
+        let original = schedule.clone();
+        let mut picker = PendingTiles::new(&[], &schedule, true);
+        let mut lengths = vec![];
+        while let Some(slice) = picker.next(&mut schedule, None) {
+            lengths.push(slice.len());
+        }
+        assert_eq!(lengths, [1, 8, 8, 8, 1]);
+        assert_eq!(schedule, original);
+    }
+
+    #[test]
+    fn turning_the_camera_only_reorders_unsent_leaves() {
+        use plant_ui_view3d::scene_priority::Lens;
+        let camera = |x| {
+            Lens::from_clip([
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., x, 0., 0.5, 1.,
+            ])
+        };
+        let nodes: Vec<_> = (0..21)
+            .map(|i| {
+                let x = if i % 2 == 0 { 400. } else { 0. };
+                Node {
+                    bounds: [x, 0., 0., x + 1., 1., 1.],
+                    records: 1,
+                    instances: 1,
+                    estimated_bytes: 80,
+                    tile: Some(i),
+                    children: None,
+                }
+            })
+            .collect();
+        let mut plan: Vec<_> = (0..21).map(|id| (id, 1)).collect();
+        let mut picker = PendingTiles::new(&nodes, &plan, true);
+        let first = picker.next(&mut plan, Some(camera(0.))).unwrap().to_vec();
+        assert_eq!(first, [(1, 1)]);
+        let mut fallback = plan.clone();
+        let mut reset =
+            PendingTiles::new(&nodes, &(0..21).map(|id| (id, 1)).collect::<Vec<_>>(), true);
+        reset.next(&mut fallback, Some(camera(0.)));
+        let restored = reset.next(&mut fallback, None).unwrap();
+        assert_eq!(
+            restored.iter().map(|x| x.0).collect::<Vec<_>>(),
+            [0, 2, 3, 4, 5, 6, 7, 8]
+        );
+        let second = picker.next(&mut plan, Some(camera(-4.))).unwrap().to_vec();
+        assert!(second.iter().all(|(id, _)| id % 2 == 0));
+        assert_eq!(plan[0], (1, 1));
+        while picker.next(&mut plan, Some(camera(-4.))).is_some() {}
+        assert_eq!(picker.passes, 2);
+        plan.sort_unstable();
+        assert_eq!(plan, (0..21).map(|i| (i, 1)).collect::<Vec<_>>());
     }
 }

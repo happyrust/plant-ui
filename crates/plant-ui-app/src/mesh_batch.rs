@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 #[derive(Debug, PartialEq)]
 enum Frame {
-    Found(Vec<u8>),
+    Found(std::ops::Range<usize>),
     Missing,
     ReadFailed,
     Deferred,
@@ -29,11 +29,14 @@ fn decode(bytes: &[u8], keys: &[String]) -> Option<HashMap<String, Frame>> {
         if !pending.remove(key) {
             return None;
         }
-        let (payload, tail) = data.split_at_checked(size.checked_next_multiple_of(8)?)?;
+        let (_, tail) = data.split_at_checked(size.checked_next_multiple_of(8)?)?;
         found.insert(
             key.to_owned(),
             match status {
-                0 => Frame::Found(payload[..size].to_vec()),
+                0 => {
+                    let start = bytes.len() - data.len();
+                    Frame::Found(start..start + size)
+                }
                 1 => Frame::Missing,
                 2 => Frame::ReadFailed,
                 _ => Frame::Deferred,
@@ -63,7 +66,8 @@ mod web {
         channel::oneshot,
         stream::{FuturesUnordered, StreamExt},
     };
-    use plant_ui_view3d::mesh_source::BatchResult;
+    use plant_ui_view3d::mesh_source::{BatchResult, MeshBytes};
+    use std::sync::Arc;
     use std::{
         cell::RefCell,
         collections::{HashMap, VecDeque},
@@ -139,11 +143,16 @@ mod web {
             keys
         })
     }
+    struct Packet {
+        data: Arc<Vec<u8>>,
+        frames: HashMap<String, Frame>,
+    }
+
     async fn request(
         source: &Source,
         keys: Vec<String>,
         tries: u8,
-    ) -> (Vec<String>, u8, Option<HashMap<String, Frame>>) {
+    ) -> (Vec<String>, u8, Option<Packet>) {
         let mut body = serde_json::json!({"keys":keys});
         if source.1 {
             body["lod"] = 1.into();
@@ -157,7 +166,13 @@ mod web {
         )
         .await
         .ok()
-        .and_then(|b| decode(&b, &keys));
+        .and_then(|bytes| {
+            let frames = decode(&bytes, &keys)?;
+            Some(Packet {
+                data: Arc::new(bytes),
+                frames,
+            })
+        });
         (keys, tries, frames)
     }
     async fn flush(source: Source, limit: usize) {
@@ -197,9 +212,17 @@ mod web {
                 }
             }
             for key in &keys {
-                let value = frames.as_mut().and_then(|m| m.remove(key));
+                let value = frames.as_mut().and_then(|m| m.frames.remove(key));
                 match value {
-                    Some(Frame::Found(v)) => reply(&source, key, BatchResult::Found(v)),
+                    Some(Frame::Found(range)) => {
+                        let packet = frames.as_ref().expect("数据帧属于当前响应");
+                        reply(
+                            &source,
+                            key,
+                            MeshBytes::shared(packet.data.clone(), range)
+                                .map_or(BatchResult::Fallback, BatchResult::Found),
+                        );
+                    }
                     Some(Frame::Missing) => reply(&source, key, BatchResult::Missing),
                     Some(Frame::Deferred) if tries < 6 => again.push(key.clone()),
                     Some(Frame::ReadFailed) if tries < 2 => again.push(key.clone()),
@@ -255,8 +278,12 @@ mod tests {
         assert_eq!(decoded["d"], Frame::Deferred);
         assert_eq!(retry_limit(128), Some(64));
         assert_eq!(retry_limit(8), None);
-        assert_eq!(decoded["a"], Frame::Found(b"123456789".to_vec()));
-        assert_eq!(decoded["b"], Frame::Found(b"xyz".to_vec()));
+        for (key, want) in [("a", b"123456789".as_slice()), ("b", b"xyz".as_slice())] {
+            let Frame::Found(range) = &decoded[key] else {
+                panic!("数据帧缺失")
+            };
+            assert_eq!(&bytes[range.clone()], want);
+        }
         for end in 0..bytes.len() {
             assert!(decode(&bytes[..end], &keys).is_none());
         }
@@ -283,5 +310,30 @@ mod tests {
         assert!(eligible("https://model.test/assets/meshes", base, "ab_123"));
         assert!(!eligible("https://cdn.test/assets/meshes", base, "ab_123"));
         assert!(!eligible("assets/meshes", base, "../ab_123"));
+    }
+
+    #[test]
+    fn payload_offsets_exclude_names_and_padding_even_when_reordered() {
+        let keys = vec!["a".to_owned(), "long_key_12345".to_owned(), "b".to_owned()];
+        let bytes = packet(&[
+            ("b", 0, &[2; 17]),
+            ("a", 0, &[9; 8]),
+            ("long_key_12345", 0, &[3; 5]),
+        ]);
+        let decoded = decode(&bytes, &keys).unwrap();
+        let mut spans = vec![];
+        for (key, expected) in [
+            ("a", &[9; 8][..]),
+            ("b", &[2; 17][..]),
+            ("long_key_12345", &[3; 5][..]),
+        ] {
+            let Frame::Found(range) = &decoded[key] else {
+                panic!("缺数据帧")
+            };
+            assert_eq!(&bytes[range.clone()], expected);
+            spans.push(range.clone());
+        }
+        spans.sort_by_key(|range| range.start);
+        assert!(spans.windows(2).all(|w| w[0].end <= w[1].start));
     }
 }

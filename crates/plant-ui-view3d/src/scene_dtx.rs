@@ -1,0 +1,690 @@
+//! E3D 数据纹理绘制。按空间和实际材质分页，页内相同网格共享局部几何。
+//! 原始实体始终承担拾取和工程状态。只在主相机可见列表中替换已就绪的对象。
+use super::*;
+use bevy::ecs::system::SystemParam;
+mod geometry;
+use geometry::{ADDRESS, PageBuilder, Part, plan};
+
+use crate::e3d_look::material::SglLookParams;
+use bevy::{
+    asset::{AssetPath, embedded_path},
+    camera::visibility::{NoFrustumCulling, VisibleEntities},
+    mesh::MeshVertexBufferLayoutRef,
+    pbr::{Material, MaterialPipeline, MaterialPipelineKey},
+    reflect::TypePath,
+    render::render_resource::{
+        AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError,
+    },
+    shader::ShaderRef,
+};
+
+const MIN_OBJECTS: usize = 4;
+const MAX_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+struct DtxMaterial {
+    #[uniform(0)]
+    params: SglLookParams,
+    #[texture(1, dimension = "cube")]
+    #[sampler(2)]
+    env: Option<Handle<Image>>,
+    #[texture(3, filterable = false, visibility(vertex))]
+    geometry: Handle<Image>,
+    #[texture(4, filterable = false, visibility(vertex))]
+    objects: Handle<Image>,
+    #[texture(5, filterable = false, visibility(vertex))]
+    mask: Handle<Image>,
+}
+
+impl Material for DtxMaterial {
+    fn vertex_shader() -> ShaderRef {
+        ShaderRef::Path(
+            AssetPath::from_path_buf(embedded_path!("dtx.wesl")).with_source("embedded"),
+        )
+    }
+    fn prepass_vertex_shader() -> ShaderRef {
+        Self::vertex_shader()
+    }
+    fn fragment_shader() -> ShaderRef {
+        SglLookMaterial::fragment_shader()
+    }
+    fn prepass_fragment_shader() -> ShaderRef {
+        SglLookMaterial::prepass_fragment_shader()
+    }
+    fn enable_shadows() -> bool {
+        false
+    }
+    fn specialize(
+        _: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        layout: &MeshVertexBufferLayoutRef,
+        _: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.vertex.buffers = vec![layout.0.get_layout(&[ADDRESS.at_shader_location(0)])?];
+        descriptor.primitive.cull_mode = None;
+        Ok(())
+    }
+}
+
+use bevy::pbr::{SpecializedMaterialPipelineCache, SpecializedPrepassMaterialPipelineCache};
+use bevy::render::{
+    extract_resource::{ExtractResource, ExtractResourcePlugin},
+    render_asset::RenderAssets,
+    render_resource::{PipelineCache, TexelCopyBufferLayout},
+    renderer::RenderQueue,
+    sync_world::MainEntity,
+    texture::GpuImage,
+};
+use std::any::TypeId;
+use std::sync::Mutex;
+
+#[derive(Resource, Clone, Default)]
+struct Ready(Arc<Mutex<HashMap<Entity, Receipt>>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Receipt {
+    Images,
+    Pipelines,
+}
+
+#[derive(Clone)]
+struct Pending {
+    entity: Entity,
+    images: [AssetId<Image>; 3],
+    uploaded: bool,
+}
+
+/// 和本帧的相机名单一起提取，避免流水线绘制时主世界抢先写入下一帧的显隐。
+#[derive(Resource, Clone, Default, ExtractResource)]
+#[extract_app(RenderApp)]
+struct Updates {
+    masks: Vec<(AssetId<Image>, Vec<u8>)>,
+    pending: Vec<Pending>,
+    normal_prepass: bool,
+}
+
+#[derive(Component)]
+pub(super) struct Page {
+    material: AssetId<SglLookMaterial>,
+    images: [AssetId<Image>; 3],
+    uploaded: bool,
+    sources: Vec<Entity>,
+    active: Vec<u8>,
+    next: Vec<u8>,
+    ready: bool,
+}
+
+impl Page {
+    // 统计与着色器共用当前掩码。只展开本帧确实由该页绘制的来源。
+    pub(super) fn visible_sources(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.sources
+            .iter()
+            .zip(&self.active)
+            .filter_map(|(&entity, &mask)| (mask != 0).then_some(entity))
+    }
+
+    fn receive(&mut self, receipt: Receipt) -> bool {
+        if self.ready || (receipt == Receipt::Images && self.uploaded) {
+            return false;
+        }
+        self.uploaded = true;
+        self.ready = receipt == Receipt::Pipelines;
+        true
+    }
+}
+
+#[derive(Resource)]
+struct Threshold(usize);
+
+// Bevy 0.20 的网格特化会跳过缺少 RenderMesh 的实体。先上传资产，收到回执后
+// 再挂 Mesh3d 和材质，保证第一次进入相机名单时网格已经存在。
+struct StagedPage {
+    entity: Entity,
+    mesh: Handle<Mesh>,
+    material: Handle<DtxMaterial>,
+}
+
+#[derive(Resource, Default)]
+struct Cache {
+    // 新到的实体只追加尚未覆盖的部分。已有页在等候网络时继续绘制。
+    planned: bool,
+    suspended: bool,
+    generation: u64,
+    look: Option<ViewportLook>,
+    queue: VecDeque<Vec<Part>>,
+    pages: HashSet<Entity>,
+    staged: Vec<StagedPage>,
+    mesh_ids: HashSet<AssetId<Mesh>>,
+    inputs: HashMap<Entity, (AssetId<Mesh>, GlobalTransform)>,
+    quiet_frames: u8,
+    slots: HashMap<Entity, (Entity, usize)>,
+    bytes: usize,
+    triangles: usize,
+    last_report: Option<(usize, usize)>,
+    ready_count: usize,
+    warmup_frames: u8,
+}
+
+impl Cache {
+    // 等待管线时保留有限的活动帧。上传回执到达后重新唤醒，长期失败时保留原件并允许空闲停画。
+    fn needs_warmup(&mut self, progress: bool) -> bool {
+        if self.suspended || self.ready_count + self.staged.len() == self.pages.len() {
+            self.warmup_frames = 0;
+            return false;
+        }
+        if progress {
+            self.warmup_frames = 12;
+        }
+        let warm = self.warmup_frames > 0;
+        self.warmup_frames = self.warmup_frames.saturating_sub(1);
+        warm
+    }
+}
+
+/// 网页的大型 E3D 场景自动使用 DTX。显式请求旧合批保留旧行为。
+pub(super) fn enabled() -> bool {
+    scene_hints::enabled(
+        "scene_dtx",
+        cfg!(target_arch = "wasm32") && !scene_hints::enabled("scene_batch", false),
+    )
+}
+
+pub(super) fn install(app: &mut App) {
+    if !enabled() {
+        return;
+    }
+    embedded_asset!(app, "dtx.wesl");
+    let ready = Ready::default();
+    app.add_plugins(MaterialPlugin::<DtxMaterial>::default())
+        .insert_resource(Threshold(if scene_hints::enabled("scene_dtx", false) {
+            MIN_OBJECTS
+        } else {
+            2048
+        }))
+        .init_resource::<Cache>()
+        .init_resource::<Updates>()
+        .insert_resource(ready.clone())
+        .add_plugins(ExtractResourcePlugin::<Updates>::default())
+        .add_systems(
+            PostUpdate,
+            prepare
+                .after(mesh_lod::select)
+                .after(scene_batches::prepare)
+                .before(render_gate::gate_viewport_render),
+        )
+        .add_systems(
+            PostUpdate,
+            filter_draws
+                .after(scene_batches::filter_draws)
+                .before(stats::collect_view_stats)
+                .before(scene_load::observe_visible),
+        );
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render
+            .insert_resource(ready)
+            .add_systems(
+                Render,
+                write_masks
+                    .before(render_system)
+                    .in_set(RenderSystems::Render),
+            )
+            .add_systems(
+                Render,
+                confirm.after(render_system).in_set(RenderSystems::Render),
+            );
+    }
+}
+
+fn write_masks(
+    updates: Res<Updates>,
+    images: Res<RenderAssets<GpuImage>>,
+    queue: Res<RenderQueue>,
+) {
+    for (id, mask) in &updates.masks {
+        if let Some(gpu) = images.get(*id) {
+            queue.write_texture(
+                gpu.texture.as_image_copy(),
+                mask,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mask.len() as u32),
+                    rows_per_image: Some(1),
+                },
+                gpu.texture_descriptor.size,
+            );
+        }
+    }
+}
+
+/// 代理先用全零掩码进入渲染世界。两个管线都可用才允许主世界替换原件。
+fn confirm(
+    updates: Res<Updates>,
+    ready: Res<Ready>,
+    images: Res<RenderAssets<GpuImage>>,
+    pipelines: Res<PipelineCache>,
+    forward: Res<SpecializedMaterialPipelineCache>,
+    prepass: Res<SpecializedPrepassMaterialPipelineCache>,
+) {
+    if updates.pending.is_empty() {
+        return;
+    }
+    let mut ready = ready.0.lock().unwrap_or_else(|e| e.into_inner());
+    for waiting in &updates.pending {
+        if !waiting.uploaded && !waiting.images.iter().all(|id| images.get(*id).is_some()) {
+            continue;
+        }
+        let id = waiting.entity;
+        let key = MainEntity::from(id);
+        if forward.iter().any(|(view, map)| {
+            map.get(&key)
+                .is_some_and(|&p| pipelines.get_render_pipeline(p).is_some())
+                && (!updates.normal_prepass
+                    || prepass
+                        .get(view)
+                        .and_then(|m| m.get(&key))
+                        .is_some_and(|(_, p, _)| pipelines.get_render_pipeline(*p).is_some()))
+        }) {
+            ready.insert(id, Receipt::Pipelines);
+        } else if !waiting.uploaded {
+            // 纹理上传可能晚于空闲停画。只在上传完成时唤醒一次，让相机为该页创建管线。
+            ready.entry(id).or_insert(Receipt::Images);
+        }
+    }
+}
+
+type Parts<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static ModelMesh,
+        &'static GlobalTransform,
+        &'static Mesh3d,
+        &'static MeshMaterial3d<SglLookMaterial>,
+        Has<RenderLayers>,
+    ),
+    With<ModelPickTarget>,
+>;
+
+type ChangedParts<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, Ref<'static, Mesh3d>, Ref<'static, GlobalTransform>),
+    (
+        With<ModelMesh>,
+        Or<(Changed<Mesh3d>, Changed<GlobalTransform>)>,
+    ),
+>;
+
+#[derive(SystemParam)]
+struct Changes<'w, 's> {
+    events: MessageReader<'w, 's, AssetEvent<Mesh>>,
+    mat_events: MessageReader<'w, 's, AssetEvent<SglLookMaterial>>,
+    changed: ChangedParts<'w, 's>,
+    removed: RemovedComponents<'w, 's, ModelMesh>,
+}
+impl Changes<'_, '_> {
+    fn read(&mut self, cache: &Cache, pages: &Query<&mut Page>) -> (bool, bool, bool) {
+        let mut source_changed = false;
+        let mut appended = false;
+        for (entity, mesh, world) in &self.changed {
+            if let Some((id, original)) = cache.inputs.get(&entity) {
+                source_changed |= *id != mesh.0.id() || *original != *world;
+            } else if mesh.is_added() {
+                appended = true;
+            }
+        }
+        let retired = self
+            .removed
+            .read()
+            .any(|entity| cache.inputs.contains_key(&entity));
+        self.removed.clear();
+        for event in self.events.read() {
+            if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = event {
+                source_changed |= cache.mesh_ids.contains(id);
+            }
+        }
+        for event in self.mat_events.read() {
+            if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = event {
+                source_changed |= pages.iter().any(|page| page.material == *id)
+                    || cache
+                        .queue
+                        .iter()
+                        .any(|group| group.first().is_some_and(|p| p.material == *id));
+            }
+        }
+
+        (source_changed, appended, retired)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare(
+    mut commands: Commands,
+    view: Res<View3d>,
+    mut cache: ResMut<Cache>,
+    parts: Parts,
+    mut meshes: ResMut<Assets<Mesh>>,
+    materials: Res<Assets<SglLookMaterial>>,
+    mut dtx: ResMut<Assets<DtxMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    threshold: Res<Threshold>,
+    uploads: Option<Res<scene_upload::Uploads>>,
+    mut changes: Changes,
+    clip: Res<room_clip::RoomClip>,
+    holes: Res<virtual_hole::HolePreview>,
+    mut spatial: ResMut<scene_batches::SpatialBatches>,
+    ready: Res<Ready>,
+    mut pages: Query<&mut Page>,
+) {
+    let supported = view.look.mode == LookMode::E3d && !view.look.mesh_lod;
+    // 测量等暂时使用原始绘制。选中、悬停、隔离、X-Ray 根据实际材质和可见名单逐件回退。
+    let suspend = view.load_tracker.measuring
+        || !view.clearance_targets.is_empty()
+        || clip.needs_exact_meshes()
+        || holes.needs_exact_meshes();
+    let pending = view.has_pending_scene();
+    let (source_changed, appended, retired) = changes.read(&cache, &pages);
+    let reset =
+        source_changed || retired || !supported || cache.look.is_some_and(|look| look != view.look);
+    if reset && (cache.planned || !cache.inputs.is_empty()) {
+        if view.load_tracker.timing && !cache.pages.is_empty() {
+            log(format!(
+                r#"[plant-batch] {{"event":"reset","pages":{},"ready":{},"changed":{},"removed":{}}}"#,
+                cache.pages.len(),
+                cache.ready_count,
+                source_changed,
+                retired
+            ));
+        }
+        for id in cache.pages.drain() {
+            commands.entity(id).try_despawn();
+        }
+        let generation = cache.generation.wrapping_add(1);
+        *cache = Cache {
+            generation,
+            ..default()
+        };
+        spatial.redraw = true;
+    }
+    if !supported {
+        return;
+    }
+    let mut redraw = cache.suspended != suspend;
+    cache.suspended = suspend;
+    if appended || pending {
+        cache.planned = false;
+        cache.quiet_frames = 0;
+    }
+    if !pending && !suspend && !cache.planned {
+        cache.quiet_frames = cache.quiet_frames.saturating_add(1);
+        if cache.quiet_frames >= 4 {
+            cache.look = Some(view.look);
+            cache.planned = true;
+            if parts.iter().len() >= threshold.0 && cache.bytes < MAX_BYTES {
+                let additional = plan(&parts, &meshes, &materials, &cache.inputs);
+                if !additional.is_empty() {
+                    cache.generation = cache.generation.wrapping_add(1);
+                    cache.last_report = None;
+                    for p in additional.iter().flatten() {
+                        cache.mesh_ids.insert(p.mesh);
+                        cache.inputs.insert(p.entity, (p.mesh, p.world));
+                    }
+                    cache.queue.extend(additional);
+                }
+            }
+        }
+    }
+    let start = Instant::now();
+    let mut uploaded = 0;
+    while !suspend
+        && !pending
+        && let Some(group) = cache.queue.pop_front()
+    {
+        let id = group[0].material;
+        let Some(mat) = materials.get(id) else {
+            continue;
+        };
+        let mut builder = PageBuilder::default();
+        for part in group {
+            if let Some(mesh) = meshes.get(part.mesh) {
+                builder.push(&part, mesh);
+            }
+        }
+        let bytes = builder.bytes();
+        if !builder.admitted(cache.bytes) {
+            if start.elapsed() >= Duration::from_millis(4) {
+                break;
+            }
+            continue;
+        }
+        cache.bytes += bytes;
+        uploaded += bytes;
+        cache.triangles += builder.triangles();
+        let (mesh, material, sources) = builder.finish(mat, &mut images);
+        let count = sources.len();
+        let entity = commands.spawn_empty().id();
+        for (row, &source) in sources.iter().enumerate() {
+            cache.slots.insert(source, (entity, row));
+        }
+        let page = Page {
+            material: id,
+            images: [
+                material.geometry.id(),
+                material.objects.id(),
+                material.mask.id(),
+            ],
+            uploaded: false,
+            sources,
+            active: vec![0; count],
+            next: vec![0; count],
+            ready: false,
+        };
+        commands.entity(entity).insert(page);
+        cache.staged.push(StagedPage {
+            entity,
+            mesh: meshes.add(mesh),
+            material: dtx.add(material),
+        });
+        cache.pages.insert(entity);
+        if uploaded >= 6 * 1024 * 1024 || start.elapsed() >= Duration::from_millis(5) {
+            break;
+        }
+    }
+    if let Some(uploads) = uploads.as_deref() {
+        cache.staged.retain(|stage| {
+            if !uploads.prepared(stage.mesh.id()) {
+                return true;
+            }
+            commands.entity(stage.entity).insert((
+                Mesh3d(stage.mesh.clone()),
+                MeshMaterial3d(stage.material.clone()),
+                Transform::IDENTITY,
+                Visibility::Visible,
+                // 预热阶段整张掩码为零，视野外的页也能完成特化。
+                NoFrustumCulling,
+                NotShadowCaster,
+                NotShadowReceiver,
+            ));
+            redraw = true;
+            false
+        });
+    }
+    let mut receipts = ready.0.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, receipt) in receipts.drain() {
+        if cache.pages.contains(&id)
+            && let Ok(mut page) = pages.get_mut(id)
+            && page.receive(receipt)
+        {
+            if page.ready {
+                cache.ready_count += 1;
+                commands.entity(id).remove::<NoFrustumCulling>();
+            }
+            redraw = true;
+        }
+    }
+    drop(receipts);
+    let warmup = cache.needs_warmup(redraw);
+    if redraw || warmup {
+        spatial.redraw = true;
+    }
+    if view.load_tracker.timing
+        && cache.planned
+        && !cache.pages.is_empty()
+        && cache.queue.is_empty()
+    {
+        let mark = (cache.pages.len(), cache.ready_count);
+        if cache.last_report != Some(mark) && (cache.last_report.is_none() || mark.0 == mark.1) {
+            cache.last_report = Some(mark);
+            let msg = format!(
+                r#"[plant-batch] {{"pages":{},"ready":{},"objects":{},"triangles":{},"bytes":{}}}"#,
+                mark.0,
+                mark.1,
+                cache.slots.len(),
+                cache.triangles,
+                cache.bytes
+            );
+            log(msg);
+        }
+    }
+}
+
+fn log(msg: String) {
+    #[cfg(target_arch = "wasm32")]
+    web_sys::console::info_1(&msg.into());
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("{msg}");
+}
+
+#[derive(Clone, Copy)]
+struct DrawCounts {
+    generation: u64,
+    total: usize,
+    ready: usize,
+    in_view: usize,
+    pending: usize,
+    staging: usize,
+    replaced: usize,
+}
+impl DrawCounts {
+    fn changed(&self, prev: Self, objects: usize) -> bool {
+        self.generation != prev.generation
+            || self.total != prev.total
+            || self.ready != prev.ready
+            || self.in_view != prev.in_view
+            || self.pending != prev.pending
+            || self.staging != prev.staging
+            // 全部进入或离开视野时必须发出准确回执，即使只有一个实例发生变化。
+            || (self.replaced == objects) != (prev.replaced == objects)
+            || self.replaced.abs_diff(prev.replaced) > 512
+    }
+}
+
+fn filter_draws(
+    cache: Res<Cache>,
+    view: Option<Res<View3d>>,
+    mut last: Local<Option<DrawCounts>>,
+    mut updates: ResMut<Updates>,
+    mut cameras: Query<(&Camera, &mut VisibleEntities, Has<NormalPrepass>), With<ViewCamera>>,
+    mut pages: Query<&mut Page>,
+    parts: Query<(&MeshMaterial3d<SglLookMaterial>, Has<RenderLayers>), With<ModelMesh>>,
+) {
+    updates.masks.clear();
+    // 停画时仍须把上一次可见的待预热页交给渲染世界，直到纹理上传完毕。
+    if cache.pages.is_empty() || cache.suspended {
+        updates.pending.clear();
+    }
+    if cache.pages.is_empty() {
+        return;
+    }
+    for (camera, mut visible, normal) in &mut cameras {
+        if !camera.is_active {
+            continue;
+        }
+        updates.pending.clear();
+        updates.normal_prepass = normal;
+        let list = visible.get_mut(TypeId::of::<Mesh3d>());
+        if cache.suspended {
+            list.retain(|entity| !cache.pages.contains(entity));
+            *last = None;
+            continue;
+        }
+        for mut p in &mut pages {
+            p.next.fill(0);
+        }
+        let mut in_view = HashSet::with_capacity(cache.pages.len());
+        for &entity in list.iter() {
+            if let Ok(page) = pages.get(entity) {
+                if page.ready {
+                    in_view.insert(entity);
+                } else {
+                    updates.pending.push(Pending {
+                        entity,
+                        images: page.images,
+                        uploaded: page.uploaded,
+                    });
+                }
+            }
+        }
+        let before = list.len();
+        list.retain(|entity| {
+            let Some(&(page, row)) = cache.slots.get(entity) else {
+                return true;
+            };
+            if !in_view.contains(&page) {
+                return true;
+            }
+            let Ok(mut p) = pages.get_mut(page) else {
+                return true;
+            };
+            if !matches!(parts.get(*entity), Ok((mat, false)) if mat.0.id() == p.material) {
+                return true;
+            }
+            debug_assert_eq!(p.sources[row], *entity);
+            p.next[row] = 255;
+            false
+        });
+        let draw = DrawCounts {
+            generation: cache.generation,
+            total: cache.pages.len(),
+            ready: cache.ready_count,
+            in_view: in_view.len(),
+            pending: updates.pending.len(),
+            staging: cache.staged.len(),
+            replaced: before - list.len(),
+        };
+        // 已就绪且没有可见来源的页不提交。未就绪的页以零掩码预热。
+        list.retain(|entity| {
+            !matches!(pages.get(*entity), Ok(page) if page.ready && !page.next.contains(&255))
+        });
+        if view.as_ref().is_some_and(|v| v.load_tracker.timing)
+            && cache.planned
+            && cache.queue.is_empty()
+            && last.is_none_or(|prev| draw.changed(prev, cache.slots.len()))
+        {
+            log(format!(
+                r#"[plant-batch] {{"event":"draw","total":{},"ready":{},"in_view":{},"pending":{},"staging":{},"outside":{},"replaced":{},"draw_list":{}}}"#,
+                draw.total,
+                draw.ready,
+                draw.in_view,
+                draw.pending,
+                draw.staging,
+                draw.total
+                    .saturating_sub(draw.in_view + draw.pending + draw.staging),
+                draw.replaced,
+                list.len()
+            ));
+            *last = Some(draw);
+        }
+        for mut page in &mut pages {
+            if page.active != page.next {
+                updates.masks.push((page.images[2], page.next.clone()));
+                let page = &mut *page;
+                std::mem::swap(&mut page.active, &mut page.next);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
