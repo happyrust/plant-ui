@@ -1,7 +1,7 @@
 //! E3D 数据纹理绘制。按空间和实际材质分页，页内相同网格共享局部几何。
 //! 原始实体始终承担拾取和工程状态。只在主相机可见列表中替换已就绪的对象。
 use super::*;
-use bevy::ecs::system::SystemParam;
+use bevy::ecs::{entity::EntityHashMap, system::SystemParam};
 mod geometry;
 use geometry::{ADDRESS, PageBuilder, Part, plan};
 
@@ -111,6 +111,7 @@ pub(super) struct Page {
     sources: Vec<Entity>,
     active: Vec<u8>,
     next: Vec<u8>,
+    in_view: bool,
     ready: bool,
 }
 
@@ -157,7 +158,7 @@ struct Cache {
     mesh_ids: HashSet<AssetId<Mesh>>,
     inputs: HashMap<Entity, (AssetId<Mesh>, GlobalTransform)>,
     quiet_frames: u8,
-    slots: HashMap<Entity, (Entity, usize)>,
+    slots: EntityHashMap<(Entity, usize)>,
     bytes: usize,
     triangles: usize,
     last_report: Option<(usize, usize)>,
@@ -478,6 +479,7 @@ fn prepare(
             sources,
             active: vec![0; count],
             next: vec![0; count],
+            in_view: false,
             ready: false,
         };
         commands.entity(entity).insert(page);
@@ -611,12 +613,15 @@ fn filter_draws(
         }
         for mut p in &mut pages {
             p.next.fill(0);
+            p.in_view = false;
         }
-        let mut in_view = HashSet::with_capacity(cache.pages.len());
+        // 可见列表中原件可能先于页出现，先标记本相机可用的页。
+        let mut in_view = 0;
         for &entity in list.iter() {
-            if let Ok(page) = pages.get(entity) {
+            if let Ok(mut page) = pages.get_mut(entity) {
                 if page.ready {
-                    in_view.insert(entity);
+                    in_view += usize::from(!page.in_view);
+                    page.in_view = true;
                 } else {
                     updates.pending.push(Pending {
                         entity,
@@ -631,13 +636,12 @@ fn filter_draws(
             let Some(&(page, row)) = cache.slots.get(entity) else {
                 return true;
             };
-            if !in_view.contains(&page) {
-                return true;
-            }
             let Ok(mut p) = pages.get_mut(page) else {
                 return true;
             };
-            if !matches!(parts.get(*entity), Ok((mat, false)) if mat.0.id() == p.material) {
+            if !p.in_view
+                || !matches!(parts.get(*entity), Ok((mat, false)) if mat.0.id() == p.material)
+            {
                 return true;
             }
             debug_assert_eq!(p.sources[row], *entity);
@@ -648,7 +652,7 @@ fn filter_draws(
             generation: cache.generation,
             total: cache.pages.len(),
             ready: cache.ready_count,
-            in_view: in_view.len(),
+            in_view,
             pending: updates.pending.len(),
             staging: cache.staged.len(),
             replaced: before - list.len(),
