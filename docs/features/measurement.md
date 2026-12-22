@@ -56,4 +56,4 @@
 
 服务供数可使用全部入口。库供数保留本地表面、网格和辅助几何测量。语义点缺失、服务不支持、索引未就绪或候选被截断时，查看面板中的提示。标有「≈」的读数、名义间隔和外扩试算均需复核。明确相交时以相交状态为准，标记位置仅供定位。
 
-[空间查询](spatial-query.md) · [管道 MBD](mbd-dimensions.md) · [本次验证记录](../evidence/2026-12-22-measurement.md) · [AMS 实测](../evidence/2026-12-22-measurement-ams.md) · [排管、保温及支吊架实测](../evidence/2026-12-23-measurement-special.md)
+[空间查询](spatial-query.md) · [管道 MBD](mbd-dimensions.md) · [本次验证记录](../evidence/2026-12-22-measurement.md) · [AMS 实测](../evidence/2026-12-22-measurement-ams.md) · [排管、保温及支吊架实测](../evidence/2026-12-23-measurement-special.md) · [AMS 服务在线实测](../evidence/2026-12-23-measurement-service.md)
