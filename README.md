@@ -25,6 +25,10 @@
 - 编译并发在 `.cargo/config.toml` 里限到 `jobs = 8`：bevy / parry / wgpu 这一档单个 rustc 峰值能吃到数 GB，跑满会以 `STATUS_STACK_BUFFER_OVERRUN` 退出并在仓库根吐 `rustc-ice-*.txt`，看着像代码问题。
 - 本机把 `CARGO_TARGET_DIR` 指到仓库外的 `D:\Rust\target`，与其他仓共用一份 target。要独占就自己设一个别的目录。
 
+## 三维测量
+
+桌面与网页可从「测量」页或视口尺子菜单使用距离、标高、角度、构件与管道净距等 13 项工具。操作与精度说明见[三维测量](docs/features/measurement.md)。
+
 ## 构建与运行
 
 ```powershell

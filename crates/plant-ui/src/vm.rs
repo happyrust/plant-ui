@@ -219,6 +219,7 @@ pub struct WorkbenchVm {
     /// Changes when the camera, geometry or visibility invalidates a ray's ordered hits.
     pub pick_revision: u64,
     pub measuring: bool,
+    pub measurement: crate::measurement::Session,
     /// Column-major world-to-clip transform of the current 3D texture.
     pub camera_pose: Option<crate::CameraPose>,
     pub hide_selection_toolbar: bool,

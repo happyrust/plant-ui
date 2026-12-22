@@ -12,6 +12,7 @@ pub mod increment_records;
 pub mod increment_view;
 pub mod manual_data_publish;
 pub mod mbd;
+pub mod measurement;
 pub mod model_mutation;
 pub mod model_update;
 pub mod pbs_tree;
@@ -696,6 +697,7 @@ pub enum Cmd {
     /// refno 收齐（单元级及以上连所属 BRAN）再转成既有的 [`ModelAction`]，没有第二套显隐路径。
     RoomTree(room_tree::RoomTreeAction),
     Spatial(room_range::Action),
+    Measure(measurement::Action),
     /// 「PBS 树」面板（plant3d-web「PBS」页签移植，ADR-0037）的动作：取根 / 取一层、展开、过滤、点选、
     /// 显隐 / 聚焦 / 隔离 / 加载。节点身份是服务端的 [`pbs_tree::PbsNodeId`]（骨架节点没有 refno）；宿主问服务端
     /// 要到节点下的构件 refno 再转成既有的 [`ModelAction`]，没有第二套显隐路径。

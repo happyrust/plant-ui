@@ -182,13 +182,13 @@ fn save_measurement(records: &mut Vec<Record>, a: RefU64, b: RefU64, value: Meas
         hidden,
     });
 }
-fn key_for(parts: &[&str]) -> String {
+pub(super) fn key_for(parts: &[&str]) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     parts.hash(&mut h);
     format!("plant-ui-clearance-v1-{:016x}", h.finish())
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn store(key: &str, write: Option<&str>) -> Result<Option<String>, String> {
+pub(super) fn store(key: &str, write: Option<&str>) -> Result<Option<String>, String> {
     use std::{fs, io::ErrorKind};
     let file = settings_store::path()
         .map_err(|e| e.to_string())?
@@ -211,7 +211,7 @@ fn store(key: &str, write: Option<&str>) -> Result<Option<String>, String> {
     }
 }
 #[cfg(target_arch = "wasm32")]
-fn store(key: &str, write: Option<&str>) -> Result<Option<String>, String> {
+pub(super) fn store(key: &str, write: Option<&str>) -> Result<Option<String>, String> {
     let storage = web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
         .ok_or("浏览器未允许本机存储")?;
@@ -442,6 +442,7 @@ impl App {
 
     pub(super) fn sync_spatial_dimensions(&mut self, view: &mut View3d) {
         if !self.state.is_pane_active(Pane::SpatialQuery)
+            && !(self.vm.measurement.tool==Some(plant_ui::measurement::Tool::Structure) && self.vm.measurement.query.mode==plant_ui::measurement::Mode::Along)
             && (self.vm.room_range.along.job.is_some() || self.vm.room_range.along.report.is_some())
         {
             self.vm.room_range.along.clear();
@@ -973,7 +974,7 @@ impl App {
                 self.supersede_camera_intents();
             }
             Action::Pick(mode) => {
-                self.vm.measuring = false;
+                self.measure_action(plant_ui::measurement::Action::Exit);
                 self.vm.room_range.picking = mode;
             }
             Action::Picked(id, point) => {

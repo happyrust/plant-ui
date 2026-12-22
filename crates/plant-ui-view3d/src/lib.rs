@@ -50,6 +50,7 @@ use plant_ui::{
 pub mod e3d_look;
 mod look_materials;
 mod scene_load;
+mod measurement;
 pub mod scene_priority;
 mod scene_preview;
 pub use scene_preview::{PreviewBudget, ScenePreview};
@@ -486,6 +487,7 @@ pub struct View3d {
     /// 已不再展示/写入、但上一帧的 egui paint job 或 render world 仍可能引用的目标。
     /// 再等一个确认完成的渲染帧才同时注销 TextureId 与 Image asset。
     retired_resize: VecDeque<RetiredResize>,
+    survey: measurement::Survey,
     picked: Option<plant_ui::vm::PickResult>,
     pub pick_revision: u64,
     selected: HashSet<RefU64>,
@@ -1576,6 +1578,7 @@ fn diag(msg: String) {
 }
 
 enum ViewCommand {
+    MeasureObjects(u64, Vec<RefU64>, Option<[[f32;2];2]>),
     Camera(CameraGesture),
     Model(ModelAction),
     Pick(plant_ui::vm::PickRequest),
@@ -1853,6 +1856,7 @@ fn setup(
         ),
         prepared_resize: None,
         retired_resize: VecDeque::new(),
+        survey: Default::default(),
         picked: None,
         pick_revision: 0,
         clip_from_world: Mat4::IDENTITY,
@@ -3250,6 +3254,7 @@ fn apply_commands(
     mut roots: Query<(Entity, &ModelRoot, &mut Visibility)>,
     tube_roots: Query<&TubeSegmentRoot>,
     meshes: Query<&ModelPickTarget>,
+    measure_instances: measurement::Instances,
     mut mesh_params: ParamSet<(MeshRayCast, ResMut<Assets<Mesh>>)>,
     mut grid: ResMut<GridState>,
     dimension_layers: Query<Entity, With<DimensionLayer>>,
@@ -3298,6 +3303,13 @@ fn apply_commands(
                     dimension_layer_spawned = Some(entity);
                 }
             }
+            ViewCommand::MeasureObjects(serial, ids, rect) => {
+                let found = measurement::objects(&measure_instances,&mesh_params.p1(),view.clip_from_world,&ids,rect);
+                view.survey.found=Some((serial,found));
+            }
+            ViewCommand::Pick(request) if view.survey.enabled() => {
+                view.survey.click=measurement::cast(&view,request,camera_component,camera_global,&measure_instances,&mut mesh_params,false);
+            }
             ViewCommand::Pick(request) => {
                 view.picked = pick_hits(
                     request.uv,
@@ -3336,6 +3348,12 @@ fn apply_commands(
                         orbit.focus += translation;
                     }
                 }
+            }
+            ViewCommand::Hover(uv) if view.survey.enabled() => {
+                let ray=uv.and_then(|uv|measurement::cast(&view,plant_ui::vm::PickRequest{id:0,uv},camera_component,camera_global,&measure_instances,&mut mesh_params,true));
+                let hovered=ray.as_ref().and_then(|r|r.hits.first().map(|h|h.id));
+                view.survey.hover=Some(ray);
+                if hovered!=view.hovered{view.hovered=hovered;view.hover_dirty=true;}
             }
             ViewCommand::Hover(uv) => {
                 // 静默拾取：悬停是连续动作，每移动一次打两行会把日志刷满。
@@ -4227,6 +4245,7 @@ pub(crate) fn blank_view() -> View3d {
         drag_downgrade: true,
         prepared_resize: None,
         retired_resize: VecDeque::new(),
+        survey: Default::default(),
         picked: None,
         pick_revision: 0,
         clip_from_world: Mat4::IDENTITY,

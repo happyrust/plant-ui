@@ -2255,6 +2255,7 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
             result: Ok(spatial_rooms_fixture()),
         },
         Req::SpatialAlong { epoch, .. } => Evt::SpatialAlong { epoch, result:Err("演示数据不支持沿线自动测量".into()) },
+        Req::Survey(request) => Evt::Survey(request.unavailable()),
         Req::SpatialMeasure { epoch, .. } => Evt::SpatialMeasure {
             epoch, result: Err("演示数据不支持净距精算，请连接模型服务".into()),
         },

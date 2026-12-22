@@ -2,6 +2,7 @@
 //! are independent. Previewing a command never changes the stored tab.
 mod icons;
 mod layout;
+use crate::measurement::Tool as M;
 use super::{LayoutAction, LayoutPreset, Pane, current_layout, layout_action};
 use crate::settings::shortcuts::{Action, Bindings};
 use crate::{
@@ -46,6 +47,8 @@ pub(super) enum Tool {
     HideAll,
     Stats,
     Distance,
+    Measure(crate::measurement::Tool),
+    MeasureHistory,
     Dimensions,
     ClearDimensions,
     Rooms,
@@ -97,7 +100,13 @@ const GROUPS: [&[Tool]; 6] = {
             Docked,
             Reset,
         ],
-        &[Distance, Dimensions, ClearDimensions, Rooms],
+        &[
+            Measure(M::Distance),Measure(M::Elevation),Measure(M::Delta),Measure(M::Angle),
+            Measure(M::Shortest),Measure(M::Surface),Measure(M::Objects),
+            Measure(M::PipeWall),Measure(M::Centers),Measure(M::Wall),
+            Measure(M::Rows),Measure(M::Pipes),Measure(M::Structure),
+            MeasureHistory, Distance, Dimensions, ClearDimensions, Rooms,
+        ],
         &[Refresh, Update, Tasks, Jobs, Records, Holes, Import],
         &[Publish, Check, Manual],
         &[Project, Monitor, Console, Logs, Settings, Theme, Help],
@@ -164,6 +173,8 @@ impl Tool {
             All => "show all 全部显示 恢复",
             HideAll => "hide all 全部隐藏",
             Stats => "stats fps 性能",
+            Measure(m) => m.hint(),
+            MeasureHistory => "history 已保留 测量记录 清空净距",
             Distance => "measure distance 测距 两点 距离 标尺",
             Dimensions => "dimension 标注",
             ClearDimensions => "clear 清除标注",
@@ -246,6 +257,15 @@ impl Tool {
             All => (ph::EYES, "显示全部"),
             HideAll => (ph::EYE_CLOSED, "隐藏全部"),
             Stats => (ph::CHART_BAR, "渲染统计"),
+            Measure(m) => (match m{
+                M::Angle=>ph::ANGLE,
+                M::Elevation|M::Delta=>ph::ARROWS_VERTICAL,
+                M::Rows|M::Pipes|M::Centers=>ph::ARROWS_HORIZONTAL,
+                M::Surface|M::Wall|M::Structure|M::PipeWall=>ph::BOUNDING_BOX,
+                M::Shortest|M::Objects=>ph::CROSSHAIR_SIMPLE,
+                M::Distance=>ph::RULER,
+            },m.label()),
+            MeasureHistory => (ph::LIST_DASHES,"测量记录"),
             Distance => (
                 ph::RULER,
                 if vm.measuring {
@@ -320,7 +340,9 @@ impl Tool {
             Self::Classic => classic,
             Self::Docked => !classic && layout == LayoutPreset::Docked,
             Self::Isolate => vm.isolated,
-            Self::Distance => vm.measuring,
+            Self::Measure(m) => !vm.measurement.quick && vm.measurement.tool==Some(m),
+            Self::MeasureHistory => vm.measurement.panel==Some(crate::measurement::Panel::History),
+            Self::Distance => vm.measuring && vm.measurement.quick,
             Self::Stats => vm.view3d.as_ref().is_some_and(|v| v.stats.is_some()),
             Self::Monitor => vm.background_monitoring,
             _ => false,
@@ -373,6 +395,8 @@ impl Tool {
             All => "显示所有已加载构件",
             HideAll => "隐藏所有已加载构件",
             Stats => "切换视口渲染统计",
+            Measure(m) => m.hint(),
+            MeasureHistory => "定位、复制、重测、显隐和清空记录",
             Distance => "拾取两点查看三维距离，Esc 结束",
             Dimensions => "显示选中管道分支的尺寸",
             ClearDimensions => "移除当前管道尺寸标注",
@@ -419,6 +443,7 @@ impl Tool {
                 | Isolate
                 | Stats
                 | Distance
+                | Measure(_) | MeasureHistory
                 | Dimensions
         ) && !live
         {
@@ -457,6 +482,9 @@ impl Tool {
             All => Cmd::Model(ModelAction::ShowAll),
             HideAll => Cmd::Model(ModelAction::HideAll),
             Stats => Cmd::SetViewportStats(!vm.view3d.as_ref().is_some_and(|v| v.stats.is_some())),
+            Measure(m) if m.service() && vm.access_point.read_face == crate::settings::ReadFaceKind::Store => return Err("需切换到模型服务供数"),
+            Measure(m) => Cmd::Measure(crate::measurement::Action::Start(m)),
+            MeasureHistory => Cmd::Measure(crate::measurement::Action::Panel(Some(crate::measurement::Panel::History))),
             Distance => Cmd::Model(ModelAction::ToggleMeasure),
             Dimensions => {
                 Cmd::ShowPipeDimensions(vm.selection_branch.ok_or("请先选择管道分支或其构件")?)
@@ -628,7 +656,7 @@ impl ContextTab {
             ],
             Self::Multiple | Self::Equipment => &[Show, Hide, Focus, Properties, Isolate, Distance],
             Self::Room => &[Rooms, RoomTree, Focus, Properties, Isolate, Fit],
-            Self::Measuring => &[Distance, ClearDimensions, Fit, Stats],
+            Self::Measuring => &[MeasureHistory,Distance, Fit, Stats],
         };
         candidates
             .iter()
@@ -1515,6 +1543,7 @@ impl State {
                     if active || resp.has_focus() {
                         p.rect_stroke(rect, 5., Stroke::new(1., t.accent), StrokeKind::Inside);
                     }
+                    let compact = compact || rect.width() < d.px(53.);
                     let icon_at = if compact {
                         rect.center()
                     } else {

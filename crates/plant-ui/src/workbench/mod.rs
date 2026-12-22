@@ -11,6 +11,7 @@ pub mod logs;
 pub mod panes;
 pub mod pbs_tree;
 mod picking;
+mod measure_ui;
 mod placement;
 pub mod props;
 pub mod ribbon;

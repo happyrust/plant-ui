@@ -56,6 +56,7 @@ pub(super) struct Measurement {
     pub(super) missed: bool,
     obscured: bool,
     previous: Option<Arc<str>>,
+    editing:bool,
     expanded: bool,
     folded: bool,
     inline_available: bool,
@@ -89,6 +90,7 @@ impl Measurement {
                 return;
             }
             self.obscured = false;
+            self.editing=false;
             if self.points.len() == 1 {
                 self.points.clear();
             }
@@ -115,7 +117,20 @@ impl Measurement {
         self.copied_until = 0.;
     }
 
+    pub(super) fn save(&mut self,cmds:&mut Vec<crate::Cmd>,update:bool){
+        use crate::measurement::{self as m,Anchor,Action,Tool};
+        if self.points.len()!=2{return}
+        let inputs=self.points.iter().map(|pt|{
+            let mut a=Anchor::named(pt.hit.refno,m::design(pt.hit.point_mm),pt.description());
+            a.segment=pt.hit.segment.clone();a
+        }).collect::<Vec<_>>();
+        if let Ok(row)=m::calculate(Tool::Distance,&Default::default(),&inputs){
+            let replacing=std::mem::take(&mut self.editing)||update;
+            cmds.push(crate::Cmd::Measure(Action::Legacy(Box::new(row),replacing)))
+        }
+    }
     fn reselect_b(&mut self) {
+        self.editing=self.points.len()==2;
         self.points.truncate(1);
         self.missed = false;
         self.copied_until = 0.;

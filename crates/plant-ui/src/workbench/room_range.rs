@@ -8,7 +8,7 @@ use crate::{
 use egui::{RichText, Ui};
 use std::collections::{BTreeMap, HashSet};
 
-mod along;
+pub(super) mod along;
 pub(super) struct Form {
     along: along::Panel,
     draft: Query,

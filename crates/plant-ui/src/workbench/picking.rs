@@ -323,6 +323,7 @@ pub(super) struct State {
     choices: Option<Choices>,
     revision: u64,
     measuring: bool,
+    measurement_generation:u64,
     spatial_pick: Option<bool>,
     view_rect: Option<Rect>,
     preview: Option<RefU64>,
@@ -380,7 +381,7 @@ fn nav_bounds(rect: Rect, d: Density, measuring: bool) -> Option<Rect> {
     Some(Rect::from_center_size(center, vec2(width, height)))
 }
 
-fn project_point(matrix: &[[f32; 4]; 4], point: [f32; 3]) -> Option<[f32; 2]> {
+pub(super) fn project_point(matrix: &[[f32; 4]; 4], point: [f32; 3]) -> Option<[f32; 2]> {
     let axis = |row: usize| {
         matrix[3][row]
             + point
@@ -442,6 +443,7 @@ impl State {
     pub(super) fn sync_view(&mut self, vm: &WorkbenchVm, rect: Rect, cmds: &mut Vec<Cmd>) {
         let new_session = self.project != vm.project
             || self.measuring != vm.measuring
+            || self.measurement_generation != vm.measurement.generation
             || self.spatial_pick != vm.room_range.picking;
         if new_session || self.selected_point.as_ref().map(|p| p.0) != vm.selection.primary() {
             self.selected_point = None;
@@ -460,6 +462,7 @@ impl State {
                 self.project.clone_from(&vm.project);
                 self.spatial_pick = vm.room_range.picking;
                 self.measuring = vm.measuring;
+                self.measurement_generation = vm.measurement.generation;
                 self.measure = Measurement::default();
                 self.anchor = None;
             } else {
@@ -756,6 +759,7 @@ impl State {
             }
         } else if vm.measuring {
             self.measure.accept(hits.into(), 0, None);
+            if vm.measurement.quick {self.measure.save(cmds,false)}
         } else {
             let i = self.cycle_index(req.at, hits);
             self.select(&hits[i], &req, rect, vm, cmds);
@@ -771,6 +775,11 @@ impl State {
     ) -> Option<Duration> {
         let wait = self.expire_pending(now)?;
         let pending = self.pending.as_ref()?;
+        if vm.measurement.interactive() && let Some(ray)=vm.measurement.click.as_ref().filter(|ray|ray.id==pending.id && ray.revision==vm.pick_revision){
+            let request=self.pending.take()?;
+            super::measure_ui::pick(vm,ray.clone(),0,request.other,rect,cmds);
+            return None;
+        }
         if let Some(result) = vm.pick_result.as_ref().filter(|r| r.id == pending.id) {
             let request = self.pending.take()?;
             self.receive(request, &result.hits, rect, vm, cmds);
@@ -847,7 +856,8 @@ impl State {
         child.add_space(d.px(7.));
         if vm.measuring {
             let compact = bar.width() < d.px(230.);
-            let line = self.measure.prompt(compact);
+            let advanced=vm.measurement.interactive();
+            let line = if advanced {vm.measurement.prompt()} else {self.measure.prompt(compact)};
             child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(d.px(5.));
                 let exit = if bar.width() < d.px(135.) {
@@ -855,12 +865,20 @@ impl State {
                 } else if bar.width() < d.px(230.) {
                     "结束"
                 } else {
-                    "结束测距"
+                    if advanced {"退出测量"}else{"结束测距"}
                 };
                 if ui.button(exit).on_hover_text("结束测距  Esc").clicked() {
                     cmds.push(Cmd::Model(ModelAction::ToggleMeasure));
                 }
-                self.detail_button(ui, d, compact);
+                if !advanced{self.detail_button(ui, d, compact)}
+                if vm.measurement.active() && bar.width()>=d.px(112.) {
+                    let panel=if vm.measurement.quick {crate::measurement::Panel::Tools}
+                        else if vm.measurement.tool.is_some_and(crate::measurement::Tool::panel){crate::measurement::Panel::Special}
+                        else{crate::measurement::Panel::Result};
+                    if ui.button(if compact{ph::LIST}else{"测量面板"}).on_hover_text("工具、读数与历史记录").clicked(){
+                        cmds.push(Cmd::Measure(crate::measurement::Action::Panel((vm.measurement.panel!=Some(panel)).then_some(panel))));
+                    }
+                }
                 ui.add(
                     egui::Label::new(
                         RichText::new(&line)
@@ -1017,16 +1035,16 @@ impl State {
             && (self.choices.is_some()
                 || self.pending.is_some()
                 || self.hold.is_some()
-                || vm.measuring)
+                || vm.measuring || vm.measurement.panel.is_some())
         {
             ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
             if self.choices.is_none() && self.measure.popover.is_some() {
                 self.measure.popover = None;
             } else if self.choices.is_none()
                 && !self.pending.as_ref().is_some_and(|r| r.other)
-                && vm.measuring
+                && (vm.measuring||vm.measurement.panel.is_some())
             {
-                cmds.push(Cmd::Model(ModelAction::ToggleMeasure));
+                cmds.push(if vm.measurement.interactive()||!vm.measuring{Cmd::Measure(crate::measurement::Action::Cancel)}else{Cmd::Model(ModelAction::ToggleMeasure)});
             }
             self.pending = None;
             self.hold = None;
@@ -1036,12 +1054,32 @@ impl State {
             cmds.push(Cmd::PreviewViewport(None));
             return true;
         }
+        if vm.measurement.interactive() && !vm.shortcuts_blocked && !ui.ctx().text_edit_focused()
+            && !crate::settings::shortcuts::composing(ui.ctx()) && ui.memory(|m|m.top_modal_layer().is_none()) {
+            use crate::measurement::{Action as A,Change};
+            if vm.measurement.pick_list||vm.measurement.tool==Some(crate::measurement::Tool::Wall) {
+                if ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Enter)){cmds.push(Cmd::Measure(A::Confirm))}
+            }
+            if vm.measurement.tool==Some(crate::measurement::Tool::Distance)&&ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Space)){cmds.push(Cmd::Measure(A::Repeat))}
+            if let Some(id)=vm.measurement.selected&&ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Delete)||i.consume_key(Modifiers::NONE,Key::Backspace)){cmds.push(Cmd::Measure(A::Record(id,Change::Delete)))}
+            if vm.measurement.box_pick{
+                if let Some(origin)=ui.input(|i|i.pointer.press_origin()).filter(|p|free(*p))&&let Some(to)=pos{
+                    let bounds=Rect::from_two_pos(origin,to).intersect(rect);
+                    ui.painter().rect_stroke(bounds,0.,egui::Stroke::new(d.px(1.5),t.accent),egui::StrokeKind::Inside);
+                    if released && bounds.width()>d.px(3.) && bounds.height()>d.px(3.){
+                        cmds.push(Cmd::Measure(A::BoxPick([uv(bounds.min),uv(bounds.max)])))
+                    }
+                }
+                return true;
+            }
+        }
         if let Some(mut choices) = self.choices.take() {
             let result = choices.show(ui, response.id, vm, t, d);
             let highlight = match result {
                 ChoiceAction::Confirm(i) => {
                     if vm.measuring {
                         self.measure.accept(choices.hits, i, choices.replace);
+                        if vm.measurement.quick {self.measure.save(cmds,choices.replace.is_some())}
                     } else {
                         choices.request.append |= append(mods);
                         self.select(&choices.hits[i], &choices.request, rect, vm, cmds);

@@ -49,6 +49,7 @@ mod sim;
 mod source_versions;
 mod update_notice;
 mod spatial_api;
+mod measurement;
 mod spatial_actions;
 mod startup;
 #[cfg(not(target_arch = "wasm32"))]
@@ -865,6 +866,7 @@ fn show_app(
     }
     app.vm.pick_revision = view3d.pick_revision;
     app.vm.pick_result = view3d.take_pick_result();
+    app.sync_measurement(&mut view3d);
     if let Some(result) = &mut app.vm.pick_result {
         // One pass over the local cache, even when many components overlap.
         let mut wanted: HashMap<_, _> =
@@ -943,7 +945,7 @@ fn show_app(
             .chain(app.vm.selection.iter().filter(|r| *r != primary).take(32))
             .find_map(|r| view3d.model_bounds_mm(r).map(|bounds| (r, bounds)))
     });
-    app.vm.measurement_projection = (app.vm.measuring || !app.vm.selection.is_empty()).then(|| {
+    app.vm.measurement_projection = (app.vm.measuring || app.vm.measurement.render() || !app.vm.selection.is_empty()).then(|| {
         (view3d.clip_from_world
             * bevy::prelude::Mat4::from_scale(bevy::prelude::Vec3::splat(
                 plant_ui_view3d::MODEL_SCALE,
@@ -1010,7 +1012,8 @@ fn show_app(
     }));
     view3d.set_selection_appearance(appearance.selection_appearance);
     view3d.set_selection(app.vm.selection.to_vec(), app.vm.selection.primary());
-    view3d.set_measuring(app.vm.measuring);
+    view3d.set_measuring(app.vm.measurement.precise() || (app.vm.measuring && !app.vm.measurement.active()));
+    view3d.measurement_mode(app.vm.measurement.tool.filter(|_|app.vm.measurement.interactive()),app.vm.measurement.snaps().filter==plant_ui::measurement::Filter::Graphics);
     // 屏幕缩放一并下发：选中描边的宽度按逻辑点定，高分屏上要乘它。
     view3d.set_pixels_per_point(ctx.pixels_per_point());
     view3d.set_work_area(workbench::view_region(ctx));
@@ -1046,16 +1049,19 @@ fn show_app(
     }
     view3d.preview_tiles(app.early_scene, std::mem::take(&mut app.early_tiles));
     if let Some(models) = app.pending_models.take() {
+        app.survey.models(&mut app.vm.measurement, &models, None, true);
         app.vm.room_range.scene = Default::default();
         app.vm.room_range.scene.remember_tubes(&models);
         app.spatial.invalidate_annotations();
         view3d.load(models);
     }
     for (models, frame_if_empty) in app.pending_incremental_models.drain(..) {
+        app.survey.models(&mut app.vm.measurement, &models, None, false);
         app.vm.room_range.scene.remember_tubes(&models);
         view3d.append_with_initial_frame(models, frame_if_empty);
     }
     for (stale, models) in app.pending_refreshes.drain(..) {
+        app.survey.models(&mut app.vm.measurement, &models, Some(&stale), false);
         app.vm.room_range.scene.forget_models(&stale);
         app.vm.room_range.scene.remember_tubes(&models);
         app.spatial.invalidate_annotations();
@@ -1063,6 +1069,7 @@ fn show_app(
     }
     for cmd in &app.view3d_commands {
         if let Cmd::Model(plant_ui::ModelAction::Unload { refnos }) = cmd {
+            app.survey.models(&mut app.vm.measurement, &[], Some(refnos), false);
             app.vm.room_range.scene.forget_models(refnos);
             app.vm
                 .room_range
@@ -1073,6 +1080,7 @@ fn show_app(
     }
     app.sync_spatial_loads();
     app.sync_spatial_dimensions(&mut view3d);
+    app.flush_survey(&mut view3d);
     // 房间体图层按序交：换房间是「先撤旧的、再挂新的」两条，顺序不能乱。
     for update in app.room_view.drain() {
         match update {
@@ -1831,6 +1839,7 @@ struct App {
     /// 失败、树内选中。不做 IO：取数走 `data::Req::Spatial*`，回包喂进来；行的 eye 读模型树那份
     /// 实际可见性账（`tree.visibility` / `model_scopes`），不另记勾选表（计划 D4）。
     spatial: spatial_actions::State,
+    survey: measurement::Runtime,
     room_tree: RoomTreeModel,
     room_tree_actions: room_tree_actions::Actions,
     /// 「加载模型」超过阈值时开着的确认框。
@@ -3183,6 +3192,7 @@ impl App {
             pairing: Default::default(),
             write_preview: Default::default(),
             spatial: spatial_actions::State::default(),
+            survey: measurement::Runtime::default(),
             room_tree: RoomTreeModel::default(),
             room_tree_actions: room_tree_actions::Actions::default(),
             room_tree_confirm: None,
@@ -3817,6 +3827,7 @@ impl App {
                     }
                 }
                 data::Evt::SpatialAlong { epoch, result } => self.accept_along(epoch,result),
+                data::Evt::Survey(reply) => self.survey_reply(reply),
                 data::Evt::SpatialMeasure { epoch, result } => self.accept_measurement(epoch, result),
                 data::Evt::SpatialRange { serial, result } => {
                     self.vm.room_range.receive(serial, result);
@@ -6636,6 +6647,7 @@ impl App {
                         self.room_catalog.begin(&mut self.rooms_overview, &self.bridge.req);
                     }
                 }
+                Cmd::Measure(action) => self.measure_action(action),
                 Cmd::Spatial(action) => self.spatial_action(action),
                 Cmd::RoomTree(action) => self.room_tree_action(action),
                 Cmd::PbsTree(action) => self.pbs_tree_action(action),
@@ -6673,7 +6685,7 @@ impl App {
                 }
                 Cmd::RetrySelection(targets) => self.retry_selection(targets),
                 Cmd::Model(plant_ui::ModelAction::ToggleMeasure) => {
-                    self.vm.measuring = !self.vm.measuring;
+                    self.measure_action(plant_ui::measurement::Action::Quick);
                 }
                 Cmd::Model(action) => {
                     match action {
@@ -9476,6 +9488,8 @@ impl App {
         self.pending_room_frame = None;
         self.vm.model_load = None;
         self.vm.measuring = false;
+        self.vm.measurement=Default::default();
+        self.survey=Default::default();
         self.vm.pick_result = None;
         self.vm.selection_summary.clear();
         self.state.end_tree_filter();
