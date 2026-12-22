@@ -162,6 +162,7 @@ fn add_objects(app: &mut App, mat: &Handle<SglLookMaterial>, start: u64) -> Vec<
                 .spawn((
                     model(start + i),
                     ModelPickTarget {
+                        segment: None,
                         refno: RefU64(start + i),
                         noun: Arc::from("BOX"),
                     },

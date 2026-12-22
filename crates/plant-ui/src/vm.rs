@@ -121,6 +121,8 @@ impl ServiceVersionsVm {
 /// 两仓库的数据边界后再补。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickHit {
+    /// 隐式直段共享 BRAN 编号，测点还需记住实际命中的段。
+    pub segment: Option<crate::TubeSegment>,
     pub noun: String,
     pub refno: RefU64,
     pub point_mm: [f32; 3],

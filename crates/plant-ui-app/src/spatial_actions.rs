@@ -90,6 +90,10 @@ impl AlongScene {
 }
 
 impl State {
+    pub(super) fn invalidate_annotations(&mut self) {
+        self.dirty = true;
+    }
+
     pub(super) fn mask_active(&self) -> bool {
         self.mask.is_some()
     }
@@ -465,7 +469,7 @@ impl App {
         // 管道 MBD 单独投影，更新净距或代理盒时只替换空间查询自己的图层。
         let mut batch = DimensionBatch::default();
         let along = &self.vm.room_range.along;
-        for (i, j, r) in along.marks() {
+        for (i, j, r) in along.visible_marks(&self.vm.room_range.scene) {
             let from = r.from;
             let to = r.to;
             let selected = along.hover == Some((i, j));
@@ -489,12 +493,11 @@ impl App {
         if let Some(a) = self.spatial.proxy {
             box_lines(a, &mut batch);
         }
-        for record in self
-            .vm
-            .room_range
+        let results = &self.vm.room_range;
+        for record in results
             .records
             .iter()
-            .filter(|v| !v.hidden && v.value.valid())
+            .filter(|v| v.drawable(&results.scene))
         {
             let m = &record.value;
             let from = m.source_point.mm().map(|v| v as f32);
@@ -537,6 +540,10 @@ impl App {
             .map(|(r, m)| (*r, m.visible))
             .collect();
         scene.tubes.clone_from(&self.tube_visibility);
+        scene.sync_hidden_scopes(&self.model_scopes);
+        if !self.vm.room_range.records.is_empty() || self.vm.room_range.along.report.is_some() {
+            self.spatial.dirty = true;
+        }
     }
     fn remember_spatial(&mut self) {
         if self.spatial.original.is_some() {
@@ -1117,6 +1124,45 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    fn surface_clearances_follow_the_hit_leaf_and_preserve_manual_visibility_and_history() {
+        let mut scene = Scene::default();
+        let id = |n| RefU64::from_two_nums(24381, n);
+        let mut records = decode(
+            r#"[{
+            "source":"24381_146830","target":"24381_146810","hidden":false,
+            "value":{"source_leaf_refno":"24381/146830","target_leaf_refno":"24381/146816",
+            "distance_mm":184.49452,"intersects":false,"source_point":{"x":1,"y":2,"z":3},
+            "target_point":{"x":1,"y":2,"z":187.49452}}
+        }]"#,
+        )
+        .unwrap();
+        let row = &mut records[0];
+        let snapshot = serde_json::to_string(row).unwrap();
+        assert!(!row.current && row.drawable(&scene));
+        scene.models.insert(id(146817), false);
+        assert!(row.drawable(&scene));
+        scene.models.insert(id(146816), false);
+        assert!(!row.drawable(&scene));
+        scene.models.insert(id(146830), false);
+        scene.models.insert(id(146816), true);
+        assert!(!row.drawable(&scene));
+        scene.models.insert(id(146830), true);
+        assert!(row.drawable(&scene));
+        assert_eq!(serde_json::to_string(row).unwrap(), snapshot);
+        row.hidden = true;
+        for visible in [false, true] {
+            scene.models.insert(id(146816), visible);
+            assert!(!row.drawable(&scene));
+        }
+        row.hidden = false;
+        row.value.target_leaf_refno = None;
+        scene.models.insert(id(146810), false);
+        assert!(!row.drawable(&scene));
+        scene.models.clear();
+        assert!(row.drawable(&scene));
+    }
+
+    #[test]
     fn remeasurement_is_latest_and_keeps_visibility() {
         let (a, b, c) = (
             RefU64::from_two_nums(1, 10),
@@ -1124,6 +1170,8 @@ mod tests {
             RefU64::from_two_nums(1, 12),
         );
         let value = Measurement {
+            source_leaf_refno: None,
+            target_leaf_refno: None,
             source_point: Point {
                 x: 1.,
                 y: 2.,
@@ -1248,6 +1296,8 @@ mod tests {
             hidden: true,
             current: true,
             value: Measurement {
+                source_leaf_refno: None,
+                target_leaf_refno: None,
                 source_point: Point {
                     x: 1.,
                     y: 2.,

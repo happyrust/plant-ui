@@ -156,8 +156,103 @@ pub struct Ids {
 pub struct Scene {
     pub models: HashMap<RefU64, bool>,
     pub tubes: HashMap<RefU64, HashMap<TubeSegment, bool>>,
+    /// 只有整组已渲染成员都隐藏时才视为隐藏。缺少几何的容器也能据此判断。
+    hidden_scopes: HashSet<RefU64>,
+    tube_bounds: HashMap<RefU64, Vec<TubeBounds>>,
+}
+
+#[derive(Debug, Clone)]
+struct TubeBounds {
+    segment: TubeSegment,
+    min: [f64; 3],
+    max: [f64; 3],
 }
 impl Scene {
+    /// 未装载的模型没有回执；只有已确认隐藏的几何才会暂时撤下标注。
+    pub fn hit_hidden(&self, id: RefU64, segment: Option<&TubeSegment>) -> bool {
+        self.models.get(&id) == Some(&false)
+            || self.hidden_scopes.contains(&id)
+            || segment.and_then(|key| self.tubes.get(&id)?.get(key)) == Some(&false)
+    }
+
+    pub fn sync_hidden_scopes(&mut self, scopes: &HashMap<RefU64, Vec<RefU64>>) {
+        self.hidden_scopes.clear();
+        for (&root, members) in scopes {
+            if members.as_slice() == [root] {
+                continue;
+            }
+            let mut rendered = members.iter().filter_map(|id| self.models.get(id));
+            if rendered.next() == Some(&false) && rendered.all(|visible| !visible) {
+                self.hidden_scopes.insert(root);
+            }
+        }
+    }
+
+    pub fn remember_tubes(&mut self, records: &[crate::ModelRecord]) {
+        for record in records {
+            let Some(segment) = &record.tube else {
+                continue;
+            };
+            let bounds = &record.world_aabb;
+            self.tube_bounds
+                .entry(record.refno.refno())
+                .or_default()
+                .push(TubeBounds {
+                    segment: segment.clone(),
+                    min: std::array::from_fn(|axis| f64::from(bounds.mins[axis])),
+                    max: std::array::from_fn(|axis| f64::from(bounds.maxs[axis])),
+                });
+        }
+    }
+
+    pub fn forget_models(&mut self, ids: &[RefU64]) {
+        for id in ids {
+            self.models.remove(id);
+            self.tubes.remove(id);
+            self.tube_bounds.remove(id);
+            self.hidden_scopes.remove(id);
+        }
+    }
+
+    fn endpoint_hidden(&self, root: &str, leaf: Option<&str>, point: Point) -> bool {
+        let root = parse_id(root);
+        let leaf = leaf.and_then(parse_id);
+        if let Some(id) = leaf.or(root) {
+            if let Some(&visible) = self.models.get(&id) {
+                if !visible {
+                    return true;
+                }
+                // 净距回包对直段只给 BRAN。落点同时在多个包围盒内时，
+                // 只要还有一段可见或尚无回执，就不能断定该测点已隐藏。
+                if let (Some(bounds), Some(states)) =
+                    (self.tube_bounds.get(&id), self.tubes.get(&id))
+                {
+                    let xyz = point.mm();
+                    let mut matched = false;
+                    for tube in bounds {
+                        if (0..3)
+                            .all(|i| xyz[i] >= tube.min[i] - 0.1 && xyz[i] <= tube.max[i] + 0.1)
+                        {
+                            if states.get(&tube.segment) != Some(&false) {
+                                return false;
+                            }
+                            matched = true;
+                        }
+                    }
+                    return matched;
+                }
+                return false;
+            }
+            if self.hidden_scopes.contains(&id) {
+                return true;
+            }
+        }
+        root.is_some_and(|id| {
+            self.hidden_scopes.contains(&id)
+                || (!self.tubes.contains_key(&id) && self.hit_hidden(id, None))
+        })
+    }
+
     pub fn keep(&self, q: &Query, r: RefU64) -> bool {
         (!q.loaded && !q.visible) || self.models.get(&r).is_some_and(|v| !q.visible || *v)
     }
@@ -297,6 +392,10 @@ impl Response {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Measurement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_leaf_refno: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_leaf_refno: Option<String>,
     pub distance_mm: f64,
     pub source_point: Point,
     pub target_point: Point,
@@ -323,6 +422,24 @@ pub struct Record {
     #[serde(skip)]
     pub current: bool,
 }
+impl Record {
+    pub fn follows_hidden_model(&self, scene: &Scene) -> bool {
+        scene.endpoint_hidden(
+            &self.source,
+            self.value.source_leaf_refno.as_deref(),
+            self.value.source_point,
+        ) || scene.endpoint_hidden(
+            &self.target,
+            self.value.target_leaf_refno.as_deref(),
+            self.value.target_point,
+        )
+    }
+
+    pub fn drawable(&self, scene: &Scene) -> bool {
+        !self.hidden && self.value.valid() && !self.follows_hidden_model(scene)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Results {
     pub revision: u64,
@@ -725,6 +842,80 @@ mod tests {
         state.receive(0, Err("迟到".into()));
         assert!(state.query.is_none() && state.error.is_none());
     }
+    #[test]
+    fn unloaded_and_partly_shown_containers_do_not_suppress_unrelated_measurements() {
+        let root = parse_id("1_1").unwrap();
+        let a = parse_id("1_2").unwrap();
+        let b = parse_id("1_3").unwrap();
+        let scopes = HashMap::from([(root, vec![a, b]), (a, vec![a])]);
+        let mut scene = Scene::default();
+        scene.sync_hidden_scopes(&scopes);
+        assert!(!scene.hit_hidden(root, None));
+        scene.models.extend([(a, false), (b, true)]);
+        scene.sync_hidden_scopes(&scopes);
+        assert!(!scene.hit_hidden(root, None));
+        assert!(scene.hit_hidden(a, None));
+        scene.models.insert(b, false);
+        scene.sync_hidden_scopes(&scopes);
+        assert!(scene.hit_hidden(root, None));
+        scene.models.insert(a, true);
+        scene.sync_hidden_scopes(&scopes);
+        assert!(!scene.hit_hidden(root, None));
+    }
+
+    #[test]
+    fn clearance_uses_the_segment_at_the_actual_source_point_and_handles_ambiguity() {
+        let mut scene = Scene::default();
+        let branch = parse_id("24381_146830").unwrap();
+        let segment = TubeSegment {
+            from: "24381_146833".into(),
+            to: "24381_146836".into(),
+            ordinal: 0,
+        };
+        let neighbour = TubeSegment {
+            ordinal: 1,
+            ..segment.clone()
+        };
+        let bounds = TubeBounds {
+            segment: segment.clone(),
+            min: [7831., 9196., 24217.],
+            max: [7852., 12087., 24253.],
+        };
+        scene.models.insert(branch, true);
+        scene.tube_bounds.insert(branch, vec![bounds.clone()]);
+        scene.tubes.insert(
+            branch,
+            HashMap::from([(segment, false), (neighbour.clone(), true)]),
+        );
+        let hidden = |scene: &Scene| {
+            scene.endpoint_hidden(
+                "24381_146830",
+                Some("24381/146830"),
+                Point {
+                    x: 7841.612,
+                    y: 10980.268,
+                    z: 24222.805,
+                },
+            )
+        };
+        assert!(hidden(&scene));
+        scene
+            .tube_bounds
+            .get_mut(&branch)
+            .unwrap()
+            .push(TubeBounds {
+                segment: neighbour,
+                ..bounds
+            });
+        assert!(!hidden(&scene));
+        scene.models.insert(branch, false);
+        assert!(hidden(&scene));
+        scene.forget_models(&[branch]);
+        assert!(!hidden(&scene));
+        scene.hidden_scopes.insert(branch);
+        assert!(hidden(&scene));
+    }
+
     #[test]
     fn visible_tubes_do_not_become_components() {
         let room = json!({"refno":"24381_100","room_num":"R1","count":1,"tube_count":1,"specs":[{"spec_value":1,"count":1,"tube_count":1,"unit_types":[{"noun":"BRAN","count":1,"tube_count":1,"units":[{"refno":"24381_10","noun":"BRAN","count":1,"tube_count":1,"min_distance":1,"elements":[{"refno":"24381_11","noun":"VALV","distance":1}],"tubes":[{"ordinal":0,"from":"24381_10","to":"24381_11","from_noun":"BRAN","to_noun":"VALV","distance":2,"length":40,"aabb":{"min":[1,2,3],"max":[2,3,4]}}]}]}]}]});

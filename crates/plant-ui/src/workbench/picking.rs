@@ -468,6 +468,7 @@ impl State {
             self.revision = vm.pick_revision;
             self.view_rect = Some(rect);
         }
+        self.measure.sync_visibility(&vm.room_range.scene);
     }
 
     pub(super) fn context_menu(
@@ -1203,6 +1204,7 @@ mod tests {
     }
     fn hit(id: u64) -> PickHit {
         PickHit {
+            segment: None,
             refno: RefU64(id),
             point_mm: [0.; 3],
             distance_mm: 0.,

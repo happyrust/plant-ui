@@ -1103,7 +1103,11 @@ mod tests {
                     line: false,
                     room_shell: false,
                 },
-                ModelPickTarget { refno, noun: Default::default() },
+                ModelPickTarget {
+                    segment: None,
+                    refno,
+                    noun: Default::default(),
+                },
                 ChildOf(parent),
             ))
             .id()

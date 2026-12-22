@@ -514,9 +514,9 @@ pub struct View3d {
     scene_aabb: Option<(Vec3, Vec3)>,
     /// `scene_aabb` 过期了（删过盒子，并集没法增量缩），下次读时重算。
     bounds_dirty: bool,
-    /// 隔离前的可见性快照（refno -> 是否可见）。`Some` = 正处于隔离中。
+    /// 隔离前逐个模型根的可见性快照（同一 BRAN 的直段可以不同）。`Some` = 正处于隔离中。
     /// 只记第一次：连续隔离退出时回到隔离前的世界，而不是上一间房。
-    isolate_restore: Option<HashMap<RefU64, bool>>,
+    isolate_restore: Option<HashMap<(RefU64, Entity), bool>>,
     /// 仅在标注启用且场景发生变化时重建可见构件的障碍盒。
     dimension_obstacles: Option<(RefU64, [[f32; 3]; 2], Arc<Vec<[[f32; 3]; 2]>>)>,
     /// 尺寸标注层的文字（毫米锚点 + 文字），随 `Dimensions` 命令整层替换（计划 B3）。
@@ -1526,13 +1526,17 @@ fn record_model_visibility(action: &ModelAction, desired: &mut HashMap<RefU64, b
 /// 那一刻交付的就是这里记下的最后一次方向——装载途中反向点击照样以最后一次为准。
 fn record_applied_visibility(view: &mut View3d, applied: Vec<RefU64>, visible: bool) {
     for refno in applied {
-        let Some(state) = view.render_states.get_mut(&refno) else {
-            continue;
-        };
-        state.visible = visible;
-        if state.settled() {
-            view.render_dirty.insert(refno);
-        }
+        record_visibility(view, refno, visible);
+    }
+}
+
+fn record_visibility(view: &mut View3d, refno: RefU64, visible: bool) {
+    let Some(state) = view.render_states.get_mut(&refno) else {
+        return;
+    };
+    state.visible = visible;
+    if state.settled() {
+        view.render_dirty.insert(refno);
     }
 }
 
@@ -1645,6 +1649,7 @@ struct ModelMesh {
 #[derive(Component, Clone)]
 struct ModelPickTarget {
     refno: RefU64,
+    segment: Option<Arc<TubeSegment>>,
     // 子网格和剖切断面共享同一份类型，树未展开时也能识别命中对象。
     noun: Arc<str>,
 }
@@ -2588,7 +2593,7 @@ fn forget_model_state(view: &mut View3d, removed: &HashSet<RefU64>) {
         view.hover_applied = None;
     }
     if let Some(snapshot) = &mut view.isolate_restore {
-        snapshot.retain(|refno, _| !removed.contains(refno));
+        snapshot.retain(|(refno, _), _| !removed.contains(refno));
     }
     view.selection_dirty = true;
     view.material_dirty = true;
@@ -2671,6 +2676,7 @@ fn load_models(
         view.mesh_progress = None;
         view.render_states.clear();
         view.render_dirty.clear();
+        view.isolate_restore = None;
         view.tube_states.clear();
         view.tube_dirty.clear();
     }
@@ -2849,6 +2855,7 @@ fn load_models(
             // `tubi_relate` 路径 generic 缺省成 PIPE，那一路靠实例上的 `is_tubi`。
             let pick = ModelPickTarget {
                 refno,
+                segment: tube.clone().map(Arc::new),
                 noun: Arc::from(model.generic.trim()),
             };
             let tube_record = model.generic.eq_ignore_ascii_case("TUBI");
@@ -3553,8 +3560,8 @@ fn apply_commands(
                         view.isolate_restore = Some(
                             roots
                                 .iter()
-                                .map(|(_, root, visibility)| {
-                                    (root.refno, *visibility != Visibility::Hidden)
+                                .map(|(entity, root, visibility)| {
+                                    ((root.refno, entity), *visibility != Visibility::Hidden)
                                 })
                                 .collect(),
                         );
@@ -3580,24 +3587,21 @@ fn apply_commands(
                 }
                 ModelAction::ExitIsolate => {
                     if let Some(snapshot) = view.isolate_restore.take() {
-                        let mut shown = Vec::new();
-                        let mut hidden = Vec::new();
-                        for (_, root, mut visibility) in &mut roots {
-                            // 快照之后才加载进来的模型不在账上，按可见处理。
-                            let visible = snapshot.get(&root.refno).copied().unwrap_or(true);
-                            *visibility = if visible {
+                        // 逐根恢复，整支管的回执按仍有任一根可见聚合。
+                        let mut restored = HashMap::<RefU64, bool>::new();
+                        for (entity, root, mut visibility) in &mut roots {
+                            let visible =
+                                snapshot.get(&(root.refno, entity)).copied().unwrap_or(true);
+                            visibility.set_if_neq(if visible {
                                 Visibility::Visible
                             } else {
                                 Visibility::Hidden
-                            };
-                            if visible {
-                                shown.push(root.refno);
-                            } else {
-                                hidden.push(root.refno);
-                            }
+                            });
+                            *restored.entry(root.refno).or_default() |= visible;
                         }
-                        record_applied_visibility(&mut view, shown, true);
-                        record_applied_visibility(&mut view, hidden, false);
+                        for (id, visible) in restored {
+                            record_visibility(&mut view, id, visible);
+                        }
                     }
                 }
                 ModelAction::FitAll => {
@@ -4056,16 +4060,19 @@ fn frame_bounds(
 /// 拾取：屏幕上一点 → 命中的模型 refno 与落点。`quiet` = 不打诊断日志——悬停是连续动作，
 /// 每次移动都打两行会把日志刷满；点击是一次性动作，日志留着排查。
 fn unique_hits<'a>(
-    hits: impl IntoIterator<Item = (RefU64, &'a str, Vec3, f32)>,
+    hits: impl IntoIterator<Item = (&'a ModelPickTarget, Vec3, f32)>,
 ) -> Vec<plant_ui::vm::PickHit> {
     let mut seen = HashSet::new();
     hits.into_iter()
-        .filter(|(id, _, p, distance)| p.is_finite() && distance.is_finite() && seen.insert(*id))
-        .map(|(refno, noun, p, distance)| plant_ui::vm::PickHit {
-            refno,
+        .filter(|(target, p, distance)| {
+            p.is_finite() && distance.is_finite() && seen.insert(target.refno)
+        })
+        .map(|(target, p, distance)| plant_ui::vm::PickHit {
+            refno: target.refno,
+            segment: target.segment.as_deref().cloned(),
             point_mm: (p * MM_PER_WORLD).to_array(),
             distance_mm: distance * MM_PER_WORLD,
-            noun: noun.to_owned(),
+            noun: target.noun.to_string(),
             name: String::new(),
         })
         .collect()
@@ -4094,7 +4101,7 @@ fn pick_hits(
             .iter()
             .filter_map(|(entity, hit)| {
                 let target = meshes.get(*entity).ok()?;
-                Some((target.refno, target.noun.as_ref(), hit.point, hit.distance))
+                Some((target, hit.point, hit.distance))
             }),
     ))
 }
@@ -4149,11 +4156,27 @@ fn surface_hit(
 /// 字段一加就只改这一处。
 #[test]
 fn select_other_deduplicates_submeshes_preserving_depth_and_units() {
+    let segment = TubeSegment {
+        ordinal: 1,
+        from: "1_2".into(),
+        to: "1_3".into(),
+    };
+    let target = |id, noun: &str, segment| ModelPickTarget {
+        refno: RefU64(id),
+        noun: noun.into(),
+        segment,
+    };
     let hits = unique_hits([
-        (RefU64(8), "BRAN", Vec3::X, 1.),
-        (RefU64(8), "TUBI", Vec3::Y, 2.),
-        (RefU64(2), "ELBO", Vec3::Z, 3.),
+        (
+            &target(8, "BRAN", Some(Arc::new(segment.clone()))),
+            Vec3::X,
+            1.,
+        ),
+        (&target(8, "TUBI", None), Vec3::Y, 2.),
+        (&target(2, "ELBO", None), Vec3::Z, 3.),
     ]);
+    assert_eq!(hits[0].segment.as_ref(), Some(&segment));
+    assert!(hits[1].segment.is_none());
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].point_mm, [100., 0., 0.]);
     assert_eq!(hits[0].noun, "BRAN");
@@ -5577,7 +5600,10 @@ mod tests {
         // 悬停指向「要被卸掉的那一个」，与保留件分开：卸掉之后这两笔账都得忘干净。
         view.hovered = Some(removed);
         view.hover_applied = Some(removed);
-        view.isolate_restore = Some(HashMap::from([(removed, true), (kept, false)]));
+        view.isolate_restore = Some(HashMap::from([
+            ((removed, Entity::PLACEHOLDER), true),
+            ((kept, Entity::PLACEHOLDER), false),
+        ]));
 
         record_model_visibility(
             &ModelAction::Unload {
@@ -5600,7 +5626,7 @@ mod tests {
                 .isolate_restore
                 .as_ref()
                 .unwrap()
-                .contains_key(&removed)
+                .contains_key(&(removed, Entity::PLACEHOLDER))
         );
         assert!(view.render_states.contains_key(&kept));
         assert!(view.selected.contains(&kept));
@@ -5980,6 +6006,79 @@ mod tests {
             .map(|(segment, visible)| (segment.ordinal, *visible))
             .collect();
         assert_eq!(ordinals, vec![(0, true), (1, false)]);
+    }
+
+    #[test]
+    fn isolation_restores_each_straight_segment_and_the_branch_receipt() {
+        let branch = RefU64::from(1010);
+        let mut view = test_view();
+        view.append(vec![test_tube(branch, 0), test_tube(branch, 1)]);
+        let mut app = load_models_app(view);
+        app.world_mut()
+            .spawn((Transform::default(), Visibility::Visible, SceneRoot));
+        app.update();
+        let camera = app
+            .world_mut()
+            .query_filtered::<Entity, With<ViewCamera>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut()
+            .entity_mut(camera)
+            .insert((Camera::default(), GlobalTransform::default()));
+        app.insert_resource(GridState {
+            level: 0.0,
+            color: DEFAULT_GRID,
+            rebuild: false,
+        })
+        .insert_resource(DimensionMaterial(Handle::default()))
+        .add_systems(
+            Update,
+            (apply_commands, track_tube_segments)
+                .chain()
+                .after(load_models),
+        );
+        let segment = test_tube(branch, 1).tube.unwrap();
+        let mut send = |action| {
+            app.world_mut().resource_mut::<View3d>().model(action);
+            app.update();
+            let mut view = app.world_mut().resource_mut::<View3d>();
+            let mut states = view.take_tube_render_states();
+            assert_eq!(states.len(), 1);
+            let segments = states.remove(0).segments;
+            let visible = view.render_states.get(&branch).unwrap().visible;
+            (
+                visible,
+                segments
+                    .iter()
+                    .map(|(s, v)| (s.ordinal, *v))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let partial = (true, vec![(0, true), (1, false)]);
+        assert_eq!(
+            send(ModelAction::SetTubeSegmentsVisible {
+                bran: branch,
+                segments: vec![segment],
+                visible: false,
+            }),
+            partial
+        );
+        assert_eq!(
+            send(ModelAction::Isolate {
+                refnos: vec![RefU64(123)],
+                matching: plant_ui::IsolateMatching::Exact,
+            }),
+            (false, vec![(0, false), (1, false)])
+        );
+        assert_eq!(send(ModelAction::ExitIsolate), partial);
+        assert_eq!(
+            send(ModelAction::HideAll),
+            (false, vec![(0, false), (1, false)])
+        );
+        assert_eq!(
+            send(ModelAction::ShowAll),
+            (true, vec![(0, true), (1, true)])
+        );
     }
 
     fn spawn_model_root(app: &mut App, refno: RefU64, owner: RefU64) -> Entity {

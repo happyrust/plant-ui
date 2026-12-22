@@ -2245,7 +2245,11 @@ mod tests {
                     line,
                     room_shell: false,
                 },
-                ModelPickTarget { refno, noun: Default::default() },
+                ModelPickTarget {
+                    segment: None,
+                    refno,
+                    noun: Default::default(),
+                },
                 body,
                 ChildOf(parent),
             ))
@@ -2857,7 +2861,11 @@ mod tests {
                     line: false,
                     room_shell: false,
                 },
-                ModelPickTarget { refno: bran, noun: "BRAN".into() },
+                ModelPickTarget {
+                    segment: None,
+                    refno: bran,
+                    noun: "BRAN".into(),
+                },
                 TubeBody::solid(Transform::IDENTITY, root),
                 ChildOf(parent),
             ))
@@ -2939,7 +2947,11 @@ mod tests {
                     line: false,
                     room_shell: false,
                 },
-                ModelPickTarget { refno, noun: Default::default() },
+                ModelPickTarget {
+                    segment: None,
+                    refno,
+                    noun: Default::default(),
+                },
                 ChildOf(parent),
             ))
             .id()

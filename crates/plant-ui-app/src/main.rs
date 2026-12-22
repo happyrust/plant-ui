@@ -920,6 +920,9 @@ fn show_app(
     if tube_changed {
         app.sync_tube_render_states(tube_states);
     }
+    if render_changed || tube_changed {
+        app.sync_spatial_scene();
+    }
     app.sync_pipe_dimensions(&mut view3d, render_changed || tube_changed);
     // 房间视图的截断回执（直段截断计划 M4）：视口上一拍的进度抄给 HUD。
     app.room_scene().sync_room_clip(view3d.room_clip_status());
@@ -1043,13 +1046,30 @@ fn show_app(
     }
     view3d.preview_tiles(app.early_scene, std::mem::take(&mut app.early_tiles));
     if let Some(models) = app.pending_models.take() {
+        app.vm.room_range.scene = Default::default();
+        app.vm.room_range.scene.remember_tubes(&models);
+        app.spatial.invalidate_annotations();
         view3d.load(models);
     }
     for (models, frame_if_empty) in app.pending_incremental_models.drain(..) {
+        app.vm.room_range.scene.remember_tubes(&models);
         view3d.append_with_initial_frame(models, frame_if_empty);
     }
     for (stale, models) in app.pending_refreshes.drain(..) {
+        app.vm.room_range.scene.forget_models(&stale);
+        app.vm.room_range.scene.remember_tubes(&models);
+        app.spatial.invalidate_annotations();
         view3d.refresh(stale, models);
+    }
+    for cmd in &app.view3d_commands {
+        if let Cmd::Model(plant_ui::ModelAction::Unload { refnos }) = cmd {
+            app.vm.room_range.scene.forget_models(refnos);
+            app.vm
+                .room_range
+                .scene
+                .sync_hidden_scopes(&app.model_scopes);
+            app.spatial.invalidate_annotations();
+        }
     }
     app.sync_spatial_loads();
     app.sync_spatial_dimensions(&mut view3d);
@@ -5798,7 +5818,6 @@ impl App {
             *issue != DisplayIssue::Mesh
                 || scope_has_failed_mesh(*target, &self.model_scopes, &self.tree.visibility)
         });
-        self.sync_spatial_scene();
         self.rebuild_tree();
     }
 
@@ -5819,7 +5838,6 @@ impl App {
             }
             self.tube_visibility.insert(state.bran, segments);
         }
-        self.sync_spatial_scene();
         self.rebuild_room_tree();
     }
 

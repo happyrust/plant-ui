@@ -292,7 +292,7 @@ fn show_with_panels(
     }
     let free = |p: egui::Pos2| rect.contains(p) && !occupied.iter().any(|r| r.contains(p));
     dimension_labels(ui,t,d,rect,view,&view.hole_labels,&mut label_bounds);
-    route_labels(ui,t,d,rect,view,&vm.room_range.along,&occupied,&mut label_bounds);
+    route_labels(ui,t,d,rect,view,&vm.room_range,&occupied,&mut label_bounds);
     let over_annotation = panel.is_some_and(|panel| {
         label_bounds.extend_from_slice(&occupied);
         crate::mbd::overlay(

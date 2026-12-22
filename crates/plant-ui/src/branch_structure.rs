@@ -1,6 +1,6 @@
 //! 沿线自动测量的会话结果独立于手工保存的净距。
 use crate::route_settings::{LabelRange, Library, Scope, Settings};
-use crate::{RefU64, room_range::parse_id};
+use crate::{RefU64, TubeSegment, room_range::{Scene, parse_id}};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,7 +37,7 @@ pub enum Mode {
 pub struct Mark(pub usize, pub usize);
 
 pub fn folded_key() -> egui::Id {
-    egui::Id::new("spatial-along-folded")
+    egui::Id::unique("spatial-along-folded")
 }
 
 pub const KINDS: [(&str, &str); 6] = [
@@ -134,6 +134,40 @@ pub struct Segment {
     pub readings: Vec<Reading>,
     pub warnings: Vec<String>,
 }
+impl Segment {
+    fn hidden(&self, scene: &Scene, branch: Option<RefU64>) -> bool {
+        // 管件有自己的模型编号。隐式直段的键是 BRAN:起点~终点:序号。
+        if let Some(id) = parse_id(&self.key) {
+            return scene.hit_hidden(id, None);
+        }
+        let Some(bran) = branch else { return false };
+        if scene.hit_hidden(bran, None) {
+            return true;
+        }
+        let Some(segments) = scene.tubes.get(&bran) else {
+            return false;
+        };
+        let Some((root, tail)) = self.key.split_once(':') else {
+            return false;
+        };
+        let Some((ends, ordinal)) = tail.rsplit_once(':') else {
+            return false;
+        };
+        let Some((from, to)) = ends.split_once('~') else {
+            return false;
+        };
+        let Ok(ordinal) = ordinal.parse() else {
+            return false;
+        };
+        parse_id(root) == Some(bran)
+            && segments.get(&TubeSegment {
+                ordinal,
+                from: from.into(),
+                to: to.into(),
+            }) == Some(&false)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Page {
     #[serde(default)]
@@ -379,16 +413,32 @@ impl Along {
         )
     }
     pub fn marks(&self) -> Vec<(usize, usize, &Reading)> {
+        self.collect_marks(None)
+    }
+
+    /// 模型装载仍按原报告计算。只过滤绘制，避免隐藏目标触发再次自动装载。
+    pub fn visible_marks(&self, scene: &Scene) -> Vec<(usize, usize, &Reading)> {
+        self.collect_marks(Some(scene))
+    }
+
+    fn collect_marks(&self, scene: Option<&Scene>) -> Vec<(usize, usize, &Reading)> {
+        let branch = self.report.as_ref().and_then(|p| parse_id(&p.branch));
+        let segment_hidden = |s: &Segment| scene.is_some_and(|v| s.hidden(v, branch));
+        let show = |r: &Reading| {
+            self.annotated(r)
+                && !scene
+                    .is_some_and(|v| parse_id(&r.target).is_some_and(|id| v.hit_hidden(id, None)))
+        };
         let mut result: Vec<(usize, usize, &Reading)> = vec![];
         let mut last = std::collections::HashMap::new();
         let range = self.library.current.label_range;
         if let Some(p) = &self.report {
             for (i, s) in p.segments.iter().enumerate() {
-                if self.mode == Mode::Current && i != self.current {
+                if (self.mode == Mode::Current && i != self.current) || segment_hidden(s) {
                     continue;
                 }
                 for (j, r) in s.readings.iter().enumerate() {
-                    if !self.annotated(r) {
+                    if !show(r) {
                         continue;
                     }
                     if range != LabelRange::All {
@@ -443,8 +493,9 @@ impl Along {
                 .report
                 .as_ref()
                 .and_then(|p| p.segments.get(i))
+                .filter(|s| !segment_hidden(s))
                 .and_then(|s| s.readings.get(j))
-            && self.annotated(r)
+            && show(r)
             && !result.iter().any(|(x, y, _)| (*x, *y) == (i, j))
         {
             result.push((i, j, r));
@@ -539,6 +590,69 @@ mod tests {
         assert_eq!(state.marks().len(), 117);
         state.clear();
         assert!(state.risks.is_empty() && state.scene_targets().is_empty());
+    }
+
+    #[test]
+    fn visibility_filters_before_merging_and_attention_cannot_restore_hidden_marks() {
+        let reading = |distance| {
+            serde_json::json!({
+                "kind": "wall", "target": "4_1", "spec": 5, "pending": false,
+                "distance_mm": distance, "from": [0.,0.,0.], "to": [distance,0.,0.],
+                "intersects": false, "witness": "closest-points"
+            })
+        };
+        let page: Page = serde_json::from_value(serde_json::json!({
+            "unit":"mm","phase":"exact","branch":"1_2","snapshot":"v1","total":3,
+            "offset":0,"warnings":[],"truncated":false,"segments":[
+                {"key":"1_2:1_2~1_3:0","noun":"TUBI","order":0,"readings":[reading(31)],"warnings":[]},
+                {"key":"1_3","noun":"BEND","order":1,"readings":[reading(10)],"warnings":[]},
+                {"key":"1_2:1_3~1_4:0","noun":"TUBI","order":2,"readings":[reading(22)],"warnings":[]}
+            ]
+        })).unwrap();
+        let mut a = Along {
+            report: Some(page),
+            done: 3,
+            ..Default::default()
+        };
+        let mut scene = Scene::default();
+        let branch = parse_id("1_2").unwrap();
+        let elbow = parse_id("1_3").unwrap();
+        let wall = parse_id("4_1").unwrap();
+        let ids = |a: &Along, scene: &Scene| {
+            a.visible_marks(scene)
+                .into_iter()
+                .map(|(i, _, _)| i)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&a, &scene), [1]);
+        scene.models.insert(elbow, false);
+        a.hover = Some((1, 0));
+        assert_eq!(ids(&a, &scene), [2]);
+        a.library.current.label_range = LabelRange::All;
+        assert_eq!(ids(&a, &scene), [0, 2]);
+        a.hover = None;
+        a.focus = Some(Mark(1, 0));
+        scene.tubes.entry(branch).or_default().insert(
+            TubeSegment {
+                ordinal: 0,
+                from: "1_3".into(),
+                to: "1_4".into(),
+            },
+            false,
+        );
+        assert_eq!(ids(&a, &scene), [0]);
+        scene.models.insert(wall, false);
+        for mode in [Mode::All, Mode::Smart, Mode::Current] {
+            a.mode = mode;
+            assert!(ids(&a, &scene).is_empty());
+            assert!(a.scene_targets().contains(&wall));
+        }
+        a.mode = Mode::All;
+        scene.models.insert(wall, true);
+        assert_eq!(ids(&a, &scene), [0]);
+        scene.models.insert(branch, false);
+        assert!(ids(&a, &scene).is_empty());
+        assert_eq!(ids(&a, &Scene::default()), [0, 1, 2]);
     }
 
     #[test]
