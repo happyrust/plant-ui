@@ -79,6 +79,7 @@ fn begin(mut s: ResMut<Replay>, mut v: ResMut<View3d>) {
         return;
     };
     publish("__plantRecords", JsValue::NULL);
+    cpu_probe::mark("recordsStart");
     let rows: Vec<ModelRecord> = match serde_json::from_str(&json) {
         Ok(v) => v,
         Err(e) => {
@@ -86,6 +87,7 @@ fn begin(mut s: ResMut<Replay>, mut v: ResMut<View3d>) {
             return;
         }
     };
+    cpu_probe::mark("recordsDecoded");
     s.total = rows.iter().map(|r| r.model.insts.len() as u32).sum();
     if s.total == 0 {
         publish("__plantError", "empty snapshot");
@@ -102,6 +104,7 @@ fn begin(mut s: ResMut<Replay>, mut v: ResMut<View3d>) {
         .collect();
     s.interact = get("__plantInteract").as_bool().unwrap_or(false);
     v.load(rows);
+    cpu_probe::mark("recordsQueued");
     publish("__plantExpected", s.total);
 }
 fn drive(
@@ -111,7 +114,15 @@ fn drive(
     pending: Res<render_gate::PipelinesPending>,
     display: Res<mesh_lod::DisplayMeshes>,
 ) {
-    if !s.loaded || s.total == 0 || v.has_pending_scene() {
+    if !s.loaded || s.total == 0 {
+        return;
+    }
+    if v.has_pending_scene() {
+        cpu_probe::mark(if !v.pending_models.is_empty() {
+            "waitScene"
+        } else {
+            "waitMeshes"
+        });
         return;
     }
     if v.failed_mesh_count() > 0 {
@@ -126,10 +137,21 @@ fn drive(
     };
     if !s.active {
         // Readiness includes the renderer's L0 upload receipt for every source.
-        if pending.get() || display.busy() || !v.precise_ready(&s.expected) {
+        let blocked = if pending.get() {
+            Some("waitPipelines")
+        } else if display.busy() {
+            Some("waitDisplay")
+        } else if !v.precise_ready(&s.expected) {
+            Some("waitPrecise")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
+            cpu_probe::mark(reason);
             s.stable_frames = 0;
             return;
         }
+        cpu_probe::mark("settling");
         s.stable_frames += 1;
         if s.stable_frames < 4 {
             return;

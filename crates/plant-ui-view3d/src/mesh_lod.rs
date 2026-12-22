@@ -633,9 +633,13 @@ pub(super) fn select(
     }
     cache.fill(&assets);
     if let Some(job) = cache.generate.pop_front() {
+        #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+        super::cpu_probe::mark("proxyStart");
         let generated = meshes
             .get(job.0)
             .and_then(|mesh| levels::generate(mesh, job.1));
+        #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+        super::cpu_probe::mark("proxyEnd");
         if let Some(copy) = generated
             && cache.accept(job, meshes.add(copy), &meshes)
         {
@@ -1350,3 +1354,6 @@ pub(super) fn preview(
         }
     }
 }
+
+#[cfg(test)]
+mod interaction_tests;

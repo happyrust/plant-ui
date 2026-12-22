@@ -74,6 +74,10 @@ fn receive(
     } = &mut *uploads;
     arrived.clear();
     std::mem::swap(arrived, &mut exchange.arrived);
+    #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+    if !arrived.is_empty() {
+        cpu_probe::mark("uploadReceipt");
+    }
     prepared.extend(arrived.iter().copied());
     for event in events.read() {
         match event {

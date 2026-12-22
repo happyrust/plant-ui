@@ -7,6 +7,7 @@ export function installCpuProbe(target, warm, count) {
     const now = () => performance.now();
     const frames = [];
     const loads = [];
+    const startupFrames = [];
     let current, pending;
     const start = now();
     const end = warm + count;
@@ -39,6 +40,7 @@ export function installCpuProbe(target, warm, count) {
             if (current) {
                 current.next = at;
                 current.tick = globalThis.__plantTick;
+                if (current.tick === undefined || current.tick === 0) startupFrames.push(current);
                 if (current.tick >= warm && current.tick < end) frames.push(current);
             }
             current = { first: at, submitMs: 0, submits: 0 };
@@ -54,6 +56,7 @@ export function installCpuProbe(target, warm, count) {
                 }
             }
         } else if (current) {
+            if (name.startsWith("wait") || name === "settling") current.gate = name;
             if (name === "opaque") buckets.opaque++;
             current[name] ??= at;
         }
@@ -89,6 +92,6 @@ export function installCpuProbe(target, warm, count) {
             observer.disconnect();
         }
         cancelAnimationFrame(rafId);
-        target.cpu = { frames, loads, events, animationFrames, fences, buckets, start, finish: now() };
+        target.cpu = { frames, startupFrames, loads, events, animationFrames, fences, buckets, start, finish: now() };
     };
 }

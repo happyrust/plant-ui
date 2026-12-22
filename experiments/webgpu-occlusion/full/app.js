@@ -53,6 +53,13 @@ function status(){
    inc(result.stateFrames??={},stage);
    if(state.includes('enabled=true')) result.enabledFrames=(result.enabledFrames||0)+1;
  }
+ if(startup && result.loadingMs==null){
+    startup.ready=now;
+    startup.resources=performance.getEntriesByType('resource')
+      .filter(r=>/\.(mesh|wasm)$/.test(new URL(r.name).pathname))
+      .map(r=>({path:new URL(r.name).pathname,start:r.startTime,request:r.requestStart,
+        headers:r.responseStart,end:r.responseEnd,bytes:r.decodedBodySize}));
+ }
  result.loadingMs??=now-loadStart;
  if(n>warm&&n<=end)result.frames.push(now-prior);
  prior=now;prev=n;
@@ -175,20 +182,24 @@ function webgl(){
     }return ret;
  });
 }
-let stopCpu;
+let stopCpu, startup;
 async function start(){
  if(q.get("cpu_profile")==="1"){
     if(api!=="webgpu"||audit||clock)throw Error("CPU profiling requires WebGPU with audit=0 and gpu=0");
     const {installCpuProbe}=await import("./cpu_probe.js");
     stopCpu=installCpuProbe(result,warm,count);
+    startup=result.startup={begin:performance.now()};
  }
  if(api==='webgpu')webgpu();else webgl();
  const scene=q.get('scene');if(!/^[a-z0-9_-]+$/.test(scene))throw Error('bad snapshot name');
  const [mod,records]=await Promise.all([import('./pkg/rs-plant-'+api+'.js'),native('./'+scene+'.json').then(r=>r.text())]);
+ if(startup)startup.inputs=performance.now();
  window.__plantInteract=q.get('interact')==='1';
  window.__plantRecords=records;wasm=await mod.default();
+ if(startup)startup.wasm=performance.now();
  if(api==='webgpu')await mod.prepare_webgpu();
  loadStart=performance.now();
+ if(startup)startup.start=loadStart;
  mod.start('#rs-plant',JSON.stringify({db:{host:'127.0.0.1',port:8000,secure:false,namespace:'1516',database:'project',mdb:'/ALL',username:'',password:''},model_api_url:location.origin,data_api_url:location.origin,assets_url:location.origin+'/assets'}))
 }
 start().catch(fail)
