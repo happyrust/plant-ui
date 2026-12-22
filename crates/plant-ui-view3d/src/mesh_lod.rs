@@ -172,7 +172,7 @@ pub(super) fn restore_before_edits(
     mut cache: ResMut<DisplayMeshes>,
     mut models: Query<(Entity, &mut DisplayMesh, &mut Mesh3d)>,
 ) {
-    if cache.last.is_none() || (view.room_clip_ops.is_empty() && view.virtual_hole_ops.is_empty()) {
+    if cache.last.is_none() || !edits_pending(&view) {
         return;
     }
     for (entity, mut state, mut mesh) in &mut models {
@@ -183,21 +183,50 @@ pub(super) fn restore_before_edits(
     cache.last = None;
 }
 
+/// Preview tiles and first-load placeholders have no reliable scene size yet.
+/// Adaptive mode waits for regular selection. Explicit off overrides legacy LOD.
+pub(super) fn allow_preview(cache: Option<&DisplayMeshes>, view: &View3d) -> bool {
+    cache.map_or(view.look.mesh_lod, |c| c.mode.enabled(view.look.mesh_lod))
+}
+
+fn edits_pending(view: &View3d) -> bool {
+    !view.room_clip_ops.is_empty() || !view.virtual_hole_ops.is_empty()
+}
+
+pub(super) fn exact_required(
+    view: &View3d,
+    clip: Option<&RoomClip>,
+    holes: Option<&HolePreview>,
+) -> bool {
+    view.load_tracker.measuring
+        || edits_pending(view)
+        || clip.is_some_and(RoomClip::needs_exact_meshes)
+        || holes.is_some_and(HolePreview::needs_exact_meshes)
+}
+
+pub(super) fn selected(view: &View3d, refno: plant_ui::RefU64, owner: plant_ui::RefU64) -> bool {
+    view.selected.contains(&refno) || view.selected.contains(&owner)
+}
+
 fn valid_key(key: &str) -> bool {
     (1..=128).contains(&key.len()) && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 impl DisplayMeshes {
+    #[cfg(test)]
+    pub(super) fn for_test(query: &str) -> Self {
+        Self {
+            mode: Mode::parse(query),
+            ..Default::default()
+        }
+    }
+
     #[cfg(any(test, all(target_arch = "wasm32", feature = "viewport-bench")))]
     pub(super) fn busy(&self) -> bool {
         !self.queue.is_empty()
             || !self.loading.is_empty()
             || !self.generate.is_empty()
             || !self.pending_upload.is_empty()
-    }
-
-    pub(super) fn enabled(&self, legacy: bool) -> bool {
-        self.mode.enabled(legacy)
     }
 
     fn poll(&mut self, assets: &AssetServer, meshes: &Assets<Mesh>) -> Vec<AssetId<Mesh>> {
@@ -411,7 +440,7 @@ pub(super) fn select(
 ) {
     let removed = removed.read().count() > 0;
     let adaptive = cache.mode == Mode::Adaptive && view.look.mode == plant_ui::LookMode::E3d;
-    let enabled = cache.mode.enabled(view.look.mesh_lod);
+    let enabled = allow_preview(Some(&cache), &view);
     let unchanged = (adaptive || (cache.last.is_some() && enabled)) && access.p0().is_empty();
     let mut models = access.p1();
     // Count inherited visibility before frustum culling, so orbiting does not
@@ -459,10 +488,7 @@ pub(super) fn select(
         }
     }
     source_changed |= cache.invalidate_proxies(&changed, &meshes);
-    let enabled = enabled
-        && !view.load_tracker.measuring
-        && !clip.needs_exact_meshes()
-        && !holes.needs_exact_meshes();
+    let enabled = enabled && !exact_required(&view, Some(&clip), Some(&holes));
     #[cfg(not(target_arch = "wasm32"))]
     let changed_source = enabled && cache.directory != mesh_source::mesh_dir();
     #[cfg(target_arch = "wasm32")]
@@ -568,9 +594,9 @@ pub(super) fn select(
                 continue;
             }
             let selected = !view.selected.is_empty()
-                && owners.get(entity).is_ok_and(|model| {
-                    view.selected.contains(&model.refno) || view.selected.contains(&model.owner)
-                });
+                && owners
+                    .get(entity)
+                    .is_ok_and(|model| selected(&view, model.refno, model.owner));
             let pixels = if visible.get() && !selected && facts.triangles >= MIN_TRIANGLES {
                 projected(frame.0, frame.1, transform, &facts.bounds)
             } else {
@@ -1422,17 +1448,12 @@ pub(super) fn preview(
         &mut Mesh3d,
     )>,
 ) {
-    let exact = view.load_tracker.measuring
-        || !cache.mode.enabled(view.look.mesh_lod)
-        || !view.room_clip_ops.is_empty()
-        || !view.virtual_hole_ops.is_empty()
-        || clip.needs_exact_meshes()
-        || holes.needs_exact_meshes();
+    let exact =
+        !allow_preview(Some(&cache), &view) || exact_required(&view, Some(&clip), Some(&holes));
     for (entity, preview, model, mut display, mut mesh) in &mut query {
         let source = display.original.id();
         if exact
-            || view.selected.contains(&model.refno)
-            || view.selected.contains(&model.owner)
+            || selected(&view, model.refno, model.owner)
             || meshes.contains(source)
             || matches!(assets.get_load_state(source), Some(LoadState::Failed(_)))
             || matches!(

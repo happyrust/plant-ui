@@ -112,20 +112,17 @@ pub(super) fn display(
     roots: Query<(), With<SceneRoot>>,
     clip: Res<room_clip::RoomClip>,
     holes: Res<virtual_hole::HolePreview>,
+    display_meshes: Option<Res<mesh_lod::DisplayMeshes>>,
 ) {
     if view.load_tracker.preview.requested.is_none() && view.load_tracker.preview.current.is_none()
     {
         return;
     }
-    let active = !view.load_tracker.measuring
+    let active = !mesh_lod::exact_required(&view, Some(&clip), Some(&holes))
         && roots.is_empty()
         && view.pending_models.is_empty()
-        && !view.is_isolated()
-        && view.room_clip_ops.is_empty()
-        && view.virtual_hole_ops.is_empty()
-        && !clip.needs_exact_meshes()
-        && !holes.needs_exact_meshes();
-    let lod = view.look.mesh_lod;
+        && !view.is_isolated();
+    let lod = mesh_lod::allow_preview(display_meshes.as_deref(), &view);
     let layer = &mut view.load_tracker.preview;
     if !active {
         layer.clear();
@@ -193,6 +190,62 @@ pub(super) fn display(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_preview_respects_explicit_lod_and_does_not_publish_a_receipt() {
+        use crate::mesh_lod::DisplayMeshes;
+        use bevy::asset::{AssetApp, AssetPlugin};
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        for (mode, legacy, coarse) in [
+            ("", false, false),
+            ("", true, true),
+            ("lod=off", true, false),
+            ("lod=adaptive", true, false),
+            ("lod=auto", false, true),
+        ] {
+            let mut app = App::new();
+            let mut view = crate::blank_view();
+            view.look.mesh_lod = legacy;
+            let tile = ScenePreview {
+                bounds: [0.; 6],
+                pieces: vec![Piece {
+                    parent: Transform::IDENTITY,
+                    local: Transform::IDENTITY,
+                    key: "preview_sample".into(),
+                    coarse: true,
+                }],
+            };
+            view.preview_tiles(Some(plant_ui::RefU64(4)), vec![tile]);
+            app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+                .init_asset::<Mesh>()
+                .insert_resource(Assets::<StandardMaterial>::default())
+                .insert_resource(view)
+                .insert_resource(OrbitCamera::default())
+                .init_resource::<room_clip::RoomClip>()
+                .init_resource::<virtual_hole::HolePreview>()
+                .insert_resource(DisplayMeshes::for_test(mode))
+                .add_systems(Update, crate::scene_preview::display);
+            app.update();
+            let world = app.world_mut();
+            let mut query = world.query_filtered::<&Mesh3d, With<PreviewPart>>();
+            let actual = query.single(world).unwrap().0.path().unwrap().to_string();
+            let expected = if coarse {
+                mesh_source::coarse_path("preview_sample")
+            } else {
+                mesh_source::asset_path("preview_sample")
+            };
+            assert_eq!(
+                actual,
+                expected.to_string(),
+                "mode {mode:?}, legacy={legacy}"
+            );
+            assert!(world.resource::<View3d>().render_states.is_empty());
+            world.resource_mut::<View3d>().set_measuring(true);
+            app.update();
+            assert!(query.iter(app.world()).next().is_none());
+        }
+    }
 
     #[test]
     fn stop_releases_preview_without_publishing_model_receipts() {

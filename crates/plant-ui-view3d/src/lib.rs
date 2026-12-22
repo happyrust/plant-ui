@@ -2567,6 +2567,8 @@ fn load_models(
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     lod: Option<Res<mesh_lod::DisplayMeshes>>,
+    clip: Option<Res<room_clip::RoomClip>>,
+    holes: Option<Res<virtual_hole::HolePreview>>,
 ) {
     if !view.load_tracker.discard.is_empty() {
         let discarded = std::mem::take(&mut view.load_tracker.discard);
@@ -2712,7 +2714,8 @@ fn load_models(
     let mut fallback_line_mesh_cache: HashMap<u32, Handle<Mesh>> = HashMap::new();
     let desired_visibility = &view.desired_visibility;
     let coarse_first = view.load_tracker.spatial
-        && lod.as_deref().map_or(view.look.mesh_lod, |state| state.enabled(view.look.mesh_lod));
+        && mesh_lod::allow_preview(lod.as_deref(), &view)
+        && !mesh_lod::exact_required(&view, clip.as_deref(), holes.as_deref());
     let mut previews = 0;
     let mut loading_meshes = Vec::new();
     let record_visibility = view.load_tracker.timing
@@ -2795,8 +2798,7 @@ fn load_models(
                     } else {
                         let path = mesh_source::asset_path(&inst.geo_hash);
                         let preview = coarse_first
-                            && !view.selected.contains(&refno)
-                            && !view.selected.contains(&owner)
+                            && !mesh_lod::selected(&view, refno, owner)
                             && scene_hints::get(&inst.geo_hash)
                                 .is_some_and(|(_, available)| available)
                             && scene_load::small_for_preview(
