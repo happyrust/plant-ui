@@ -42,4 +42,4 @@ forge test --offline --locked --manifest-path "$dir/Cargo.toml" -p rs-plant --bi
 forge test --offline --locked --manifest-path "$dir/Cargo.toml" -p plant-ui -p plant-ui-view3d -p rs-plant --no-fail-fast
 ```
 
-[三维测量使用说明](../features/measurement.md)
+[三维测量使用说明](../features/measurement.md) · [排管、保温及支吊架实测](2026-12-23-measurement-special.md)

@@ -87,8 +87,7 @@ impl Query {
         }
         if !(1.0..=100000.).contains(&self.range)
             || !(0.0..=45.).contains(&self.axis_tolerance)
-            || !self.tolerance.is_finite()
-            || self.tolerance < 0.
+            || !(0.0..=100000.).contains(&self.tolerance)
             || !self.adjacent.is_finite()
             || self.adjacent <= 0.
             || !self.common.is_finite()

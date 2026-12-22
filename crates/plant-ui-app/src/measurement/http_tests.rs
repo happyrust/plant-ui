@@ -115,7 +115,10 @@ fn read(req: &str) -> Value {
             ]}]})
         }
         "/api/v1/spatial/support-position" => {
-            json!({"unit":"mm","source_refno":"7_1","result_mode":"review","results":[{"confidence":"confirmed","anchor_point":[1,2,3],"anchor_refno":"7_3"}],"candidates":[]})
+            json!({"unit":"mm","source_refno":"7_1","source":{"noun":"STRU"},"result_mode":"review",
+            "source_version":{"dbnum":7,"sesno":123,"databases":[{"dbnum":7,"sesno":123,"db_type":"DESI"}]},
+            "applied":{"suppo_type":"S1"},"partial":false,"warnings":[],
+            "results":[{"confidence":"confirmed","reason_codes":[],"basis":"disc.center","suppo_type":"S1","distances":null,"anchor_point":[1,2,3],"anchor_refno":"7_3"}],"candidates":[]})
         }
         _ => panic!("unexpected request {url}"),
     }
@@ -405,6 +408,107 @@ async fn explicit_and_missing_database_numbers_never_fall_back_to_ref0() {
             assert!(row.versions.is_empty());
             assert_eq!(result.warnings.len(), 1);
             assert!(result.warnings[0].contains("库号"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn valid_thickness_and_conflicting_sessions() {
+    for (cata, expected) in [(77, Method::Insulation), (78, Method::Center)] {
+        let (base, worker) = server(2, move |req| {
+            assert!(req.contains("include_insulation=true"));
+            let mut r = read(req);
+            let second = r["refno"] == "7_2";
+            r["dbnum"] = json!(7);
+            r["source_version"]["databases"] = json!([{"dbnum":7,"sesno":123,"db_type":"DESI"},{"dbnum":8,"sesno":if second {cata} else {77},"db_type":"CATA"}]);
+            let s = &mut r["segments"][0];
+            s["implicit"] = json!(true);
+            s["diameter_evidence"]["catalogue_od_mm"] = json!(100);
+            s["insulation"] = if second {
+                json!({"source":"ISPE","kind":"catalogue","thickness_mm":25})
+            } else {
+                json!({"source":"INSU","kind":"attribute","thickness_mm":10})
+            };
+            r
+        });
+        let q = Query {
+            tool: Tool::Rows,
+            mode: Mode::Row,
+            targets: vec![target(1), target(2)],
+            insulation: 1,
+            ..Default::default()
+        };
+        let out = service::compute(
+            &base,
+            &Identity::default(),
+            q,
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        worker.join().unwrap();
+        assert_eq!(out.records.len(), 1);
+        assert_eq!(out.records[0].method, expected);
+        assert_eq!(out.records[0].value, if cata == 77 { 65. } else { 200. });
+        if cata != 77 {
+            assert!(out.warnings.iter().any(|w| w.contains("版本")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_pipe_allowance_checks_straight_surface_and_version() {
+    for (session, leaf, expected) in [
+        (123, false, Method::Insulation),
+        (122, false, Method::Surface),
+        (123, true, Method::Surface),
+    ] {
+        let (base, worker) = server(3, move |req| {
+            let mut v = read(req);
+            if v.get("segments").is_some() {
+                assert!(req.contains("include_insulation=true"));
+                v["dbnum"] = json!(7);
+                v["source_version"]["databases"] = json!([{"dbnum":7,"sesno":123,"db_type":"DESI"},{"dbnum":8,"sesno":10,"db_type":"CATA"}]);
+                let seg = &mut v["segments"][0];
+                seg["implicit"] = json!(true);
+                seg["diameter_evidence"]["catalogue_od_mm"] = json!(100);
+                seg["insulation"] = json!({"source":"ISPE","kind":"catalogue","thickness_mm":25});
+            } else {
+                v["model"] = json!({"source_sesno":session,"target_sesno":session});
+                v["source"]["dbnum"] = json!(7);
+                v["target"]["dbnum"] = json!(7);
+                v["result"]["source_point"] = json!([500, 250, 0]);
+                v["result"]["target_point"] = json!([500, 350, 0]);
+                if leaf {
+                    v["result"]["target_leaf_refno"] = json!("7/10");
+                }
+            }
+            v
+        });
+        let query = Query {
+            tool: Tool::Pipes,
+            targets: vec![target(1), target(2)],
+            insulation: 1,
+            ..Default::default()
+        };
+        let out = service::compute(
+            &base,
+            &Identity::default(),
+            query,
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        worker.join().unwrap();
+        assert_eq!(out.records.len(), 1);
+        assert_eq!(out.records[0].method, expected);
+        if expected == Method::Insulation {
+            assert_eq!(out.records[0].value, 50.);
+        } else {
+            assert_eq!(out.records[0].value, 100.);
+            assert!(out.warnings.iter().any(|s| s.contains("保留原净距")));
         }
     }
 }

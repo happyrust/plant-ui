@@ -388,6 +388,11 @@ impl Record {
             }
             Tool::Delta => format!("高差 {v} {u}"),
             Tool::Angle => format!("{v}{u}"),
+            _ if matches!(self.method, Method::Support | Method::Review)
+                && self.inputs.first().is_some_and(|a| a.label == "定位点标高") =>
+            {
+                format!("定位点标高 {v} {u}")
+            }
             _ if self.method == Method::Intersection => format!("相交 {v} {u}"),
             _ => format!("{v} {u}"),
         };

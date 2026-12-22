@@ -237,7 +237,7 @@ pub(super) fn show(
                 );
             }
         } else {
-            number(ui, "匹配容差", &mut q.tolerance, 0., 10000.);
+            number(ui, "匹配容差", &mut q.tolerance, 0., 100000.);
         }
     } else if q.mode == Mode::Whole {
         ui.horizontal_wrapped(|ui| {

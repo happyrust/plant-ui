@@ -141,7 +141,12 @@ fn row_record(
         detail.push_str(&format!("，外径 {left:.2} / {right:.2} mm"));
         if q.insulation != 0 {
             let t = match q.insulation {
-                1 => a.insulation.zip(b.insulation).ok_or("保温厚度尚未核实")?,
+                1 if a.estimated || b.estimated => {
+                    return Err("管段外径未经目录核实，仅显示中心距".into());
+                }
+                1 => a.insulation.zip(b.insulation).ok_or(
+                    "管排已识别，保温厚度尚未核实，仅显示中心距。可改用输入厚度试算".to_string(),
+                )?,
                 _ => (q.thickness[0], q.thickness[1]),
             };
             value -= t.0 + t.1;
@@ -265,8 +270,6 @@ pub fn rows(q: &Query, runs: &[Run], out: &mut Output) {
                             }
                         }
                         if indices.len() < 3 && q.use_scene {
-                            warned
-                                .insert("自动识别至少需要三个不同分支，双管请手动选取".to_owned());
                             continue;
                         }
                         if !seen.insert((indices.clone(), window[0].to_bits())) {
@@ -305,12 +308,13 @@ pub fn rows(q: &Query, runs: &[Run], out: &mut Output) {
                 }
                 let t = (l + r) * 0.5;
                 let pts = [a.at(u, t).into(), b.at(u, t).into()];
-                let fallback = a.od.is_none() || b.od.is_none();
+                let mut fallback = false;
                 if q.row_metric != 1 {
                     match row_record(q, a, b, pts, &row_id, true) {
                         Ok(rec) => out.records.push(rec),
                         Err(e) => {
                             warned.insert(e);
+                            fallback = true;
                         }
                     }
                 }
@@ -326,8 +330,14 @@ pub fn rows(q: &Query, runs: &[Run], out: &mut Output) {
     warnings.sort();
     out.warnings.extend(warnings);
     if out.records.is_empty() {
-        out.warnings
-            .push("未找到满足相邻上限和共同长度的管排".into())
+        out.warnings.push(
+            if q.use_scene {
+                "未找到满足条件的三管或多管排，双管请手动选取"
+            } else {
+                "未找到满足相邻上限和共同长度的管排"
+            }
+            .into(),
+        )
     }
 }
 #[cfg(test)]
@@ -380,6 +390,47 @@ mod tests {
         rows(&q, &[a, b, c], &mut out);
         assert_eq!(out.records[1].method, Method::Center);
         assert!(!out.warnings.is_empty());
+    }
+    #[test]
+    fn missing_insulation_keeps_centers_without_claiming_bare_pipe_or_missing_row() {
+        let mut runs = [run(1, 0., 0.), run(2, 0., 200.), run(3, 0., 500.)];
+        let mut q = Query {
+            tool: Tool::Rows,
+            mode: Mode::Row,
+            use_scene: true,
+            insulation: 1,
+            ..Default::default()
+        };
+        for metric in [0, 2] {
+            q.row_metric = metric;
+            let mut out = Output::default();
+            rows(&q, &runs, &mut out);
+            assert_eq!(
+                out.records
+                    .iter()
+                    .map(|r| (r.method, r.value))
+                    .collect::<Vec<_>>(),
+                [(Method::Center, 200.), (Method::Center, 300.)]
+            );
+            assert!(out.warnings.iter().any(|w| w.contains("厚度")));
+            assert!(!out.warnings.iter().any(|w| w.contains("未找到")));
+        }
+        for (run, t) in runs.iter_mut().zip([0., 10., 15.]) {
+            run.insulation = Some(t);
+        }
+        q.row_metric = 0;
+        let mut out = Output::default();
+        rows(&q, &runs, &mut out);
+        assert_eq!(
+            out.records
+                .iter()
+                .map(|r| (r.method, r.value))
+                .collect::<Vec<_>>(),
+            [(Method::Insulation, 90.), (Method::Insulation, 175.)]
+        );
+        let mut out = Output::default();
+        rows(&q, &runs[1..], &mut out);
+        assert!(out.records.is_empty());
     }
     #[test]
     fn merge_never_bridges_gap_or_diameter_change() {

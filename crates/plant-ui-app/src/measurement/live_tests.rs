@@ -18,15 +18,8 @@ async fn compute(base: &str, identity: &Identity, q: Query) -> Output {
 #[tokio::test]
 #[ignore = "requires PLANT_SPATIAL_TEST_BASE and AvevaMarineSample"]
 async fn measurement_live_ams() {
-    let base = std::env::var("PLANT_SPATIAL_TEST_BASE").unwrap();
-    let base = base.trim_end_matches('/');
-    let health = model_update_api::service_health(base).await.unwrap();
-    assert_eq!(health.project, "AvevaMarineSample");
-    let identity = Identity {
-        project: health.project,
-        mdb: health.mdb.unwrap(),
-        namespace: health.namespace.unwrap(),
-    };
+    let (base, identity) = ams().await;
+    let base = base.as_str();
     let source = target("24381/145018", "BRAN");
     let branch = source.id().unwrap();
     let design = design::resolve(base, &identity, branch, false, true)
@@ -108,11 +101,7 @@ async fn measurement_live_ams() {
         }
     }
     let values: Vec<_> = centers.records.iter().map(|r| r.value).collect();
-    println!(
-        "AMS {} PLINE={} centers={values:?}",
-        health.build_id,
-        lines.len()
-    );
+    println!("AMS PLINE={} centers={values:?}", lines.len());
     // 同一版本下与 PLANT3D WEB 的 buildStraightRuns / findParallelRunPairs 对拍。
     if centers
         .records
@@ -228,4 +217,288 @@ async fn measurement_live_ams() {
         exact.value,
         review.records[0].value
     );
+}
+
+async fn scene_branches(base: &str, identity: &Identity, ids: &[&str]) -> Vec<Anchor> {
+    let mut inputs = Vec::new();
+    for id in ids {
+        let body = serde_json::json!({"project":identity.project,"namespace":identity.namespace,"mdb":identity.mdb,"generation_root":id,"limit":1000});
+        let m: Value = model_update_api::post(
+            base,
+            "/api/v1/model/records",
+            body.to_string(),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(m["complete"], true);
+        assert_eq!(m["truncated"], false);
+        let before = inputs.len();
+        for item in m["items"].as_array().unwrap() {
+            if let Some(t) = item.get("tube").filter(|t| t.is_object()) {
+                let mut anchor = target(id, "BRAN");
+                anchor.segment = Some(plant_ui::TubeSegment {
+                    from: t["from"].as_str().unwrap().into(),
+                    to: t["to"].as_str().unwrap().into(),
+                    ordinal: u32::try_from(t["ordinal"].as_u64().unwrap()).unwrap(),
+                });
+                inputs.push(anchor);
+            }
+        }
+        assert!(inputs.len() > before, "{id} 未加载到直管段");
+    }
+    inputs
+}
+
+async fn ams() -> (String, Identity) {
+    let base = std::env::var("PLANT_SPATIAL_TEST_BASE").unwrap();
+    let base = base.trim_end_matches('/').to_owned();
+    let h = model_update_api::service_health(&base).await.unwrap();
+    assert_eq!(h.project, "AvevaMarineSample");
+    (
+        base,
+        Identity {
+            project: h.project,
+            mdb: h.mdb.unwrap(),
+            namespace: h.namespace.unwrap(),
+        },
+    )
+}
+
+#[tokio::test]
+#[ignore = "需要 PLANT_SPATIAL_TEST_BASE 指向已生成排管样本的 AMS 项目"]
+async fn measurement_rows_live_ams() {
+    let (base, identity) = ams().await;
+    let groups = [
+        (
+            &["24383/66551", "24383/66735", "24383/66741", "24383/66534"][..],
+            (7999, 88),
+            &[286., 303., 190.][..],
+        ),
+        (
+            &["24381/106191", "24381/106285", "24381/106326"][..],
+            (7997, 74),
+            &[80.47627, 806.30092][..],
+        ),
+        (
+            &["24381/146830", "24381/146810"][..],
+            (7997, 74),
+            &[187.04012, 185.81587, 184.49447][..],
+        ),
+    ];
+    for (ids, version, expected) in groups {
+        let scene = ids.len() > 2;
+        let targets = if scene {
+            scene_branches(&base, &identity, ids).await
+        } else {
+            ids.iter().map(|id| target(id, "BRAN")).collect()
+        };
+        let q = Query {
+            tool: Tool::Rows,
+            mode: Mode::Row,
+            targets,
+            use_scene: scene,
+            row_metric: 2,
+            ..Default::default()
+        };
+        let out = compute(&base, &identity, q.clone()).await;
+        assert_eq!(out.records.len() % 2, 0);
+        let same_version = out.records.iter().all(|r| r.versions == [version, version]);
+        if same_version {
+            assert_eq!(out.records.len(), expected.len() * 2);
+        }
+        for (i, pair) in out.records.chunks_exact(2).enumerate() {
+            let (gap, center) = (&pair[0], &pair[1]);
+            assert_eq!(gap.method, Method::Gap);
+            assert_eq!(center.method, Method::Center);
+            assert_eq!(gap.points, center.points);
+            assert_eq!(gap.group, center.group);
+            assert!(center.value > gap.value);
+            assert!((center.value - distance(center.points[0], center.points[1])).abs() < 0.001);
+            if same_version {
+                assert!((gap.value - expected[i]).abs() < 0.01);
+                assert_eq!(gap.inputs[0].refno, ids[if scene { i } else { 0 }]);
+                assert_eq!(gap.inputs[1].refno, ids[if scene { i + 1 } else { 1 }]);
+            }
+            println!(
+                "AMS {}  中心距 {:.5}  名义间隔 {:.5}",
+                gap.group, center.value, gap.value
+            );
+        }
+        if ids.len() == 3 {
+            let mut hidden = q.clone();
+            hidden.targets.retain(|a| a.refno != ids[0]);
+            let remaining =
+                service::compute(&base, &identity, hidden, &AtomicBool::new(false), |_, _| {})
+                    .await
+                    .unwrap();
+            assert!(remaining.records.is_empty(), "自动检查不得只用两管");
+        }
+        if ids.len() != 4 {
+            continue;
+        }
+        let manual = compute(
+            &base,
+            &identity,
+            Query {
+                insulation: 2,
+                thickness: [10., 15.],
+                row_metric: 0,
+                ..q.clone()
+            },
+        )
+        .await;
+        assert_eq!(manual.records.len() * 2, out.records.len());
+        for (r, pair) in manual.records.iter().zip(out.records.chunks_exact(2)) {
+            assert_eq!(r.method, Method::Insulation);
+            assert!((r.value + 25. - pair[0].value).abs() < 0.001);
+        }
+        let auto = compute(
+            &base,
+            &identity,
+            Query {
+                insulation: 1,
+                row_metric: 0,
+                ..q
+            },
+        )
+        .await;
+        println!(
+            "AMS 读取厚度 {:?} {:?}",
+            auto.records
+                .iter()
+                .map(|r| (r.method, r.value))
+                .collect::<Vec<_>>(),
+            auto.warnings
+        );
+        assert!(
+            auto.records
+                .iter()
+                .all(|r| matches!(r.method, Method::Insulation | Method::Center))
+        );
+        if auto.warnings.iter().any(|s| s.contains("未返回逐段保温")) {
+            assert!(auto.records.iter().all(|r| r.method == Method::Center));
+            assert!(!auto.warnings.iter().any(|s| s.contains("未找到满足")));
+        }
+        for pair in ids.windows(2) {
+            let job = Query {
+                tool: Tool::Pipes,
+                targets: pair.iter().map(|id| target(id, "BRAN")).collect(),
+                range: 1000.,
+                ignore_connected: false,
+                ..Default::default()
+            };
+            let bare = compute(&base, &identity, job.clone()).await;
+            let trial = compute(
+                &base,
+                &identity,
+                Query {
+                    insulation: 2,
+                    thickness: [10., 15.],
+                    ..job
+                },
+            )
+            .await;
+            let (a, b) = (&bare.records[0], &trial.records[0]);
+            println!(
+                "AMS 实体 {:?} {:?} {:.3} → {:?} {:.3}",
+                pair, a.method, a.value, b.method, b.value
+            );
+            if a.method == Method::Intersection {
+                assert_eq!(b.method, Method::Intersection);
+                assert_eq!(b.value, 0.);
+            } else {
+                assert_eq!(b.method, Method::Insulation);
+                assert!((a.value - b.value - 25.).abs() < 0.001);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要已提供支吊架复核接口的 AMS 服务"]
+async fn measurement_support_live_ams() {
+    let (base, identity) = ams().await;
+    for (operation, source, s2, radius) in [
+        (0, "24383/90540", false, 5000.),
+        (0, "24383/86739", true, 5000.),
+        (0, "24383/86739", true, 100.),
+        (1, "24383/89904", false, 5000.),
+        (2, "24383/88342", false, 5000.),
+        (3, "24383/69029", false, 5000.),
+        (4, "24383/86525", false, 5000.),
+    ] {
+        let q = Query {
+            tool: Tool::Structure,
+            mode: Mode::Support,
+            operation,
+            targets: vec![target(source, if operation == 3 { "PCLA" } else { "STRU" })],
+            s2,
+            range: radius,
+            nouns: String::new(),
+            ..Default::default()
+        };
+        let out = service::compute(&base, &identity, q, &AtomicBool::new(false), |_, _| {})
+            .await
+            .unwrap();
+        println!(
+            "AMS {} {} {} mm {:?}",
+            SUPPORT[operation].1,
+            source,
+            radius,
+            out.records
+                .iter()
+                .map(|r| (r.method, r.value))
+                .collect::<Vec<_>>()
+        );
+        if out.records.is_empty() {
+            assert!(matches!(operation, 1 | 2) && !out.warnings.is_empty());
+            continue;
+        }
+        for row in &out.records {
+            assert!(matches!(row.method, Method::Review | Method::Support));
+            assert_eq!(row.inputs[0].refno, source);
+            assert!(!row.versions.is_empty());
+        }
+        if out.records[0].versions.contains(&(7999, 88)) {
+            let first = &out.records[0];
+            match operation {
+                0 if !s2 => {
+                    assert_eq!(first.method, Method::Review);
+                    assert!((first.value + 2992.).abs() < 0.1);
+                }
+                0 if radius == 100. => {
+                    assert_eq!(out.records.len(), 1);
+                    assert_eq!(first.points[0], first.points[1]);
+                }
+                0 if first.versions.contains(&(1112, 721)) => {
+                    assert_eq!(out.records.len(), 2);
+                    assert_eq!(first.method, Method::Support);
+                    assert_eq!(out.records[1].method, Method::Review);
+                    assert!(
+                        (first.value - 512.756).abs() < 0.1
+                            && (out.records[1].value - 858.).abs() < 0.1
+                    );
+                }
+                1 if first.versions.contains(&(1112, 721)) => {
+                    assert_eq!(first.inputs[1].refno, "17496/120666")
+                }
+                2 if first.versions.contains(&(1112, 721)) => {
+                    assert!((first.points[1][2] - first.points[0][2] - 122.).abs() < 0.1)
+                }
+                3 => {
+                    assert_eq!(first.method, Method::Review);
+                    assert_eq!(first.inputs[1].refno, "24383/68351");
+                }
+                4 => {
+                    assert_eq!(out.records.len(), 2);
+                    assert!(
+                        (first.value - 1100.).abs() < 0.1
+                            && (out.records[1].value - 1600.).abs() < 0.1
+                    );
+                }
+                _ => (),
+            }
+        }
+    }
 }

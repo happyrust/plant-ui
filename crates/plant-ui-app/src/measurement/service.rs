@@ -12,6 +12,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+mod support;
+
 struct Client<'a> {
     base: &'a str,
     identity: &'a Identity,
@@ -22,6 +24,56 @@ fn dbnum(v: &Value) -> Option<u32> {
     u32::try_from(v["dbnum"].as_u64()?)
         .ok()
         .filter(|&db| db != 0)
+}
+type Sessions = HashMap<u32, (i64, String)>;
+
+fn sessions(v: &Value) -> Result<Sessions, String> {
+    let (db, no) = dbnum(v)
+        .zip(v["sesno"].as_i64())
+        .ok_or("未返回设计库版本")?;
+    let mut versions = Sessions::new();
+    for d in list(v, "databases")? {
+        let id = dbnum(d).ok_or("库号无效")?;
+        let n = d["sesno"]
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .ok_or("库版本无效")?;
+        let kind = d["db_type"]
+            .as_str()
+            .filter(|k| !k.trim().is_empty())
+            .ok_or("缺少数据库类型")?;
+        if versions.insert(id, (n, kind.into())).is_some() {
+            return Err("数据库版本重复".into());
+        }
+    }
+    if !versions
+        .get(&db)
+        .is_some_and(|(n, kind)| *n == no && kind == "DESI")
+    {
+        return Err("设计库会话不匹配".into());
+    }
+    Ok(versions)
+}
+fn insulation_mm(segment: &Value, versions: &Sessions) -> Option<f64> {
+    if segment["implicit"] != true
+        || segment["noun"] != "TUBI"
+        || segment["diameter_evidence"]["source"] != "catalogue"
+        || segment["diameter_evidence"]["catalogue_od_mm"].as_f64()?
+            != segment["outside_diameter_mm"].as_f64()?
+    {
+        return None;
+    }
+    let data = &segment["insulation"];
+    if data["source"].as_str()?.trim().is_empty() {
+        return None;
+    }
+    let mm = data["thickness_mm"].as_f64()?;
+    match data["kind"].as_str()? {
+        "bare" if mm == 0. => Some(0.),
+        "catalogue" if !versions.values().any(|(_, kind)| kind == "CATA") => None,
+        "attribute" | "catalogue" if mm > 0. && mm <= 1000. => Some(mm),
+        _ => None,
+    }
 }
 fn database_map(report: &Value) -> HashMap<u32, u32> {
     let mut map = HashMap::new();
@@ -194,6 +246,8 @@ fn surface_result(
 #[derive(Default)]
 struct Line {
     runs: Vec<Run>,
+    tubes: Vec<Run>,
+    sessions: Option<Sessions>,
     raw: Vec<(P, P, String, Option<f64>)>,
     ends: Option<[P; 2]>,
 }
@@ -212,11 +266,16 @@ fn decode_line(
         return Err("中心线段数不匹配".into());
     }
     segments.sort_by_key(|s| s["order"].as_u64());
-    let version = v["source_version"]["dbnum"]
-        .as_u64()
+    let version = dbnum(&v["source_version"])
         .zip(v["source_version"]["sesno"].as_i64())
-        .map(|(db, no)| (db as u32, no));
-    let mut line = Line::default();
+        .filter(|(_, n)| *n >= 0);
+    let sessions = sessions(&v["source_version"])
+        .ok()
+        .filter(|_| dbnum(v) == version.map(|v| v.0));
+    let mut line = Line {
+        sessions,
+        ..Default::default()
+    };
     let selected: Vec<_> = targets
         .iter()
         .filter(|a| a.id() == Some(id))
@@ -233,11 +292,10 @@ fn decode_line(
         let noun = seg["noun"].as_str().unwrap_or_default();
         let od = seg["outside_diameter_mm"].as_f64().filter(|n| *n > 0.);
         let estimated = seg["diameter_evidence"]["source"] != "catalogue";
-        let insulation = match seg["insulation"]["kind"].as_str() {
-            Some("bare") => Some(0.),
-            Some("catalogue" | "attribute") => number(&seg["insulation"]["thickness_mm"]).ok(),
-            _ => None,
-        };
+        let insulation = line
+            .sessions
+            .as_ref()
+            .and_then(|versions| insulation_mm(seg, versions));
         line.raw.push((p, t, noun.to_string(), od));
         if matches!(noun, "BEND" | "ELBO") {
             pipes::straight_runs(&chain, &selected, &mut line.runs);
@@ -266,7 +324,7 @@ fn decode_line(
             *ordinal += 1;
             tube
         });
-        chain.push(Run {
+        let run = Run {
             id,
             a: p.into(),
             b: t.into(),
@@ -276,7 +334,11 @@ fn decode_line(
             estimated,
             insulation,
             version,
-        });
+        };
+        if seg["implicit"] == true && noun == "TUBI" && run.segment.is_some() {
+            line.tubes.push(run.clone());
+        }
+        chain.push(run);
     }
     pipes::straight_runs(&chain, &selected, &mut line.runs);
     if let (Some(first), Some(last)) = (line.raw.first(), line.raw.last()) {
@@ -340,7 +402,16 @@ impl Client<'_> {
         let url = format!("/api/v1/spatial/{path}{query}");
         let v = api::get_with_timeout(self.base, &url, Duration::from_secs(90))
             .await
-            .map_err(|e| format!("无法读取 {path}，请核对模型服务和空间索引。{e:#}"))?;
+            .map_err(|e| {
+                if api::failure_of(&e).code == api::ROUTE_MISSING
+                    && let Some((_, name)) = SUPPORT.iter().find(|(route, _)| *route == path)
+                {
+                    return format!(
+                        "当前模型服务未提供「{name}」接口，请连接支持支吊架复核的服务后重算"
+                    );
+                }
+                format!("无法读取 {path}，请核对模型服务和空间索引。{e:#}")
+            })?;
         self.active()?;
         Ok(v)
     }
@@ -350,6 +421,25 @@ impl Client<'_> {
             args.push(("include_insulation", "true".into()))
         }
         let v = self.get("centerline", args).await?;
+        if q.insulation == 1 {
+            let message = if !list(&v, "segments")?
+                .iter()
+                .any(|s| s["insulation"].is_object())
+            {
+                Some("模型服务未返回逐段保温数据，未按零厚度计算。可改用输入厚度试算")
+            } else if sessions(&v["source_version"]).is_err()
+                || dbnum(&v) != dbnum(&v["source_version"])
+            {
+                Some("保温来源的数据库版本未核实")
+            } else {
+                None
+            };
+            if let Some(msg) = message
+                && !out.warnings.iter().any(|w| w == msg)
+            {
+                out.warnings.push(msg.into())
+            }
+        }
         // 管身拾取也带有直段身份。仅指定直段或场景排管按该身份裁剪。
         let targets = if q.mode == Mode::Row && (q.segment_only || q.use_scene) {
             q.targets.as_slice()
@@ -673,120 +763,16 @@ impl Client<'_> {
             args.push(("suppo_type", if q.s2 { "S2" } else { "S1" }.into()));
             if q.s2 {
                 args.push(("radius", q.range.to_string()));
-                if !q.nouns.is_empty() {
-                    args.push(("target_nouns", q.nouns.clone()))
+                let names = support::nouns(&q.nouns)?;
+                if !names.is_empty() {
+                    args.push(("target_nouns", names.join(",")))
                 }
             }
         } else {
             args.push(("tolerance", q.tolerance.to_string()))
         }
         let v = self.get(op.0, args).await?;
-        if v["unit"] != "mm" || v["result_mode"] != "review" {
-            return Err("支吊架接口未返回复核结果".into());
-        }
-        check_id(&v["source_refno"], id)?;
-        warnings(&v, out);
-        for key in ["results", "candidates"] {
-            for r in list(&v, key)? {
-                let method = if key == "results" && r["confidence"] == "confirmed" {
-                    Method::Support
-                } else {
-                    Method::Review
-                };
-                let mut add = |item: &Value,
-                               field: &str,
-                               p: P,
-                               t: P,
-                               d: f64,
-                               description: String|
-                 -> Result<(), String> {
-                    let other = item[field].as_str().and_then(parse_id).unwrap_or(id);
-                    let mut row = pair_record(q, method, [id, other], [p, t], d, op.1)?;
-                    row.detail = format!("{description} · {}", r["basis"].as_str().unwrap_or(""));
-                    row.group = op.1.into();
-                    out.records.push(row);
-                    Ok(())
-                };
-                match q.operation {
-                    0 => {
-                        let p = point(&r["anchor_point"])?;
-                        let mut count = 0;
-                        for axis in ["x", "y", "z"] {
-                            let hit = &r["distances"][axis];
-                            if !hit.is_null() {
-                                add(
-                                    hit,
-                                    "refno",
-                                    p,
-                                    point(&hit["hit_point"])?,
-                                    number(&hit["distance_mm"])?,
-                                    format!("{axis} 向"),
-                                )?;
-                                count += 1;
-                            }
-                        }
-                        if count == 0 {
-                            add(
-                                r,
-                                "anchor_refno",
-                                p,
-                                p,
-                                p[2],
-                                format!("定位点 E {:.2} N {:.2} U {:.2} mm", p[0], p[1], p[2]),
-                            )?
-                        }
-                    }
-                    1 | 2 => {
-                        let p = point(&r["panel_center"])?;
-                        if q.operation == 1 {
-                            add(
-                                r,
-                                "panel_refno",
-                                p,
-                                point(&r["contact_point"]).unwrap_or(p),
-                                number(&r["contact_distance_mm"])?,
-                                "埋板接触距".into(),
-                            )?
-                        } else {
-                            let v = point(&r["vector"])?;
-                            add(
-                                r,
-                                "panel_refno",
-                                point(&r["anchor_point"])?,
-                                p,
-                                V::from(v).length(),
-                                format!("偏移 {:?} mm", v),
-                            )?
-                        }
-                    }
-                    3 => add(
-                        r,
-                        "bran_refno",
-                        point(&r["clamp_point"])?,
-                        point(&r["axis_point"])?,
-                        number(&r["distance_mm"])?,
-                        format!("管夹至轴线 · {}", r["segment_refno"].as_str().unwrap_or("")),
-                    )?,
-                    _ => {
-                        let p = point(&r["support_point"])?;
-                        for side in ["left", "right"] {
-                            let edge = &r[side];
-                            if !edge.is_null() {
-                                add(
-                                    edge,
-                                    "support_refno",
-                                    p,
-                                    point(&edge["point"])?,
-                                    number(&edge["distance_mm"])?,
-                                    format!("{}侧跨度", if side == "left" { "左" } else { "右" }),
-                                )?
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+        support::decode(q, id, &v, out)
     }
 }
 
@@ -822,6 +808,20 @@ async fn to_branch(c: &Client<'_>, a: &Anchor) -> Result<RefU64, String> {
     }
     Ok(id)
 }
+fn same_sessions<'a>(lines: impl Iterator<Item = &'a Line>) -> bool {
+    let mut seen = HashMap::new();
+    for line in lines {
+        let Some(sessions) = &line.sessions else {
+            return false;
+        };
+        for (db, state) in sessions {
+            if seen.insert(*db, state).is_some_and(|old| old != state) {
+                return false;
+            }
+        }
+    }
+    true
+}
 fn apply_insulation(
     q: &Query,
     lines: &HashMap<RefU64, Line>,
@@ -830,8 +830,20 @@ fn apply_insulation(
     if q.insulation == 0 || q.insulation == 3 {
         return Ok(());
     }
+    if row.method == Method::Intersection || row.method.approximate() {
+        return Err("该测点缺少精确表面依据，保留原净距".into());
+    }
     let mut thickness = q.thickness;
     if q.insulation == 1 {
+        let sources = if q.tool == Tool::Structure { 1 } else { 2 };
+        if !same_sessions(
+            row.inputs
+                .iter()
+                .take(sources)
+                .filter_map(|a| lines.get(&a.id()?)),
+        ) {
+            return Err("管段保温依据的版本缺失或不一致，保留原净距".into());
+        }
         for (i, a) in row.inputs.iter().enumerate().take(2) {
             if i == 1 && q.tool == Tool::Structure {
                 thickness[i] = 0.;
@@ -840,26 +852,38 @@ fn apply_insulation(
             let line = lines
                 .get(&a.id().ok_or("管道编号无效")?)
                 .ok_or("缺少保温复核的中心线")?;
+            if !a.refs.is_empty() {
+                return Err("最近点落在管件上，无法按直管保温厚度外扩，保留原净距".into());
+            }
             let p = V::from(a.p);
             let mut evidence = vec![];
-            for r in &line.runs {
+            for r in &line.tubes {
                 let d = r.direction();
                 let t = (p - r.a).dot(d);
-                if t < -0.5 || t > r.a.distance(r.b) + 0.5 {
+                if t <= 0.5 || t >= r.a.distance(r.b) - 0.5 {
                     continue;
                 }
                 if let Some(od) = r.od
                     && !r.estimated
                     && ((p - r.a).cross(d).length() - od * 0.5).abs() <= 1.
-                    && let Some(value) = r.insulation
                 {
-                    evidence.push(value);
+                    evidence.push(r);
                 }
             }
-            if evidence.is_empty() || evidence.iter().any(|&v| (v - evidence[0]).abs() > 0.001) {
-                return Err("最近点无法对应到有可靠外径和保温厚度的直段，保留原净距".into());
+            let [tube] = evidence.as_slice() else {
+                return Err("最近点无法唯一对应直管内部，保留原净距".into());
+            };
+            let Some(version) = tube.version.filter(|v| row.versions.contains(v)) else {
+                return Err("管段与表面模型的版本未核实，保留原净距".into());
+            };
+            if row
+                .versions
+                .iter()
+                .any(|v| v.0 == version.0 && *v != version)
+            {
+                return Err("同一数据库的模型版本不一致，保留原净距".into());
             }
-            thickness[i] = evidence[0];
+            thickness[i] = tube.insulation.ok_or("管段保温厚度尚未核实，保留原净距")?;
         }
     }
     if q.tool == Tool::Structure {
@@ -1004,6 +1028,13 @@ pub(super) async fn compute(
         if lines.len() != ids.len() {
             return Err("部分中心线缺失，无法可靠判断相邻关系。请缩小选管范围后重试".into());
         }
+        if q.insulation == 1 && !same_sessions(lines.values()) {
+            out.warnings
+                .push("管段保温依据的版本缺失或不一致，仅显示中心距".into());
+            for run in &mut runs {
+                run.insulation = None;
+            }
+        }
         pipes::rows(&q, &runs, &mut out);
     } else {
         let mut total = 0;
@@ -1072,6 +1103,49 @@ pub(super) async fn compute(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn conflicting_catalogue_sessions_cannot_be_combined() {
+        let line = |n| Line {
+            sessions: Some(HashMap::from([
+                (7, (88, "DESI".into())),
+                (9, (n, "CATA".into())),
+            ])),
+            ..Default::default()
+        };
+        assert!(same_sessions([line(10), line(10)].iter()));
+        assert!(!same_sessions([line(10), line(11)].iter()));
+        assert!(!same_sessions([line(10), Line::default()].iter()));
+    }
+    #[test]
+    fn insulation_requires_explicit_consistent_evidence() {
+        let mut v =
+            json!({"dbnum":7,"sesno":12,"databases":[{"dbnum":7,"sesno":12,"db_type":"DESI"}]});
+        let mut segment = json!({"noun":"TUBI","implicit":true,"outside_diameter_mm":114.,"diameter_evidence":{"catalogue_od_mm":114.,"source":"catalogue"}});
+        let design = sessions(&v).unwrap();
+        for (kind, mm, source, expected) in [
+            ("bare", 0., "明确无保温", Some(0.)),
+            ("bare", 4., "矛盾", None),
+            ("unknown", 0., "无依据", None),
+            ("attribute", 20., "", None),
+            ("attribute", 20., "INSU", Some(20.)),
+            ("attribute", 0., "INSU", None),
+            ("catalogue", 20., "ISPE", None),
+            ("attribute", 1001., "INSU", None),
+        ] {
+            segment["insulation"] = json!({"kind":kind,"source":source,"thickness_mm":mm});
+            assert_eq!(insulation_mm(&segment, &design), expected);
+        }
+        v["databases"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbnum":8,"sesno":1,"db_type":"CATA"}));
+        segment["insulation"] = json!({"kind":"catalogue","source":"ISPE","thickness_mm":25.});
+        assert_eq!(insulation_mm(&segment, &sessions(&v).unwrap()), Some(25.));
+        segment["outside_diameter_mm"] = json!(100.);
+        assert_eq!(insulation_mm(&segment, &sessions(&v).unwrap()), None);
+        v["sesno"] = json!(13);
+        assert!(sessions(&v).is_err());
+    }
     #[test]
     fn ref0_requires_an_unambiguous_database() {
         let report = json!({"dbnums":[

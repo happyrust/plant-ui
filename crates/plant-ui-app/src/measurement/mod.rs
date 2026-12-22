@@ -526,6 +526,8 @@ impl App {
                     .map(|((id, _), _)| Anchor::named(*id, [0.; 3], "BRAN".into()))
                     .collect();
             }
+            // 场景表按哈希迭代。固定分支顺序，避免同一管排重算后首尾翻转和重复保留。
+            q.targets.sort_by_key(|a| a.id().map(|id| id.0));
         }
         if let Err(e) = q.validate() {
             s.error = e;
