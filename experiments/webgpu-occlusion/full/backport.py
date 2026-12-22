@@ -20,6 +20,17 @@ def execute(repo, *args):
     )
 
 
+def apply_patch(source, patch):
+    # Windows can check out a text patch with CRLF even when its target crates
+    # use LF. Only normalize the private copy, never the tracked patch or cache.
+    # Also keep Git from rewriting the patched crate on output.
+    local_patch = source / patch.name
+    local_patch.write_bytes(patch.read_bytes().replace(b"\r\n", b"\n"))
+    execute(source, "-c", "core.autocrlf=false", "apply", "--check", str(local_patch))
+    execute(source, "-c", "core.autocrlf=false", "apply", str(local_patch))
+    execute(source, "-c", "core.autocrlf=false", "apply", "--reverse", "--check", str(local_patch))
+
+
 def stage(dest):
     dest = dest.resolve()
     if os.name == "nt" and dest.drive.upper() not in ("D:", "E:"):
@@ -91,8 +102,7 @@ def stage(dest):
         if matches != 1:
             raise ValueError(key)
     patch = ROOT / "vendor/patches/webgpu-occlusion-0.20.1.patch"
-    execute(source, "apply", "--check", str(patch))
-    execute(source, "apply", str(patch))
+    apply_patch(source, patch)
     lines = "\n".join(f'{n} = {{ path = "../overlay/crates/{n}" }}' for n in PACKAGES)
     s = config.read_text(encoding="utf-8")
     if s.count("\n[patch.crates-io]\n") != 1:
