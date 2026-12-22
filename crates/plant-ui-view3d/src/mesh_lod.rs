@@ -15,6 +15,11 @@ const ENTER: f32 = 48.;
 const LEAVE: f32 = ENTER * 1.15;
 const MIN_TRIANGLES: u64 = 256;
 const MAX_LOADING: usize = 6;
+// Frozen E3D pipe-array sweep. At 8192 instances FPS improved in all six
+// runs. At 7168 P95 frame time still improved in all six. Do not churn
+// proxies when a user hides a small group near the entry threshold.
+const ADAPTIVE_ENTER: usize = 8_192;
+const ADAPTIVE_STAY: usize = 7_168;
 
 mod levels;
 use levels::{Level, Mode};
@@ -43,9 +48,9 @@ impl ZoomBand {
             return;
         }
         let (lower, upper) = match (mode, level) {
-            (Mode::Auto, Level::Full) => (102., f32::INFINITY),
-            (Mode::Auto, Level::One) => (25.5, 138.),
-            (Mode::Auto, Level::Two) => (0., 34.5),
+            (Mode::Auto | Mode::Adaptive, Level::Full) => (102., f32::INFINITY),
+            (Mode::Auto | Mode::Adaptive, Level::One) => (25.5, 138.),
+            (Mode::Auto | Mode::Adaptive, Level::Two) => (0., 34.5),
             // 旧版只有已显示的低模才沿用退出阈值。等待上传时仍按进入阈值选档。
             (Mode::Scene, Level::One) => (0., if active { LEAVE } else { ENTER }),
             (Mode::Scene, _) => (ENTER, f32::INFINITY),
@@ -398,15 +403,42 @@ pub(super) fn select(
     mut meshes: ResMut<Assets<Mesh>>,
     uploads: Option<Res<super::scene_upload::Uploads>>,
     mut access: ParamSet<(Query<(), (With<DisplayMesh>, Changes)>, Models)>,
+    mut adaptive_scene: Local<Option<(u64, bool)>>,
     mut removed: RemovedComponents<DisplayMesh>,
     mut events: MessageReader<AssetEvent<Mesh>>,
     #[cfg(target_arch = "wasm32")] options: Option<Res<super::mesh_opt::Options>>,
     owners: Query<&super::ModelMesh>,
 ) {
-    let unchanged =
-        cache.last.is_some() && cache.mode.enabled(view.look.mesh_lod) && access.p0().is_empty();
-    let mut models = access.p1();
     let removed = removed.read().count() > 0;
+    let adaptive = cache.mode == Mode::Adaptive && view.look.mode == plant_ui::LookMode::E3d;
+    let enabled = cache.mode.enabled(view.look.mesh_lod);
+    let unchanged = (adaptive || (cache.last.is_some() && enabled)) && access.p0().is_empty();
+    let mut models = access.p1();
+    // Count inherited visibility before frustum culling, so orbiting does not
+    // toggle the policy. A new scene must meet the entry threshold on its own.
+    let enabled = if adaptive {
+        let scene = view.load_tracker.scene_epoch;
+        match *adaptive_scene {
+            Some((id, active)) if id == scene && !removed && unchanged => active,
+            previous => {
+                let threshold = if previous == Some((scene, true)) {
+                    ADAPTIVE_STAY
+                } else {
+                    ADAPTIVE_ENTER
+                };
+                let active = models
+                    .iter()
+                    .filter(|(_, _, _, _, visible, _)| visible.get())
+                    .nth(threshold - 1)
+                    .is_some();
+                *adaptive_scene = Some((scene, active));
+                active
+            }
+        }
+    } else {
+        *adaptive_scene = None;
+        enabled
+    };
     let mut source_changed = false;
     let mut changed = HashSet::new();
     for event in events.read() {
@@ -427,7 +459,7 @@ pub(super) fn select(
         }
     }
     source_changed |= cache.invalidate_proxies(&changed, &meshes);
-    let enabled = cache.mode.enabled(view.look.mesh_lod)
+    let enabled = enabled
         && !view.load_tracker.measuring
         && !clip.needs_exact_meshes()
         && !holes.needs_exact_meshes();
@@ -714,6 +746,94 @@ fn report(models: &mut Models, meshes: &Assets<Mesh>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_follows_current_visible_instances_and_look() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = crate::mesh_source::tests::root_guard();
+        let (mut app, first, fine, _) = scene();
+        app.world_mut().resource_mut::<DisplayMeshes>().mode = Mode::Adaptive;
+        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::E3d;
+        let bounds = *app.world().get::<Aabb>(first).unwrap();
+        let spawn = |app: &mut App| {
+            app.world_mut()
+                .spawn((
+                    Mesh3d(fine.clone()),
+                    DisplayMesh::new(fine.clone()),
+                    GlobalTransform::from_translation(Vec3::new(0., 0., -100.)),
+                    InheritedVisibility::VISIBLE,
+                    bounds,
+                ))
+                .id()
+        };
+        let others: Vec<_> = (1..ADAPTIVE_ENTER - 1).map(|_| spawn(&mut app)).collect();
+        app.update();
+        assert_eq!(shown(&app, first), fine.id());
+        let last = spawn(&mut app);
+        app.update();
+        let proxy = shown(&app, first);
+        assert_ne!(proxy, fine.id());
+        app.world_mut()
+            .entity_mut(last)
+            .insert(InheritedVisibility::HIDDEN);
+        app.update();
+        assert_eq!(shown(&app, first), proxy);
+        // Starting an incremental batch in the same scene preserves the exit band.
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .load_tracker
+            .start_progress();
+        app.update();
+        assert_eq!(shown(&app, first), proxy, "an append must not restart LOD");
+
+        app.world_mut().resource_mut::<View3d>().stop_scene_load();
+        app.update();
+        assert_eq!(
+            shown(&app, first),
+            proxy,
+            "cancelling a batch keeps the scene"
+        );
+
+        // Replacing the scene while inside the hysteresis band starts at full detail.
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .load_tracker
+            .replace_scene();
+        app.update();
+        assert_eq!(shown(&app, first), fine.id());
+        assert!(app.world().get::<SimplifiedMesh>(first).is_none());
+        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::Pbr;
+        app.world_mut()
+            .entity_mut(last)
+            .insert(InheritedVisibility::VISIBLE);
+        app.update();
+        assert_eq!(shown(&app, first), fine.id());
+        assert!(!app.world().resource::<DisplayMeshes>().busy());
+        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::E3d;
+        app.update();
+        assert_ne!(shown(&app, first), fine.id());
+        app.world_mut().resource_mut::<View3d>().set_measuring(true);
+        app.update();
+        assert_eq!(shown(&app, first), fine.id());
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .set_measuring(false);
+        app.update();
+        assert_ne!(shown(&app, first), fine.id());
+        let excess = ADAPTIVE_ENTER - ADAPTIVE_STAY;
+        for &entity in &others[..excess] {
+            app.world_mut()
+                .entity_mut(entity)
+                .insert(InheritedVisibility::HIDDEN);
+        }
+        app.update();
+        assert_ne!(shown(&app, first), fine.id());
+        app.world_mut().despawn(last);
+        app.update();
+        assert_eq!(shown(&app, first), fine.id());
+        assert!(!app.world().resource::<DisplayMeshes>().busy());
+        assert!(app.world().get::<NoAutoAabb>(first).is_none());
+    }
 
     #[test]
     fn hysteresis_and_bad_values() {

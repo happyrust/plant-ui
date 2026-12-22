@@ -5,6 +5,9 @@ use bevy::ecs::message::{MessageCursor, Messages};
 
 #[derive(Default)]
 pub(super) struct LoadTracker {
+    // Only a full replacement starts a new scene. Progress also restarts for
+    // an append or a cancellation, both of which retain existing geometry.
+    pub(super) scene_epoch: u64,
     pending: HashMap<AssetId<Mesh>, Vec<LoadingMesh>>,
     changed: MessageCursor<AssetEvent<Mesh>>,
     failed: MessageCursor<AssetLoadFailedEvent<Mesh>>,
@@ -69,6 +72,11 @@ impl LoadTracker {
         } else {
             (old + (old / 4).max(1)).min(next)
         };
+    }
+
+    pub(super) fn replace_scene(&mut self) {
+        self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        self.reset();
     }
 
     pub(super) fn reset(&mut self) {

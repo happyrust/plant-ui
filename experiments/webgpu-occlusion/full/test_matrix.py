@@ -210,6 +210,31 @@ class Matrix(unittest.TestCase):
     def summary(self):
         return json.loads((self.out / "summary.json").read_bytes())
 
+    def test_adaptive_checks_the_correct_cold_start_reference(self):
+        from matrix import adaptive_reference
+
+        self.assertEqual(adaptive_reference("e3d", 8191), "C")
+        self.assertEqual(adaptive_reference("e3d", 8192), "D")
+        self.assertEqual(adaptive_reference("pbr", 25_344), "C")
+        original = self.browser.side_effect
+
+        def emit(site, folder, query, timeout):
+            d = original(site, folder, query, timeout)
+            d["lod"] = [4, 0, 0, 1]
+            if parse_qs(query).get("lod") == ["adaptive"]:
+                with Image.open(folder / "view-0.png") as im:
+                    image = im.copy()
+                image.putpixel((1, 0), (22, 20, 20))
+                image.save(folder / "view-0.png")
+            (folder / "result.json").write_text(json.dumps(d), encoding="utf-8")
+            return d
+
+        self.browser.side_effect = emit
+        self.assertEqual(run_matrix(**dict(self.options, variants="S")), 1)
+        report = self.summary()
+        self.assertEqual(report["differences"], ["dense-pbr-S-0"])
+        self.assertEqual(report["checks"][-1]["reference"], "C")
+
     def test_single_variant_gets_its_missing_control(self):
         self.assertEqual(run_matrix(**dict(self.options, variants="B")), 1)
         self.assertEqual([x["variant"] for x in self.summary()["checks"]], ["A", "B"])

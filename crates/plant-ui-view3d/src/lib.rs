@@ -62,6 +62,8 @@ pub mod scene_hints;
 pub mod scene_decode;
 mod mesh_lod;
 mod mesh_lod_decode;
+#[cfg(target_arch = "wasm32")]
+mod webgl_order;
 pub mod model_lines;
 pub use model_lines::ModelLinesOp;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -368,6 +370,8 @@ impl Plugin for View3dPlugin {
             .clone();
         scene_upload::install(app);
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            #[cfg(target_arch = "wasm32")]
+            webgl_order::install(render_app);
             render_app.insert_resource(pipelines_pending).add_systems(
                 Render,
                 (
@@ -2618,7 +2622,7 @@ fn load_models(
     if replace {
         view.clear_bounds();
         view.loading_meshes.clear();
-        view.load_tracker.reset();
+        view.load_tracker.replace_scene();
         view.failed_meshes.clear();
         view.retrying_meshes.clear();
         view.retry_paths.clear();
@@ -5928,6 +5932,31 @@ mod tests {
             ViewCamera,
         ));
         app
+    }
+
+    #[test]
+    fn incremental_batches_and_cancel_preserve_the_lod_scene_epoch() {
+        let mut app = load_models_app(test_view());
+        let epoch = |app: &App| app.world().resource::<View3d>().load_tracker.scene_epoch;
+        let row = |id| test_model(RefU64(id), RefU64(20));
+        let initial = epoch(&app);
+        app.world_mut().resource_mut::<View3d>().load(vec![row(21)]);
+        app.update();
+        let loaded = epoch(&app);
+        assert_ne!(loaded, initial);
+        app.world_mut().resource_mut::<View3d>().stop_scene_load();
+        assert_eq!(epoch(&app), loaded);
+        let progress = app.world().resource::<View3d>().scene_counters().generation;
+        app.world_mut().resource_mut::<View3d>().append(vec![row(22)]);
+        app.update();
+        assert_eq!(epoch(&app), loaded);
+        assert_ne!(
+            app.world().resource::<View3d>().scene_counters().generation,
+            progress
+        );
+        app.world_mut().resource_mut::<View3d>().load(vec![row(23)]);
+        app.update();
+        assert_ne!(epoch(&app), loaded);
     }
 
     #[test]

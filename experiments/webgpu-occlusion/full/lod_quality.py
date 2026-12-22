@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from matrix import evidence
+from matrix import adaptive_reference, evidence
 from run import check_mesh_requests, checked, digest, verify_snapshot
 
 
@@ -92,15 +92,38 @@ def snapshots(site, folder):
     }
 
 
+def validate_policy(lod, look, expected, rows):
+    """Cold replay starts with no hysteresis history. Check the rendered levels."""
+    fallback = lod == "adaptive" and adaptive_reference(look, expected) == "C"
+    if not rows or any(
+        not isinstance(level, list)
+        or len(level) != 4
+        or any(type(n) is not int or n < 0 for n in level[:3])
+        or sum(level[:3]) != expected
+        or not 0 < level[3] <= 1
+        for level in rows
+    ):
+        raise ValueError("Incomplete LOD inventory")
+    if fallback:
+        if any(level != [expected, 0, 0, 1] for level in rows):
+            raise ValueError("Adaptive fallback used a proxy")
+    elif not any(sum(level[1:3]) and level[3] < 1 for level in rows):
+        raise ValueError("No evidence of LOD reduction in the selected sample")
+    return fallback
+
+
 def compare(site, full, auto):
     a, qa = snapshots(site, full)
     b, qb = snapshots(site, auto)
     oa, ob = qa["options"], qb["options"]
     if qa.get("stock") != qb.get("stock"):
         raise ValueError("Different Bevy configurations")
-    if oa.get("lod") not in (None, "0", "off") or ob.get("lod") != "auto":
+    if (
+        oa.get("lod") not in (None, "0", "off")
+        or ob.get("lod") not in ("auto", "adaptive")
+    ):
         raise ValueError("Expected a full-to-auto comparison")
-    if {**oa, "lod": "auto"} != ob or not oa.get("audit") or not oa.get("batch_stats"):
+    if {**oa, "lod": ob["lod"]} != ob or not oa.get("audit") or not oa.get("batch_stats"):
         raise ValueError("Use matching audited runs with LOD statistics")
     if oa.get("gpu_occlusion", "off") != "off" or oa.get("mesh_lod"):
         raise ValueError("Disable occlusion and legacy mesh LOD")
@@ -114,9 +137,10 @@ def compare(site, full, auto):
     info = verify_snapshot(site, oa["scene"])
     if qa["recordHash"] != info["recordHash"]:
         raise ValueError("Unexpected input")
+    optional = {}
     for p, d, q in [(full, a, qa), (auto, b, qb)]:
         checked(d, q["options"], info, stock=q.get("stock", False))
-        check_mesh_requests(p, info, d["meshRequests"])
+        optional[p] = check_mesh_requests(p, info, d["meshRequests"])
         if d["size"] != [1258, 702]:
             raise ValueError("Unexpected viewport size")
 
@@ -130,31 +154,23 @@ def compare(site, full, auto):
 
         if draws(a) != draws(b):
             raise ValueError("LOD changed the number of drawn instances")
-        for d in (a, b):
-            for row in d["lodSnapshots"]:
-                levels = row["levels"]
-                if (
-                    not isinstance(levels, list)
-                    or len(levels) != 4
-                    or any(type(n) is not int or n < 0 for n in levels[:3])
-                    or sum(levels[:3]) != d["expected"]
-                    or not 0 < levels[3] <= 1
-                ):
-                    raise ValueError("Incomplete LOD inventory")
-                if d is a and levels != [d["expected"], 0, 0, 1]:
-                    raise ValueError("Reference used a proxy")
-        if not any(
-            sum(row["levels"][1:3]) and row["levels"][3] < 1
-            for row in b["lodSnapshots"]
-        ):
-            raise ValueError("Auto LOD never reduced the workload")
-    elif a["lod"][3] != 1 or not 0 < b["lod"][3] < 1:
-        raise ValueError("No evidence of WebGL LOD reduction")
+        reference = [row["levels"] for row in a["lodSnapshots"]]
+        candidate = [row["levels"] for row in b["lodSnapshots"]]
+    else:
+        reference, candidate = [a["lod"]], [b["lod"]]
+    if not reference or any(level != [a["expected"], 0, 0, 1] for level in reference):
+        raise ValueError("Reference used a proxy")
+    fallback = validate_policy(ob["lod"], ob["look"], b["expected"], candidate)
+    if fallback and optional[auto]:
+        raise ValueError("Unexpected coarse mesh request during fallback")
     results = []
     for phase in sorted(x):
         with Image.open(x[phase]) as left, Image.open(y[phase]) as right:
             images = [np.asarray(im.convert("RGB")) for im in (left, right)]
         row = metrics(*images, oa["look"])
+        if fallback:
+            row["fallback"] = True
+            row["changed"] = int(np.any(images[0] != images[1], axis=2).sum())
         if (
             oa["scene"] == "wall"
             and oa["look"] == "e3d"

@@ -27,6 +27,7 @@ OPTIONS = {
     "B": {"mesh_opt": "dedup"},
     "C": {"mesh_opt": "dedup", "batch_opt": 1},
     "D": {"mesh_opt": "dedup", "batch_opt": 1, "lod": "auto"},
+    "S": {"mesh_opt": "dedup", "batch_opt": 1, "lod": "adaptive"},
     "E": {"mesh_opt": "dedup", "batch_opt": 1, "lod": "auto", "gpu_occlusion": "on"},
     "F": {"mesh_opt": "dedup", "batch_opt": 1, "lod": "auto", "gpu_occlusion": "auto"},
     "I": {"batch_opt": 1},
@@ -52,6 +53,7 @@ REFERENCE = {
     "J": "C",
     "L": "A",
     "D": "C",
+    "S": "D",
     "P": "A",
     "Q": "A",
 }
@@ -101,8 +103,15 @@ def pixels(base, case):
     return result
 
 
+def adaptive_reference(look, instances):
+    """Cold replay of a fully visible snapshot, before any hysteresis."""
+    return "D" if look == "e3d" and instances >= 8192 else "C"
+
+
 def audit_order(variants):
     selected = set(variants)
+    if "S" in selected:
+        selected.update(("C", "D"))
     selected.update(REFERENCE[v] for v in variants if v in LOSSLESS)
     ordered = []
 
@@ -345,14 +354,33 @@ def run_matrix(
         )
         if diagnostic:
             ref = v if repeat else REFERENCE.get(v)
+            if v == "S" and not repeat:
+                ref = adaptive_reference(look, d["expected"])
+                if ref == "C" and coarse_fallbacks:
+                    raise ValueError("Unexpected coarse request in adaptive fallback")
             if repeat:
                 row["repeat"] = True
             if ref in ordered:
                 baseline = out / f"{scene}-{look}-{ref}-0"
-                if backend == "webgpu" and (repeat or v in LOSSLESS):
-                    check_levels(json.loads((baseline / "result.json").read_bytes()), d)
+                strict = repeat or v in LOSSLESS or v == "S"
+                if strict:
+                    control = json.loads((baseline / "result.json").read_bytes())
+                    if backend == "webgpu":
+                        check_levels(control, d)
+                    if v == "S":
+                        if control["visible"] != d["visible"] or not d.get("lod") or control.get("lod") != d["lod"]:
+                            raise ValueError("Adaptive LOD disagrees with the reference")
+                        if backend == "webgpu":
+                            def geometry(data):
+                                return sorted(
+                                    (r["phase"], r["instances"], r["triangles"])
+                                    for r in data["draws"]
+                                )
+
+                            if geometry(control) != geometry(d):
+                                raise ValueError("Adaptive LOD changed the drawn geometry")
                 row.update(reference=ref, diffs=pixels(baseline, folder))
-                if (repeat or v in LOSSLESS) and any(
+                if strict and any(
                     x["changed"] for x in row["diffs"]
                 ):
                     issues.append(folder.name)

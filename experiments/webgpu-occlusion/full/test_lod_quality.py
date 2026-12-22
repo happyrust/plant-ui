@@ -4,7 +4,7 @@ import unittest
 AVAILABLE = all(importlib.util.find_spec(m) for m in ("numpy", "cv2"))
 if AVAILABLE:
     import numpy as np
-    from lod_quality import green, metrics, missing
+    from lod_quality import green, metrics, missing, validate_policy
 
 
 @unittest.skipUnless(AVAILABLE, "Install NumPy and OpenCV for LOD image checks")
@@ -32,3 +32,22 @@ class Quality(unittest.TestCase):
             image = np.zeros(shape, dtype=np.uint8)
             with self.assertRaises(ValueError):
                 metrics(image, image, "e3d")
+
+    def test_adaptive_cold_start_uses_the_expected_reference(self):
+        for count, look in [(8191, "e3d"), (8192, "pbr"), (25344, "pbr")]:
+            self.assertTrue(
+                validate_policy("adaptive", look, count, [[count, 0, 0, 1]])
+            )
+            with self.assertRaises(ValueError):
+                validate_policy("adaptive", look, count, [[count - 1, 0, 1, 0.8]])
+        self.assertFalse(
+            validate_policy("adaptive", "e3d", 8192, [[8191, 0, 1, 0.8]])
+        )
+        for mode, count in [("adaptive", 8192), ("auto", 22)]:
+            with self.assertRaises(ValueError):
+                validate_policy(mode, "e3d", count, [[count, 0, 0, 1]])
+
+    def test_adaptive_rejects_inconsistent_inventories(self):
+        for levels in [[], [[8192, 0, 0, 0.5]], [[8192, -1, 1, 0.5]], [[1, 1, 0, 0.5]]]:
+            with self.assertRaises(ValueError):
+                validate_policy("adaptive", "e3d", 8192, levels)

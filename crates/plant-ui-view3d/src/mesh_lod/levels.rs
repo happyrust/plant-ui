@@ -17,6 +17,7 @@ pub(super) enum Level {
 pub(super) enum Mode {
     Scene,
     Auto,
+    Adaptive,
     Fixed(Level),
 }
 
@@ -43,6 +44,7 @@ impl Mode {
         {
             None => Self::Scene,
             Some("auto") => Self::Auto,
+            Some("adaptive") => Self::Adaptive,
             Some("1") => Self::Fixed(Level::One),
             Some("2") => Self::Fixed(Level::Two),
             Some(_) => Self::Fixed(Level::Full),
@@ -52,7 +54,8 @@ impl Mode {
     pub(super) fn enabled(self, scene: bool) -> bool {
         match self {
             Self::Scene => scene,
-            Self::Fixed(Level::Full) => false,
+            // Adaptive waits for visible model instances before requesting a proxy.
+            Self::Adaptive | Self::Fixed(Level::Full) => false,
             _ => true,
         }
     }
@@ -412,6 +415,10 @@ mod tests {
     fn query_and_logical_pixel_thresholds() {
         assert_eq!(Mode::parse("?batch_stats=1"), Mode::Scene);
         assert_eq!(Mode::parse("lod=off"), Mode::Fixed(Full));
+        assert_eq!(Mode::parse("?lod=adaptive"), Mode::Adaptive);
+        assert_eq!(Mode::parse("lod=off&lod=adaptive"), Mode::Fixed(Full));
+        assert!(!Mode::Adaptive.enabled(true));
+        assert!(Mode::Auto.enabled(false));
         assert_eq!(Mode::parse("lod=0&lod=1"), Mode::Fixed(Full));
         assert_eq!(Mode::parse("?lod=1").choose(500., None), One);
         assert_eq!(Mode::parse("?lod=2").choose(500., None), Two);

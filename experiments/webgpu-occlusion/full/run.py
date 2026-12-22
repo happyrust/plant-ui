@@ -309,7 +309,7 @@ if __name__ == "__main__":
     par.add_argument("--mesh_opt", choices=["off", "dedup"], default="off")
     par.add_argument("--batch_opt", type=int, choices=[0, 1], default=0)
     par.add_argument("--batch_stats", type=int, choices=[0, 1], default=0)
-    par.add_argument("--lod", choices=["off", "auto", "0", "1", "2"], default="off")
+    par.add_argument("--lod", choices=["off", "auto", "adaptive", "0", "1", "2"], default="off")
     par.add_argument("--gpu_occlusion", choices=["off", "on", "auto"], default="off")
     for switch in ("interact", "scene_batch", "scene_cull", "mesh_lod"):
         par.add_argument("--" + switch, type=int, choices=[0, 1], default=0)
