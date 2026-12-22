@@ -107,7 +107,7 @@ pub(super) async fn mesh<T>(decode: impl FnOnce() -> T) -> T {
     if !*ENABLED.get_or_init(|| {
         crate::scene_hints::enabled(
             "scene_yield",
-            crate::scene_hints::enabled("scene_stream", false),
+            crate::scene_hints::enabled("scene_stream", false) || crate::mesh_worker::enabled(),
         )
     }) {
         return decode();

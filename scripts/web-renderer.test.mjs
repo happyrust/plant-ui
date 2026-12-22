@@ -289,3 +289,48 @@ test("打开帧探针时只统计应用画布，关闭后归还方法并停止�
   assert.equal(tick, undefined);
   assert.equal(GL.prototype.drawElementsInstanced, original);
 });
+
+test("长任务诊断只结算当前窗口并在页面退出时释放观察器", async t => {
+  const {renderer,loadWasm}=await setup(t);
+  const saved=new Map();
+  let now=1, callback, tick, detached=false;
+  class Observer {
+    static supportedEntryTypes=["longtask"];
+    constructor(cb){callback=cb;}
+    observe(opts){assert.equal(opts.type,"longtask");}
+    takeRecords(){return [];}
+    disconnect(){detached=true;}
+  }
+  class GL {
+    constructor(){this.canvas={id:"rs-plant"};}
+    drawElements(){}
+  }
+  for (const [name,value] of Object.entries({WebGL2RenderingContext:GL,PerformanceObserver:Observer,
+      requestAnimationFrame:cb=>{tick=cb;return 8;},cancelAnimationFrame:()=>{tick=undefined;},performance:{now:()=>now}})){
+    saved.set(name,Object.getOwnPropertyDescriptor(globalThis,name));
+    Object.defineProperty(globalThis,name,{configurable:true,value});
+  }
+  t.after(()=>{
+    globalThis.__plantFrameStats?.dispose();
+    for (const [name,old] of saved) {
+      if(old)Object.defineProperty(globalThis,name,old);else delete globalThis[name];
+    }
+  });
+  location.search="?load_timing=1&renderer=webgl2";
+  await renderer.initRenderer({loadWasm});
+  renderer.start("#rs-plant","{}");
+  callback({getEntries:()=>[{duration:200}]});
+  window.dispatchEvent(new Event("rs-plant-first-frame"));
+  const gl=new GL();
+  now=10;gl.drawElements();tick();
+  callback({getEntries:()=>[{duration:70},{duration:120}]});
+  now=1020;gl.drawElements();tick();
+  const first=globalThis.__plantFrameStats.latest;
+  assert.equal(first.longTaskCount,2);
+  assert.equal(first.longTaskMaxMs,120);
+  assert.equal(first.blockingMs,90);
+  now=2050;gl.drawElements();tick();
+  assert.equal(globalThis.__plantFrameStats.latest.longTaskCount,0);
+  window.dispatchEvent(new Event("pagehide"));
+  assert.equal(detached,true);
+});

@@ -7,7 +7,7 @@ edition.workspace = true
 # Bevy 的 webgpu 会覆盖 webgl2 的着色器兼容逻辑。每次网页构建只选一个后端。
 default = ["webgl2"]
 webgl2 = ["bevy/webgl2"]
-webgpu = ["bevy/webgpu", "dep:wgpu"]
+webgpu = ["bevy/webgpu", "dep:wgpu", "plant-ui-view3d/dtx-buffer"]
 # `--look-demo` / `?look_demo=1` 的演示厂：debug 构建总带着，release 构建要它时开这个。
 look-demo = ["plant-ui-view3d/look-demo"]
 

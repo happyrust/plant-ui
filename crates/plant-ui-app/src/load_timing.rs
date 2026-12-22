@@ -164,8 +164,20 @@ impl LoadTiming {
             t.map(|x| x.saturating_duration_since(self.clicked).as_secs_f64() * 1000.)
         };
         let start = self.baseline;
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "first_visible_ready_ms": ms(self.first_visible),
+            "batch_payload_bytes":counters.batch_payload_bytes.saturating_sub(start.batch_payload_bytes),
+            "shared_payload_bytes":counters.shared_payload_bytes.saturating_sub(start.shared_payload_bytes),
+            "reader_copy_bytes":counters.reader_copy_bytes.saturating_sub(start.reader_copy_bytes),
+            "moved_payload_bytes":counters.moved_payload_bytes.saturating_sub(start.moved_payload_bytes),
+            "mesh_upload_frames":counters.upload_frames.saturating_sub(start.upload_frames),
+            "mesh_upload_bytes":counters.upload_bytes.saturating_sub(start.upload_bytes),
+            "mesh_upload_count":counters.upload_meshes.saturating_sub(start.upload_meshes),
+            "mesh_upload_session_peak":counters.upload_peak,
+            "mesh_upload_backlog":counters.upload_backlog,
+            "mesh_upload_session_peak_backlog":counters.upload_peak_backlog,
+            "mesh_upload_oversized":counters.upload_oversized.saturating_sub(start.upload_oversized),
+            "mesh_upload_discarded":counters.upload_discarded.saturating_sub(start.upload_discarded),
             "scene_slices": counters.slices.saturating_sub(start.slices),
             "instances_created":counters.created.saturating_sub(start.created),
             "spawn_cpu_ms":counters.spawn_micros.saturating_sub(start.spawn_micros) as f64 / 1000.,
@@ -177,8 +189,35 @@ impl LoadTiming {
             "settled_ms": ms(self.settled), "records":self.records, "requests":self.requests,
             "bytes":self.bytes, "frame_count":self.frames, "load_p95_ms":p95 as f64 / 1000.,
             "max_ms": self.longest_frame.as_secs_f64() * 1000.
-        })
-        .to_string()
+        });
+        report["priority_passes"] = counters
+            .priority_passes
+            .saturating_sub(start.priority_passes)
+            .into();
+        report["upload_priority_passes"] = counters
+            .upload_priority_passes
+            .saturating_sub(start.upload_priority_passes)
+            .into();
+        report["upload_priority_assets"] = counters
+            .upload_priority_assets
+            .saturating_sub(start.upload_priority_assets)
+            .into();
+        report["foreground_records"] = counters
+            .foreground_records
+            .saturating_sub(start.foreground_records)
+            .into();
+        report["background_records"] = counters
+            .background_records
+            .saturating_sub(start.background_records)
+            .into();
+        report["background_slots"] = counters
+            .fair_records
+            .saturating_sub(start.fair_records)
+            .into();
+        report["first_major_rank"] = counters.first_major_rank.into();
+        report["first_major_ready_ms"] =
+            ms(counters.first_major_ready.filter(|at| *at >= self.clicked)).into();
+        report.to_string()
     }
 
     pub fn summary(&self) -> String {

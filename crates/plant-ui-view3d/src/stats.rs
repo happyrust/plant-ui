@@ -229,13 +229,18 @@ pub(crate) struct StatsScratch {
     memo: HashMap<AssetId<Mesh>, Option<u64>>,
 }
 
+type BatchSources<'w, 's> = (
+    Query<'w, 's, &'static super::scene_batches::PresentationBatch>,
+    Query<'w, 's, &'static super::scene_dtx::Page>,
+);
+
 /// 每帧一次：记帧账，到点了连场景一起结（三维重画过才重数），写进 `View3d` 的读数。统计关着时进门就走。
 pub(crate) fn collect_view_stats(
     mut view: ResMut<View3d>,
     mut scratch: Local<StatsScratch>,
     cameras: Query<(&Camera, &VisibleEntities), With<ViewportRenderCamera>>,
     instances: Query<&Mesh3d, With<ModelMesh>>,
-    proxies: Query<&super::scene_batches::PresentationBatch>,
+    (proxies, dtx_pages): BatchSources,
     meshes: Res<Assets<Mesh>>,
     device: Option<Res<RenderDevice>>,
 ) {
@@ -282,6 +287,13 @@ pub(crate) fn collect_view_stats(
                 .ok()
                 .into_iter()
                 .flat_map(|p| p.sources.iter().map(|v| v.0))
+                .chain(
+                    dtx_pages
+                        .get(*id)
+                        .ok()
+                        .into_iter()
+                        .flat_map(|p| p.visible_sources()),
+                )
         });
         let scene = count_scene(
             instances.iter().map(|mesh| mesh.0.id()),

@@ -1259,6 +1259,7 @@ mod tests {
             holes: vec![hole("H1")],
         });
         app.update();
+        assert!(app.world().resource::<HolePreview>().needs_exact_meshes());
         outbox.lock().unwrap().push_back(BooleanOutcome {
             job_id: 1,
             epoch: 1,
@@ -1275,6 +1276,7 @@ mod tests {
         });
         app.update();
         assert_ne!(mesh_of(&app, instance), original);
+        assert!(app.world().resource::<HolePreview>().needs_exact_meshes());
         op(&mut app, VirtualHoleOp::Clear);
         app.update();
         assert_eq!(mesh_of(&app, instance), original);
@@ -1284,6 +1286,7 @@ mod tests {
             .query_filtered::<Entity, With<VirtualHoleLayer>>();
         assert_eq!(layers.iter(app.world()).count(), 0);
         let holes = app.world().resource::<HolePreview>();
+        assert!(!holes.needs_exact_meshes());
         assert!(holes.previews.is_empty());
         assert!(holes.pending.is_empty());
         assert!(holes.holes.is_empty());

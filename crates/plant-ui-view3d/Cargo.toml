@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [features]
+dtx-buffer = ["dep:wgpu"]
 # `--look-demo` / `?look_demo=1` 的演示厂（E3D 外观移植计划）：debug 构建总带着；release 构建要它时开这个
 #（浏览器端的像素验收是 release wasm）。
 look-demo = []
@@ -27,6 +28,7 @@ async-lock = "3"
 futures.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["webgpu"], optional = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
 ring = { workspace = true, features = ["wasm32_unknown_unknown_js"] }
 # 网页端取网格文件（`mesh_fetch` / `mesh_source::web`）：并发名额用的信号量，以及直接用

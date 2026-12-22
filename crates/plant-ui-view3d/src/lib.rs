@@ -19,6 +19,7 @@ use std::str::FromStr;
 
 use aios_core::RefU64;
 use aios_core::pdms_types::PdmsGenericType;
+#[cfg(any(not(target_arch = "wasm32"), test))]
 use aios_core::shape::pdms_shape::PlantMesh;
 use bevy::anti_alias::fxaa::Fxaa;
 use bevy::asset::io::Reader;
@@ -49,16 +50,23 @@ use plant_ui::{
 pub mod e3d_look;
 mod look_materials;
 mod scene_load;
+pub mod scene_priority;
 mod scene_preview;
 pub use scene_preview::{PreviewBudget, ScenePreview};
 mod scene_upload;
 mod scene_batches;
+mod scene_dtx;
+#[cfg(all(target_arch = "wasm32", feature = "dtx-buffer"))]
+pub use scene_dtx::configure_dtx_device;
 mod scene_blocks;
+mod motion_quality;
 pub use scene_load::Counters as SceneCounters;
 pub mod scene_hints;
 pub mod scene_decode;
 mod mesh_lod;
 mod mesh_lod_decode;
+#[cfg(target_arch = "wasm32")]
+mod mesh_worker;
 pub mod model_lines;
 pub use model_lines::ModelLinesOp;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -205,6 +213,8 @@ fn parse_indirect_draw_flag(value: Option<&str>) -> bool {
 impl Plugin for View3dPlugin {
     fn build(&self, app: &mut bevy::prelude::App) {
         embedded_asset!(app, "e3d_look/sgl_look.wesl");
+        scene_dtx::install(app);
+        motion_quality::install(app);
         if scene_hints::enabled("scene_scheduling", true) {
             app.insert_resource(bevy::render::render_asset::RenderAssetBytesPerFrame::new(
                 4 * 1024 * 1024,
@@ -228,6 +238,7 @@ impl Plugin for View3dPlugin {
             .init_asset_loader::<MeshLoader>()
             .init_resource::<mesh_lod::DisplayMeshes>()
             .init_resource::<scene_batches::SpatialBatches>()
+            .add_systems(PostUpdate, scene_priority::publish.after(publish_camera))
             .add_systems(
                 PostUpdate,
                 scene_load::observe_visible.after(scene_batches::filter_draws),
@@ -473,6 +484,7 @@ pub struct View3d {
     interacting_until: Option<Instant>,
     /// `PLANT_UI_DRAG_DOWNGRADE=0` 时为 false：交互期间也保持全画质。
     drag_downgrade: bool,
+    motion_level: u8,
     /// 已经改给离屏相机、但还没交给 egui 的新目标。至少让相机完整画过一帧再切，
     /// 否则窗口相机会采到刚创建、内容尚空的 GPU 纹理。
     prepared_resize: Option<PreparedResize>,
@@ -559,20 +571,22 @@ impl View3d {
         self.load_tracker.reserved.clear();
         self.load_tracker.remaining_instances = 0;
         for batch in &self.pending_models {
-            if let ModelBatch::Continue(records) = batch {
-                for r in records {
-                    *self
-                        .load_tracker
-                        .reserved
-                        .entry(r.refno.refno())
-                        .or_default() += 1;
-                    self.load_tracker.remaining_instances +=
-                        r.insts.iter().filter(|i| !i.is_invalid_tubi).count();
-                }
+            let mut reserve = |r: &ModelRecord| {
+                *self
+                    .load_tracker
+                    .reserved
+                    .entry(r.refno.refno())
+                    .or_default() += 1;
+                self.load_tracker.remaining_instances +=
+                    r.insts.iter().filter(|i| !i.is_invalid_tubi).count();
+            };
+            match batch {
+                ModelBatch::Continue(rows) => rows.iter().for_each(&mut reserve),
+                ModelBatch::Ranked(queue) => queue.iter().for_each(&mut reserve),
+                _ => {}
             }
         }
     }
-
     pub fn load(&mut self, models: Vec<ModelRecord>) {
         self.pending_models.clear();
         self.reconcile_queued();
@@ -703,6 +717,7 @@ impl View3d {
     /// 沿线测量单独维护半透明材质，不替换房间或用户的 X-Ray。
     pub fn set_clearance_targets(&mut self, targets: HashMap<RefU64, [u8; 4]>) {
         if self.clearance_targets != targets {
+            self.load_tracker.priority_epoch = self.load_tracker.priority_epoch.wrapping_add(1);
             self.clearance_targets = targets;
             self.material_dirty = true;
         }
@@ -732,6 +747,7 @@ impl View3d {
             self.reconcile_queued();
         }
         record_model_visibility(&action, &mut self.desired_visibility);
+        self.load_tracker.priority_epoch = self.load_tracker.priority_epoch.wrapping_add(1);
         // 同帧同向的连续显隐只遍历一次场景。反向、隔离、取景等命令始终保留原来的顺序。
         if let ModelAction::SetVisible { refnos, visible } = &action
             && let Some(ViewCommand::Model(ModelAction::SetVisible {
@@ -771,6 +787,7 @@ impl View3d {
         if self.selected != selected || self.primary != primary {
             self.selected = selected;
             self.primary = primary;
+            self.load_tracker.priority_epoch = self.load_tracker.priority_epoch.wrapping_add(1);
             self.selection_dirty = true;
         }
     }
@@ -1392,6 +1409,7 @@ impl RetryRound {
 
 enum ModelBatch {
     Continue(VecDeque<ModelRecord>),
+    Ranked(Box<scene_priority::Queue>),
     Replace(Vec<ModelRecord>),
     Append {
         models: Vec<ModelRecord>,
@@ -1413,13 +1431,16 @@ impl ModelBatch {
     fn take_stale(&mut self) -> HashSet<RefU64> {
         match self {
             Self::Refresh { stale, .. } => std::mem::take(stale),
-            Self::Replace(_) | Self::Append { .. } | Self::Continue(_) => HashSet::new(),
+            Self::Replace(_) | Self::Append { .. } | Self::Continue(_) | Self::Ranked(_) => {
+                HashSet::new()
+            }
         }
     }
 
     fn into_models(self) -> Vec<ModelRecord> {
         match self {
             Self::Continue(models) => models.into(),
+            Self::Ranked(queue) => queue.into_models(),
             Self::Replace(models) | Self::Append { models, .. } | Self::Refresh { models, .. } => {
                 models
             }
@@ -1429,6 +1450,7 @@ impl ModelBatch {
     fn retain(&mut self, keep: impl FnMut(&ModelRecord) -> bool) {
         match self {
             Self::Continue(models) => models.retain(keep),
+            Self::Ranked(queue) => queue.retain(keep),
             Self::Replace(models) | Self::Append { models, .. } | Self::Refresh { models, .. } => {
                 models.retain(keep)
             }
@@ -1684,20 +1706,34 @@ impl AssetLoader for MeshLoader {
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        let decode = || {
-            if load_context.path().path().parent() == Some(std::path::Path::new(mesh_source::LOD_DIR)) {
+        let coarse = load_context.path().path().parent()
+            == Some(std::path::Path::new(mesh_source::LOD_DIR));
+        #[cfg(target_arch = "wasm32")]
+        {
+            // 下载完成后再等待 Worker。只在取回结果时占用主线程的复制与创建预算。
+            let prepared = mesh_worker::prepare(&bytes).await;
+            scene_decode::mesh(move || {
+                if let Some(prepared) = prepared {
+                    return Ok(prepared.into_mesh());
+                }
+                // 浏览器读取的精模和粗模均只需索引、顶点及法线。回退时检查全部绘制字段。
+                mesh_lod_decode::decode(&bytes).ok_or_else(|| {
+                    if coarse {
+                        anyhow::anyhow!("invalid display mesh")
+                    } else {
+                        anyhow::anyhow!("invalid PlantMesh geometry")
+                    }
+                })
+            })
+            .await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if coarse {
                 return mesh_lod_decode::decode(&bytes)
                     .ok_or_else(|| anyhow::anyhow!("invalid display mesh"));
             }
             Ok(PlantMesh::des_from_bytes(&bytes)?.gen_bevy_mesh())
-        };
-        #[cfg(target_arch = "wasm32")]
-        {
-            scene_decode::mesh(decode).await
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            decode()
         }
     }
 
@@ -1812,6 +1848,7 @@ fn setup(
         tube_dirty: HashSet::new(),
         pending_resize: None,
         interacting_until: None,
+        motion_level: 0,
         drag_downgrade: render_gate::parse_default_on_flag(
             std::env::var("PLANT_UI_DRAG_DOWNGRADE").ok().as_deref(),
         ),
@@ -2228,6 +2265,7 @@ fn sync_camera_look(
             // AO / 模糊按 1/倍数 分辨率跑：超采样时正好是屏幕分辨率（E3D 的 halfRes 关）。
             // 拖动期间暂停伪阴影（HBAO + 两遍模糊是后处理的大头）；边线照画，prepass 不摘，免得管线重编。
             SglLookPost::new(look.hlr, look.ao && !view.interacting(), sharpness, scale)
+                .with_motion(view.motion_level, *debug_view)
                 .with_background(
                     view.theme_background
                         .unwrap_or_else(|| e3d_look::presets::e3d_background(look.gradient)),
@@ -2266,10 +2304,23 @@ fn effective_render_scale(
 
 /// 拖动降画质的收尾：按住不放（`orbit.motion` 还在）一直续期，否则过了保持期就清掉；再把倍数按此刻状态写回。
 /// 恢复全画质时倍数变了，闸门按 `image_scale != render_scale` 算忙，会醒来补一帧完整画质再停。
-fn update_interaction_quality(mut view: ResMut<View3d>, orbit: Res<OrbitCamera>) {
+fn update_interaction_quality(
+    mut view: ResMut<View3d>,
+    mut orbit: ResMut<OrbitCamera>,
+    adaptive: Option<Res<motion_quality::Quality>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+) {
+    if adaptive.is_some() {
+        if windows.single().is_ok_and(|window| !window.focused) {
+            view.interacting_until = None;
+            orbit.motion = None;
+        } else if view.drag_downgrade && orbit.anim.is_some() {
+            view.interacting_until = Some(Instant::now() + INTERACTION_QUALITY_HOLD);
+        }
+    }
     if let Some(until) = view.interacting_until {
         let now = Instant::now();
-        if orbit.motion.is_some() {
+        if adaptive.is_none() && orbit.motion.is_some() {
             view.interacting_until = Some(now + INTERACTION_QUALITY_HOLD);
         } else if now >= until {
             view.interacting_until = None;
@@ -2585,17 +2636,18 @@ fn load_models(
         view.pick_revision = view.pick_revision.wrapping_add(1);
     }
     let tracker = &mut view.load_tracker;
-    if tracker.pending_bytes >= 64 * 1024 * 1024 {
+    // 文件估算可能偏小。渲染队列按解码后的实际顶点和索引字节另设背压。
+    if tracker.pending_bytes >= 64 * 1024 * 1024 || tracker.counters.upload_backlog >= 32*1024*1024 {
         tracker.throttled = true;
     }
-    if tracker.pending_bytes <= 32 * 1024 * 1024 {
+    if tracker.pending_bytes <= 32 * 1024 * 1024 && tracker.counters.upload_backlog <= 16*1024*1024 {
         tracker.throttled = false;
     }
     if tracker.scheduling
         && tracker.throttled
         && matches!(
             view.pending_models.front(),
-            Some(ModelBatch::Continue(_) | ModelBatch::Append { .. })
+            Some(ModelBatch::Continue(_) | ModelBatch::Ranked(_) | ModelBatch::Append { .. })
         )
     {
         return;
@@ -2617,10 +2669,15 @@ fn load_models(
         removed.extend(stale);
         forget_model_state(&mut view, &removed);
     }
-    let continuation = matches!(batch, ModelBatch::Continue(_));
+    let continuation = matches!(batch, ModelBatch::Continue(_) | ModelBatch::Ranked(_));
+    let mut ranked = None;
     let frame = !continuation && should_frame_batch(&batch, roots.is_empty());
     let mut models: VecDeque<_> = match batch {
         ModelBatch::Continue(q) => q,
+        ModelBatch::Ranked(q) => {
+            ranked = Some(q);
+            VecDeque::new()
+        }
         other => other.into_models().into(),
     };
     let slice_start = Instant::now();
@@ -2652,35 +2709,34 @@ fn load_models(
             .map(|r| r.insts.iter().filter(|i| !i.is_invalid_tubi).count())
             .sum::<usize>();
     }
-    if !continuation && view.load_tracker.spatial {
+    let use_priority = view.load_tracker.priority;
+    if !continuation && !use_priority && view.load_tracker.spatial {
         scene_load::prioritize(models.make_contiguous(), &view);
     }
     let scene_transform = scene_transform();
+    let mut lens = scene_priority::Lens::from_view(&view);
+    let mut hints = Vec::new();
     if !continuation {
+        if use_priority {
+            hints.reserve(models.len());
+        }
         for model in &models {
             let aabb = &model.world_aabb;
-            let Some((min, max)) = scene_bounds_from_mm(
+            let bounds = scene_bounds_from_mm(
                 [aabb.mins.x, aabb.mins.y, aabb.mins.z],
                 [aabb.maxs.x, aabb.maxs.y, aabb.maxs.z],
-            ) else {
-                continue;
-            };
-            view.extend_model_bounds(model.refno.refno(), min, max);
-            view.extend_model_bounds(model.owner.refno(), min, max);
-        }
-    }
-    let batch_limit = view.load_tracker.allowance(view.interacting());
-    let mut rest = models;
-    let models = scene_load::take_slice(&mut rest, batch_limit);
-    if !rest.is_empty() {
-        view.pending_models.push_front(ModelBatch::Continue(rest));
-    }
-    for model in &models {
-        let key = model.refno.refno();
-        if let Some(left) = view.load_tracker.reserved.get_mut(&key) {
-            *left -= 1;
-            if *left == 0 {
-                view.load_tracker.reserved.remove(&key);
+            );
+            if use_priority {
+                hints.push(scene_priority::Hint::new(
+                    model.refno.refno(),
+                    model.owner.refno(),
+                    &model.generic,
+                    bounds,
+                ));
+            }
+            if let Some((min, max)) = bounds {
+                view.extend_model_bounds(model.refno.refno(), min, max);
+                view.extend_model_bounds(model.owner.refno(), min, max);
             }
         }
     }
@@ -2691,7 +2747,53 @@ fn load_models(
         && let Ok((mut camera, mut projection)) = camera.single_mut()
     {
         frame_initial_scene_bounds(all_min, all_max, &mut orbit, &mut camera, &mut projection);
-        view.fit_region(&mut orbit.focus, &mut camera, &mut projection, (all_max - all_min).length().max(0.1) * 0.5);
+        view.fit_region(
+            &mut orbit.focus,
+            &mut camera,
+            &mut projection,
+            (all_max - all_min).length().max(0.1) * 0.5,
+        );
+        if use_priority {
+            lens = scene_priority::Lens::framed(&view, &camera, &projection);
+        }
+    }
+    if view
+        .mesh_progress
+        .as_ref()
+        .is_none_or(MeshLoadProgress::finished)
+    {
+        view.load_tracker.issued_records = 0;
+        view.load_tracker.counters.first_major_rank = None;
+        view.load_tracker.counters.first_major_ready = None;
+        view.load_tracker.major_assets.clear();
+    }
+    let mut slice_hints = Vec::new();
+    let batch_limit = view.load_tracker.allowance(view.interacting());
+    let models = if use_priority || ranked.is_some() {
+        let mut queue =
+            ranked.unwrap_or_else(|| Box::new(scene_priority::Queue::new(models, hints)));
+        let (slice, sample) = queue.take(&view, lens, batch_limit);
+        view.load_tracker.applied_priority(&sample);
+        slice_hints = sample.hints;
+        if !queue.is_empty() {
+            view.pending_models.push_front(ModelBatch::Ranked(queue));
+        }
+        slice
+    } else {
+        let slice = scene_load::take_slice(&mut models, batch_limit);
+        if !models.is_empty() {
+            view.pending_models.push_front(ModelBatch::Continue(models));
+        }
+        slice
+    };
+    for model in &models {
+        let key = model.refno.refno();
+        if let Some(left) = view.load_tracker.reserved.get_mut(&key) {
+            *left -= 1;
+            if *left == 0 {
+                view.load_tracker.reserved.remove(&key);
+            }
+        }
     }
     if replace {
         for entity in &roots {
@@ -2716,16 +2818,38 @@ fn load_models(
     let coarse_first = view.look.mesh_lod && view.load_tracker.spatial;
     let mut previews = 0;
     let mut loading_meshes = Vec::new();
+    let mut upload_hints = Vec::new();
+    let rank_uploads = use_priority && view.load_tracker.upload_priority;
+    let mut major_assets = Vec::new();
+    let mut first_major_rank = None;
+    let issued = view.load_tracker.issued_records;
+    let record_count = models.len();
+    let time_priority = view.load_tracker.timing;
     let record_visibility = view.load_tracker.timing
         && (view.load_tracker.counters.visible_ready_at.is_none()
-            || view.mesh_progress.as_ref().is_none_or(MeshLoadProgress::finished));
+            || view
+                .mesh_progress
+                .as_ref()
+                .is_none_or(MeshLoadProgress::finished));
     let mut candidates = Vec::new();
     let mut spawned: Vec<(RefU64, bool, usize, usize)> = Vec::new();
     commands.entity(scene).with_children(|scene| {
-        for record in models {
+        for (position, record) in models.into_iter().enumerate() {
             let ModelRecord { model, tube } = record;
             let refno = model.refno.refno();
             let owner = model.owner.refno();
+            let hint = if use_priority {
+                slice_hints.get(position).copied()
+            } else if time_priority {
+                Some(scene_priority::Hint::new(
+                    refno,
+                    owner,
+                    &model.generic,
+                    None,
+                ))
+            } else {
+                None
+            };
             let colour = type_color(&model.generic).to_srgba().to_u8_array();
             let room_shell = is_room_shell(&model.generic);
             let visible = initial_model_visibility(desired_visibility, refno, owner);
@@ -2813,6 +2937,15 @@ fn load_models(
                             .then(|| assets.load::<Mesh>(mesh_source::coarse_path(&inst.geo_hash)));
                         let handle = assets.load::<Mesh>(path.clone());
                         let original_id = handle.id();
+                        if let Some(hint) = hint {
+                            if rank_uploads {
+                                upload_hints.push((original_id, hint));
+                            }
+                            if time_priority && visible && hint.major {
+                                first_major_rank.get_or_insert(issued + position + 1);
+                                major_assets.push(original_id);
+                            }
+                        }
                         loading_meshes.push(LoadingMesh {
                             refno,
                             path,
@@ -2857,6 +2990,19 @@ fn load_models(
     });
     // 新模型先记账再等 mesh：`settled()` 在这一刻还是 false，所以宿主取不到它，
     // eye 停在原来的样子直到网格真的有了结果。零网格的那些当场就是终态。
+    view.load_tracker.issued_records += record_count;
+    for (id, hint) in upload_hints {
+        view.load_tracker.dirty_uploads.insert(id);
+        view.load_tracker
+            .upload_hints
+            .entry(id)
+            .or_default()
+            .push(hint);
+    }
+    if view.load_tracker.counters.first_major_rank.is_none() {
+        view.load_tracker.counters.first_major_rank = first_major_rank;
+    }
+    view.load_tracker.major_assets.extend(major_assets);
     view.load_tracker.counters.lod_previews += previews;
     let spawned_count = spawned.iter().map(|entry| entry.2).sum::<usize>();
     for (refno, visible, mesh_total, mesh_immediate) in spawned {
@@ -4075,6 +4221,7 @@ pub(crate) fn blank_view() -> View3d {
         tube_dirty: HashSet::new(),
         pending_resize: None,
         interacting_until: None,
+        motion_level: 0,
         drag_downgrade: true,
         prepared_resize: None,
         retired_resize: VecDeque::new(),
@@ -5518,6 +5665,40 @@ mod tests {
         }
         .into()
     }
+    #[test]
+    fn ranked_queue_survives_stop_and_refresh_with_repeated_tube_ids() {
+        let mut view = test_view();
+        let bran = RefU64(401);
+        let other = RefU64(402);
+        view.load_tracker.priority = true;
+        view.load_tracker.scheduling = true;
+        view.load((0..1001).map(|i| test_tube(bran,i)).collect());
+        let mut app = load_models_app(view);
+        app.add_systems(Update, update_mesh_progress.after(load_models));
+        app.update();
+        {
+            let mut view = app.world_mut().resource_mut::<View3d>();
+            assert!(!view.take_mesh_progress().unwrap().finished());
+            assert!(!view.precise_ready(&[bran]));
+            assert!(view.take_render_states().is_empty());
+            view.refresh(vec![bran], vec![test_tube(other,7)]);
+        }
+        for _ in 0..4 { app.update(); }
+        let world = app.world_mut();
+        let segments: Vec<_> = world.query::<&TubeSegmentRoot>().iter(world)
+            .map(|r|r.0.ordinal).collect();
+        assert_eq!(segments, [7]);
+        let mut view = world.resource_mut::<View3d>();
+        assert!(view.precise_ready(&[other]));
+        assert!(!view.precise_ready(&[bran]));
+        view.append((0..1001).map(|i|test_tube(bran,i)).collect());
+        app.update();
+        let mut view = app.world_mut().resource_mut::<View3d>();
+        assert_eq!(view.stop_scene_load(),[bran]);
+        assert!(view.precise_ready(&[other]));
+        assert!(view.pending_models.is_empty());
+    }
+
     #[test]
     fn queue_keeps_coincident_tubes_and_prunes_only_unloaded_records() {
         let mut view = test_view();

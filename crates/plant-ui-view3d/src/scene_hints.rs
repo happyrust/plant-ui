@@ -5,6 +5,7 @@ use std::sync::{LazyLock, RwLock};
 static HINTS: LazyLock<RwLock<HashMap<String, (u64, bool)>>> = LazyLock::new(Default::default);
 
 pub fn clear() {
+    crate::scene_priority::clear();
     HINTS.write().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
@@ -22,7 +23,7 @@ pub fn get(key: &str) -> Option<(u64, bool)> {
         .get(key)
         .copied()
 }
-pub fn enabled(name: &str, default: bool) -> bool {
+pub(super) fn value(name: &str) -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     let value = web_sys::window()
         .and_then(|w| w.location().search().ok())
@@ -35,7 +36,11 @@ pub fn enabled(name: &str, default: bool) -> bool {
         });
     #[cfg(not(target_arch = "wasm32"))]
     let value = std::env::var(format!("PLANT_UI_{}", name.to_ascii_uppercase())).ok();
-    match value.as_deref() {
+    value
+}
+
+pub fn enabled(name: &str, default: bool) -> bool {
+    match value(name).as_deref() {
         Some("1" | "true" | "on") => true,
         Some("0" | "false" | "off") => false,
         _ => default,

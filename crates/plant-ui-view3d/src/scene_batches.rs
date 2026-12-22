@@ -24,7 +24,7 @@ pub(super) struct SpatialBatches {
     viewport: Option<(UVec2, f32)>,
 }
 
-fn protected(noun: &str) -> bool {
+pub(super) fn protected(noun: &str) -> bool {
     let noun = noun.trim();
     let uppercase = noun
         .bytes()

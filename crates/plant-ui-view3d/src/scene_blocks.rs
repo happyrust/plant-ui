@@ -14,6 +14,10 @@ pub(super) struct Sphere {
 }
 
 impl Sphere {
+    pub(super) fn radius(self) -> f32 {
+        self.radius
+    }
+
     pub(super) fn from_bounds(bounds: &Aabb, world: &GlobalTransform) -> Option<Self> {
         let center = world.transform_point(bounds.center.into());
         let m = world.affine().matrix3;
@@ -32,6 +36,8 @@ pub(super) struct ProjectionTest {
     scale: f32,
     depth_scale: f32,
     valid: bool,
+    thresholds: (f32, f32),
+    near: Option<Vec4>,
 }
 
 impl ProjectionTest {
@@ -40,14 +46,39 @@ impl ProjectionTest {
         let depth_scale = clip.row(3).truncate().length();
         Self {
             clip,
+            thresholds: (HIDE, RESTORE),
+            near: None,
             scale,
             depth_scale,
             valid: clip.is_finite() && scale.is_finite() && scale > 0. && depth_scale.is_finite(),
         }
     }
+    pub(super) fn adaptive(clip: Mat4, height: f32, thresholds: (f32, f32)) -> Self {
+        // Bevy 的反向深度近面为 z = w。相交或位于近面之前时一律保留。
+        let near = clip.row(3) - clip.row(2);
+        Self {
+            thresholds,
+            near: Some(near),
+            ..Self::new(clip, height)
+        }
+    }
+
+    pub(super) fn hide(self, was_visible: bool, sphere: Sphere) -> bool {
+        let (hide, restore) = self.thresholds;
+        self.diameter(sphere)
+            .is_some_and(|v| v < if was_visible { hide } else { restore })
+    }
+
     pub(super) fn diameter(self, sphere: Sphere) -> Option<f32> {
         if !self.valid {
             return None;
+        }
+        if let Some(near) = self.near {
+            let margin =
+                near.dot(sphere.center.extend(1.)) - near.truncate().length() * sphere.radius;
+            if !margin.is_finite() || margin <= 0. || sphere.radius <= 0. {
+                return None;
+            }
         }
         let p = self.clip * sphere.center.extend(1.);
         let w = p.w - self.depth_scale * sphere.radius;
@@ -148,9 +179,15 @@ impl Block {
         if !upper.is_finite() || !lower.is_finite() {
             return Decision::Mixed;
         }
-        if upper < HIDE - 1e-5 {
+        if upper < p.thresholds.0 - 1e-5 {
+            if let Some(near) = p.near {
+                let margin = near.dot(center.extend(1.)) - near.truncate().abs().dot(half);
+                if !margin.is_finite() || margin <= 0. || self.min_radius <= 0. {
+                    return Decision::Mixed;
+                }
+            }
             Decision::Tiny
-        } else if lower > RESTORE + 1e-5 {
+        } else if lower > p.thresholds.1 + 1e-5 {
             Decision::Show
         } else {
             Decision::Mixed
@@ -180,7 +217,7 @@ impl Block {
                         Decision::Mixed => part.hidden,
                         Decision::Show | Decision::Outside => false,
                     };
-                    part.hidden = omit(!was_hidden, p.diameter(part.sphere));
+                    part.hidden = p.hide(!was_hidden, part.sphere);
                     stats.hidden += usize::from(part.hidden);
                 }
             }
@@ -251,6 +288,18 @@ impl Index {
         );
         self.work = work;
         work
+    }
+    pub(super) fn slot(&self, id: &Entity) -> Option<(usize, usize)> {
+        self.slots.get(id).copied()
+    }
+    pub(super) fn hidden_at(&self, (block, slot): (usize, usize)) -> bool {
+        self.blocks[block].hidden(slot)
+    }
+    pub(super) fn reset_history(&mut self) {
+        for b in &mut self.blocks {
+            b.decision = Decision::Show;
+        }
+        self.work.hidden = 0;
     }
     pub(super) fn hidden(&self, id: &Entity) -> bool {
         self.work.hidden > 0

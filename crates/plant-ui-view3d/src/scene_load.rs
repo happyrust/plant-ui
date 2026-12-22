@@ -28,6 +28,13 @@ pub(super) struct LoadTracker {
     pub(super) block_cull: bool,
     pub(super) measuring: bool,
     pub(super) spatial: bool,
+    pub(super) priority: bool,
+    pub(super) upload_priority: bool,
+    pub(super) dirty_uploads: HashSet<AssetId<Mesh>>,
+    pub(super) priority_epoch: u64,
+    pub(super) upload_hints: HashMap<AssetId<Mesh>, Vec<scene_priority::Hint>>,
+    pub(super) major_assets: HashSet<AssetId<Mesh>>,
+    pub(super) issued_records: usize,
     pub(super) static_batch: bool,
     pub(super) timing: bool,
     // 以实体区分同一资产的不同实例，预览和既有模型不能代替本批的首次可见。
@@ -40,9 +47,13 @@ impl LoadTracker {
         Self {
             scheduling: scene_hints::enabled("scene_scheduling", true),
             spatial: scene_hints::enabled("scene_stream", false),
+            priority: scene_hints::enabled("scene_priority", false),
+            upload_priority: scene_hints::enabled("scene_upload", false),
             interaction_cull: scene_hints::enabled("scene_cull", false),
             block_cull: scene_hints::enabled("scene_blocks", true),
-            static_batch: scene_hints::enabled("scene_batch", false),
+            static_batch: scene_hints::enabled("scene_batch", false)
+                && !scene_dtx::enabled()
+                && scene_hints::value("scene_cull").as_deref() != Some("auto"),
             timing: scene_hints::enabled("load_timing", false),
 
             ..default()
@@ -84,6 +95,11 @@ impl LoadTracker {
             ..default()
         };
         self.pending.clear();
+        self.upload_hints.clear();
+        self.dirty_uploads.clear();
+        self.priority_epoch = self.priority_epoch.wrapping_add(1);
+        self.major_assets.clear();
+        self.issued_records = 0;
         self.checks.clear();
         self.costs.clear();
         self.start_progress();
@@ -110,6 +126,12 @@ impl LoadTracker {
             !list.is_empty()
         });
         self.costs.retain(|id, _| self.pending.contains_key(id));
+        self.priority_epoch = self.priority_epoch.wrapping_add(1);
+        self.upload_hints.retain(|id, hints| {
+            hints.retain(|h| !removed.contains(&h.id));
+            self.pending.contains_key(id) && !hints.is_empty()
+        });
+        self.major_assets.retain(|id| self.pending.contains_key(id));
         self.pending_bytes = self.costs.values().sum();
         before - self.pending.values().map(Vec::len).sum::<usize>()
     }
@@ -117,33 +139,46 @@ impl LoadTracker {
 
 /// 只扫描当前帧要创建的前缀。保留管段记录的原子性，单条大记录也能前进。
 pub(super) fn take_slice(q: &mut VecDeque<ModelRecord>, limit: usize) -> Vec<ModelRecord> {
-    if limit == usize::MAX {
-        return q.drain(..).collect();
+    let mut budget = SliceBudget::new(limit);
+    let n = q.iter().take_while(|r| budget.accept(r)).count();
+    q.drain(..n).collect()
+}
+
+/// 普通与相机队列共享同一套软预算。同一帧同一网格只计一次。
+pub(super) struct SliceBudget<'a> {
+    limit: usize,
+    count: usize,
+    bytes: u64,
+    keys: HashSet<&'a str>,
+}
+impl<'a> SliceBudget<'a> {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            count: 0,
+            bytes: 0,
+            keys: HashSet::new(),
+        }
     }
-    let mut count = 0usize;
-    let mut bytes = 0u64;
-    let mut keys = HashSet::new();
-    let mut n = 0;
-    for record in q.iter() {
+    pub(super) fn accept(&mut self, record: &'a ModelRecord) -> bool {
+        if self.limit == usize::MAX {
+            return true;
+        }
         let size = record.insts.len().max(1);
-        if n > 0 && count.saturating_add(size) > limit {
-            break;
+        if self.count > 0 && self.count.saturating_add(size) > self.limit {
+            return false;
         }
         for inst in &record.insts {
-            if !inst.is_invalid_tubi && keys.insert(&inst.geo_hash) {
-                bytes = bytes.saturating_add(estimate(&inst.geo_hash));
+            if !inst.is_invalid_tubi && self.keys.insert(inst.geo_hash.as_str()) {
+                self.bytes = self.bytes.saturating_add(estimate(&inst.geo_hash));
             }
         }
-        if n > 0 && bytes > 4 * 1024 * 1024 {
-            break;
+        if self.count > 0 && self.bytes > 4 * 1024 * 1024 {
+            return false;
         }
-        count += size;
-        n += 1;
-        if count >= limit {
-            break;
-        }
+        self.count += size;
+        true
     }
-    q.drain(..n).collect()
 }
 
 fn estimate(key: &str) -> u64 {
@@ -158,7 +193,25 @@ pub(super) fn advance(
     uploads: Option<&scene_upload::Uploads>,
 ) {
     let tracker = &mut view.load_tracker;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let copy = mesh_source::payload::snapshot();
+        tracker.counters.batch_payload_bytes = copy.batch_bytes;
+        tracker.counters.shared_payload_bytes = copy.shared_bytes;
+        tracker.counters.reader_copy_bytes = copy.copied_bytes;
+        tracker.counters.moved_payload_bytes = copy.moved_bytes;
+    }
     if let Some(uploads) = uploads {
+        let stats = uploads.stats;
+        let c = &mut tracker.counters;
+        c.upload_frames = stats.frames;
+        c.upload_bytes = stats.bytes;
+        c.upload_meshes = stats.meshes;
+        c.upload_peak = stats.peak;
+        c.upload_backlog = stats.backlog;
+        c.upload_peak_backlog = stats.peak_backlog;
+        c.upload_oversized = stats.oversized;
+        c.upload_discarded = stats.discarded;
         tracker.checks.extend(
             uploads
                 .arrived
@@ -229,6 +282,15 @@ pub(super) fn advance(
         let Some(list) = tracker.pending.remove(&id) else {
             continue;
         };
+        if tracker.upload_hints.remove(&id).is_some() {
+            tracker.dirty_uploads.insert(id);
+        }
+        if tracker.major_assets.remove(&id) && error.is_none() {
+            tracker
+                .counters
+                .first_major_ready
+                .get_or_insert_with(Instant::now);
+        }
         if let Some(bytes) = tracker.costs.remove(&id) {
             tracker.pending_bytes = tracker.pending_bytes.saturating_sub(bytes);
             if error.is_none() && tracker.completed.insert(id) {
@@ -293,11 +355,31 @@ fn cost(job: &LoadingMesh) -> u64 {
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Counters {
     pub created: usize,
+    pub priority_passes: usize,
+    pub upload_priority_passes: usize,
+    pub upload_priority_assets: usize,
+    pub foreground_records: usize,
+    pub background_records: usize,
+    pub fair_records: usize,
+    pub first_major_rank: Option<usize>,
+    pub first_major_ready: Option<Instant>,
     pub assets: usize,
     pub slices: usize,
     pub spawn_micros: u64,
     pub peak_pending_bytes: u64,
     pub peak_render_asset_bytes: usize,
+    pub batch_payload_bytes: u64,
+    pub shared_payload_bytes: u64,
+    pub reader_copy_bytes: u64,
+    pub moved_payload_bytes: u64,
+    pub upload_frames: u64,
+    pub upload_bytes: u64,
+    pub upload_meshes: u64,
+    pub upload_peak: usize,
+    pub upload_backlog: usize,
+    pub upload_peak_backlog: usize,
+    pub upload_oversized: u64,
+    pub upload_discarded: u64,
     pub visible_ready_at: Option<Instant>,
     pub generation: u64,
     pub culled: usize,

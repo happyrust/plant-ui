@@ -1,5 +1,5 @@
-//! 只读取显示副本需要的三段数据。与 Web 共用冻结的 PlantMesh 布局，
-//! 遇到截断文件或站点回送 HTML 时直接放弃该副本。
+//! 浏览器精模与显示副本共用的受检三角网格读取，保持 PlantMesh 的原始坐标和拓扑。
+//! 只读取索引、顶点、法线。截断文件或非有限数据返回 None。
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 
