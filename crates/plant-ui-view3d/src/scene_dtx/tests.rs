@@ -23,6 +23,8 @@ fn staged_objects_fall_back_individually_and_only_modified_masks_upload() {
             resources: PageResources::Texture([AssetId::default(); 3]),
             uploaded: false,
             sources: vec![a, b],
+            triangles: 78,
+            row_triangles: vec![12, 66],
             active: vec![0; 2],
             next: vec![0; 2],
             in_view: false,
@@ -135,7 +137,10 @@ fn app_with_parts() -> (App, Handle<SglLookMaterial>) {
     ));
     app.insert_resource(view)
         .insert_resource(materials)
-        .insert_resource(Threshold(MIN_OBJECTS))
+        .insert_resource(PageSettings {
+            threshold: MIN_OBJECTS,
+            spatial: true,
+        })
         .init_resource::<Selection>()
         .init_resource::<Assets<Mesh>>()
         .init_resource::<room_clip::RoomClip>()
@@ -348,6 +353,8 @@ fn overview_transition_reports_even_one_object_without_repeating_identical_count
         total: 43,
         ready: 43,
         in_view: 43,
+        submitted_pages: 43,
+        submitted_triangles: 4_320_192,
         pending: 0,
         staging: 0,
         replaced: 53_730,
@@ -365,6 +372,20 @@ fn overview_transition_reports_even_one_object_without_repeating_identical_count
     assert!(all.changed(one_hidden, all.replaced));
     assert!(!all.changed(all, all.replaced));
     assert!(!partial.changed(partial, all.replaced));
+    assert!(
+        DrawCounts {
+            submitted_pages: 42,
+            ..partial
+        }
+        .changed(partial, all.replaced)
+    );
+    assert!(
+        DrawCounts {
+            submitted_triangles: 3_900_000,
+            ..partial
+        }
+        .changed(partial, all.replaced)
+    );
 }
 
 fn buffer_app() -> (App, Handle<SglLookMaterial>) {
@@ -637,4 +658,27 @@ fn isolated_buffer_rows_and_highlights_update_only_the_changed_mask() {
         app.world().resource::<Updates>().masks[0].1,
         [255; MIN_OBJECTS]
     );
+}
+
+#[test]
+fn triangle_diagnostics_count_only_the_next_visible_rows() {
+    let mut world = World::new();
+    let mut page = Page {
+        generation: 2,
+        material: AssetId::default(),
+        resources: PageResources::Texture([AssetId::default(); 3]),
+        uploaded: true,
+        sources: (0..3).map(|_| world.spawn_empty().id()).collect(),
+        triangles: 102,
+        row_triangles: vec![12, 24, 66],
+        active: vec![255, 255, 0],
+        next: vec![0, 0, 255],
+        in_view: true,
+        ready: true,
+    };
+    assert_eq!(page.next_visible_triangles(), 66);
+    page.next.fill(255);
+    assert_eq!(page.next_visible_triangles(), page.triangles);
+    page.next.fill(0);
+    assert_eq!(page.next_visible_triangles(), 0);
 }

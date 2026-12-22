@@ -1,5 +1,6 @@
 //! 生成只读几何、对象矩阵、地址和索引。超限或不合规的网格继续由原实体绘制。
 use super::*;
+mod spatial;
 use bevy::{
     camera::primitives::Aabb,
     mesh::{Indices, MeshVertexAttribute, VertexAttributeValues},
@@ -32,6 +33,7 @@ pub(super) struct PackedPage {
     pub sources: Vec<Entity>,
 }
 
+#[derive(Clone)]
 pub(super) struct Part {
     pub(super) entity: Entity,
     pub(super) mesh: AssetId<Mesh>,
@@ -43,6 +45,12 @@ pub(super) struct Part {
     linear: bool,
     cost: u32,
 }
+impl Part {
+    pub(super) fn triangles(&self) -> u32 {
+        (self.indices / 3) as u32
+    }
+}
+
 struct Source<'a> {
     pos: &'a [[f32; 3]],
     normals: &'a [[f32; 3]],
@@ -268,7 +276,9 @@ pub(super) fn plan(
     meshes: &Assets<Mesh>,
     materials: &Assets<SglLookMaterial>,
     assigned: &HashMap<Entity, (AssetId<Mesh>, GlobalTransform)>,
-) -> VecDeque<Vec<Part>> {
+    spatial_budget: Option<usize>,
+    storage: Storage,
+) -> (VecDeque<Vec<Part>>, usize) {
     let mut freq = HashMap::<AssetId<Mesh>, usize>::new();
     for (_, _, _, mesh, ..) in parts.iter() {
         *freq.entry(mesh.0.id()).or_default() += 1;
@@ -317,7 +327,7 @@ pub(super) fn plan(
             cost,
         });
     }
-    // 每一份原型通常节省一次提交。先把小原型排进预算，随后按空间、原型及实体稳定分组。
+    // 先建立按成本、原型、空间格和实体排序的基线，空间重排仅处理已入选的对象。
     list.sort_unstable_by_key(|p| {
         (
             p.material,
@@ -328,11 +338,19 @@ pub(super) fn plan(
             p.entity,
         )
     });
+    let pages = pack(list);
+    if let Some(budget) = spatial_budget {
+        return spatial::repack(pages, meshes, storage, budget);
+    }
+    (pages, 0)
+}
+
+fn pack(list: impl IntoIterator<Item = Part>) -> VecDeque<Vec<Part>> {
     let mut pages = VecDeque::new();
     let mut page = Vec::<Part>::new();
     let (mut vertices, mut indices) = (0, 0);
     for item in list {
-        // 小格相邻排列，按材质和容量截断。重复原型尽可能留在同一页。
+        // 两种排序共用容量限制。未满最小件数的分组仍走原件。
         if page.len() >= PAGE_OBJECTS
             || vertices + item.count
                 > (if item.linear {

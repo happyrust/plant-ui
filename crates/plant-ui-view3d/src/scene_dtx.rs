@@ -129,6 +129,9 @@ pub(super) struct Page {
     resources: PageResources,
     uploaded: bool,
     sources: Vec<Entity>,
+    triangles: usize,
+    // 仅诊断模式记录按行拆分的三角形数，和掩码使用相同的行号。
+    row_triangles: Vec<u32>,
     active: Vec<u8>,
     next: Vec<u8>,
     in_view: bool,
@@ -144,6 +147,14 @@ impl Page {
             .filter_map(|(&entity, &mask)| (mask != 0).then_some(entity))
     }
 
+    fn next_visible_triangles(&self) -> usize {
+        self.row_triangles
+            .iter()
+            .zip(&self.next)
+            .filter_map(|(&n, &mask)| (mask != 0).then_some(n as usize))
+            .sum()
+    }
+
     fn receive(&mut self, receipt: Receipt) -> bool {
         if self.ready || (receipt == Receipt::Uploaded && self.uploaded) {
             return false;
@@ -155,7 +166,10 @@ impl Page {
 }
 
 #[derive(Resource)]
-struct Threshold(usize);
+struct PageSettings {
+    threshold: usize,
+    spatial: bool,
+}
 
 // Bevy 0.20 的网格特化会跳过缺少 RenderMesh 的实体。先上传资产，收到回执后
 // 再挂 Mesh3d 和材质，保证第一次进入相机名单时网格已经存在。
@@ -181,6 +195,8 @@ struct Cache {
     slots: EntityHashMap<(Entity, usize)>,
     bytes: usize,
     triangles: usize,
+    spatial_pages: usize,
+    planning_us: u128,
     last_report: Option<(usize, usize)>,
     ready_count: usize,
     warmup_frames: u8,
@@ -261,11 +277,14 @@ pub(super) fn install(app: &mut App) {
     app.insert_resource(selection);
     let ready = Ready::default();
     app.add_plugins(MaterialPlugin::<DtxMaterial>::default())
-        .insert_resource(Threshold(if scene_hints::enabled("scene_dtx", false) {
-            MIN_OBJECTS
-        } else {
-            2048
-        }))
+        .insert_resource(PageSettings {
+            threshold: if scene_hints::enabled("scene_dtx", false) {
+                MIN_OBJECTS
+            } else {
+                2048
+            },
+            spatial: scene_hints::enabled("scene_dtx_spatial", true),
+        })
         .init_resource::<Cache>()
         .init_resource::<Updates>()
         .insert_resource(ready.clone())
@@ -519,7 +538,7 @@ fn prepare(
     mut meshes: ResMut<Assets<Mesh>>,
     materials: Res<Assets<SglLookMaterial>>,
     mut assets: PageAssets,
-    threshold: Res<Threshold>,
+    settings: Res<PageSettings>,
     uploads: Option<Res<scene_upload::Uploads>>,
     mut changes: Changes,
     clip: Res<room_clip::RoomClip>,
@@ -601,8 +620,16 @@ fn prepare(
         if cache.quiet_frames >= 4 {
             cache.look = Some(view.look);
             cache.planned = true;
-            if parts.iter().len() >= threshold.0 && cache.bytes < MAX_BYTES {
-                let additional = plan(&parts, &meshes, &materials, &cache.inputs);
+            if parts.iter().len() >= settings.threshold && cache.bytes < MAX_BYTES {
+                // 上轮仍有待构建的页时，保留原有预算优先级。
+                let budget =
+                    (settings.spatial && cache.queue.is_empty()).then_some(MAX_BYTES - cache.bytes);
+                let started = view.load_tracker.timing.then(Instant::now);
+                let (additional, spatial_pages) =
+                    plan(&parts, &meshes, &materials, &cache.inputs, budget, storage);
+                if let Some(started) = started {
+                    cache.planning_us += started.elapsed().as_micros();
+                }
                 if !additional.is_empty() {
                     cache.generation = cache.generation.wrapping_add(1);
                     cache.last_report = None;
@@ -615,6 +642,7 @@ fn prepare(
                         cache.mesh_ids.insert(p.mesh);
                         cache.inputs.insert(p.entity, (p.mesh, p.world));
                     }
+                    cache.spatial_pages += spatial_pages;
                     cache.queue.extend(additional);
                 }
             }
@@ -631,9 +659,17 @@ fn prepare(
             continue;
         };
         let mut builder = PageBuilder::default();
+        let mut row_triangles = Vec::new();
+        if view.load_tracker.timing {
+            row_triangles.reserve_exact(group.len());
+        }
         for part in group {
-            if let Some(mesh) = meshes.get(part.mesh) {
-                builder.push(&part, mesh);
+            let Some(mesh) = meshes.get(part.mesh) else {
+                continue;
+            };
+            let accepted = builder.push(&part, mesh);
+            if accepted && view.load_tracker.timing {
+                row_triangles.push(part.triangles());
             }
         }
         let layout = builder.layout(storage);
@@ -649,7 +685,8 @@ fn prepare(
             cache.oversized += layout.oversized(limit);
         }
         uploaded += bytes;
-        cache.triangles += builder.triangles();
+        let triangles = builder.triangles();
+        cache.triangles += triangles;
         let geometry::PackedPage {
             mesh,
             geometry,
@@ -668,6 +705,8 @@ fn prepare(
             resources,
             uploaded: false,
             sources,
+            triangles,
+            row_triangles,
             active: vec![0; count],
             next: vec![0; count],
             in_view: false,
@@ -726,7 +765,7 @@ fn prepare(
             };
             let totals = uploads.as_deref().map(|u| u.totals).unwrap_or_default();
             let msg = format!(
-                r#"[plant-batch] {{"pages":{},"ready":{},"objects":{},"triangles":{},"bytes":{},"backlog":{},"oversized_assets":{},"ready_ms":{},"render_upload_bytes":{},"over_budget_frames":{},"storage":"{}","buffer_requested":{},"fallback_reason":"{}","generation":{}}}"#,
+                r#"[plant-batch] {{"pages":{},"ready":{},"objects":{},"triangles":{},"bytes":{},"backlog":{},"oversized_assets":{},"ready_ms":{},"render_upload_bytes":{},"over_budget_frames":{},"storage":"{}","buffer_requested":{},"fallback_reason":"{}","generation":{},"spatial":{},"spatial_pages":{},"planning_us":{}}}"#,
                 mark.0,
                 mark.1,
                 cache.slots.len(),
@@ -742,7 +781,10 @@ fn prepare(
                 storage.name(),
                 assets.selection.requested,
                 assets.selection.reason,
-                cache.generation
+                cache.generation,
+                settings.spatial,
+                cache.spatial_pages,
+                cache.planning_us
             );
             log(msg);
         }
@@ -762,6 +804,8 @@ struct DrawCounts {
     total: usize,
     ready: usize,
     in_view: usize,
+    submitted_pages: usize,
+    submitted_triangles: usize,
     pending: usize,
     staging: usize,
     replaced: usize,
@@ -772,10 +816,13 @@ impl DrawCounts {
             || self.total != prev.total
             || self.ready != prev.ready
             || self.in_view != prev.in_view
+            || self.submitted_pages != prev.submitted_pages
+            || self.submitted_triangles != prev.submitted_triangles
             || self.pending != prev.pending
             || self.staging != prev.staging
             // 全部进入或离开视野时必须发出准确回执，即使只有一个实例发生变化。
             || (self.replaced == objects) != (prev.replaced == objects)
+            || (self.replaced == 0) != (prev.replaced == 0)
             || self.replaced.abs_diff(prev.replaced) > 512
     }
 }
@@ -849,26 +896,40 @@ fn filter_draws(
             p.next[row] = 255;
             false
         });
-        let draw = DrawCounts {
+        let mut draw = DrawCounts {
             generation: cache.generation,
             total: cache.pages.len(),
             ready: cache.ready_count,
             in_view,
+            submitted_pages: 0,
+            submitted_triangles: 0,
             pending: updates.pending.len(),
             staging: cache.staged.len(),
             replaced: before - list.len(),
         };
         // 已就绪且没有可见来源的页不提交。未就绪的页以零掩码预热。
         list.retain(|entity| {
-            !matches!(pages.get(*entity), Ok(page) if page.ready && !page.next.contains(&255))
+            if let Ok(page) = pages.get(*entity)
+                && page.ready
+            {
+                if !page.next.contains(&255) {
+                    return false;
+                }
+                if updates.timing {
+                    draw.submitted_pages += 1;
+                    draw.submitted_triangles += page.triangles;
+                }
+            }
+            true
         });
         if updates.timing
             && cache.planned
             && cache.queue.is_empty()
             && last.is_none_or(|prev| draw.changed(prev, cache.slots.len()))
         {
+            let visible_triangles: usize = pages.iter().map(Page::next_visible_triangles).sum();
             log(format!(
-                r#"[plant-batch] {{"event":"draw","total":{},"ready":{},"in_view":{},"pending":{},"staging":{},"outside":{},"replaced":{},"draw_list":{}}}"#,
+                r#"[plant-batch] {{"event":"draw","total":{},"ready":{},"in_view":{},"pending":{},"staging":{},"outside":{},"replaced":{},"draw_list":{},"submitted_pages":{},"submitted_triangles":{},"visible_triangles":{}}}"#,
                 draw.total,
                 draw.ready,
                 draw.in_view,
@@ -877,7 +938,10 @@ fn filter_draws(
                 draw.total
                     .saturating_sub(draw.in_view + draw.pending + draw.staging),
                 draw.replaced,
-                list.len()
+                list.len(),
+                draw.submitted_pages,
+                draw.submitted_triangles,
+                visible_triangles
             ));
             *last = Some(draw);
         }

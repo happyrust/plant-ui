@@ -1184,6 +1184,13 @@ async function checkScene(browser, mode, backend, storage = "default") {
         const ready = dtx.find((v) => v.objects === rowCount && v.pages > 0 && v.ready === v.pages);
         assert.ok(ready, "未确认主通道和深度通道已完成准备");
         assert.equal(ready.triangles, rowCount * 12);
+        assert.equal(ready.spatial, true);
+        assert.ok(ready.spatial_pages >= 0 && ready.spatial_pages <= ready.pages);
+        assert.ok(Number.isFinite(ready.planning_us) && ready.planning_us >= 0);
+        const full = dtx.find((v) => v.event === "draw" && v.replaced === rowCount);
+        assert.equal(full.submitted_pages, ready.pages);
+        assert.equal(full.submitted_triangles, ready.triangles);
+        assert.equal(full.visible_triangles, ready.triangles);
         assert.equal(ready.buffer_requested, storage !== "default");
         const expected = backend === "webgpu" && storage === "buffer" ? "buffer" : "texture";
         assert.equal(ready.storage, expected);
@@ -1283,6 +1290,12 @@ async function checkScene(browser, mode, backend, storage = "default") {
           "转动、松手和显隐不应重建 DTX");
         result.dtx = dtx.filter((v) => v.pages && v.ready === v.pages).at(-1);
         assert.equal(result.dtx.objects, rowCount);
+        for (const draw of dtx.filter((v) => v.event === "draw")) {
+          assert.ok(draw.submitted_pages <= draw.in_view && draw.in_view <= draw.ready);
+          assert.equal(draw.visible_triangles, draw.replaced * 12);
+          assert.ok(draw.visible_triangles <= draw.submitted_triangles);
+          if (!draw.replaced) assert.equal(draw.submitted_pages, 0);
+        }
         assert.ok(dtx.some((v) => v.event === "mask" && v.writes > 0 && v.bytes > 0));
       }
       if (checkDtx) {
