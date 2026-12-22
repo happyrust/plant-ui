@@ -7089,6 +7089,7 @@ dependencies = [
  "ring",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "serde_json",
  "web-sys",
  "web-time",
  "wgpu",

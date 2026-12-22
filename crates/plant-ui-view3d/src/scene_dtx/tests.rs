@@ -686,3 +686,24 @@ fn triangle_diagnostics_count_only_the_next_visible_rows() {
     page.next.fill(0);
     assert_eq!(page.next_visible_triangles(), 0);
 }
+
+#[test]
+fn explicit_lod_suppresses_pages_and_off_overrides_legacy() {
+    let (mut app, mat) = app_with_parts();
+    add_objects(&mut app, &mat, 200);
+    settle(&mut app);
+    assert!(!app.world().resource::<Cache>().pages.is_empty());
+    for mode in ["lod=adaptive", "lod=auto", "lod=1", "lod=2"] {
+        app.insert_resource(mesh_lod::DisplayMeshes::for_test(mode));
+        settle(&mut app);
+        let cache = app.world().resource::<Cache>();
+        assert!(cache.pages.is_empty() && cache.slots.is_empty(), "{mode}");
+    }
+    app.world_mut().resource_mut::<View3d>().look.mesh_lod = true;
+    app.insert_resource(mesh_lod::DisplayMeshes::for_test("lod=off"));
+    settle(&mut app);
+    assert!(!app.world().resource::<Cache>().pages.is_empty());
+    app.insert_resource(mesh_lod::DisplayMeshes::for_test(""));
+    settle(&mut app);
+    assert!(app.world().resource::<Cache>().pages.is_empty());
+}

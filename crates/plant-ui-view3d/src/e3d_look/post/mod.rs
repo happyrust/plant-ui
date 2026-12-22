@@ -351,16 +351,19 @@ fn standard_material_in_prepass(id: UntypedAssetId, material: &PreparedMaterial)
 /// `PrepareMeshes` 里）还没看到它的时候，把这一位关掉。材质一改就会重新准备出一份新的，所以每帧都看；没有要关的
 /// 就只读不写。上游把那个字段接回去之后，这个系统可以直接删。
 fn keep_standard_materials_out_of_prepass(
+    models: Option<Res<crate::occlusion::ModelDepthMaterials>>,
     mut materials: ResMut<ErasedRenderAssets<PreparedMaterial>>,
 ) {
-    if !materials
-        .iter()
-        .any(|(id, material)| standard_material_in_prepass(id, material))
-    {
+    let protected = models.as_deref().and_then(|v| v.0.read().ok());
+    let exclude = |id, material: &PreparedMaterial| {
+        standard_material_in_prepass(id, material)
+            && !protected.as_ref().is_some_and(|ids| ids.contains(&id))
+    };
+    if !materials.iter().any(|(id, material)| exclude(id, material)) {
         return;
     }
     for (id, material) in materials.iter_mut() {
-        if !standard_material_in_prepass(id, material) {
+        if !exclude(id, material) {
             continue;
         }
         match Arc::get_mut(&mut material.properties) {

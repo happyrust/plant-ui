@@ -19,7 +19,6 @@ use std::str::FromStr;
 
 use aios_core::RefU64;
 use aios_core::pdms_types::PdmsGenericType;
-#[cfg(any(not(target_arch = "wasm32"), test))]
 use aios_core::shape::pdms_shape::PlantMesh;
 use bevy::anti_alias::fxaa::Fxaa;
 use bevy::asset::io::Reader;
@@ -48,7 +47,10 @@ use plant_ui::{
 };
 
 pub mod e3d_look;
+mod batch_stats;
 mod look_materials;
+mod mesh_opt;
+mod occlusion;
 mod scene_load;
 pub mod scene_priority;
 mod scene_preview;
@@ -65,6 +67,10 @@ pub mod scene_hints;
 pub mod scene_decode;
 mod mesh_lod;
 mod mesh_lod_decode;
+#[cfg(any(target_arch = "wasm32", test))]
+mod webgl_order;
+#[cfg(any(target_arch = "wasm32", test))]
+mod pbr_path;
 #[cfg(target_arch = "wasm32")]
 mod mesh_worker;
 pub mod model_lines;
@@ -73,6 +79,12 @@ pub use model_lines::ModelLinesOp;
 mod mesh_fetch;
 pub mod mesh_source;
 mod render_gate;
+#[cfg(any(test, all(target_arch = "wasm32", feature = "viewport-bench")))]
+mod replay_gate;
+#[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+mod replay;
+#[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+mod cpu_probe;
 mod room_clip;
 mod selection_outline;
 mod stats;
@@ -212,6 +224,11 @@ fn parse_indirect_draw_flag(value: Option<&str>) -> bool {
 
 impl Plugin for View3dPlugin {
     fn build(&self, app: &mut bevy::prelude::App) {
+        #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
+        {
+            replay::install(app);
+            cpu_probe::install(app);
+        }
         embedded_asset!(app, "e3d_look/sgl_look.wesl");
         scene_dtx::install(app);
         motion_quality::install(app);
@@ -220,14 +237,22 @@ impl Plugin for View3dPlugin {
                 4 * 1024 * 1024,
             ));
         }
-        app.init_resource::<ViewportResizeSync>()
+        let options = mesh_opt::Options::startup();
+        occlusion::install(app, options);
+        #[cfg(any(target_arch = "wasm32", test))]
+        pbr_path::install(app, options);
+        app.insert_resource(options)
+            .init_resource::<mesh_opt::Inventory>()
+            .init_resource::<ViewportResizeSync>()
             .init_resource::<WorldAxesEnabled>()
             .init_resource::<IndirectDrawing>()
             .init_resource::<render_gate::ViewportRenderGate>()
             .init_resource::<render_gate::PipelinesPending>()
             .init_resource::<room_clip::RoomClip>()
             // 选中配色启动时读一次环境变量（`PLANT_UI_SELECTION_PALETTE`），进程内不变。
-            .insert_resource(LookMaterials::with_palette(SelectionPalette::from_env()))
+            .insert_resource(
+                LookMaterials::with_palette(SelectionPalette::from_env()).enable_reuse(options.batches),
+            )
             // E3D 外观的实体材质（prepass 开、阴影关，见它的 `Material` 实现）。
             .add_plugins(MaterialPlugin::<SglLookMaterial>::default())
             // 边线 / 伪阴影后处理（阶段二）：只对挂了生效 `SglLookPost` 的视图跑。
@@ -344,6 +369,7 @@ impl Plugin for View3dPlugin {
                         .before(VisibilitySystems::CheckVisibility),
                     // 渲染统计（关着时进门就走）：排在可见性检查收口之后，数的是这一帧定下来的可见性；也排在闸门
                     // 之后，相机这一帧画不画已经定了。
+                    batch_stats::collect.after(stats::collect_view_stats),
                     stats::collect_view_stats
                         .after(render_gate::gate_viewport_render)
                         .after(VisibilitySystems::MarkNewlyHiddenEntitiesInvisible),
@@ -360,6 +386,8 @@ impl Plugin for View3dPlugin {
             .clone();
         scene_upload::install(app);
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            #[cfg(any(target_arch = "wasm32", test))]
+            webgl_order::install(render_app);
             render_app.insert_resource(pipelines_pending).add_systems(
                 Render,
                 (
@@ -493,6 +521,7 @@ pub struct View3d {
     retired_resize: VecDeque<RetiredResize>,
     picked: Option<plant_ui::vm::PickResult>,
     pub pick_revision: u64,
+    geometry_epoch: u64,
     selected: HashSet<RefU64>,
     /// 主选中 = 宿主 `Selection::primary()`（最后一次点中的那一个），E3D 口径的 CE：E3D 外观下
     /// 它染 CE yellow，其余选中染 highlight white；PBR 外观下两者同色。总在 `selected` 里。
@@ -734,6 +763,7 @@ impl View3d {
                 | ModelAction::Isolate { .. }
                 | ModelAction::ExitIsolate
         ) {
+            self.geometry_epoch = self.geometry_epoch.wrapping_add(1);
             self.pick_revision = self.pick_revision.wrapping_add(1);
         }
         if let ModelAction::Unload { refnos } = &action {
@@ -1690,57 +1720,7 @@ struct OrbitCamera {
     anim: Option<SnapAnim>,
 }
 
-#[derive(Default, TypePath)]
-struct MeshLoader;
-
-impl AssetLoader for MeshLoader {
-    type Asset = Mesh;
-    type Settings = ();
-    type Error = anyhow::Error;
-
-    async fn load(
-        &self,
-        reader: &mut dyn Reader,
-        _settings: &Self::Settings,
-        load_context: &mut LoadContext<'_>,
-    ) -> Result<Self::Asset, Self::Error> {
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).await?;
-        let coarse = load_context.path().path().parent()
-            == Some(std::path::Path::new(mesh_source::LOD_DIR));
-        #[cfg(target_arch = "wasm32")]
-        {
-            // 下载完成后再等待 Worker。只在取回结果时占用主线程的复制与创建预算。
-            let prepared = mesh_worker::prepare(&bytes).await;
-            scene_decode::mesh(move || {
-                if let Some(prepared) = prepared {
-                    return Ok(prepared.into_mesh());
-                }
-                // 浏览器读取的精模和粗模均只需索引、顶点及法线。回退时检查全部绘制字段。
-                mesh_lod_decode::decode(&bytes).ok_or_else(|| {
-                    if coarse {
-                        anyhow::anyhow!("invalid display mesh")
-                    } else {
-                        anyhow::anyhow!("invalid PlantMesh geometry")
-                    }
-                })
-            })
-            .await
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if coarse {
-                return mesh_lod_decode::decode(&bytes)
-                    .ok_or_else(|| anyhow::anyhow!("invalid display mesh"));
-            }
-            Ok(PlantMesh::des_from_bytes(&bytes)?.gen_bevy_mesh())
-        }
-    }
-
-    fn extensions(&self) -> &[&str] {
-        &["mesh"]
-    }
-}
+use mesh_opt::MeshLoader;
 
 /// 离屏图的物理尺寸：逻辑尺寸 × 超采样倍数，再夹进设备的纹理边长上限（夹到了那一轴就不再是整数倍，
 /// egui 照样拉伸铺满，只是超采样打了折）。
@@ -1856,6 +1836,7 @@ fn setup(
         retired_resize: VecDeque::new(),
         picked: None,
         pick_revision: 0,
+        geometry_epoch: 0,
         clip_from_world: Mat4::IDENTITY,
         selected: HashSet::new(),
         primary: None,
@@ -1928,8 +1909,17 @@ fn setup(
         ViewportRenderCamera,
     ));
     // GPU 间接绘制的逃生口（见 `IndirectDrawing`）：挂了 `NoIndirectDrawing` 这个视图就退到直接绘制。
-    if !indirect.0 {
+    let force_direct = cfg!(all(target_arch = "wasm32", feature = "viewport-bench"))
+        && scene_hints::enabled("force_direct", false);
+    if !indirect.0 || force_direct {
         view_camera.insert(NoIndirectDrawing);
+    }
+    #[cfg(target_arch = "wasm32")]
+    if adapter.as_deref().is_some_and(|gpu| {
+        use bevy::render::settings::Backends;
+        Backends::from(gpu.get_info().backend) == Backends::BROWSER_WEBGPU
+    }) {
+        view_camera.insert(pbr_path::WebGpuView);
     }
     // 选中描边的遮罩相机挂成主相机的子实体；它的两张图只跟视口的屏幕分辨率走，与主相机的超采样倍数无关。
     let view_camera = view_camera.id();
@@ -2617,6 +2607,7 @@ fn forget_model_state(view: &mut View3d, removed: &HashSet<RefU64>) {
 #[allow(clippy::too_many_arguments)]
 fn load_models(
     mut commands: Commands,
+    options: Option<Res<mesh_opt::Options>>,
     mut view: ResMut<View3d>,
     mut orbit: ResMut<OrbitCamera>,
     mut camera: Query<(&mut Transform, &mut Projection), With<ViewCamera>>,
@@ -2624,6 +2615,9 @@ fn load_models(
     scene_models: Query<(Entity, &ModelRoot)>,
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
+    lod: Option<Res<mesh_lod::DisplayMeshes>>,
+    clip: Option<Res<room_clip::RoomClip>>,
+    holes: Option<Res<virtual_hole::HolePreview>>,
 ) {
     if !view.load_tracker.discard.is_empty() {
         let discarded = std::mem::take(&mut view.load_tracker.discard);
@@ -2656,6 +2650,7 @@ fn load_models(
         return;
     };
     view.pick_revision = view.pick_revision.wrapping_add(1);
+    view.geometry_epoch = view.geometry_epoch.wrapping_add(1);
     let replace = batch.clears_scene();
     let stale = batch.take_stale();
     if !stale.is_empty() {
@@ -2684,7 +2679,7 @@ fn load_models(
     if replace {
         view.clear_bounds();
         view.loading_meshes.clear();
-        view.load_tracker.reset();
+        view.load_tracker.replace_scene();
         view.failed_meshes.clear();
         view.retrying_meshes.clear();
         view.retry_paths.clear();
@@ -2740,6 +2735,9 @@ fn load_models(
             }
         }
     }
+    let track_occluders = options
+        .as_deref()
+        .is_some_and(|o| o.occlusion == occlusion::Mode::Auto && o.timestamps);
     if frame
         && let Some((all_min, all_max)) = view.scene_aabb()
         && all_min.is_finite()
@@ -2815,7 +2813,9 @@ fn load_models(
     // `LookMaterials` 取（一色一枚），这里只记类型色字节。
     let mut fallback_line_mesh_cache: HashMap<u32, Handle<Mesh>> = HashMap::new();
     let desired_visibility = &view.desired_visibility;
-    let coarse_first = view.look.mesh_lod && view.load_tracker.spatial;
+    let coarse_first = view.load_tracker.spatial
+        && mesh_lod::allow_preview(lod.as_deref(), &view)
+        && !mesh_lod::exact_required(&view, clip.as_deref(), holes.as_deref());
     let mut previews = 0;
     let mut loading_meshes = Vec::new();
     let mut upload_hints = Vec::new();
@@ -2835,6 +2835,7 @@ fn load_models(
     let mut spawned: Vec<(RefU64, bool, usize, usize)> = Vec::new();
     commands.entity(scene).with_children(|scene| {
         for (position, record) in models.into_iter().enumerate() {
+            let candidate = track_occluders && occlusion::is_candidate(&record);
             let ModelRecord { model, tube } = record;
             let refno = model.refno.refno();
             let owner = model.owner.refno();
@@ -2874,6 +2875,9 @@ fn load_models(
             let tube_record = model.generic.eq_ignore_ascii_case("TUBI");
             let straight_component = room_clip::is_straight_component(&model.generic);
             let mut root = scene.spawn((model.world_trans, visibility, ModelRoot { refno, owner }));
+            if candidate {
+                root.insert(occlusion::Occluder);
+            }
             // 带身份的直段根挂上身份：房间树的逐段眼睛按它点名（ADR-0033 阶段四）。
             if let Some(segment) = tube {
                 root.insert(TubeSegmentRoot(segment));
@@ -2916,8 +2920,7 @@ fn load_models(
                     } else {
                         let path = mesh_source::asset_path(&inst.geo_hash);
                         let preview = coarse_first
-                            && !view.selected.contains(&refno)
-                            && !view.selected.contains(&owner)
+                            && !mesh_lod::selected(&view, refno, owner)
                             && scene_hints::get(&inst.geo_hash)
                                 .is_some_and(|(_, available)| available)
                             && scene_load::small_for_preview(
@@ -4227,6 +4230,7 @@ pub(crate) fn blank_view() -> View3d {
         retired_resize: VecDeque::new(),
         picked: None,
         pick_revision: 0,
+        geometry_epoch: 0,
         clip_from_world: Mat4::IDENTITY,
         selected: HashSet::new(),
         primary: None,
@@ -6109,6 +6113,139 @@ mod tests {
             ViewCamera,
         ));
         app
+    }
+
+    #[test]
+    fn incremental_batches_and_cancel_preserve_the_lod_scene_epoch() {
+        let mut app = load_models_app(test_view());
+        let epoch = |app: &App| app.world().resource::<View3d>().load_tracker.scene_epoch;
+        let row = |id| test_model(RefU64(id), RefU64(20));
+        let initial = epoch(&app);
+        app.world_mut().resource_mut::<View3d>().load(vec![row(21)]);
+        app.update();
+        let loaded = epoch(&app);
+        assert_ne!(loaded, initial);
+        app.world_mut().resource_mut::<View3d>().stop_scene_load();
+        assert_eq!(epoch(&app), loaded);
+        let progress = app.world().resource::<View3d>().scene_counters().generation;
+        app.world_mut().resource_mut::<View3d>().append(vec![row(22)]);
+        app.update();
+        assert_eq!(epoch(&app), loaded);
+        assert_ne!(
+            app.world().resource::<View3d>().scene_counters().generation,
+            progress
+        );
+        app.world_mut().resource_mut::<View3d>().load(vec![row(23)]);
+        app.update();
+        assert_ne!(epoch(&app), loaded);
+    }
+
+    #[test]
+    fn adaptive_lod_survives_queued_append_refresh_and_cancel_but_not_replace() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = mesh_source::tests::root_guard();
+        use bevy::picking::mesh_picking::ray_cast::SimplifiedMesh;
+
+        let mut view = test_view();
+        view.size = UVec2::splat(800);
+        view.pixels_per_point = 1.;
+        view.look.mode = LookMode::E3d;
+        view.clip_from_world = bevy::math::proj::orthographic(-90., 90., -90., 90., 100., 0.01);
+        let mut app = load_models_app(view);
+        app.init_resource::<room_clip::RoomClip>()
+            .init_resource::<virtual_hole::HolePreview>()
+            .insert_resource(mesh_lod::DisplayMeshes::for_test("lod=adaptive"))
+            .add_systems(PostUpdate, mesh_lod::select);
+        let row = |id| test_model(RefU64(id), RefU64(id));
+        app.world_mut().resource_mut::<View3d>().load(vec![row(21)]);
+        app.update();
+        let fine = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Sphere::new(1.).mesh().uv(32, 24));
+        let current_root = |app: &mut App| {
+            let world = app.world_mut();
+            world
+                .query_filtered::<Entity, With<SceneRoot>>()
+                .single(world)
+                .unwrap()
+        };
+        let populate = |app: &mut App, count: usize| {
+            let root = current_root(app);
+            (0..count)
+                .map(|_| {
+                    app.world_mut()
+                        .spawn((
+                            ChildOf(root),
+                            mesh_lod::DisplayMesh::new(fine.clone()),
+                            Mesh3d(fine.clone()),
+                            GlobalTransform::from_translation(Vec3::new(0., 0., -15.)),
+                            InheritedVisibility::VISIBLE,
+                        ))
+                        .id()
+                })
+                .collect::<Vec<_>>()
+        };
+        let root = current_root(&mut app);
+        let entities = populate(&mut app, 8192);
+        let shown = |app: &App, e| app.world().get::<Mesh3d>(e).unwrap().0.id();
+        app.update();
+        let first = entities[0];
+        let proxy = shown(&app, first);
+        assert_ne!(proxy, fine.id());
+        app.world_mut()
+            .entity_mut(entities[8191])
+            .insert(InheritedVisibility::HIDDEN);
+        app.update();
+        assert_eq!(shown(&app, first), proxy);
+        let camera = |app: &mut App| {
+            let world = app.world_mut();
+            *world
+                .query_filtered::<&Transform, With<ViewCamera>>()
+                .single(world)
+                .unwrap()
+        };
+        let pose = camera(&mut app);
+        app.world_mut().resource_mut::<View3d>().stop_scene_load();
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .append(vec![row(22)]);
+        app.update();
+        let old = model_roots(&mut app, RefU64(22));
+        assert_eq!(old.len(), 1);
+        assert_eq!(shown(&app, first), proxy);
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .refresh(vec![RefU64(22)], vec![row(22)]);
+        app.update();
+        assert_ne!(model_roots(&mut app, RefU64(22)), old);
+        assert_eq!(current_root(&mut app), root);
+        assert_eq!(camera(&mut app), pose);
+        assert_eq!(shown(&app, first), proxy);
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .append(vec![row(23)]);
+        assert!(
+            app.world_mut()
+                .resource_mut::<View3d>()
+                .stop_scene_load()
+                .contains(&RefU64(23))
+        );
+        app.update();
+        assert!(model_roots(&mut app, RefU64(23)).is_empty());
+        assert_eq!(shown(&app, first), proxy);
+        assert_eq!(
+            app.world().get::<SimplifiedMesh>(first).unwrap().0.id(),
+            fine.id()
+        );
+        app.world_mut().resource_mut::<View3d>().load(vec![row(24)]);
+        app.update();
+        assert!(app.world().get_entity(first).is_err());
+        assert_ne!(current_root(&mut app), root);
+        let replacements = populate(&mut app, 8191);
+        app.update();
+        assert_eq!(shown(&app, replacements[0]), fine.id());
+        assert!(app.world().get::<SimplifiedMesh>(replacements[0]).is_none());
     }
 
     #[test]

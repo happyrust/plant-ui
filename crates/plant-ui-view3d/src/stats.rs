@@ -55,6 +55,7 @@ pub(crate) struct FrameMeter {
     frames: u32,
     drawn: u32,
     longest: Duration,
+    intervals: Vec<Duration>,
 }
 
 impl FrameMeter {
@@ -70,6 +71,7 @@ impl FrameMeter {
             self.last_frame = Some(now);
             return None;
         };
+        self.intervals.push(now.saturating_duration_since(last));
         self.frames += 1;
         self.drawn += u32::from(viewport_drawn);
         self.longest = self.longest.max(now.saturating_duration_since(last));
@@ -79,7 +81,11 @@ impl FrameMeter {
             return None;
         }
         let secs = elapsed.as_secs_f32();
+        self.intervals.sort_unstable();
+        let p95_ms=self.intervals[(self.intervals.len()*95).div_ceil(100)-1].as_secs_f32()*1000.;
+        self.intervals.clear();
         let stats = FrameStats {
+            p95_ms,
             fps: self.frames as f32 / secs,
             frame_ms: secs * 1000.0 / self.frames as f32,
             longest_ms: self.longest.as_secs_f32() * 1000.0,

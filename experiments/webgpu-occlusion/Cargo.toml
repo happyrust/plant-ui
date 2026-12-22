@@ -1,0 +1,29 @@
+[package]
+name = "plant-webgpu-occlusion"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# An independent workspace keeps the application's Bevy 0.20.1 lockfile intact.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+bevy = { path = "../bevy-9b45d1c19ecebe01ffb7442ab8102948e5c22b89", default-features = false, features = [
+    "std", "async_executor", "bevy_log", "bevy_asset", "bevy_window", "bevy_winit",
+    "bevy_color", "bevy_image", "bevy_mesh", "bevy_camera", "bevy_light", "bevy_shader",
+    "bevy_material", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "webgpu",
+    "keyboard", "mouse", "touch", "png",
+] }
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Performance", "Location", "UrlSearchParams", "console"] }
+
+[profile.release]
+opt-level = 3
+debug = false
+lto = false
+codegen-units = 16
+panic = "abort"

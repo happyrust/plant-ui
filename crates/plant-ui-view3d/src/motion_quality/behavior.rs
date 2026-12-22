@@ -241,3 +241,28 @@ fn reduced_effects_keep_the_original_look_and_debug_views() {
     assert_eq!(post.with_motion(4, SglLookDebugView::Edges), post);
     assert_eq!(post.toggles.x, 1);
 }
+
+#[test]
+fn explicit_lod_suspends_auto_cull_and_off_overrides_legacy() {
+    let (mut app, camera, objects) = setup();
+    step(&mut app, camera, &objects);
+    app.world_mut().resource_mut::<Quality>().stable = Load {
+        objects: 55000,
+        triangles: 0,
+    };
+    app.world_mut().resource_mut::<View3d>().interacting_until =
+        Some(Instant::now() + Duration::from_secs(5));
+    assert!(step(&mut app, camera, &objects).len() < objects.len());
+    for mode in ["lod=adaptive", "lod=auto", "lod=1", "lod=2"] {
+        app.insert_resource(mesh_lod::DisplayMeshes::for_test(mode));
+        assert_eq!(step(&mut app, camera, &objects), objects, "{mode}");
+        assert_eq!(app.world().resource::<View3d>().motion_level, 0);
+    }
+    app.world_mut().resource_mut::<View3d>().look.mesh_lod = true;
+    app.insert_resource(mesh_lod::DisplayMeshes::for_test("lod=off"));
+    app.world_mut().resource_mut::<Quality>().stable = Load {
+        objects: 55000,
+        triangles: 0,
+    };
+    assert!(step(&mut app, camera, &objects).len() < objects.len());
+}

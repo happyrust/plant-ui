@@ -8,6 +8,7 @@ dtx-buffer = ["dep:wgpu"]
 # `--look-demo` / `?look_demo=1` 的演示厂（E3D 外观移植计划）：debug 构建总带着；release 构建要它时开这个
 #（浏览器端的像素验收是 release wasm）。
 look-demo = []
+viewport-bench = []
 
 [dependencies]
 plant-ui.workspace = true
@@ -17,6 +18,7 @@ plant-room.workspace = true
 plant-csg.workspace = true
 aios_core.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true
 bevy.workspace = true
 bevy_egui.workspace = true
 web-time.workspace = true
@@ -39,6 +41,7 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 # `console`：诊断输出（`diag()`）。其余四个：取网格文件时发请求、到点掐断、读应答。
 web-sys = { version = "0.3", features = [
+    "Window", "Location",
     "AbortController",
     "AbortSignal",
     "RequestInit",

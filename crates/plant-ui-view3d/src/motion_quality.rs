@@ -512,6 +512,7 @@ fn prepare(
     mut changes: Changes,
     sources: Sources,
     inputs: SceneInputs,
+    lod: Option<Res<mesh_lod::DisplayMeshes>>,
 ) {
     let SceneInputs {
         meshes,
@@ -560,13 +561,11 @@ fn prepare(
         && view.look.mode == LookMode::E3d
         && view.drag_downgrade
         && !pending
-        && !view.load_tracker.measuring
+        && !mesh_lod::exact_required(&view, Some(&clip), Some(&holes))
         && view.xray.is_empty()
         && !view.is_isolated()
         && view.clearance_targets.is_empty()
-        && !clip.needs_exact_meshes()
-        && !holes.needs_exact_meshes()
-        && !view.look.mesh_lod;
+        && !mesh_lod::owns_display(lod.as_deref(), &view);
     if !active {
         if q.control.take().is_some() {
             q.restore = Some(q.last_input.take().unwrap_or(now));

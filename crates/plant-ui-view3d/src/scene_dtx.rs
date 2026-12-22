@@ -560,6 +560,7 @@ fn prepare(
     mut spatial: ResMut<scene_batches::SpatialBatches>,
     ready: Res<Ready>,
     mut pages: Query<&mut Page>,
+    lod: Option<Res<mesh_lod::DisplayMeshes>>,
 ) {
     let mut progress = false;
     let mut failed = false;
@@ -586,13 +587,12 @@ fn prepare(
             }
         }
     }
-    let supported =
-        assets.selection.active.is_some() && view.look.mode == LookMode::E3d && !view.look.mesh_lod;
+    let supported = assets.selection.active.is_some()
+        && view.look.mode == LookMode::E3d
+        && !mesh_lod::owns_display(lod.as_deref(), &view);
     // 测量等暂时使用原始绘制。选中、悬停、隔离、X-Ray 根据实际材质和可见名单逐件回退。
-    let suspend = view.load_tracker.measuring
-        || !view.clearance_targets.is_empty()
-        || clip.needs_exact_meshes()
-        || holes.needs_exact_meshes();
+    let suspend = mesh_lod::exact_required(&view, Some(&clip), Some(&holes))
+        || !view.clearance_targets.is_empty();
     let pending = view.has_pending_scene();
     let (source_changed, appended, retired) = changes.read(&cache, &pages);
     let reset = failed
