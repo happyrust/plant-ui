@@ -274,3 +274,137 @@ async fn cancelled_query_never_requests_another_page() {
     .await;
     assert_eq!(out.unwrap_err(), "已停止计算");
 }
+
+#[tokio::test]
+async fn centers_use_entire_branches_but_selected_rows_stay_on_the_picked_segments() {
+    let mut targets = vec![target(1), target(2)];
+    for anchor in &mut targets {
+        let key = anchor.refno.replace('/', "_");
+        anchor.segment = Some(plant_ui::TubeSegment {
+            from: key.clone(),
+            to: key,
+            ordinal: 0,
+        });
+    }
+    for (tool, mode, segment_only, count) in [
+        (Tool::Centers, Mode::Pairs, false, 4),
+        (Tool::Rows, Mode::Row, true, 1),
+        (Tool::Rows, Mode::Row, false, 2),
+    ] {
+        let (base, worker) = server(2, |req| {
+            let mut v = read(req);
+            let mut extra = v["segments"][0].clone();
+            extra["order"] = json!(1);
+            extra["start"]["z"] = json!(2000);
+            extra["end"]["z"] = json!(2000);
+            v["segments"].as_array_mut().unwrap().push(extra);
+            v["segment_count"] = json!(2);
+            v
+        });
+        let q = Query {
+            tool,
+            mode,
+            targets: targets.clone(),
+            segment_only,
+            ..Default::default()
+        };
+        let out = service::compute(
+            &base,
+            &Identity::default(),
+            q,
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        worker.join().unwrap();
+        assert_eq!(out.records.len(), count, "{tool:?} {segment_only}");
+    }
+}
+
+#[tokio::test]
+async fn surface_versions_follow_the_database_mapping_once_per_batch() {
+    let (base, worker) = server(3, |req| {
+        if req.starts_with("GET /api/v1/dbnums ") {
+            return json!({"dbnums":[{"dbnum":93,"ref0s":[7,17]},{"dbnum":94,"ref0s":[8]}]});
+        }
+        let mut v = read(req);
+        v["model"] = json!({"source_sesno":10,"target_sesno":10});
+        v
+    });
+    let anchors = vec![target(1), target(2)];
+    let rec = Record::new(
+        Tool::Structure,
+        Method::Bounds,
+        anchors.clone(),
+        vec![[0.; 3], [0., 90., 0.]],
+        90.,
+    )
+    .unwrap();
+    let q = Query {
+        tool: Tool::Structure,
+        targets: anchors,
+        refine: vec![rec.clone(), rec],
+        ..Default::default()
+    };
+    let out = service::compute(
+        &base,
+        &Identity::default(),
+        q,
+        &AtomicBool::new(false),
+        |_, _| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.records.len(), 2);
+    for rec in out.records {
+        assert_eq!(rec.method, Method::Surface);
+        assert_eq!(rec.versions, [(93, 10)]);
+    }
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn explicit_and_missing_database_numbers_never_fall_back_to_ref0() {
+    for explicit in [true, false] {
+        let (base, worker) = server(if explicit { 1 } else { 2 }, move |req| {
+            if req.starts_with("GET /api/v1/dbnums ") {
+                assert!(!explicit);
+                return json!({"dbnums":[{"dbnum":7,"ref0s":[]}]});
+            }
+            let mut response = read(req);
+            response["model"] = json!({"source_sesno":10,"target_sesno":20});
+            if explicit {
+                response["source"]["dbnum"] = json!(93);
+                response["target"]["dbnum"] = json!(94);
+            }
+            response
+        });
+        let q = Query {
+            tool: Tool::Wall,
+            targets: vec![target(1), target(2)],
+            ..Default::default()
+        };
+        let result = service::compute(
+            &base,
+            &Identity::default(),
+            q,
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        worker.join().unwrap();
+        assert_eq!(result.records.len(), 1);
+        let row = &result.records[0];
+        assert_eq!(row.value, 100.);
+        if explicit {
+            assert_eq!(row.versions, [(93, 10), (94, 20)]);
+            assert!(result.warnings.is_empty());
+        } else {
+            assert!(row.versions.is_empty());
+            assert_eq!(result.warnings.len(), 1);
+            assert!(result.warnings[0].contains("库号"));
+        }
+    }
+}

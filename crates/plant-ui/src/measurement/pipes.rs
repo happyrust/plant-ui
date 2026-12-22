@@ -25,30 +25,18 @@ impl Run {
     fn at(&self, u: V, t: f64) -> V {
         self.a + self.direction() * ((t - self.a.dot(u)) / self.direction().dot(u))
     }
-    pub fn join(&mut self, next: &Self) -> bool {
+    fn collinear(&self, next: &Self) -> bool {
         let dir = self.direction();
-        if self.id != next.id
-            || self.b.distance(next.a) > 1.
-            || [next.a, next.b]
+        self.id == next.id
+            && [next.a, next.b]
                 .iter()
-                .any(|p| (*p - self.a).cross(dir).length() > 1.)
-            || self
-                .od
-                .zip(next.od)
-                .is_some_and(|(a, b)| (a - b).abs() > 0.001)
-            || self.od.is_some() != next.od.is_some()
-            || self.insulation != next.insulation
-            || self.estimated != next.estimated
-        {
-            return false;
-        }
-        let [a, b] = next.interval(dir);
-        let [l, r] = self.interval(dir);
-        let start = self.a;
-        self.a = start + dir * (a.min(l) - l);
-        self.b = start + dir * (b.max(r) - l);
-        self.segment = None;
-        true
+                .all(|p| (*p - self.a).cross(dir).length() <= 1.)
+            && match (self.od, next.od) {
+                (Some(a), Some(b)) => (a - b).abs() <= 0.001,
+                (None, None) => true,
+                _ => false,
+            }
+            && self.insulation == next.insulation
     }
     pub fn parallel(&self, other: &Self) -> bool {
         self.direction().cross(other.direction()).length() <= 0.5_f64.to_radians().sin() + 1e-12
@@ -64,6 +52,53 @@ impl Run {
         Some(n.try_normalize()? * (self.od? / 2.))
     }
 }
+/// 用首段轴线判共线，用首尾点定合并后的轴线。指定直段时仍沿用整条轴线，
+/// 只裁剪纵向范围，避免点选与整管计算产生不同的方向。
+pub fn straight_runs(mut chain: &[Run], selected: &[TubeSegment], out: &mut Vec<Run>) {
+    while let Some(first) = chain.first() {
+        let mut count = 1;
+        while count < chain.len()
+            && chain[count - 1].b.distance(chain[count].a) <= 1.
+            && first.collinear(&chain[count])
+        {
+            count += 1;
+        }
+        let (parts, tail) = chain.split_at(count);
+        chain = tail;
+        let axis = (parts[count - 1].b - first.a)
+            .try_normalize()
+            .unwrap_or_else(|| first.direction());
+        let keep = |run: &Run| {
+            selected.is_empty() || run.segment.as_ref().is_some_and(|s| selected.contains(s))
+        };
+        for span in parts.chunk_by(|a, b| keep(a) == keep(b)) {
+            if !keep(&span[0]) {
+                continue;
+            }
+            let mut run = span[0].clone();
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for part in span {
+                for p in [part.a, part.b] {
+                    let t = (p - first.a).dot(axis);
+                    lo = lo.min(t);
+                    hi = hi.max(t);
+                }
+                run.estimated |= part.estimated;
+            }
+            if hi - lo <= 1e-9 {
+                continue;
+            }
+            run.a = first.a + lo * axis;
+            run.b = first.a + hi * axis;
+            if span.len() > 1 {
+                run.segment = None;
+            }
+            out.push(run);
+        }
+    }
+}
+
 pub fn matching(a: &Run, b: &Run) -> Option<[P; 2]> {
     if a.id == b.id || !a.parallel(b) {
         return None;
@@ -76,7 +111,11 @@ pub fn matching(a: &Run, b: &Run) -> Option<[P; 2]> {
         return None;
     }
     let p = a.at(u, (l + r) * 0.5);
-    let q = b.a + b.direction() * (p - b.a).dot(b.direction());
+    let foot = (p - b.a).dot(b.direction());
+    if !(0.0..=b.a.distance(b.b)).contains(&foot) {
+        return None;
+    }
+    let q = b.a + b.direction() * foot;
     Some([p.into(), q.into()])
 }
 fn row_record(
@@ -344,12 +383,55 @@ mod tests {
     }
     #[test]
     fn merge_never_bridges_gap_or_diameter_change() {
-        let mut r = run(1, 0., 0.);
-        assert!(!r.join(&run(1, 1001.1, 0.)));
+        let a = run(1, 0., 0.);
         let mut b = run(1, 1000., 0.);
         b.od = Some(120.);
-        assert!(!r.join(&b));
-        assert!(r.join(&run(1, 1000., 0.)));
-        assert_eq!(r.b.x, 2000.);
+        let mut out = vec![];
+        straight_runs(
+            &[a.clone(), b, run(1, 2000., 0.), run(1, 3001.1, 0.)],
+            &[],
+            &mut out,
+        );
+        assert_eq!(out.len(), 4);
+        out.clear();
+        straight_runs(&[a, run(1, 1000., 0.)], &[], &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].b.x, 2000.);
+    }
+    #[test]
+    fn merged_run_uses_endpoints_and_keeps_the_axis_when_trimmed() {
+        let mut parts = [run(1, 0., 0.), run(1, 1000., 0.), run(1, 2000., 0.4)];
+        parts[1].b.y = 0.4;
+        parts[2].b.y = 0.9;
+        for (i, part) in parts.iter_mut().enumerate() {
+            part.segment = Some(TubeSegment {
+                from: "9_1".into(),
+                to: "9_2".into(),
+                ordinal: i as u32,
+            });
+        }
+        let mut out = vec![];
+        straight_runs(&parts, &[], &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].b.distance(parts[2].b) < 1e-9);
+        assert!(out[0].segment.is_none());
+        let selected = [
+            parts[0].segment.clone().unwrap(),
+            parts[2].segment.clone().unwrap(),
+        ];
+        straight_runs(&parts, &selected, &mut out);
+        assert_eq!(out.len(), 3);
+        for (i, span) in out[1..].iter().enumerate() {
+            assert_eq!(span.segment.as_ref(), Some(&selected[i]));
+            assert!(span.direction().distance(out[0].direction()) < 1e-9);
+        }
+    }
+    #[test]
+    fn parallel_pair_rejects_foot_beyond_short_target() {
+        let source = run(1, 0., 0.);
+        let mut target = run(2, 999., 500.);
+        target.b = V::new(1001., 500.01, 0.);
+        assert!(source.parallel(&target));
+        assert!(matching(&source, &target).is_none());
     }
 }

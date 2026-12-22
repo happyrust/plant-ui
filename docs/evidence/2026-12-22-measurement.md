@@ -22,6 +22,8 @@ node --test scripts/web-renderer.test.mjs scripts/mesh-worker.test.mjs scripts/t
 
 ## 验证边界
 
-本机默认模型服务未连接，未完成真实 AMS 项目联调、生产环境部署或全部几何形态的实机对照。回环响应检验客户端逻辑，无法验证实际项目的空间索引覆盖、设计数据质量与服务器计算精度。两组浏览器用例的输入模型为合成立方体，分支、中心线和墙面回包为受控样例。
+后续已完成[AMS 样本联调与实测](2026-12-22-measurement-ams.md)，包括点击管身、整支中心距与跨库精算。
+
+首轮验证时本机默认模型服务未连接，未完成真实 AMS 项目联调、生产环境部署或全部几何形态的实机对照。回环响应检验客户端逻辑，无法验证实际项目的空间索引覆盖、设计数据质量与服务器计算精度。两组浏览器用例的输入模型为合成立方体，分支、中心线和墙面回包为受控样例。
 
 [桌面高差](2026-12-22-measurement/delta2.png) · [桌面换层](2026-12-22-measurement/replaced.png) · [记录恢复](2026-12-22-measurement/restored.png) · [WebGL2 距离](2026-12-22-measurement/webgl2-result.png) · [WebGPU 排管](2026-12-22-measurement/webgpu-Rows.png) · [结构复核](2026-12-22-measurement/webgpu-refined.png) · [窄屏](2026-12-22-measurement/webgl2-small.png)

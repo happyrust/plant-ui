@@ -16,6 +16,36 @@ struct Client<'a> {
     base: &'a str,
     identity: &'a Identity,
     cancel: &'a AtomicBool,
+    databases: Option<HashMap<u32, u32>>,
+}
+fn dbnum(v: &Value) -> Option<u32> {
+    u32::try_from(v["dbnum"].as_u64()?)
+        .ok()
+        .filter(|&db| db != 0)
+}
+fn database_map(report: &Value) -> HashMap<u32, u32> {
+    let mut map = HashMap::new();
+    for item in report["dbnums"].as_array().into_iter().flatten() {
+        let Some(db) = dbnum(item) else { continue };
+        for key in item["ref0s"].as_array().into_iter().flatten() {
+            let Some(prefix) = key
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| key.as_str()?.parse().ok())
+            else {
+                continue;
+            };
+            map.entry(prefix)
+                .and_modify(|old| {
+                    if *old != db {
+                        *old = 0;
+                    }
+                })
+                .or_insert(db);
+        }
+    }
+    map.retain(|_, db| *db != 0);
+    map
 }
 fn check_id(v: &Value, id: RefU64) -> Result<(), String> {
     if v.as_str().and_then(parse_id) != Some(id) {
@@ -158,18 +188,6 @@ fn surface_result(
     if let Some(bound) = v["error_bound_mm"].as_f64() {
         row.detail.push_str(&format!(" · 弦高容差 {bound:.2} mm"))
     }
-    for (id, k) in [(a, "source_sesno"), (b, "target_sesno")] {
-        if let Some(no) = v["model"][k].as_i64() {
-            row.versions.push((
-                id.to_slash_string()
-                    .split('/')
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_default(),
-                no,
-            ))
-        }
-    }
     Ok(Some(row))
 }
 
@@ -205,7 +223,7 @@ fn decode_line(
         .filter_map(|a| a.segment.clone())
         .collect();
     let mut ordinals = HashMap::<String, u32>::new();
-    let mut can_merge = false;
+    let mut chain = Vec::new();
     for seg in segments {
         let p = point(&seg["start"])?;
         let t = point(&seg["end"])?;
@@ -222,7 +240,8 @@ fn decode_line(
         };
         line.raw.push((p, t, noun.to_string(), od));
         if matches!(noun, "BEND" | "ELBO") {
-            can_merge = false;
+            pipes::straight_runs(&chain, &selected, &mut line.runs);
+            chain.clear();
             continue;
         }
         let key = seg["refno"]
@@ -247,11 +266,7 @@ fn decode_line(
             *ordinal += 1;
             tube
         });
-        if !selected.is_empty() && !segment.as_ref().is_some_and(|s| selected.contains(s)) {
-            can_merge = false;
-            continue;
-        }
-        let run = Run {
+        chain.push(Run {
             id,
             a: p.into(),
             b: t.into(),
@@ -261,12 +276,9 @@ fn decode_line(
             estimated,
             insulation,
             version,
-        };
-        if !can_merge || !line.runs.last_mut().is_some_and(|r| r.join(&run)) {
-            line.runs.push(run)
-        }
-        can_merge = true;
+        });
     }
+    pipes::straight_runs(&chain, &selected, &mut line.runs);
     if let (Some(first), Some(last)) = (line.raw.first(), line.raw.last()) {
         line.ends = Some([first.0, last.1])
     }
@@ -338,10 +350,16 @@ impl Client<'_> {
             args.push(("include_insulation", "true".into()))
         }
         let v = self.get("centerline", args).await?;
-        decode_line(&v, id, &q.targets, out)
+        // 管身拾取也带有直段身份。仅指定直段或场景排管按该身份裁剪。
+        let targets = if q.mode == Mode::Row && (q.segment_only || q.use_scene) {
+            q.targets.as_slice()
+        } else {
+            &[]
+        };
+        decode_line(&v, id, targets, out)
     }
     async fn surface(
-        &self,
+        &mut self,
         q: &Query,
         source: RefU64,
         target: RefU64,
@@ -371,7 +389,48 @@ impl Client<'_> {
         }
         let v = self.get("surface-clearance", args).await?;
         warnings(&v, out);
-        surface_result(q, &v, source, target, vertical)
+        let Some(mut row) = surface_result(q, &v, source, target, vertical)? else {
+            return Ok(None);
+        };
+        // 外表面接口只给两侧会话号，Ref0 与库号并不相同。每批最多读取一次映射。
+        for (id, side, key) in [
+            (source, "source", "source_sesno"),
+            (target, "target", "target_sesno"),
+        ] {
+            let Some(no) = v["model"][key].as_i64() else {
+                continue;
+            };
+            let db = if let Some(n) = dbnum(&v[side]) {
+                Some(n)
+            } else {
+                if self.databases.is_none() {
+                    self.active()?;
+                    let report = api::get_with_timeout::<Value>(
+                        self.base,
+                        "/api/v1/dbnums",
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                    self.active()?;
+                    self.databases = Some(report.as_ref().map(database_map).unwrap_or_default());
+                }
+                self.databases
+                    .as_ref()
+                    .and_then(|map| map.get(&id.get_0()))
+                    .copied()
+            };
+            if let Some(db) = db {
+                if !row.versions.contains(&(db, no)) {
+                    row.versions.push((db, no))
+                }
+            } else {
+                let message = "部分模型缺少库号映射，无法核对其版本";
+                if !out.warnings.iter().any(|s| s == message) {
+                    out.warnings.push(message.into())
+                }
+            }
+        }
+        Ok(Some(row))
     }
     async fn verify_surface(&self, target: RefU64, point_mm: P) -> Result<(), String> {
         let [x, y, z] = point_mm;
@@ -585,6 +644,11 @@ impl Client<'_> {
                     v => v,
                 }
                 .into();
+                if let Some(pair) =
+                    dbnum(&v["model_version"]).zip(v["model_version"]["sesno"].as_i64())
+                {
+                    rec.versions.push(pair);
+                }
                 rec.detail = noun.into();
                 if let Some(key) = c["nearest"]["source_segment_refno"].as_str() {
                     rec.detail.push_str(&format!(" · {key}"))
@@ -817,10 +881,11 @@ pub(super) async fn compute(
     progress: impl Fn(usize, usize),
 ) -> Result<Output, String> {
     q.validate()?;
-    let c = Client {
+    let mut c = Client {
         base,
         identity,
         cancel,
+        databases: None,
     };
     let mut out = Output::default();
     let mut ids = vec![];
@@ -1007,6 +1072,19 @@ pub(super) async fn compute(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn ref0_requires_an_unambiguous_database() {
+        let report = json!({"dbnums":[
+            {"dbnum":7997, "ref0s":[24381,"16189",11]},
+            {"dbnum":1112, "ref0s":[17496,11]},
+            {"dbnum":0, "ref0s":[789]},
+            {"dbnum":7}
+        ]});
+        assert_eq!(
+            database_map(&report),
+            HashMap::from([(24381, 7997), (16189, 7997), (17496, 1112)])
+        );
+    }
     #[test]
     fn precision_is_checked_before_marking_intersection() {
         let q = Query {

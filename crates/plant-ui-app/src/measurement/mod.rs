@@ -3,6 +3,8 @@
 mod design;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod http_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod live_tests;
 mod service;
 use super::{App, data, model_update_api, spatial_actions};
 use crate::spatial_api::Identity;
