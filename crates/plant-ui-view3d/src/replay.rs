@@ -18,6 +18,7 @@ struct Replay {
     total: u32,
     expected: Vec<RefU64>,
     interact: bool,
+    switch_look: bool,
     gate: replay_gate::Readiness,
 }
 pub(super) fn install(app: &mut App) {
@@ -103,6 +104,7 @@ fn begin(mut s: ResMut<Replay>, mut v: ResMut<View3d>) {
         .into_iter()
         .collect();
     s.interact = get("__plantInteract").as_bool().unwrap_or(false);
+    s.switch_look = get("__plantSwitch").as_bool() == Some(true);
     v.load(rows);
     cpu_probe::mark("recordsQueued");
     publish("__plantExpected", s.total);
@@ -159,6 +161,17 @@ fn drive(
         publish("__plantLoaded", true);
     }
     let i = s.tick;
+    // Diagnostic pages can exercise both drawing paths on the same camera.
+    // Never change the look during the sampled lap.
+    if s.switch_look && i < s.warm && i.is_multiple_of(90) {
+        let mut look = v.look();
+        look.mode = if i.is_multiple_of(180) {
+            LookMode::Pbr
+        } else {
+            LookMode::E3d
+        };
+        v.set_look(look);
+    }
     let n = s.frames;
     let end = s.warm + n;
     if i > end + s.still + 8 {

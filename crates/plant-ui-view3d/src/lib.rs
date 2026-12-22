@@ -64,6 +64,8 @@ mod mesh_lod;
 mod mesh_lod_decode;
 #[cfg(any(target_arch = "wasm32", test))]
 mod webgl_order;
+#[cfg(any(target_arch = "wasm32", test))]
+mod pbr_path;
 pub mod model_lines;
 pub use model_lines::ModelLinesOp;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -228,6 +230,8 @@ impl Plugin for View3dPlugin {
         }
         let options = mesh_opt::Options::startup();
         occlusion::install(app, options);
+        #[cfg(any(target_arch = "wasm32", test))]
+        pbr_path::install(app, options);
         app.insert_resource(options)
             .init_resource::<mesh_opt::Inventory>()
             .init_resource::<ViewportResizeSync>()
@@ -1887,6 +1891,13 @@ fn setup(
         && scene_hints::enabled("force_direct", false);
     if !indirect.0 || force_direct {
         view_camera.insert(NoIndirectDrawing);
+    }
+    #[cfg(target_arch = "wasm32")]
+    if adapter.as_deref().is_some_and(|gpu| {
+        use bevy::render::settings::Backends;
+        Backends::from(gpu.get_info().backend) == Backends::BROWSER_WEBGPU
+    }) {
+        view_camera.insert(pbr_path::WebGpuView);
     }
     // 选中描边的遮罩相机挂成主相机的子实体；它的两张图只跟视口的屏幕分辨率走，与主相机的超采样倍数无关。
     let view_camera = view_camera.id();
