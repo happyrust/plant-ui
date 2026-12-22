@@ -5,6 +5,7 @@ use std::sync::{LazyLock, RwLock};
 static HINTS: LazyLock<RwLock<HashMap<String, (u64, bool)>>> = LazyLock::new(Default::default);
 
 pub fn clear() {
+    crate::scene_priority::clear();
     HINTS.write().unwrap_or_else(|e| e.into_inner()).clear();
 }
 

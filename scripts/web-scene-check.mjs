@@ -1,4 +1,4 @@
-// node scripts/web-scene-check.mjs [--draws | --blocks | --pipeline]，依赖 Chrome、playwright-core 和双后端发布包。
+// node scripts/web-scene-check.mjs [--dtx | --draws | --blocks | --pipeline | --worker | --adaptive | --upload | --camera]，依赖 Chrome、playwright-core 和双后端发布包。
 // 只启动回环服务器，使用本地模拟数据。要求测试机能够提供 WebGPU 和 WebGL 2.0。
 import { strict as assert } from "node:assert";
 import { createServer } from "node:http";
@@ -143,6 +143,123 @@ function cuboid(half) {
   }
   return bytes;
 }
+// 6 个细分面构成一个立方体。96 份独立网格覆盖 Worker 并发、主线程分片与受限环境回退。
+if (process.argv.includes("--mixed-mesh") && process.argv.includes("--large-mesh")) {
+  throw new Error("混合样例和大文件样例应分开采样");
+}
+if (process.argv.includes("--mixed-mesh") && !process.argv.includes("--adaptive")) {
+  throw new Error("混合样例需要 --adaptive");
+}
+// 工程件故意置于末尾。请求日志验证它们能前移，最后的回执仍须覆盖全部网格。
+const checkDtx = process.argv.includes("--dtx");
+if (
+  checkDtx &&
+  [
+    "--camera",
+    "--worker",
+    "--upload",
+    "--blocks",
+    "--pipeline",
+    "--adaptive",
+    "--draws",
+    "--draws-only",
+  ].some((k) => process.argv.includes(k))
+)
+  throw new Error("请单独运行 --dtx");
+const checkCamera = process.argv.includes("--camera");
+const movingCamera = process.argv.includes("--camera-motion");
+const cameraUpload = !process.argv.includes("--camera-no-upload");
+if (!cameraUpload && !checkCamera) throw new Error("--camera-no-upload 需要与 --camera 一起使用");
+if (movingCamera && !checkCamera) throw new Error("--camera-motion 需要与 --camera 一起使用");
+if (
+  checkCamera &&
+  ["--pipeline", "--adaptive", "--upload", "--blocks", "--draws", "--draws-only", "--worker"].some((x) =>
+    process.argv.includes(x),
+  )
+)
+  throw new Error("请单独运行相机调度用例");
+const cameraCount = movingCamera ? 4096 : 1536;
+const majorCount = 64;
+const requests = [];
+function cameraRows() {
+  return Array.from({ length: cameraCount }, (_, i) => {
+    const major = i >= cameraCount - majorCount;
+    const x = ((i % 48) - 24) * 350,
+      y = (Math.floor(i / 48) - 16) * 350;
+    const half = major ? 95 : 12;
+    const kind = major ? ["EQUI", "PIPE", "SCTN", "WALL"][i % 4] : "BOX";
+    return {
+      ...tube,
+      refno: "7_" + (2000 + i),
+      owner: "7_11",
+      generic: kind,
+      tube: null,
+      world_aabb: { mins: [x - half, y - half, -half], maxs: [x + half, y + half, half] },
+      world_trans: transform([x, y, 0], [half / 95, half / 95, half / 95]),
+      insts: [{ geo_hash: (major ? "key" : "part") + i, is_tubi: false, is_invalid_tubi: false }],
+    };
+  });
+}
+// 三条上传路径使用相同的回包、解码方式和 Bevy 通用软限制。
+const checkUpload = process.argv.includes("--upload");
+const uploadModes = ["copy", "share", "budget"];
+const isUploadTest = () => checkUpload && uploadModes.includes(scenario);
+const checkAdaptive = process.argv.includes("--adaptive");
+const mixed = process.argv.includes("--mixed-mesh");
+const checkWorker = checkCamera || checkUpload || checkAdaptive || process.argv.includes("--worker");
+const workerModes = ["main-thread", "worker", "blocked-worker", "no-worker", "small-mesh"];
+const isWorkerTest = () =>
+  checkCamera ||
+  isUploadTest() ||
+  workerModes.includes(scenario) ||
+  scenario === "auto" ||
+  scenario === "auto-blocked";
+const workerSize = process.argv.includes("--large-mesh") ? 48 : 20;
+const workerCount = workerSize === 48 ? 32 : 96;
+function tessellatedCube(n) {
+  const count = 6 * (n + 1) * (n + 1);
+  const indexCount = 36 * n * n;
+  const root = count * 24 + indexCount * 4;
+  const bytes = Buffer.alloc(root + 60);
+  let v = 0,
+    i = 0;
+  for (let axis = 0; axis < 3; axis++)
+    for (const sign of [-1, 1]) {
+      const start = v;
+      for (let y = 0; y <= n; y++)
+        for (let x = 0; x <= n; x++) {
+          const position = [0, 0, 0],
+            normal = [0, 0, 0];
+          normal[axis] = sign;
+          position[axis] = sign * 95;
+          position[(axis + 1) % 3] = sign * 95 * ((2 * x) / n - 1);
+          position[(axis + 2) % 3] = 95 * ((2 * y) / n - 1);
+          for (let k = 0; k < 3; k++) {
+            const offset = indexCount * 4 + v * 12 + k * 4;
+            bytes.writeFloatLE(position[k], offset);
+            bytes.writeFloatLE(normal[k], offset + count * 12);
+          }
+          v++;
+          if (x < n && y < n) {
+            const base = start + y * (n + 1) + x;
+            for (const j of [0, 1, n + 2, 0, n + 2, n + 1]) bytes.writeUInt32LE(base + j, i++ * 4);
+          }
+        }
+    }
+  assert.equal(v, count);
+  assert.equal(i, indexCount);
+  for (const [at, offset, len] of [
+    [28, 0, indexCount],
+    [36, indexCount * 4, count],
+    [44, indexCount * 4 + count * 12, count],
+    [52, 0, 0],
+  ]) {
+    bytes.writeInt32LE(offset - root - at, root + at);
+    bytes.writeUInt32LE(len, root + at + 4);
+  }
+  return bytes;
+}
+let largeMesh;
 const tinyMesh = cuboid(1);
 const testMesh = cuboid(95);
 const rowCount = 256;
@@ -154,19 +271,28 @@ const shapes = (repeated) =>
       ...tube,
       refno: "7_" + (100 + i),
       owner: "7_11",
-      generic: "BOX",
+      generic: checkDtx ? ["PIPE", "EQUI", "SCTN", "BOX"][i % 4] : "BOX",
       tube: null,
       world_aabb: { mins: [x - 95, y - 95, -95], maxs: [x + 95, y + 95, 95] },
       world_trans: transform([x, y, 0]),
       insts: [{ geo_hash: repeated ? "geoShared" : "geo" + i, is_tubi: false, is_invalid_tubi: false }],
     };
   });
-function meshPacket(keys, data) {
+let largeMixed;
+function sampleMesh(key, normal) {
+  if (!checkAdaptive || !mixed) return normal;
+  const i = Number(key.replace(/^geo/, "")) % 8;
+  if (i < 2) return testMesh;
+  if (i === 7) return (largeMixed ??= tessellatedCube(48));
+  return normal;
+}
+function meshPacket(keys, normal) {
   const header = Buffer.alloc(8);
   header.write("PMB1");
   header.writeUInt32LE(keys.length, 4);
   const result = [header];
   for (const key of keys) {
+    const data = sampleMesh(key, normal);
     const f = Buffer.alloc(8);
     f[1] = key.length;
     f.writeUInt32LE(data.length, 4);
@@ -203,7 +329,7 @@ function blockRows() {
 }
 // 同一份 PSC1 叶含两个共用字典的重合实例，后续行复用第二条记录的字典索引。
 const pipelineTest = process.argv.includes("--pipeline");
-const pipelineModes = ["serial", "parallel", "sliced", "timer", "damaged"];
+const pipelineModes = ["serial", "parallel", "sliced", "timer", "preview-priority", "damaged"];
 const isPipeline = () => pipelineModes.includes(scenario);
 const leaves = 33;
 const rowsPerLeaf = 64;
@@ -267,7 +393,7 @@ const checkBlocks = process.argv.includes("--blocks");
 const isBlockTest = () => scenario === "blocks" || scenario === "scalar";
 const checkDraws = process.argv.includes("--draws");
 const drawResults = [];
-const isDrawTest = () => isBlockTest() || ["unique", "merged", "repeat"].includes(scenario);
+const isDrawTest = () => isBlockTest() || ["unique", "merged", "repeat", "dtx"].includes(scenario);
 let seen = [],
   scenario = "normal";
 const server = createServer(async (request, response) => {
@@ -305,7 +431,7 @@ const server = createServer(async (request, response) => {
     return json({
       ...records.health,
       capabilities: {
-        scene_manifest_version: isDrawTest() ? undefined : 1,
+        scene_manifest_version: isDrawTest() || isWorkerTest() ? undefined : 1,
         mesh_batch_max_keys: 128,
         mesh_batch_max_bytes: 33554432,
         mesh_batch_lod_version: 1,
@@ -357,7 +483,16 @@ const server = createServer(async (request, response) => {
     counts.peak = Math.max(counts.peak, counts.active);
     const packet = streamPacket(ids);
     // 首包延迟高于第二和第三包，要求乱序返回时仍按空间优先级解码。
-    await new Promise((resolve) => setTimeout(resolve, ids[0] === 0 ? 160 : ids[0] === 1 ? 95 : 60));
+    // 预览路径给首叶取景留出时间，让最后一个窗口能看到已发布的相机。
+    const delay =
+      scenario === "preview-priority" && ids[0] === 1
+        ? 420
+        : ids[0] === 0
+          ? 160
+          : ids[0] === 1
+            ? 95
+            : 60;
+    await new Promise((resolve) => setTimeout(resolve, delay));
     counts.arrived.push(ids[0]);
     counts.active--;
     if (!response.destroyed) return binary(bad ? packet.subarray(0, packet.length - 1) : packet);
@@ -399,11 +534,15 @@ const server = createServer(async (request, response) => {
   }
   if (path === "/api/v1/tree/children") return json({ source: records.roots.source, nodes: [] });
   if (path === "/api/v1/model/records") {
-    const items = isBlockTest()
-      ? blockRows()
-      : isDrawTest()
-        ? shapes(scenario === "repeat")
-        : records.legacy;
+    const items = checkCamera
+      ? cameraRows()
+      : isWorkerTest()
+        ? shapes(false).slice(0, workerCount)
+        : isBlockTest()
+          ? blockRows()
+          : isDrawTest()
+            ? shapes(scenario === "repeat")
+            : records.legacy;
     return json({
       source: "model-database",
       dbnum: records.roots.nodes[0].dbnum,
@@ -415,8 +554,21 @@ const server = createServer(async (request, response) => {
       complete: true,
     });
   }
-  const data = isDrawTest() ? testMesh : tinyMesh;
-  if (path.endsWith(".mesh")) return binary(data);
+  const data = checkCamera
+    ? testMesh
+    : isWorkerTest()
+      ? scenario === "small-mesh"
+        ? testMesh
+        : (largeMesh ??= tessellatedCube(workerSize))
+      : isDrawTest()
+        ? testMesh
+        : tinyMesh;
+  if (checkCamera && (path.endsWith(".mesh") || path === "/api/v1/meshes/batch")) {
+    const keys = path.endsWith(".mesh") ? [path.split("/").at(-1).slice(0, -5)] : body.keys;
+    requests.push(...keys);
+    await new Promise((resolve) => setTimeout(resolve, 24));
+  }
+  if (path.endsWith(".mesh")) return binary(sampleMesh(path.split("/").at(-1).slice(0, -5), data));
   if (path === "/api/v1/meshes/batch") return binary(meshPacket(body.keys, data));
   if (path.startsWith("/assets/") && !path.includes("..")) {
     const f = resolve(root, "." + path);
@@ -442,9 +594,11 @@ const server = createServer(async (request, response) => {
 
 async function checkScene(browser, mode, backend) {
   scenario = mode;
+  requests.length = 0;
   transport = { active: 0, peak: 0, requested: [], arrived: [] };
   if (isPipeline()) generated ??= pipelineFixture();
   const streams = [];
+  const dtx = [];
   loadedBeforeLast = false;
   seen = [];
   const page = await browser.newPage({ viewport: { width: 1300, height: 810 } });
@@ -466,6 +620,7 @@ async function checkScene(browser, mode, backend) {
       (s.includes("[scene]") || s.includes("plant-stream") || s.includes("plant-load"))
     )
       console.error(s.slice(0, 500));
+    if (s.startsWith("[plant-batch]")) dtx.push(JSON.parse(s.slice(s.indexOf("{"))));
     if (s.startsWith("[plant-cull]")) culling.push(JSON.parse(s.slice(s.indexOf("{"))));
     if (s.startsWith("[plant-stream]")) streams.push(JSON.parse(s.slice(s.indexOf("{"))));
     if (s.startsWith("[plant-frame]")) snapshots.push(JSON.parse(s.slice(s.indexOf("{"))));
@@ -495,7 +650,7 @@ async function checkScene(browser, mode, backend) {
     };
   });
   try {
-    if (isPipeline()) {
+    if (isPipeline() || isWorkerTest()) {
       // 不依赖真实项目。每轮在页面内记录显示请求到装载落定期间的主线程任务间隔。
       await page.addInitScript(() => {
         let active = false;
@@ -530,21 +685,84 @@ async function checkScene(browser, mode, backend) {
       await page.addInitScript(() =>
         Object.defineProperty(window, "scheduler", { value: undefined, configurable: true }),
       );
-    const flags = isPipeline()
-      ? "scene_stream=1&scene_parallel=" +
-        (mode === "serial" ? 0 : 1) +
-        "&scene_yield=" +
-        (["serial", "parallel"].includes(mode) ? 0 : 1)
-      : isBlockTest()
-        ? "scene_stream=0&scene_batch=0&scene_cull=1&scene_blocks=" + (mode === "blocks" ? 1 : 0)
-        : isDrawTest()
-          ? "scene_stream=0&scene_cull=0&scene_batch=" + (mode === "merged" ? "1" : "0")
-          : "scene_stream=1&scene_cull=1&scene_batch=1&mesh_lod=1";
+    if (isWorkerTest()) {
+      await page.addInitScript((mode) => {
+        window.createdDecoders = 0;
+        if (mode === "no-worker") {
+          Object.defineProperty(window, "Worker", { value: undefined, configurable: true });
+        } else {
+          const NativeWorker = window.Worker;
+          window.Worker = class extends NativeWorker {
+            constructor(url, options) {
+              if (options?.name === "plant-mesh-decoder") {
+                window.createdDecoders++;
+                if (mode === "blocked-worker" || mode === "auto-blocked")
+                  throw new DOMException("Worker disabled in test", "SecurityError");
+              }
+              super(url, options);
+            }
+          };
+        }
+        const entries = [];
+        const observe = PerformanceObserver.supportedEntryTypes?.includes("longtask");
+        const observer = observe
+          ? new PerformanceObserver((list) => entries.push(...list.getEntries()))
+          : null;
+        observer?.observe({ type: "longtask" });
+        window.workerStart = () => {
+          window.measureStart = performance.now();
+        };
+        window.workerEnd = () => {
+          window.measureEnd = performance.now();
+        };
+        window.workerReport = () => {
+          if (observer) entries.push(...observer.takeRecords());
+          observer?.disconnect();
+          const spans = entries
+            .filter((t) => t.startTime >= window.measureStart && t.startTime < window.measureEnd)
+            .map((t) => t.duration);
+          return {
+            workers: window.createdDecoders,
+            stats: window.__plantMeshStats ?? null,
+            longTasks: observe ? spans.length : null,
+            blockingMs: observe ? spans.reduce((s, v) => s + Math.max(v - 50, 0), 0) : null,
+            longestTask: observe ? Math.max(0, ...spans) : null,
+          };
+        };
+      }, mode);
+    }
+    const flags = checkDtx
+      ? "scene_stream=0&scene_cull=0&scene_batch=0&scene_dtx=" + Number(mode === "dtx")
+      : checkCamera
+        ? "scene_stream=0&scene_upload=" +
+          Number(cameraUpload) +
+          "&scene_priority=" +
+          Number(mode === "priority")
+        : isUploadTest()
+          ? "scene_stream=0&scene_yield=1&scene_worker=0&scene_share=" +
+            (mode === "copy" ? 0 : 1) +
+            "&scene_upload=" +
+            (mode === "budget" ? 1 : 0)
+          : isWorkerTest()
+            ? "scene_stream=0&scene_yield=1&scene_worker=" +
+              (mode === "main-thread" ? 0 : mode.startsWith("auto") ? "auto" : 1)
+            : isPipeline()
+              ? "scene_stream=1&scene_parallel=" +
+                (mode === "serial" ? 0 : 1) +
+                "&scene_yield=" +
+                (["serial", "parallel"].includes(mode) ? 0 : 1) +
+                (mode === "preview-priority" ? "&scene_priority=1" : "")
+              : isBlockTest()
+                ? "scene_stream=0&scene_batch=0&scene_cull=1&scene_blocks=" + (mode === "blocks" ? 1 : 0)
+                : isDrawTest()
+                  ? "scene_stream=0&scene_cull=0&scene_batch=" + (mode === "merged" ? "1" : "0")
+                  : "scene_stream=1&scene_cull=1&scene_batch=1&mesh_lod=1";
     await page.goto(
       "http://127.0.0.1:" +
         server.address().port +
         "/?look=e3d&load_timing=1&" +
         flags +
+        (checkDtx ? "" : "&scene_dtx=0") +
         (backend === "webgl2" ? "&renderer=webgl2" : ""),
     );
     await page.waitForFunction(
@@ -596,11 +814,58 @@ async function checkScene(browser, mode, backend) {
       timeout: 15000,
     });
     if (isPipeline()) await page.evaluate(() => window.startScenePulse());
+    if (isWorkerTest()) {
+      // 等初始布局和首帧着色器预热结束，再记录装载窗口。
+      await page.waitForFunction(() => globalThis.__plantFrameStats?.latest != null, null, {
+        timeout: 15000,
+      });
+      await page.evaluate(() => {
+        window.startScenePulse();
+        window.workerStart();
+      });
+    }
+    if (movingCamera) {
+      // 引导卡遮住视口中央。首个网格请求发出后在页面内逐帧缩放，避免跨进程输入错过创建窗口。
+      const x = 630,
+        y = 270;
+      await page.mouse.move(x, y);
+      await page.evaluate(
+        ({ x, y }) => {
+          const canvas = document.getElementById("rs-plant");
+          const original = window.fetch;
+          window.fetch = function (input, ...args) {
+            const result = original.call(this, input, ...args);
+            const url = new URL(input.url ?? input, location.href);
+            if (url.pathname.endsWith(".mesh") || url.pathname === "/api/v1/meshes/batch") {
+              window.fetch = original;
+              window.cameraWheels = 0;
+              const zoom = () => {
+                canvas.dispatchEvent(
+                  new WheelEvent("wheel", {
+                    bubbles: true,
+                    cancelable: true,
+                    clientX: x,
+                    clientY: y,
+                    deltaY: -145,
+                  }),
+                );
+                if (++window.cameraWheels < 8) requestAnimationFrame(zoom);
+              };
+              requestAnimationFrame(zoom);
+            }
+            return result;
+          };
+        },
+        { x, y },
+      );
+    }
     await act("show");
     await page.waitForFunction(() => window.snap?.rows?.some((r) => r.state === "已显示"), null, {
       timeout: 40000,
     });
-    const responsiveness = isPipeline() ? await page.evaluate(() => window.stopScenePulse()) : null;
+    if (isWorkerTest()) await page.evaluate(() => window.workerEnd());
+    const responsiveness =
+      isPipeline() || isWorkerTest() ? await page.evaluate(() => window.stopScenePulse()) : null;
     await page.waitForFunction(() => globalThis.__plantFrameStats?.latest != null, null, {
       timeout: 12000,
     });
@@ -608,6 +873,172 @@ async function checkScene(browser, mode, backend) {
       () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
     );
     assert.equal(await page.evaluate(() => window.backend), backend);
+    if (checkCamera) {
+      if (movingCamera) assert.equal(await page.evaluate(() => window.cameraWheels), 8);
+      assert.deepEqual(failures, []);
+      assert.equal(reports.length, 1);
+      const report = reports[0];
+      assert.equal(report.records, cameraCount);
+      assert.equal(report.instances_created, cameraCount);
+      assert.equal(report.completed_assets, cameraCount);
+      assert.equal(report.mesh_upload_count, cameraCount);
+      assert.equal(report.mesh_upload_discarded, 0);
+      assert.ok(Number.isFinite(report.first_visible_ready_ms) && report.first_visible_ready_ms > 0);
+      assert.equal(report.mesh_upload_backlog, 0);
+      assert.equal(requests.length, cameraCount);
+      assert.equal(new Set(requests).size, cameraCount);
+      assert.equal(requests.filter((k) => k.startsWith("key")).length, majorCount);
+      const firstKey = requests.findIndex((k) => k.startsWith("key")) + 1;
+      if (mode === "priority") {
+        assert.ok(firstKey > 0 && firstKey <= 500, "关键网格没有进入首批请求");
+        assert.ok(report.priority_passes > 0);
+        if (cameraUpload) {
+          assert.ok(report.upload_priority_passes > 0);
+          assert.ok(report.upload_priority_assets >= cameraCount);
+          assert.ok(report.upload_priority_assets <= cameraCount * report.upload_priority_passes);
+        } else {
+          assert.equal(report.upload_priority_passes, 0);
+          assert.equal(report.upload_priority_assets, 0);
+        }
+        if (movingCamera) {
+          assert.ok(report.priority_passes >= 2, "未在加载期间响应相机变化");
+          if (cameraUpload)
+            assert.ok(report.upload_priority_passes >= 2, "上传队列未对视野变化作出响应");
+          assert.ok(report.background_records > 0, "视野缩放后没有记录转入后台");
+          assert.ok(report.background_slots > 0, "未使用后台保底名额");
+        }
+        assert.equal(report.foreground_records + report.background_records, cameraCount);
+        assert.ok(report.first_major_rank <= majorCount);
+      } else {
+        assert.ok(firstKey > 500, "对照组没有按原顺序创建");
+        assert.equal(report.priority_passes, 0);
+        assert.equal(report.upload_priority_passes, 0);
+        assert.equal(report.upload_priority_assets, 0);
+        assert.equal(report.first_major_rank, cameraCount - majorCount + 1);
+      }
+      assert.ok(report.first_major_ready_ms > 0 && report.first_major_ready_ms <= report.settled_ms);
+      console.log(
+        JSON.stringify({
+          backend,
+          mode,
+          firstKey,
+          movingCamera,
+          cameraUpload,
+          firstMajor: report.first_major_rank,
+          majorReady: report.first_major_ready_ms,
+          settled: report.settled_ms,
+          passes: report.priority_passes,
+          uploadPasses: report.upload_priority_passes,
+          scoredAssets: report.upload_priority_assets,
+          firstVisible: report.first_visible_ready_ms,
+          fair: report.background_slots,
+          foreground: report.foreground_records,
+          background: report.background_records,
+          slices: report.scene_slices,
+          spawnCpu: report.spawn_cpu_ms,
+          uploadFrames: report.mesh_upload_frames,
+          uploadBacklogPeak: report.mesh_upload_session_peak_backlog,
+          frameP95: report.load_p95_ms,
+          instances: report.instances_created,
+          assets: report.completed_assets,
+          backlog: report.mesh_upload_backlog,
+        }),
+      );
+      return;
+    }
+    if (isWorkerTest()) {
+      const result = await page.evaluate(() => window.workerReport());
+      if (process.env.PLANT_SCENE_DEBUG) console.log(JSON.stringify({ result, reports }));
+      assert.equal(reports.length, 1);
+      const load = reports[0];
+      assert.equal(load.records, workerCount);
+      assert.equal(load.instances_created, workerCount);
+      assert.equal(load.completed_assets, workerCount);
+      assert.ok(load.settled_ms >= load.first_spawn_ms);
+      assert.ok(Number.isFinite(load.first_visible_ready_ms));
+      assert.ok(responsiveness?.ticks >= 1);
+      assert.deepEqual(failures, []);
+      if (isUploadTest()) {
+        const geometry = workerCount * (largeMesh.length - 60);
+        assert.equal(result.workers, 0);
+        assert.ok(seen.includes("/api/v1/meshes/batch"));
+        const wire = workerCount * largeMesh.length;
+        assert.equal(load.batch_payload_bytes, wire, "只统计实际网格载荷");
+        assert.equal(load.shared_payload_bytes, mode === "copy" ? 0 : wire);
+        assert.equal(load.reader_copy_bytes, wire, "批量路径最多做一次载荷复制");
+        assert.equal(load.moved_payload_bytes, mode === "copy" ? wire : 0);
+        assert.equal(load.mesh_upload_count, workerCount, "所有网格必须从分配器前通过");
+        assert.equal(load.mesh_upload_bytes, geometry, "顶点和索引字节应与合成几何一致");
+        assert.equal(load.mesh_upload_backlog, 0, "精模结算时上传队列须为空");
+        assert.equal(load.mesh_upload_discarded, 0);
+        assert.equal(load.mesh_upload_oversized, 0);
+        assert.ok(load.mesh_upload_frames > 0);
+        if (mode === "budget") {
+          assert.ok(load.mesh_upload_session_peak <= 4194304, "网格准入超出静止帧上限");
+          assert.ok(load.mesh_upload_frames >= Math.ceil(geometry / 4194304));
+        }
+      } else if (mode === "auto") {
+        const st = result.stats;
+        assert.equal(result.workers, 1);
+        assert.equal(st.errors, 0);
+        assert.equal(st.fallback, 0);
+        assert.equal(st.sent, st.decoded);
+        assert.ok(st.peak >= 1 && st.peak <= 8);
+        assert.equal(st.decoded + st.direct, mixed ? 72 : workerCount);
+        assert.equal(st.large, mixed ? 12 : workerSize === 48 ? 32 : 0);
+        assert.equal(st.medium, mixed ? 60 : workerSize === 48 ? 0 : workerCount);
+        assert.ok(st.decoded >= st.large);
+        if (st.medium) {
+          assert.ok(st.direct > 0 && st.batches > 0 && st.messages < st.decoded);
+          assert.ok(st.maxBatch <= 4 && st.maxBatchBytes <= 1048576);
+        }
+      } else if (mode === "worker") {
+        assert.equal(result.workers, 1);
+        assert.equal(result.stats.decoded, mixed ? 72 : workerCount);
+        assert.equal(result.stats.sent, mixed ? 72 : workerCount);
+        assert.equal(
+          result.stats.bytes,
+          mixed ? 60 * largeMesh.length + 12 * largeMixed.length : workerCount * largeMesh.length,
+        );
+        assert.equal(result.stats.errors, 0);
+        assert.equal(result.stats.fallback, 0);
+        assert.ok(result.stats.peak <= 8 && result.stats.peak >= 1);
+      } else if (mode === "blocked-worker" || mode === "auto-blocked") {
+        assert.equal(result.workers, 1);
+        assert.equal(result.stats.errors, 1);
+        assert.equal(result.stats.decoded, 0);
+      } else assert.equal(result.workers, 0);
+      console.log(
+        JSON.stringify({
+          backend,
+          mode,
+          meshes: load.completed_assets,
+          ...(isUploadTest()
+            ? {
+                uploadCount: load.mesh_upload_count,
+                payloadBytes: load.batch_payload_bytes,
+                sharedBytes: load.shared_payload_bytes,
+                readerCopyBytes: load.reader_copy_bytes,
+                movedBytes: load.moved_payload_bytes,
+                uploadBytes: load.mesh_upload_bytes,
+                uploadFrames: load.mesh_upload_frames,
+                uploadPeak: load.mesh_upload_session_peak,
+                queuePeak: load.mesh_upload_session_peak_backlog,
+                backlog: load.mesh_upload_backlog,
+                oversized: load.mesh_upload_oversized,
+                discarded: load.mesh_upload_discarded,
+              }
+            : {}),
+          subdivisions: mixed ? "mixed" : workerSize,
+          settled: load.settled_ms,
+          frameP95: load.load_p95_ms,
+          maxFrame: load.max_ms,
+          ...responsiveness,
+          ...result,
+        }),
+      );
+      return;
+    }
     if (isPipeline()) {
       assert.equal(reports.length, 1);
       assert.ok(responsiveness.ticks > 1 && Number.isFinite(responsiveness.taskGapP95Ms));
@@ -643,7 +1074,15 @@ async function checkScene(browser, mode, backend) {
         assert.equal(info.tiles, leaves);
         assert.equal(info.packets, 5);
         assert.equal(info.lanes, transport.peak);
-        assert.equal(info.yielding, mode === "sliced" || mode === "timer");
+        assert.equal(info.yielding, ["sliced", "timer", "preview-priority"].includes(mode));
+        if (mode === "preview-priority") {
+          assert.ok(info.tile_priority_passes > 0, "首批预览取景后，未发送的叶仍未使用相机");
+          assert.ok(loaded.priority_passes > 0);
+          assert.equal(loaded.foreground_records + loaded.background_records, rowTotal);
+          assert.equal(loaded.upload_priority_assets, 0);
+        } else {
+          assert.equal(info.tile_priority_passes, 0);
+        }
         assert.equal(info.yields > 0, info.yielding);
       }
       console.log(
@@ -667,6 +1106,19 @@ async function checkScene(browser, mode, backend) {
       assert.ok(!seen.includes("/api/v1/scene/manifest"));
       assert.equal(reports[0]?.instances_created, isBlockTest() ? blockCount : rowCount);
       assert.equal(reports[0]?.completed_assets, isBlockTest() || mode === "repeat" ? 1 : rowCount);
+      if (checkDtx && mode === "dtx") {
+        const deadline = Date.now() + 15000;
+        while (
+          !dtx.some((v) => v.event === "draw" && v.replaced === rowCount) &&
+          Date.now() < deadline
+        ) {
+          await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())));
+        }
+        const ready = dtx.find((v) => v.objects === rowCount && v.pages > 0 && v.ready === v.pages);
+        assert.ok(ready, "未确认主通道和深度通道已完成准备");
+        assert.equal(ready.triangles, rowCount * 12);
+        assert.ok(dtx.some((v) => v.event === "draw" && v.replaced === rowCount));
+      }
       await page.mouse.move(760, 425);
       await page.mouse.down({ button: "right" });
       snapshots.length = 0;
@@ -735,6 +1187,16 @@ async function checkScene(browser, mode, backend) {
       await page.waitForFunction(() => window.snap.rows.some((r) => r.state === "已显示"), null, {
         timeout: 12000,
       });
+      if (checkDtx && mode === "dtx") {
+        await page.waitForFunction(
+          () => window.snap.rows.some((r) => r.state === "已显示") && !window.snap.busy,
+        );
+        for (let i = 0; i < 6; i++)
+          await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r())));
+        assert.equal(dtx.filter((v) => v.event === "reset").length, 0, "转动、松手和显隐不应重建 DTX");
+        result.dtx = dtx.filter((v) => v.pages && v.ready === v.pages).at(-1);
+        assert.equal(result.dtx.objects, rowCount);
+      }
       assert.deepEqual(failures, []);
       drawResults.push(result);
       console.log(JSON.stringify(result));
@@ -789,6 +1251,27 @@ async function checkScene(browser, mode, backend) {
 const browser = await chromium.launch({ executablePath: process.env.PLANT_UI_CHROME, headless: true });
 try {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  if (checkWorker) {
+    const round = Number(process.env.PLANT_SCENE_ROUND || 1);
+    if (!Number.isSafeInteger(round) || round < 1) throw new Error("轮次应为正整数");
+    let modes = checkCamera
+      ? ["fifo", "priority"]
+      : checkUpload
+        ? uploadModes.slice()
+        : checkAdaptive
+          ? ["main-thread", "worker", "auto"]
+          : process.argv.includes("--measure")
+            ? workerModes.slice(0, 2)
+            : workerModes.slice();
+    if (checkAdaptive || checkUpload) {
+      const start = (round - 1) % 3;
+      modes = modes.slice(start).concat(modes.slice(0, start));
+      if (!checkUpload && !process.argv.includes("--measure")) modes.push("auto-blocked");
+    } else if (round % 2 === 0) modes.reverse();
+    for (const backend of round % 2 ? ["webgpu", "webgl2"] : ["webgl2", "webgpu"]) {
+      for (const mode of modes) await checkScene(browser, mode, backend);
+    }
+  }
   if (pipelineTest) {
     const modes = process.argv.includes("--measure") ? ["serial", "parallel", "sliced"] : pipelineModes;
     const round = Number(process.env.PLANT_SCENE_ROUND || 1);
@@ -803,7 +1286,24 @@ try {
       for (const mode of ["scalar", "blocks"]) await checkScene(browser, mode, backend);
     }
   }
-  if (!pipelineTest && !checkBlocks && !process.argv.includes("--draws-only")) {
+  if (checkDtx) {
+    for (const backend of ["webgpu", "webgl2"]) {
+      for (const mode of ["unique", "dtx"]) await checkScene(browser, mode, backend);
+      const [original, batched] = drawResults.slice(-2);
+      assert.ok(original.meanDraws > rowCount);
+      assert.ok(
+        batched.meanDraws < original.meanDraws * 0.5,
+        "DTX 未达到独立网格对照一半以下的提交次数",
+      );
+    }
+  }
+  if (
+    !checkDtx &&
+    !checkWorker &&
+    !pipelineTest &&
+    !checkBlocks &&
+    !process.argv.includes("--draws-only")
+  ) {
     for (const mode of ["normal", "fallback"]) {
       for (const backend of ["webgpu", "webgl2"]) await checkScene(browser, mode, backend);
     }

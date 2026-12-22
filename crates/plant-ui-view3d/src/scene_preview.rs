@@ -70,6 +70,7 @@ impl PreviewBudget {
 pub(super) struct Layer {
     requested: Option<RefU64>,
     current: Option<RefU64>,
+    pub(super) framed: bool,
     bounds: Option<[f64; 6]>,
     pending: VecDeque<Piece>,
     roots: Vec<Entity>,
@@ -77,6 +78,7 @@ pub(super) struct Layer {
 }
 impl Layer {
     pub(super) fn clear(&mut self) {
+        self.framed = false;
         self.requested = None;
         self.pending.clear();
         self.bounds = None;
@@ -135,6 +137,7 @@ pub(super) fn display(
             commands.entity(root).try_despawn();
         }
         layer.current = layer.requested;
+        layer.framed = false;
         if let Some([x, y, z, u, v, w]) = layer.bounds
             && let Some((min, max)) = scene_bounds_from_mm(
                 [x as f32, y as f32, z as f32],
@@ -143,6 +146,7 @@ pub(super) fn display(
             && let Ok((mut transform, mut projection)) = camera.single_mut()
         {
             frame_initial_scene_bounds(min, max, &mut orbit, &mut transform, &mut projection);
+            layer.framed = true;
         }
     }
     if layer.pending.is_empty() {
