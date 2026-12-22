@@ -62,7 +62,7 @@ pub mod scene_hints;
 pub mod scene_decode;
 mod mesh_lod;
 mod mesh_lod_decode;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 mod webgl_order;
 pub mod model_lines;
 pub use model_lines::ModelLinesOp;
@@ -372,7 +372,7 @@ impl Plugin for View3dPlugin {
             .clone();
         scene_upload::install(app);
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", test))]
             webgl_order::install(render_app);
             render_app.insert_resource(pipelines_pending).add_systems(
                 Render,
