@@ -25,6 +25,7 @@ fn staged_objects_fall_back_individually_and_only_modified_masks_upload() {
             sources: vec![a, b],
             active: vec![0; 2],
             next: vec![0; 2],
+            in_view: false,
             ready: false,
         },))
         .id();
@@ -47,7 +48,7 @@ fn staged_objects_fall_back_individually_and_only_modified_masks_upload() {
     };
     app.insert_resource(Cache {
         pages: HashSet::from([page]),
-        slots: HashMap::from([(a, (page, 0)), (b, (page, 1))]),
+        slots: [(a, (page, 0)), (b, (page, 1))].into_iter().collect(),
         ..default()
     })
     .init_resource::<Updates>()
@@ -69,6 +70,17 @@ fn staged_objects_fall_back_individually_and_only_modified_masks_upload() {
         .insert(list(vec![a, b, page]));
     app.update();
     assert!(app.world().resource::<Updates>().masks.is_empty());
+    // 相机移出再移回时不能沿用上一帧的页标记，页也可以排在原件之前。
+    app.world_mut().entity_mut(camera).insert(list(vec![a, b]));
+    app.update();
+    assert_eq!(read(&app), [a, b]);
+    assert_eq!(app.world().get::<Page>(page).unwrap().active, [0, 0]);
+    app.world_mut()
+        .entity_mut(camera)
+        .insert(list(vec![page, b, a]));
+    app.update();
+    assert_eq!(read(&app), [page]);
+    assert_eq!(app.world().get::<Page>(page).unwrap().active, [255, 255]);
     app.world_mut().entity_mut(a).insert(RenderLayers::layer(0));
     app.world_mut()
         .entity_mut(camera)
