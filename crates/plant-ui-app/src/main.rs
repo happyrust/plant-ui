@@ -725,7 +725,12 @@ fn setup_ui_camera(mut commands: Commands, mut egui: ResMut<EguiGlobalSettings>)
             .run_write_keyboard_input_messages_system = false;
     }
     // egui 自己按羽化做边缘抗锯齿；界面相机再开 MSAA 只是把整窗多算几遍（空闲时 GPU 大头就在这）。
-    commands.spawn((Camera2d, bevy::render::view::Msaa::Off, PrimaryEguiContext));
+    commands.spawn((
+        Camera2d,
+        bevy::camera::visibility::RenderLayers::none(),
+        bevy::render::view::Msaa::Off,
+        PrimaryEguiContext,
+    ));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
