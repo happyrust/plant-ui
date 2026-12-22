@@ -8,7 +8,6 @@ use bevy::{
 
 pub(super) const ADDRESS: MeshVertexAttribute =
     MeshVertexAttribute::new("DtxAddress", 1_500_821_155, VertexFormat::Uint32);
-const TEXELS: usize = 1024;
 // 连续三角列表可直接使用顶点地址，非连续索引保留 u16 索引缓冲。
 const PAGE_VERTICES: usize = u16::MAX as usize;
 const LINEAR_VERTICES: usize = 384 * 1024;
@@ -21,9 +20,15 @@ const PAGE_INDICES: usize = 384 * 1024;
 const PAGE_OBJECTS: usize = 2048;
 const MAX_VERTICES: usize = PAGE_VERTICES;
 // 容量按原始 f32 坐标与法线、索引、变换和显隐表的字节数计，溢出部分继续绘制原件。
-const MATERIAL_TEXELS: usize = 7;
-const OBJECT_BYTES: usize = MATERIAL_TEXELS * 16 + 1;
+const OBJECT_BYTES: usize = TRANSFORM_BYTES + 1;
 const MAX_COPIES: usize = 8192;
+pub(super) struct PackedPage {
+    pub mesh: Mesh,
+    pub geometry: Vec<u8>,
+    pub transforms: Vec<u8>,
+    pub sources: Vec<Entity>,
+}
+
 pub(super) struct Part {
     pub(super) entity: Entity,
     pub(super) mesh: AssetId<Mesh>,
@@ -114,29 +119,6 @@ fn put<const N: usize>(dst: &mut Vec<u8>, value: [f32; N]) {
         dst.extend_from_slice(&v.to_ne_bytes());
     }
 }
-fn texture(width: usize, format: TextureFormat, mut bytes: Vec<u8>) -> Image {
-    let stride = width
-        * if format == TextureFormat::Rgba32Float {
-            16
-        } else {
-            1
-        };
-    let height = bytes.len().div_ceil(stride);
-    bytes.resize(stride * height, 0);
-    let mut image = Image::new(
-        Extent3d {
-            width: width as u32,
-            height: height as u32,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        bytes,
-        format,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.sampler = bevy::image::ImageSampler::nearest();
-    image
-}
 impl PageBuilder {
     fn fits(&self, part: &Part) -> bool {
         self.sources.len() < PAGE_OBJECTS
@@ -149,17 +131,13 @@ impl PageBuilder {
                 }
             && self.indices.len() + part.indices <= PAGE_INDICES
     }
-    // 与 Bevy 实际的四个上传资产一一对应，整张网格只记一次。
-    pub(super) fn asset_bytes(&self) -> [usize; 4] {
-        [
-            self.geometry.len().next_multiple_of(TEXELS * 16),
-            self.transforms.len(),
+    pub(super) fn layout(&self, storage: Storage) -> PageLayout {
+        PageLayout::new(
+            storage,
+            self.geometry.len(),
             self.sources.len(),
             self.addresses.len() * 4 + self.indices.len() * 2,
-        ]
-    }
-    pub(super) fn bytes(&self) -> usize {
-        self.asset_bytes().into_iter().sum()
+        )
     }
     pub(super) fn push(&mut self, part: &Part, mesh: &Mesh) -> bool {
         if !self.fits(part) {
@@ -258,15 +236,12 @@ impl PageBuilder {
             self.indices.len()
         }) / 3
     }
-    pub(super) fn admitted(&self, used: usize) -> bool {
-        self.sources.len() >= MIN_OBJECTS && self.bytes() <= MAX_BYTES.saturating_sub(used)
+    pub(super) fn admitted(&self, layout: PageLayout, used: usize) -> bool {
+        self.sources.len() >= MIN_OBJECTS && layout.bytes() <= MAX_BYTES.saturating_sub(used)
     }
 
-    pub(super) fn finish(
-        self,
-        material: &SglLookMaterial,
-        images: &mut Assets<Image>,
-    ) -> (Mesh, DtxMaterial, Vec<Entity>) {
+    pub(super) fn finish(self) -> PackedPage {
+        debug_assert_eq!(self.transforms.len(), self.sources.len() * TRANSFORM_BYTES);
         let mut mesh = Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::RENDER_WORLD,
@@ -276,22 +251,12 @@ impl PageBuilder {
             mesh.insert_indices(Indices::U16(self.indices));
         }
         mesh.final_aabb = Some(Aabb::from_min_max(self.lo, self.hi).into());
-        let mat = DtxMaterial {
-            params: material.params,
-            env: material.env.clone(),
-            geometry: images.add(texture(TEXELS, TextureFormat::Rgba32Float, self.geometry)),
-            objects: images.add(texture(
-                MATERIAL_TEXELS,
-                TextureFormat::Rgba32Float,
-                self.transforms,
-            )),
-            mask: images.add(texture(
-                self.sources.len(),
-                TextureFormat::R8Unorm,
-                vec![0; self.sources.len()],
-            )),
-        };
-        (mesh, mat, self.sources)
+        PackedPage {
+            mesh,
+            geometry: self.geometry,
+            transforms: self.transforms,
+            sources: self.sources,
+        }
     }
 }
 
@@ -524,7 +489,7 @@ mod tests {
         let mut mesh = cube();
         let mut source = part(id, &mesh, GlobalTransform::IDENTITY);
         assert!(page.push(&source, &mesh));
-        let before = page.bytes();
+        let before = page.layout(Storage::Texture).bytes();
         for scale in [Vec3::ZERO, Vec3::new(-1., 1., 1.), Vec3::splat(f32::NAN)] {
             source.world = GlobalTransform::from_scale(scale);
             assert!(!page.push(&source, &mesh));
@@ -533,7 +498,7 @@ mod tests {
         mesh.insert_indices(Indices::U32(vec![0, 1, 24]));
         source.indices = 3;
         assert!(!page.push(&source, &mesh));
-        assert_eq!(page.bytes(), before);
+        assert_eq!(page.layout(Storage::Texture).bytes(), before);
         assert_eq!(page.sources, [id]);
         mesh.remove_attribute(Mesh::ATTRIBUTE_NORMAL);
         assert!(Source::read(&mesh).is_none());
@@ -564,16 +529,20 @@ mod tests {
         let mesh = cube();
         let mut builder = PageBuilder::default();
         for _ in 0..MIN_OBJECTS {
-            assert!(!builder.admitted(0));
+            assert!(!builder.admitted(builder.layout(Storage::Texture), 0));
             assert!(builder.push(
                 &part(w.spawn_empty().id(), &mesh, GlobalTransform::IDENTITY),
                 &mesh
             ));
         }
-        let expected = TEXELS * 16 + MIN_OBJECTS * (OBJECT_BYTES + 24 * 4 + 36 * 2);
-        assert_eq!(builder.bytes(), expected);
-        assert!(builder.admitted(MAX_BYTES - expected));
-        assert!(!builder.admitted(MAX_BYTES - expected + 1));
+        let expected = TEXTURE_WIDTH * 16 + MIN_OBJECTS * (OBJECT_BYTES + 24 * 4 + 36 * 2);
+        assert_eq!(builder.layout(Storage::Texture).bytes(), expected);
+        assert!(builder.admitted(builder.layout(Storage::Texture), MAX_BYTES - expected));
+        assert!(!builder.admitted(builder.layout(Storage::Texture), MAX_BYTES - expected + 1));
         assert_eq!(builder.triangles(), MIN_OBJECTS * 12);
+        let page = builder.finish();
+        assert_eq!(page.geometry.len(), 24 * VERTEX_BYTES);
+        assert_eq!(page.transforms.len(), MIN_OBJECTS * TRANSFORM_BYTES);
+        assert_eq!(page.sources.len(), MIN_OBJECTS);
     }
 }

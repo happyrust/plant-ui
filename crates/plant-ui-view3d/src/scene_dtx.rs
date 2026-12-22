@@ -5,7 +5,11 @@ use bevy::ecs::system::SystemParam;
 #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
 mod buffer;
 mod geometry;
+mod storage;
 use geometry::{ADDRESS, PageBuilder, Part, plan};
+use storage::{
+    PageAssets, PageLayout, PageMaterial, PageResources, Storage, TEXTURE_WIDTH, TRANSFORM_BYTES,
+};
 
 use crate::e3d_look::material::SglLookParams;
 use bevy::{
@@ -85,14 +89,14 @@ struct Ready(Arc<Mutex<HashMap<Entity, Receipt>>>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Receipt {
-    Images,
+    Uploaded,
     Pipelines,
 }
 
 #[derive(Clone)]
 struct Pending {
     entity: Entity,
-    images: [AssetId<Image>; 3],
+    resources: PageResources,
     uploaded: bool,
 }
 
@@ -100,7 +104,7 @@ struct Pending {
 #[derive(Resource, Clone, Default, ExtractResource)]
 #[extract_app(RenderApp)]
 struct Updates {
-    masks: Vec<(AssetId<Image>, Vec<u8>)>,
+    masks: Vec<(PageResources, Vec<u8>)>,
     pending: Vec<Pending>,
     normal_prepass: bool,
 }
@@ -108,7 +112,7 @@ struct Updates {
 #[derive(Component)]
 pub(super) struct Page {
     material: AssetId<SglLookMaterial>,
-    images: [AssetId<Image>; 3],
+    resources: PageResources,
     uploaded: bool,
     sources: Vec<Entity>,
     active: Vec<u8>,
@@ -126,7 +130,7 @@ impl Page {
     }
 
     fn receive(&mut self, receipt: Receipt) -> bool {
-        if self.ready || (receipt == Receipt::Images && self.uploaded) {
+        if self.ready || (receipt == Receipt::Uploaded && self.uploaded) {
             return false;
         }
         self.uploaded = true;
@@ -143,7 +147,7 @@ struct Threshold(usize);
 struct StagedPage {
     entity: Entity,
     mesh: Handle<Mesh>,
-    material: Handle<DtxMaterial>,
+    material: PageMaterial,
 }
 
 #[derive(Resource, Default)]
@@ -245,7 +249,8 @@ fn write_masks(
     images: Res<RenderAssets<GpuImage>>,
     queue: Res<RenderQueue>,
 ) {
-    for (id, mask) in &updates.masks {
+    for (resources, mask) in &updates.masks {
+        let PageResources::Texture([_, _, id]) = resources;
         if let Some(gpu) = images.get(*id) {
             queue.write_texture(
                 gpu.texture.as_image_copy(),
@@ -275,7 +280,8 @@ fn confirm(
     }
     let mut ready = ready.0.lock().unwrap_or_else(|e| e.into_inner());
     for waiting in &updates.pending {
-        if !waiting.uploaded && !waiting.images.iter().all(|id| images.get(*id).is_some()) {
+        let PageResources::Texture(ids) = waiting.resources;
+        if !waiting.uploaded && !ids.iter().all(|id| images.get(*id).is_some()) {
             continue;
         }
         let id = waiting.entity;
@@ -292,7 +298,7 @@ fn confirm(
             ready.insert(id, Receipt::Pipelines);
         } else if !waiting.uploaded {
             // 纹理上传可能晚于空闲停画。只在上传完成时唤醒一次，让相机为该页创建管线。
-            ready.entry(id).or_insert(Receipt::Images);
+            ready.entry(id).or_insert(Receipt::Uploaded);
         }
     }
 }
@@ -361,13 +367,6 @@ impl Changes<'_, '_> {
 
         (source_changed, appended, retired)
     }
-}
-
-#[derive(SystemParam)]
-struct PageAssets<'w> {
-    materials: ResMut<'w, Assets<DtxMaterial>>,
-    images: ResMut<'w, Assets<Image>>,
-    budget: Option<Res<'w, bevy::render::render_asset::RenderAssetBytesPerFrame>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -467,8 +466,9 @@ fn prepare(
                 builder.push(&part, mesh);
             }
         }
-        let bytes = builder.bytes();
-        if !builder.admitted(cache.bytes) {
+        let layout = builder.layout(Storage::Texture);
+        let bytes = layout.bytes();
+        if !builder.admitted(layout, cache.bytes) {
             if start.elapsed() >= Duration::from_millis(4) {
                 break;
             }
@@ -476,11 +476,17 @@ fn prepare(
         }
         cache.bytes += bytes;
         if let Some(limit) = assets.budget.as_ref().and_then(|b| b.max_bytes) {
-            cache.oversized += builder.asset_bytes().iter().filter(|&&n| n > limit).count();
+            cache.oversized += layout.oversized(limit);
         }
         uploaded += bytes;
         cache.triangles += builder.triangles();
-        let (mesh, material, sources) = builder.finish(mat, &mut assets.images);
+        let geometry::PackedPage {
+            mesh,
+            geometry,
+            transforms,
+            sources,
+        } = builder.finish();
+        let (material, resources) = assets.create(mat, geometry, transforms, sources.len());
         let count = sources.len();
         let entity = commands.spawn_empty().id();
         for (row, &source) in sources.iter().enumerate() {
@@ -488,11 +494,7 @@ fn prepare(
         }
         let page = Page {
             material: id,
-            images: [
-                material.geometry.id(),
-                material.objects.id(),
-                material.mask.id(),
-            ],
+            resources,
             uploaded: false,
             sources,
             active: vec![0; count],
@@ -503,7 +505,7 @@ fn prepare(
         cache.staged.push(StagedPage {
             entity,
             mesh: meshes.add(mesh),
-            material: assets.materials.add(material),
+            material,
         });
         cache.pages.insert(entity);
         if uploaded >= 6 * 1024 * 1024 || start.elapsed() >= Duration::from_millis(5) {
@@ -515,9 +517,10 @@ fn prepare(
             if !uploads.prepared(stage.mesh.id()) {
                 return true;
             }
-            commands.entity(stage.entity).insert((
+            let mut entity = commands.entity(stage.entity);
+            stage.material.attach(&mut entity);
+            entity.insert((
                 Mesh3d(stage.mesh.clone()),
-                MeshMaterial3d(stage.material.clone()),
                 Transform::IDENTITY,
                 Visibility::Visible,
                 // 预热阶段整张掩码为零，视野外的页也能完成特化。
@@ -655,7 +658,7 @@ fn filter_draws(
                 } else {
                     updates.pending.push(Pending {
                         entity,
-                        images: page.images,
+                        resources: page.resources,
                         uploaded: page.uploaded,
                     });
                 }
@@ -713,7 +716,7 @@ fn filter_draws(
         }
         for mut page in &mut pages {
             if page.active != page.next {
-                updates.masks.push((page.images[2], page.next.clone()));
+                updates.masks.push((page.resources, page.next.clone()));
                 let page = &mut *page;
                 std::mem::swap(&mut page.active, &mut page.next);
             }

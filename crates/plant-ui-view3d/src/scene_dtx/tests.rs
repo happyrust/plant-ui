@@ -19,7 +19,7 @@ fn staged_objects_fall_back_individually_and_only_modified_masks_upload() {
         .world_mut()
         .spawn((Page {
             material: mat.0.id(),
-            images: [AssetId::default(); 3],
+            resources: PageResources::Texture([AssetId::default(); 3]),
             uploaded: false,
             sources: vec![a, b],
             active: vec![0; 2],
@@ -208,7 +208,7 @@ fn append_keeps_ready_pages_and_upload_wakes_idle_camera() {
     assert_eq!(app.world().get::<Mesh3d>(page).unwrap().0.id(), mesh_id);
     assert!(app.world().resource::<Cache>().staged.is_empty());
     assert!(app.world().get::<NoFrustumCulling>(page).is_some());
-    deliver(&mut app, page, Receipt::Images);
+    deliver(&mut app, page, Receipt::Uploaded);
     assert!(
         app.world()
             .resource::<scene_batches::SpatialBatches>()
@@ -219,7 +219,7 @@ fn append_keeps_ready_pages_and_upload_wakes_idle_camera() {
     for _ in 0..16 {
         app.update();
     }
-    deliver(&mut app, page, Receipt::Images);
+    deliver(&mut app, page, Receipt::Uploaded);
     assert!(
         !app.world()
             .resource::<scene_batches::SpatialBatches>()
