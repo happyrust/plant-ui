@@ -1,4 +1,4 @@
-// node scripts/web-scene-check.mjs [--dtx | --dtx-compact | --draws | --blocks | --pipeline | --worker | --adaptive | --upload | --camera]，依赖 Chrome、playwright-core 和双后端发布包。
+// node scripts/web-scene-check.mjs [--motion-quality | --dtx | --dtx-compact | --draws | --blocks | --pipeline | --worker | --adaptive | --upload | --camera]，依赖 Chrome、playwright-core 和双后端发布包。
 // 只启动回环服务器，使用本地模拟数据。要求测试机能够提供 WebGPU 和 WebGL 2.0。
 import { strict as assert } from "node:assert";
 import { createServer } from "node:http";
@@ -151,8 +151,9 @@ if (process.argv.includes("--mixed-mesh") && !process.argv.includes("--adaptive"
   throw new Error("混合样例需要 --adaptive");
 }
 // 工程件故意置于末尾。请求日志验证它们能前移，最后的回执仍须覆盖全部网格。
+const checkQuality = process.argv.includes("--motion-quality");
 const checkSparse = process.argv.includes("--dtx-compact");
-const checkDtx = process.argv.includes("--dtx") || checkSparse;
+const checkDtx = process.argv.includes("--dtx") || checkSparse || checkQuality;
 if (
   checkDtx &&
   [
@@ -263,9 +264,23 @@ function tessellatedCube(n) {
 let largeMesh;
 const tinyMesh = cuboid(1);
 const testMesh = cuboid(95);
-const rowCount = 256;
+// 8192 件可由同一网格实例化。四分之一为必须保留的微小管段。
+const rowCount = checkQuality ? 8192 : 256;
 const shapes = (repeated) =>
   Array.from({ length: rowCount }, (_, i) => {
+    if (checkQuality) {
+      const x = ((i % 128) - 64) * 500;
+      const y = (Math.floor(i / 128) - 32) * 500;
+      const size = i % 4 === 1 ? 2 : 0.001;
+      const h = size * 95;
+      return {
+        ...tube, refno: "7_" + (i + 5100), owner: "7_11", tube: null,
+        generic: i % 4 === 0 ? "PIPE" : "BOX",
+        world_trans: transform([x, y, 0], [size, size, size]),
+        world_aabb: { mins: [x - h, y - h, -h], maxs: [x + h, y + h, h] },
+        insts: [{ geo_hash: "geoShared", is_tubi: false, is_invalid_tubi: false }],
+      };
+    }
     const x = 200 + (i % 16) * 500,
       y = 200 + Math.floor(i / 16) * 500;
     return {
@@ -682,6 +697,62 @@ function observeDtx(scenario) {
   };
 }
 
+async function verifyMotion(page, quality, dtx, mode, backend) {
+  const waitFor = async (predicate, message) => {
+    const deadline = Date.now() + 8000;
+    while (!predicate() && Date.now() < deadline) await page.waitForTimeout(40);
+    assert.ok(predicate(), message);
+  };
+  const rounds = [];
+  for (const button of ["right", "middle"]) {
+    const begin = quality.length;
+    await page.mouse.move(696, 412);
+    await page.mouse.down({ button });
+    try {
+      for (let i = 0; i < 170; i++) {
+        await page.mouse.move(696 + 32 * Math.sin(i / 6), 412 + 14 * Math.cos(i / 5));
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => done())));
+        if (quality.slice(begin).some((q) => q.event === "window")) break;
+      }
+    } finally {
+      await page.mouse.up({ button });
+    }
+    const slice = () => quality.slice(begin);
+    await waitFor(() => slice().some((q) => q.event === "restored"), "停手后没有恢复回执");
+    const movement = slice().find((q) => q.event === "window");
+    assert.ok(movement, "没有活动三维帧窗口");
+    assert.equal(movement.level, 1);
+    assert.ok(movement.hidden > 0 && movement.hidden <= rowCount / 2, "工程件或大构件被误裁");
+    assert.equal(movement.hidden_triangles, movement.hidden * 12);
+    assert.ok(movement.frames >= 6);
+    const after = slice().findLast((q) => q.event === "restored");
+    assert.equal(after.level, 0);
+    assert.equal(after.objects, rowCount);
+    assert.equal(after.triangles, rowCount * 12);
+    rounds.push({ button, hidden: movement.hidden, ms: after.ms });
+  }
+  const start = quality.length;
+  await page.mouse.move(695, 420);
+  for (const delta of [-60, -60, 60, 60]) {
+    await page.mouse.wheel(0, delta);
+    await page.waitForTimeout(55);
+  }
+  await page.mouse.move(540, 135);
+  await waitFor(() => quality.slice(start).some((q) => q.event === "restored"), "滚轮后没有恢复");
+  const restored = quality.slice(start).findLast((q) => q.event === "restored");
+  assert.equal(restored.objects, rowCount);
+  assert.equal(restored.triangles, rowCount * 12);
+  assert.equal(dtx.filter((v) => v.event === "reset").length, 0);
+  if (mode === "dtx") {
+    assert.ok(dtx.some((v) => v.event === "draw" && v.replaced < rowCount && v.replaced > 0));
+    // 悬停时该构件使用原件绘制，移出后再核对所有行恢复。
+    await waitFor(() => dtx.findLast((v) => v.event === "draw")?.replaced === rowCount,
+      "移出鼠标后代理没有恢复全部行");
+    assert.equal(dtx.findLast((v) => v.event === "draw").visible_triangles, rowCount * 12);
+  }
+  return { rounds, backend, restored: true };
+}
+
 async function checkScene(browser, mode, backend, storage = "default") {
   scenario = mode;
   requests.length = 0;
@@ -689,6 +760,7 @@ async function checkScene(browser, mode, backend, storage = "default") {
   if (isPipeline()) generated ??= pipelineFixture();
   const streams = [];
   const dtx = [];
+  const quality = [];
   loadedBeforeLast = false;
   seen = [];
   const page = await browser.newPage({ viewport: { width: 1300, height: 810 } });
@@ -711,6 +783,10 @@ async function checkScene(browser, mode, backend, storage = "default") {
       (s.includes("[scene]") || s.includes("plant-stream") || s.includes("plant-load"))
     )
       console.error(s.slice(0, 500));
+    if (s.startsWith("[plant-quality]")) {
+      quality.push(JSON.parse(s.slice(s.indexOf("{"))));
+      if (process.env.PLANT_SCENE_DEBUG) console.error(s);
+    }
     if (s.startsWith("[plant-batch]")) {
       dtx.push(JSON.parse(s.slice(s.indexOf("{"))));
       if (process.env.PLANT_SCENE_DEBUG) console.error(s);
@@ -825,7 +901,11 @@ async function checkScene(browser, mode, backend, storage = "default") {
         };
       }, mode);
     }
-    const flags = checkDtx
+    const flags = checkQuality
+      ? "scene_stream=0&scene_batch=0&scene_cull=auto&scene_target_fps=45&scene_quality_max=1" +
+        "&scene_dtx=" + Number(mode === "dtx") +
+        (storage === "buffer" ? "&scene_dtx_buffer=1" : "")
+      : checkDtx
       ? "scene_stream=0&scene_cull=0&scene_batch=0&scene_dtx=" +
         Number(mode === "dtx") +
         (storage === "default" ? "" : "&scene_dtx_buffer=1") +
@@ -1202,7 +1282,7 @@ async function checkScene(browser, mode, backend, storage = "default") {
     if (isDrawTest()) {
       assert.ok(!seen.includes("/api/v1/scene/manifest"));
       assert.equal(reports[0]?.instances_created, isBlockTest() ? blockCount : rowCount);
-      assert.equal(reports[0]?.completed_assets, isBlockTest() || mode === "repeat" ? 1 : rowCount);
+      assert.equal(reports[0]?.completed_assets, isBlockTest() || mode === "repeat" || checkQuality ? 1 : rowCount);
       if (checkDtx && mode === "dtx") {
         const deadline = Date.now() + 15000;
         while (
@@ -1284,6 +1364,13 @@ async function checkScene(browser, mode, backend, storage = "default") {
             assert.equal(probe.indexWrites + probe.compactDraws, 0);
           }
         }
+      }
+      if (checkQuality) {
+        await page.waitForTimeout(750);
+        const info = await verifyMotion(page, quality, dtx, mode, backend);
+        assert.deepEqual(failures, []);
+        console.log(JSON.stringify({ backend, mode, storage, ...info }));
+        return;
       }
       await page.mouse.move(760, 425);
       await page.mouse.down({ button: "right" });
@@ -1476,7 +1563,13 @@ try {
       for (const mode of ["scalar", "blocks"]) await checkScene(browser, mode, backend);
     }
   }
-  if (checkDtx) {
+  if (checkQuality) {
+    for (const backend of ["webgpu", "webgl2"]) {
+      await checkScene(browser, "repeat", backend);
+      await checkScene(browser, "dtx", backend);
+      await checkScene(browser, "dtx", backend, "buffer");
+    }
+  } else if (checkDtx) {
     for (const backend of ["webgpu", "webgl2"]) {
       await checkScene(browser, "unique", backend, "buffer");
       const original = drawResults.at(-1);
