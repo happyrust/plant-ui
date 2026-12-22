@@ -35,6 +35,7 @@ const MIN_SAVED_TRIANGLES: usize = 512;
 pub(super) struct Rows {
     indices: Option<Arc<[u16]>>,
     selection: Option<Arc<SelectionPlan>>,
+    trimmed: bool,
 }
 
 impl Rows {
@@ -55,6 +56,7 @@ impl Rows {
         Some(Self {
             indices,
             selection: None,
+            trimmed: false,
         })
     }
 }
@@ -79,8 +81,8 @@ impl SelectionPlan {
             if active != 0 {
                 start.get_or_insert(offset);
                 count += triangles * 3;
-                // 至少裁去三分之一，避免在全景和近景为少量隐藏行重写索引。
-                if count as usize > total * 2 {
+                // 可见量超过半页时保留原掩码，避免为密集页重写索引。
+                if count as usize * 2 > total * 3 {
                     return None;
                 }
             } else if let Some(first) = start.take() {
@@ -103,6 +105,39 @@ impl SelectionPlan {
             count,
             total,
             source,
+        })
+    }
+
+    // 稠密页保留中间的隐藏行交给原掩码，只有首尾完整的隐藏三角形可以省掉。
+    fn trimmed(
+        rows: &[u32],
+        mask: &[u8],
+        total: usize,
+        source: Option<Arc<[u16]>>,
+    ) -> Option<Self> {
+        if mask.len() != rows.len()
+            || total < MIN_SAVED_TRIANGLES
+            || (mask.first() != Some(&0) && mask.last() != Some(&0))
+        {
+            return None;
+        }
+        let first = mask.iter().position(|&x| x != 0)?;
+        let end = mask.iter().rposition(|&x| x != 0)? + 1;
+        let prefix = rows[..first].iter().sum::<u32>() as usize;
+        let suffix = rows[end..].iter().sum::<u32>() as usize;
+        let saved = prefix + suffix;
+        if saved < MIN_SAVED_TRIANGLES
+            || saved >= total
+            || source.as_ref().is_some_and(|v| v.len() != total * 3)
+        {
+            return None;
+        }
+        let span = (prefix * 3) as u32..((total - suffix) * 3) as u32;
+        Some(Self {
+            count: span.len() as u32,
+            total,
+            source,
+            spans: std::iter::once(span).collect(),
         })
     }
 
@@ -178,12 +213,16 @@ pub(super) struct Frame {
     plans: Vec<(MainEntity, Arc<SelectionPlan>)>,
     available: usize,
     camera: Option<MainEntity>,
+    pub(super) trim: bool,
+    pub(super) feedback: Option<(u64, u64)>,
 }
 
 impl Frame {
     pub(super) fn reset(&mut self, used: usize) {
         self.plans.clear();
         self.camera = None;
+        self.trim = false;
+        self.feedback = None;
         self.available = if used == 0 {
             0
         } else {
@@ -192,6 +231,8 @@ impl Frame {
     }
 
     pub(super) fn begin_view(&mut self, camera: Entity) {
+        self.feedback = None;
+        self.trim = false;
         self.plans.clear();
         self.camera = Some(camera.into());
     }
@@ -206,13 +247,25 @@ impl Frame {
         let Some(rows) = &mut page.compact else {
             return;
         };
-        if page.active != page.next {
+        if page.active != page.next || rows.trimmed != self.trim {
+            rows.trimmed = self.trim;
             rows.selection = SelectionPlan::select(
                 &page.row_triangles,
                 &page.next,
                 page.triangles,
                 rows.indices.clone(),
             )
+            .or_else(|| {
+                if !self.trim {
+                    return None;
+                }
+                SelectionPlan::trimmed(
+                    &page.row_triangles,
+                    &page.next,
+                    page.triangles,
+                    rows.indices.clone(),
+                )
+            })
             .map(Arc::new);
         }
         if let Some(plan) = &rows.selection {
@@ -244,6 +297,12 @@ pub(super) fn install(render: &mut SubApp) {
         .add_render_command::<Opaque3d, Main>()
         .add_render_command::<Opaque3dPrepass, Depth>()
         .add_systems(Render, route.in_set(RenderSystems::PrepareMeshes))
+        .add_systems(
+            Render,
+            report_draws
+                .after(render_system)
+                .in_set(RenderSystems::Render),
+        )
         .add_systems(
             Render,
             upload.before(render_system).in_set(RenderSystems::Render),
@@ -295,6 +354,7 @@ fn route(
 #[derive(Resource, Default)]
 struct GpuIndices {
     draws: HashMap<MainEntity, Prepared>,
+    saved: AtomicU64,
     scratch: Vec<[u8; 4]>,
     buffer: Option<Buffer>,
     previous: HashMap<MainEntity, Prepared>,
@@ -428,6 +488,7 @@ fn upload(
 ) {
     let frame = &updates.compact;
     let GpuIndices {
+        saved: saved_count,
         draws,
         previous,
         buffer,
@@ -435,6 +496,7 @@ fn upload(
         slots,
         scratch,
     } = &mut *indices;
+    saved_count.store(0, Ordering::Relaxed);
     *camera = frame.camera;
     std::mem::swap(draws, previous);
     draws.clear();
@@ -511,6 +573,20 @@ fn upload(
     }
 }
 
+fn report_draws(
+    updates: Res<Updates>,
+    indices: Res<GpuIndices>,
+    feedback: Option<Res<motion_quality::DrawFeedback>>,
+) {
+    if let Some(feedback) = feedback
+        && let Some((epoch, gross)) = updates.compact.feedback
+    {
+        feedback.publish(
+            epoch,
+            gross.saturating_sub(indices.saved.load(Ordering::Acquire)),
+        );
+    }
+}
 struct DrawVisible;
 
 impl<P: PhaseItem> RenderCommand<P> for DrawVisible {
@@ -591,6 +667,12 @@ impl<P: PhaseItem> RenderCommand<P> for DrawVisible {
                 );
             }
         }
+        if TypeId::of::<P>() == TypeId::of::<Opaque3d>() {
+            indices.saved.fetch_add(
+                (draw.plan.total - draw.plan.count as usize / 3) as u64,
+                Ordering::Relaxed,
+            );
+        }
         RenderCommandResult::Success
     }
 }
@@ -620,10 +702,43 @@ mod tests {
         assert!(SelectionPlan::select(&ROWS, &[255], 4349, None).is_none());
         assert!(SelectionPlan::select(&ROWS, &mask(1), 4000, None).is_none());
         assert!(plan(1, Some(Arc::from([0u16, 1, 2]))).is_none());
-        let single = plan(0b001110, None).unwrap();
+        assert!(plan(0b001110, None).is_none());
+        let single = plan(0b000110, None).unwrap();
         assert_eq!(single.bytes(), 0);
         assert_eq!(single.spans.len(), 1);
-        assert_eq!(single.spans[0], 1539..8067);
+        assert_eq!(single.spans[0], 1539..5502);
+    }
+
+    #[test]
+    fn trimmed_dense_pages_preserve_masked_holes_and_need_no_index_upload() {
+        let rows = [512, 900, 150, 1250, 500];
+        for src in [None, Some(Arc::from(vec![0u16; 3312 * 3]))] {
+            let dense = SelectionPlan::trimmed(&rows, &[0, 255, 0, 255, 0], 3312, src).unwrap();
+            assert_eq!(dense.spans.len(), 1);
+            assert_eq!(dense.spans[0], 1536..8436);
+            assert_eq!(dense.count, 6900);
+            assert_eq!(dense.bytes(), 0);
+        }
+        for mask in [[0; 5], [255; 5], [255, 0, 255, 255, 0]] {
+            assert!(SelectionPlan::trimmed(&rows, &mask, 3312, None).is_none());
+        }
+    }
+
+    #[test]
+    fn sparse_threshold_is_measured_by_triangles() {
+        let select = |rows: &[u32]| {
+            SelectionPlan::select(
+                rows,
+                &[255, 0, 255],
+                rows.iter().sum::<u32>() as usize,
+                None,
+            )
+        };
+        let exact = select(&[256, 512, 256]).unwrap();
+        assert_eq!(exact.count, 512 * 3);
+        assert_eq!(exact.spans, [0..768, 2304..3072]);
+        assert!(select(&[256, 512, 257]).is_none());
+        assert!(select(&[255, 511, 255]).is_none());
     }
 
     #[test]
@@ -680,7 +795,7 @@ mod tests {
 
     #[test]
     fn moved_or_newly_fragmented_pages_require_fresh_indices() {
-        let visible = Arc::new(plan(0b010101, None).unwrap());
+        let visible = Arc::new(plan(0b100101, None).unwrap());
         let old = Prepared {
             plan: visible.clone(),
             offset: 128,

@@ -285,7 +285,7 @@ pub(super) fn plan(
     }
     let mut list = Vec::new();
     let mut linear_by_id = HashMap::new();
-    for (entity, model, world, mesh, mat, masked) in parts.iter() {
+    for (entity, model, world, mesh, mat, masked, ..) in parts.iter() {
         let id = mesh.0.id();
         if assigned.contains_key(&entity)
             || model.line

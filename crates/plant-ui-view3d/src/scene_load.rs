@@ -52,7 +52,8 @@ impl LoadTracker {
             interaction_cull: scene_hints::enabled("scene_cull", false),
             block_cull: scene_hints::enabled("scene_blocks", true),
             static_batch: scene_hints::enabled("scene_batch", false)
-                && !scene_dtx::enabled(),
+                && !scene_dtx::enabled()
+                && scene_hints::value("scene_cull").as_deref() != Some("auto"),
             timing: scene_hints::enabled("load_timing", false),
 
             ..default()

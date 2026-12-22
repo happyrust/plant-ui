@@ -142,6 +142,7 @@ fn app_with_parts() -> (App, Handle<SglLookMaterial>) {
             threshold: MIN_OBJECTS,
             spatial: true,
             compact: true,
+            auto: false,
         })
         .init_resource::<Selection>()
         .init_resource::<Assets<Mesh>>()

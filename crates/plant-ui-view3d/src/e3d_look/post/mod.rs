@@ -217,6 +217,18 @@ impl SglLookPost {
         .with_background(e3d_background(false))
     }
 
+    // L3 直接合成单倍边线。L4 暂停普通边线，独立选中描边和法线预处理保持不变。
+    pub(crate) fn with_motion(mut self, level: u8, debug: SglLookDebugView) -> Self {
+        if debug == SglLookDebugView::Off && self.hlr_on() {
+            if level >= 4 {
+                self.toggles.x = 0;
+            } else if level == 3 && self.ao_scale() == 1 {
+                self.toggles.x = 2;
+            }
+        }
+        self
+    }
+
     /// 换上调试直出模式（[`SglLookDebugView::Off`] = 正常合成）。
     pub fn with_debug(mut self, view: SglLookDebugView) -> Self {
         self.debug = UVec4::new(view.index(), 0, 0, 0);
@@ -859,19 +871,24 @@ fn sgl_look(
             &[settings_offset],
             &textures.hlr.default_view,
         );
-        let declutter_bind_group = device.create_bind_group(
-            "sgl look declutter bind group",
-            &cache.get_bind_group_layout(&pipelines.declutter_layout),
-            &BindGroupEntries::sequential((settings_binding.clone(), &textures.hlr.default_view)),
-        );
-        draw_fullscreen(
-            &mut render_context,
-            "sgl look declutter",
-            declutter_pipeline,
-            &declutter_bind_group,
-            &[settings_offset],
-            &textures.declutter.default_view,
-        );
+        if settings.toggles.x == 1 {
+            let declutter_bind_group = device.create_bind_group(
+                "sgl look declutter bind group",
+                &cache.get_bind_group_layout(&pipelines.declutter_layout),
+                &BindGroupEntries::sequential((
+                    settings_binding.clone(),
+                    &textures.hlr.default_view,
+                )),
+            );
+            draw_fullscreen(
+                &mut render_context,
+                "sgl look declutter",
+                declutter_pipeline,
+                &declutter_bind_group,
+                &[settings_offset],
+                &textures.declutter.default_view,
+            );
+        }
     }
 
     // ④ 合成：source → destination，画背景、字节域合成与超采样平均（关着的通道由 toggles 在着色器里忽略，
@@ -883,7 +900,11 @@ fn sgl_look(
         &BindGroupEntries::sequential((
             settings_binding.clone(),
             post.source,
-            &textures.declutter.default_view,
+            if settings.toggles.x == 2 {
+                &textures.hlr.default_view
+            } else {
+                &textures.declutter.default_view
+            },
             &textures.ao_blurred.default_view,
             &textures.nd.default_view,
             &textures.hlr.default_view,

@@ -173,6 +173,7 @@ struct PageSettings {
     threshold: usize,
     spatial: bool,
     compact: bool,
+    auto: bool,
 }
 
 // Bevy 0.20 的网格特化会跳过缺少 RenderMesh 的实体。先上传资产，收到回执后
@@ -291,6 +292,7 @@ pub(super) fn install(app: &mut App) {
             },
             spatial: scene_hints::enabled("scene_dtx_spatial", true),
             compact,
+            auto: motion_quality::Settings::configured().is_some(),
         })
         .init_resource::<Cache>()
         .init_resource::<Updates>()
@@ -307,6 +309,7 @@ pub(super) fn install(app: &mut App) {
             PostUpdate,
             filter_draws
                 .after(scene_batches::filter_draws)
+                .before(motion_quality::finish)
                 .before(stats::collect_view_stats)
                 .before(scene_load::observe_visible),
         );
@@ -483,8 +486,9 @@ type Parts<'w, 's> = Query<
         &'static Mesh3d,
         &'static MeshMaterial3d<SglLookMaterial>,
         Has<RenderLayers>,
+        &'static ModelPickTarget,
+        Option<&'static bevy::camera::primitives::Aabb>,
     ),
-    With<ModelPickTarget>,
 >;
 
 type ChangedParts<'w, 's> = Query<
@@ -662,15 +666,30 @@ fn prepare(
     let mut uploaded = 0;
     while !suspend
         && !pending
-        && let Some(group) = cache.queue.pop_front()
+        && let Some(mut group) = cache.queue.pop_front()
     {
         let id = group[0].material;
         let Some(mat) = materials.get(id) else {
             continue;
         };
+        // 只改变已入选页内的顺序，保留页边界、共享几何及原件映射。
+        // 把小件放在连续前缀，密集页可只缩短 draw 范围，无需上传索引。
+        if settings.auto {
+            group.sort_by_cached_key(|p| {
+                let Ok((_, model, world, _, _, _, target, bounds)) = parts.get(p.entity) else {
+                    return u32::MAX;
+                };
+                if model.room_shell || scene_batches::protected(&target.noun) {
+                    return u32::MAX;
+                }
+                bounds
+                    .and_then(|b| scene_blocks::Sphere::from_bounds(b, world))
+                    .map_or(u32::MAX, |ball| ball.radius().to_bits())
+            });
+        }
         let mut builder = PageBuilder::default();
         let mut row_triangles = Vec::new();
-        let record_rows = settings.compact || view.load_tracker.timing;
+        let record_rows = settings.compact || view.load_tracker.timing || settings.auto;
         if record_rows {
             row_triangles.reserve_exact(group.len());
         }
@@ -845,9 +864,15 @@ impl DrawCounts {
     }
 }
 
+#[derive(SystemParam)]
+struct MotionView<'w> {
+    view: Option<Res<'w, View3d>>,
+    quality: Option<ResMut<'w, motion_quality::Quality>>,
+}
+
 fn filter_draws(
     cache: Res<Cache>,
-    view: Option<Res<View3d>>,
+    mut viewport: MotionView,
     mut last: Local<Option<DrawCounts>>,
     mut updates: ResMut<Updates>,
     mut cameras: Query<
@@ -859,7 +884,10 @@ fn filter_draws(
 ) {
     updates.masks.clear();
     updates.compact.reset(cache.bytes);
-    updates.timing = view.as_ref().is_some_and(|v| v.load_tracker.timing);
+    updates.timing = viewport
+        .view
+        .as_ref()
+        .is_some_and(|v| v.load_tracker.timing);
     updates.generation = cache.generation;
     // 停画时仍须把上一次可见的待预热页交给渲染世界，直到数据上传完毕。
     if cache.pages.is_empty() || cache.suspended {
@@ -903,7 +931,18 @@ fn filter_draws(
             }
         }
         let before = list.len();
+        let mut motion = viewport.quality.as_deref_mut().filter(|q| q.visiting());
+        let stage_start = (updates.timing && motion.is_some()).then(Instant::now);
+        updates.compact.trim = motion.as_ref().is_some_and(|q| q.level() > 0);
+        let mut omitted = 0;
+        let mut visible_in_pages = 0u64;
         list.retain(|entity| {
+            if let Some(q) = motion.as_deref_mut()
+                && q.omit(*entity)
+            {
+                omitted += 1;
+                return false;
+            }
             let Some(&(page, row)) = cache.slots.get(entity) else {
                 return true;
             };
@@ -916,6 +955,9 @@ fn filter_draws(
                 return true;
             }
             debug_assert_eq!(p.sources[row], *entity);
+            if motion.is_some() {
+                visible_in_pages += u64::from(p.row_triangles[row]);
+            }
             p.next[row] = 255;
             false
         });
@@ -928,7 +970,7 @@ fn filter_draws(
             submitted_triangles: 0,
             pending: updates.pending.len(),
             staging: cache.staged.len(),
-            replaced: before - list.len(),
+            replaced: before - list.len() - omitted,
         };
         // 已就绪且没有可见来源的页不提交。未就绪的页以零掩码预热。
         list.retain(|entity| {
@@ -939,7 +981,7 @@ fn filter_draws(
                     return false;
                 }
                 updates.compact.include(*entity, &mut page);
-                if updates.timing {
+                if updates.timing || motion.is_some() {
                     draw.submitted_pages += 1;
                     draw.submitted_triangles += page.triangles;
                 }
@@ -948,6 +990,13 @@ fn filter_draws(
         });
         // 优先安排索引负载小的页，绘制名单本身不改变顺序。
         updates.compact.order();
+        if let Some(q) = motion {
+            q.account_pages(draw.submitted_triangles as u64, visible_in_pages);
+            updates.compact.feedback = q.submission();
+            if let Some(start) = stage_start {
+                q.add_filter_time(start.elapsed());
+            }
+        }
         if updates.timing
             && cache.planned
             && cache.queue.is_empty()

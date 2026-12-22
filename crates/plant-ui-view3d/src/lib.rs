@@ -59,6 +59,7 @@ mod scene_dtx;
 #[cfg(all(target_arch = "wasm32", feature = "dtx-buffer"))]
 pub use scene_dtx::configure_dtx_device;
 mod scene_blocks;
+mod motion_quality;
 pub use scene_load::Counters as SceneCounters;
 pub mod scene_hints;
 pub mod scene_decode;
@@ -213,6 +214,7 @@ impl Plugin for View3dPlugin {
     fn build(&self, app: &mut bevy::prelude::App) {
         embedded_asset!(app, "e3d_look/sgl_look.wesl");
         scene_dtx::install(app);
+        motion_quality::install(app);
         if scene_hints::enabled("scene_scheduling", true) {
             app.insert_resource(bevy::render::render_asset::RenderAssetBytesPerFrame::new(
                 4 * 1024 * 1024,
@@ -482,6 +484,7 @@ pub struct View3d {
     interacting_until: Option<Instant>,
     /// `PLANT_UI_DRAG_DOWNGRADE=0` 时为 false：交互期间也保持全画质。
     drag_downgrade: bool,
+    motion_level: u8,
     /// 已经改给离屏相机、但还没交给 egui 的新目标。至少让相机完整画过一帧再切，
     /// 否则窗口相机会采到刚创建、内容尚空的 GPU 纹理。
     prepared_resize: Option<PreparedResize>,
@@ -1845,6 +1848,7 @@ fn setup(
         tube_dirty: HashSet::new(),
         pending_resize: None,
         interacting_until: None,
+        motion_level: 0,
         drag_downgrade: render_gate::parse_default_on_flag(
             std::env::var("PLANT_UI_DRAG_DOWNGRADE").ok().as_deref(),
         ),
@@ -2261,6 +2265,7 @@ fn sync_camera_look(
             // AO / 模糊按 1/倍数 分辨率跑：超采样时正好是屏幕分辨率（E3D 的 halfRes 关）。
             // 拖动期间暂停伪阴影（HBAO + 两遍模糊是后处理的大头）；边线照画，prepass 不摘，免得管线重编。
             SglLookPost::new(look.hlr, look.ao && !view.interacting(), sharpness, scale)
+                .with_motion(view.motion_level, *debug_view)
                 .with_background(
                     view.theme_background
                         .unwrap_or_else(|| e3d_look::presets::e3d_background(look.gradient)),
@@ -2299,10 +2304,23 @@ fn effective_render_scale(
 
 /// 拖动降画质的收尾：按住不放（`orbit.motion` 还在）一直续期，否则过了保持期就清掉；再把倍数按此刻状态写回。
 /// 恢复全画质时倍数变了，闸门按 `image_scale != render_scale` 算忙，会醒来补一帧完整画质再停。
-fn update_interaction_quality(mut view: ResMut<View3d>, orbit: Res<OrbitCamera>) {
+fn update_interaction_quality(
+    mut view: ResMut<View3d>,
+    mut orbit: ResMut<OrbitCamera>,
+    adaptive: Option<Res<motion_quality::Quality>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+) {
+    if adaptive.is_some() {
+        if windows.single().is_ok_and(|window| !window.focused) {
+            view.interacting_until = None;
+            orbit.motion = None;
+        } else if view.drag_downgrade && orbit.anim.is_some() {
+            view.interacting_until = Some(Instant::now() + INTERACTION_QUALITY_HOLD);
+        }
+    }
     if let Some(until) = view.interacting_until {
         let now = Instant::now();
-        if orbit.motion.is_some() {
+        if adaptive.is_none() && orbit.motion.is_some() {
             view.interacting_until = Some(now + INTERACTION_QUALITY_HOLD);
         } else if now >= until {
             view.interacting_until = None;
@@ -4203,6 +4221,7 @@ pub(crate) fn blank_view() -> View3d {
         tube_dirty: HashSet::new(),
         pending_resize: None,
         interacting_until: None,
+        motion_level: 0,
         drag_downgrade: true,
         prepared_resize: None,
         retired_resize: VecDeque::new(),
