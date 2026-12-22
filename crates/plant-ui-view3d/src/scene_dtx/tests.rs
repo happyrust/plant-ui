@@ -24,6 +24,7 @@ fn staged_objects_fall_back_individually_and_only_modified_masks_upload() {
             uploaded: false,
             sources: vec![a, b],
             triangles: 78,
+            compact: None,
             row_triangles: vec![12, 66],
             active: vec![0; 2],
             next: vec![0; 2],
@@ -140,6 +141,7 @@ fn app_with_parts() -> (App, Handle<SglLookMaterial>) {
         .insert_resource(PageSettings {
             threshold: MIN_OBJECTS,
             spatial: true,
+            compact: true,
         })
         .init_resource::<Selection>()
         .init_resource::<Assets<Mesh>>()
@@ -670,6 +672,7 @@ fn triangle_diagnostics_count_only_the_next_visible_rows() {
         uploaded: true,
         sources: (0..3).map(|_| world.spawn_empty().id()).collect(),
         triangles: 102,
+        compact: None,
         row_triangles: vec![12, 24, 66],
         active: vec![255, 255, 0],
         next: vec![0, 0, 255],

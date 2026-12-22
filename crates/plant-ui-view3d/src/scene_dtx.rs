@@ -6,6 +6,7 @@ use bevy::ecs::{entity::EntityHashMap, system::SystemParam};
 mod buffer;
 #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
 use buffer::{BufferMaterial, GpuPageBuffer, PageBuffer};
+mod compact;
 mod geometry;
 mod storage;
 use geometry::{ADDRESS, PageBuilder, Part, plan};
@@ -116,6 +117,7 @@ struct Pending {
 #[extract_app(RenderApp)]
 struct Updates {
     masks: Vec<(PageResources, Vec<u8>)>,
+    compact: compact::Frame,
     pending: Vec<Pending>,
     normal_prepass: bool,
     timing: bool,
@@ -130,7 +132,8 @@ pub(super) struct Page {
     uploaded: bool,
     sources: Vec<Entity>,
     triangles: usize,
-    // 仅诊断模式记录按行拆分的三角形数，和掩码使用相同的行号。
+    compact: Option<compact::Rows>,
+    // 诊断和可见索引共用掩码行号。
     row_triangles: Vec<u32>,
     active: Vec<u8>,
     next: Vec<u8>,
@@ -169,6 +172,7 @@ impl Page {
 struct PageSettings {
     threshold: usize,
     spatial: bool,
+    compact: bool,
 }
 
 // Bevy 0.20 的网格特化会跳过缺少 RenderMesh 的实体。先上传资产，收到回执后
@@ -196,6 +200,7 @@ struct Cache {
     bytes: usize,
     triangles: usize,
     spatial_pages: usize,
+    compact_source_bytes: usize,
     planning_us: u128,
     last_report: Option<(usize, usize)>,
     ready_count: usize,
@@ -275,6 +280,7 @@ pub(super) fn install(app: &mut App) {
         buffer::install(app);
     }
     app.insert_resource(selection);
+    let compact = scene_hints::enabled("scene_dtx_compact", true);
     let ready = Ready::default();
     app.add_plugins(MaterialPlugin::<DtxMaterial>::default())
         .insert_resource(PageSettings {
@@ -284,6 +290,7 @@ pub(super) fn install(app: &mut App) {
                 2048
             },
             spatial: scene_hints::enabled("scene_dtx_spatial", true),
+            compact,
         })
         .init_resource::<Cache>()
         .init_resource::<Updates>()
@@ -304,6 +311,9 @@ pub(super) fn install(app: &mut App) {
                 .before(scene_load::observe_visible),
         );
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        if compact {
+            compact::install(render);
+        }
         render
             .insert_resource(ready)
             .add_systems(
@@ -660,7 +670,8 @@ fn prepare(
         };
         let mut builder = PageBuilder::default();
         let mut row_triangles = Vec::new();
-        if view.load_tracker.timing {
+        let record_rows = settings.compact || view.load_tracker.timing;
+        if record_rows {
             row_triangles.reserve_exact(group.len());
         }
         for part in group {
@@ -668,7 +679,7 @@ fn prepare(
                 continue;
             };
             let accepted = builder.push(&part, mesh);
-            if accepted && view.load_tracker.timing {
+            if accepted && record_rows {
                 row_triangles.push(part.triangles());
             }
         }
@@ -706,6 +717,11 @@ fn prepare(
             uploaded: false,
             sources,
             triangles,
+            compact: if settings.compact {
+                compact::Rows::new(&mesh, &mut cache.compact_source_bytes)
+            } else {
+                None
+            },
             row_triangles,
             active: vec![0; count],
             next: vec![0; count],
@@ -765,7 +781,7 @@ fn prepare(
             };
             let totals = uploads.as_deref().map(|u| u.totals).unwrap_or_default();
             let msg = format!(
-                r#"[plant-batch] {{"pages":{},"ready":{},"objects":{},"triangles":{},"bytes":{},"backlog":{},"oversized_assets":{},"ready_ms":{},"render_upload_bytes":{},"over_budget_frames":{},"storage":"{}","buffer_requested":{},"fallback_reason":"{}","generation":{},"spatial":{},"spatial_pages":{},"planning_us":{}}}"#,
+                r#"[plant-batch] {{"pages":{},"ready":{},"objects":{},"triangles":{},"bytes":{},"backlog":{},"oversized_assets":{},"ready_ms":{},"render_upload_bytes":{},"over_budget_frames":{},"storage":"{}","buffer_requested":{},"fallback_reason":"{}","generation":{},"spatial":{},"spatial_pages":{},"planning_us":{},"compact":{},"compact_source_bytes":{}}}"#,
                 mark.0,
                 mark.1,
                 cache.slots.len(),
@@ -784,7 +800,9 @@ fn prepare(
                 cache.generation,
                 settings.spatial,
                 cache.spatial_pages,
-                cache.planning_us
+                cache.planning_us,
+                settings.compact,
+                cache.compact_source_bytes
             );
             log(msg);
         }
@@ -832,11 +850,15 @@ fn filter_draws(
     view: Option<Res<View3d>>,
     mut last: Local<Option<DrawCounts>>,
     mut updates: ResMut<Updates>,
-    mut cameras: Query<(&Camera, &mut VisibleEntities, Has<NormalPrepass>), With<ViewCamera>>,
+    mut cameras: Query<
+        (Entity, &Camera, &mut VisibleEntities, Has<NormalPrepass>),
+        With<ViewCamera>,
+    >,
     mut pages: Query<&mut Page>,
     parts: Query<(&MeshMaterial3d<SglLookMaterial>, Has<RenderLayers>), With<ModelMesh>>,
 ) {
     updates.masks.clear();
+    updates.compact.reset(cache.bytes);
     updates.timing = view.as_ref().is_some_and(|v| v.load_tracker.timing);
     updates.generation = cache.generation;
     // 停画时仍须把上一次可见的待预热页交给渲染世界，直到数据上传完毕。
@@ -846,12 +868,13 @@ fn filter_draws(
     if cache.pages.is_empty() {
         return;
     }
-    for (camera, mut visible, normal) in &mut cameras {
+    for (camera_id, camera, mut visible, normal) in &mut cameras {
         if !camera.is_active {
             continue;
         }
         updates.pending.clear();
         updates.normal_prepass = normal;
+        updates.compact.begin_view(camera_id);
         let list = visible.get_mut(TypeId::of::<Mesh3d>());
         if cache.suspended {
             list.retain(|entity| !cache.pages.contains(entity));
@@ -909,12 +932,13 @@ fn filter_draws(
         };
         // 已就绪且没有可见来源的页不提交。未就绪的页以零掩码预热。
         list.retain(|entity| {
-            if let Ok(page) = pages.get(*entity)
+            if let Ok(mut page) = pages.get_mut(*entity)
                 && page.ready
             {
                 if !page.next.contains(&255) {
                     return false;
                 }
+                updates.compact.include(*entity, &mut page);
                 if updates.timing {
                     draw.submitted_pages += 1;
                     draw.submitted_triangles += page.triangles;
@@ -922,6 +946,8 @@ fn filter_draws(
             }
             true
         });
+        // 优先安排索引负载小的页，绘制名单本身不改变顺序。
+        updates.compact.order();
         if updates.timing
             && cache.planned
             && cache.queue.is_empty()

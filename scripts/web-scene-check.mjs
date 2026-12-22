@@ -1,4 +1,4 @@
-// node scripts/web-scene-check.mjs [--dtx | --draws | --blocks | --pipeline | --worker | --adaptive | --upload | --camera]，依赖 Chrome、playwright-core 和双后端发布包。
+// node scripts/web-scene-check.mjs [--dtx | --dtx-compact | --draws | --blocks | --pipeline | --worker | --adaptive | --upload | --camera]，依赖 Chrome、playwright-core 和双后端发布包。
 // 只启动回环服务器，使用本地模拟数据。要求测试机能够提供 WebGPU 和 WebGL 2.0。
 import { strict as assert } from "node:assert";
 import { createServer } from "node:http";
@@ -151,7 +151,8 @@ if (process.argv.includes("--mixed-mesh") && !process.argv.includes("--adaptive"
   throw new Error("混合样例需要 --adaptive");
 }
 // 工程件故意置于末尾。请求日志验证它们能前移，最后的回执仍须覆盖全部网格。
-const checkDtx = process.argv.includes("--dtx");
+const checkSparse = process.argv.includes("--dtx-compact");
+const checkDtx = process.argv.includes("--dtx") || checkSparse;
 if (
   checkDtx &&
   [
@@ -595,6 +596,9 @@ const server = createServer(async (request, response) => {
 // 仅测试页注入设备限制或故障。记录真实绑定和队列写入，避免开关生效但仍在用纹理。
 function observeDtx(scenario) {
   const stats = (window.dtxProbe = { buffers: 0, groups: 0, maskWrites: 0, invalid: 0, failures: 0 });
+  stats.indexWrites = 0;
+  stats.indexBytes = 0;
+  stats.compactDraws = 0;
   if (!globalThis.GPUDevice) return;
   if (scenario === "limited") {
     Object.defineProperty(GPUSupportedLimits.prototype, "maxStorageBuffersInVertexStage", {
@@ -643,8 +647,33 @@ function observeDtx(scenario) {
     }
     return group;
   };
+  const bound = new WeakMap();
+  const pass = GPURenderPassEncoder.prototype;
+  const setIndex = pass.setIndexBuffer;
+  pass.setIndexBuffer = function (buffer, ...args) {
+    bound.set(this, buffer?.label === "DTX visible indices");
+    return setIndex.call(this, buffer, ...args);
+  };
+  const indexed = pass.drawIndexed;
+  pass.drawIndexed = function (...args) {
+    if (bound.get(this)) {
+      stats.compactDraws++;
+      if (args[0] % 3 || args[0] === 0) stats.invalid++;
+    }
+    return indexed.apply(this, args);
+  };
   const write = GPUQueue.prototype.writeBuffer;
   GPUQueue.prototype.writeBuffer = function (...args) {
+    if (args[0]?.label === "DTX visible indices") {
+      const unit = args[2].BYTES_PER_ELEMENT ?? 1;
+      const bytes = args[4] === undefined
+        ? args[2].byteLength - (args[3] ?? 0) * unit
+        : args[4] * unit;
+      stats.indexWrites++;
+      stats.indexBytes += bytes;
+      if (args[1] % 4 || bytes % 4 || args[1] + bytes > args[0].size ||
+          args[0].size > 4 * 1024 * 1024) stats.invalid++;
+    }
     if (masks.has(args[0])) {
       stats.maskWrites++;
       if (args[0].size % 4 !== 0 || args[0].size > 2048) stats.invalid++;
@@ -799,7 +828,8 @@ async function checkScene(browser, mode, backend, storage = "default") {
     const flags = checkDtx
       ? "scene_stream=0&scene_cull=0&scene_batch=0&scene_dtx=" +
         Number(mode === "dtx") +
-        (storage === "default" ? "" : "&scene_dtx_buffer=1")
+        (storage === "default" ? "" : "&scene_dtx_buffer=1") +
+        (checkSparse && mode === "dtx" && storage === "default" ? "&scene_dtx_compact=0" : "")
       : checkCamera
         ? "scene_stream=0&scene_upload=" +
           Number(cameraUpload) +
@@ -1185,6 +1215,8 @@ async function checkScene(browser, mode, backend, storage = "default") {
         assert.ok(ready, "未确认主通道和深度通道已完成准备");
         assert.equal(ready.triangles, rowCount * 12);
         assert.equal(ready.spatial, true);
+        assert.equal(ready.compact, !checkSparse || storage !== "default");
+        assert.ok(ready.compact_source_bytes >= 0 && ready.compact_source_bytes <= 8 * 1024 * 1024);
         assert.ok(ready.spatial_pages >= 0 && ready.spatial_pages <= ready.pages);
         assert.ok(Number.isFinite(ready.planning_us) && ready.planning_us >= 0);
         const full = dtx.find((v) => v.event === "draw" && v.replaced === rowCount);
@@ -1211,6 +1243,47 @@ async function checkScene(browser, mode, backend, storage = "default") {
           assert.ok(dtx.slice(0, failed).every((v) => !v.replaced), "失效缓冲区不应替换原件");
         }
         assert.ok(dtx.some((v) => v.event === "draw" && v.replaced === rowCount));
+        if (checkSparse) {
+          // 相同索引网格，先看全景，再放大到仅有部分行可见，最后缩回。
+          const baseline = await page.evaluate(() => window.dtxProbe.indexWrites);
+          assert.equal(baseline, 0);
+          const start = dtx.length;
+          await page.mouse.move(650, 469);
+          for (let step = 0; step < 3; step++) {
+            await page.mouse.wheel(0, -390);
+            await page.waitForTimeout(550);
+          }
+          const zoom = dtx.slice(start);
+          const compact = zoom.filter((v) => v.event === "compact" && v.pages_used > 0);
+          const masks = zoom.filter((v) => v.event === "draw" && v.replaced < rowCount);
+          assert.ok(masks.length, "放大后未更新可见行");
+          if (ready.compact) {
+            assert.ok(compact.some((v) => v.saved_triangles >= 512), "未触发稀疏页压缩");
+            for (const event of compact) {
+              assert.ok(event.index_bytes <= event.gpu_bytes && event.gpu_bytes <= 4194304);
+              assert.ok(event.written <= event.index_bytes);
+            }
+          } else {
+            assert.equal(compact.length, 0);
+          }
+          const end = dtx.length;
+          for (let step = 0; step < 4; step++) {
+            await page.mouse.wheel(0, 390);
+            await page.waitForTimeout(480);
+          }
+          await page.mouse.move(540, 135);
+          await page.waitForTimeout(700);
+          assert.ok(dtx.slice(end).some((v) => v.event === "draw" && v.replaced === rowCount),
+            "缩回后未恢复全部原件的代理绘制");
+          assert.equal(dtx.filter((v) => v.event === "reset").length, 0);
+          const probe = await page.evaluate(() => window.dtxProbe);
+          if (backend === "webgpu" && ready.compact) {
+            assert.ok(probe.indexWrites > 0 && probe.compactDraws > 0,
+              "未在真实 WebGPU 调用中观测到可见索引");
+          } else if (!ready.compact) {
+            assert.equal(probe.indexWrites + probe.compactDraws, 0);
+          }
+        }
       }
       await page.mouse.move(760, 425);
       await page.mouse.down({ button: "right" });
@@ -1408,7 +1481,7 @@ try {
       await checkScene(browser, "unique", backend, "buffer");
       const original = drawResults.at(-1);
       assert.ok(original.meanDraws > rowCount);
-      const scenarios = backend === "webgpu"
+      const scenarios = backend === "webgpu" && !checkSparse
         ? ["default", "buffer", "limited", "failed"]
         : ["default", "buffer"];
       for (const storage of scenarios) {
