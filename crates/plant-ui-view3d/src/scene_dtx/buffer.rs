@@ -51,6 +51,106 @@ impl RenderAsset for GpuPageBuffer {
     }
 }
 
+use bevy::render::render_resource::{
+    AsBindGroupError, BindGroupBuilder, BindGroupLayout, BindGroupLayoutEntry, BindingType,
+    BufferBindingType, ShaderStages, UnpreparedBindingResource,
+};
+
+#[cfg(all(target_arch = "wasm32", feature = "dtx-buffer"))]
+pub(super) fn install(app: &mut App) {
+    use bevy::render::{mesh::RenderMesh, render_asset::RenderAssetPlugin};
+    embedded_asset!(app, "dtx_buffer.wesl");
+    app.init_asset::<PageBuffer>()
+        .add_plugins(RenderAssetPlugin::<GpuPageBuffer, RenderMesh>::default())
+        .add_plugins(MaterialPlugin::<BufferMaterial>::default());
+}
+
+#[derive(Asset, TypePath, Debug, Clone)]
+pub(super) struct BufferMaterial {
+    pub(super) look: SglLookMaterial,
+    pub(super) buffers: [Handle<PageBuffer>; 3],
+}
+
+// 复用外观材质的 uniform、环境立方体和采样器。专用资产需保留自己的 byte_len。
+impl AsBindGroup for BufferMaterial {
+    type Data = ();
+    type Param = (
+        <SglLookMaterial as AsBindGroup>::Param,
+        SRes<RenderAssets<GpuPageBuffer>>,
+    );
+    fn label() -> &'static str {
+        "DtxBufferMaterial"
+    }
+    fn bind_group_data(&self) {}
+    fn build_bind_group(
+        &self,
+        layout: &BindGroupLayout,
+        device: &RenderDevice,
+        param: &mut SystemParamItem<'_, '_, Self::Param>,
+        force_no_bindless: bool,
+        output: &mut BindGroupBuilder,
+    ) -> Result<(), AsBindGroupError> {
+        let [Some(geometry), Some(objects), Some(mask)] = self
+            .buffers
+            .each_ref()
+            .map(|handle| param.1.get(handle.id()))
+        else {
+            return Err(AsBindGroupError::RetryNextUpdate);
+        };
+        self.look
+            .build_bind_group(layout, device, &mut param.0, force_no_bindless, output)?;
+        for (binding, gpu) in (3..=5).zip([geometry, objects, mask]) {
+            output.push((binding, UnpreparedBindingResource::Buffer(gpu.0.clone())));
+        }
+        Ok(())
+    }
+    fn bind_group_layout_entries(
+        device: &RenderDevice,
+        force_no_bindless: bool,
+    ) -> Vec<BindGroupLayoutEntry> {
+        let mut entries = SglLookMaterial::bind_group_layout_entries(device, force_no_bindless);
+        entries.extend((3..=5).map(|binding| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::VERTEX,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }));
+        entries
+    }
+}
+
+impl Material for BufferMaterial {
+    fn vertex_shader() -> ShaderRef {
+        ShaderRef::Path(
+            AssetPath::from_path_buf(embedded_path!("dtx_buffer.wesl")).with_source("embedded"),
+        )
+    }
+    fn prepass_vertex_shader() -> ShaderRef {
+        Self::vertex_shader()
+    }
+    fn fragment_shader() -> ShaderRef {
+        SglLookMaterial::fragment_shader()
+    }
+    fn prepass_fragment_shader() -> ShaderRef {
+        SglLookMaterial::prepass_fragment_shader()
+    }
+    fn enable_shadows() -> bool {
+        false
+    }
+    fn specialize(
+        _: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        layout: &MeshVertexBufferLayoutRef,
+        _: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        specialize_page(descriptor, layout)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -18,6 +18,7 @@ fn staged_objects_fall_back_individually_and_only_modified_masks_upload() {
     let page = app
         .world_mut()
         .spawn((Page {
+            generation: 1,
             material: mat.0.id(),
             resources: PageResources::Texture([AssetId::default(); 3]),
             uploaded: false,
@@ -123,6 +124,7 @@ fn app_with_parts() -> (App, Handle<SglLookMaterial>) {
     app.insert_resource(view)
         .insert_resource(materials)
         .insert_resource(Threshold(MIN_OBJECTS))
+        .init_resource::<Storage>()
         .init_resource::<Assets<Mesh>>()
         .init_resource::<room_clip::RoomClip>()
         .init_resource::<Assets<StandardMaterial>>()
@@ -169,12 +171,13 @@ fn settle(app: &mut App) {
 }
 
 fn deliver(app: &mut App, page: Entity, receipt: Receipt) {
+    let version = app.world().get::<Page>(page).map_or(0, |p| p.generation);
     app.world()
         .resource::<Ready>()
         .0
         .lock()
         .unwrap()
-        .insert(page, receipt);
+        .insert((page, version), receipt);
     app.world_mut()
         .resource_mut::<scene_batches::SpatialBatches>()
         .redraw = false;
@@ -350,4 +353,66 @@ fn overview_transition_reports_even_one_object_without_repeating_identical_count
     assert!(all.changed(one_hidden, all.replaced));
     assert!(!all.changed(all, all.replaced));
     assert!(!partial.changed(partial, all.replaced));
+}
+
+fn buffer_app() -> (App, Handle<SglLookMaterial>) {
+    let (mut app, mat) = app_with_parts();
+    app.insert_resource(Storage::Buffer)
+        .init_resource::<Assets<PageBuffer>>()
+        .init_resource::<Assets<BufferMaterial>>();
+    (app, mat)
+}
+
+#[test]
+fn buffer_pages_use_only_counted_assets_and_keep_their_own_generation_on_append() {
+    let (mut app, mat) = buffer_app();
+    let parts = add_objects(&mut app, &mat, 10);
+    settle(&mut app);
+    let w = app.world();
+    let cache = w.resource::<Cache>();
+    let entity = cache.slots[&parts[0]].0;
+    let page = w.get::<Page>(entity).unwrap();
+    let version = page.generation;
+    let PageResources::Buffer(ids) = page.resources else {
+        panic!()
+    };
+    assert_eq!(w.resource::<Assets<Image>>().len(), 0);
+    assert_eq!(w.resource::<Assets<DtxMaterial>>().len(), 0);
+    let buffers = w.resource::<Assets<PageBuffer>>();
+    assert_eq!(buffers.len(), 3);
+    let sizes = ids.map(|id| buffers.get(id).unwrap().0.len());
+    assert_eq!(sizes[1], MIN_OBJECTS * 112);
+    assert_eq!(buffers.get(ids[2]).unwrap().0, vec![0; MIN_OBJECTS]);
+    let stage = &cache.staged[0];
+    let mesh = w.resource::<Assets<Mesh>>().get(stage.mesh.id()).unwrap();
+    use bevy::render::{mesh::RenderMesh, render_asset::RenderAsset};
+    assert_eq!(
+        cache.bytes,
+        sizes.into_iter().sum::<usize>() + RenderMesh::byte_len(mesh).unwrap()
+    );
+    let mesh_id = stage.mesh.id();
+    app.world_mut()
+        .resource_mut::<scene_upload::Uploads>()
+        .prepared
+        .insert(mesh_id);
+    app.update();
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<BufferMaterial>>(entity)
+            .is_some()
+    );
+    add_objects(&mut app, &mat, 30);
+    settle(&mut app);
+    let w = app.world();
+    let latest = w.resource::<Cache>().generation;
+    assert_ne!(latest, version);
+    w.resource::<Ready>()
+        .0
+        .lock()
+        .unwrap()
+        .insert((entity, latest), Receipt::Pipelines);
+    app.update();
+    assert!(!app.world().get::<Page>(entity).unwrap().ready);
+    deliver(&mut app, entity, Receipt::Pipelines);
+    assert_eq!(app.world().resource::<Cache>().ready_count, 1);
 }

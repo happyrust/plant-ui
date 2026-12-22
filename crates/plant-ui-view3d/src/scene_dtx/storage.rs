@@ -5,10 +5,12 @@ use bevy::render::render_asset::RenderAssetBytesPerFrame;
 pub(super) const TEXTURE_WIDTH: usize = 1024;
 pub(super) const TRANSFORM_BYTES: usize = 7 * 16;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Storage {
     #[default]
     Texture,
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+    Buffer,
 }
 
 #[derive(Clone, Copy)]
@@ -18,6 +20,8 @@ impl PageLayout {
     // 依次对应几何、变换、显隐，以及承载地址和索引的网格。
     pub(super) fn new(storage: Storage, geometry: usize, count: usize, mesh: usize) -> Self {
         let (geometry, mask) = match storage {
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+            Storage::Buffer => (geometry, count.next_multiple_of(4)),
             Storage::Texture => (geometry.next_multiple_of(TEXTURE_WIDTH * 16), count),
         };
         Self([geometry, count * TRANSFORM_BYTES, mask, mesh])
@@ -33,15 +37,38 @@ impl PageLayout {
 #[derive(Clone, Copy)]
 pub(super) enum PageResources {
     Texture([AssetId<Image>; 3]),
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+    Buffer([AssetId<PageBuffer>; 3]),
+}
+
+impl PageResources {
+    // GPUQueue.writeBuffer 要求长度为四的倍数，不能把补位当作额外来源。
+    pub(super) fn mask(self, logical: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Texture(_) => logical.to_vec(),
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+            Self::Buffer(_) => {
+                let mut data = vec![0; logical.len().next_multiple_of(4)];
+                data[..logical.len()].copy_from_slice(logical);
+                data
+            }
+        }
+    }
 }
 
 pub(super) enum PageMaterial {
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+    Buffer(Handle<BufferMaterial>),
     Texture(Handle<DtxMaterial>),
 }
 
 impl PageMaterial {
     pub(super) fn attach(&self, entity: &mut EntityCommands) {
         match self {
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+            Self::Buffer(handle) => {
+                entity.insert(MeshMaterial3d(handle.clone()));
+            }
             Self::Texture(handle) => {
                 entity.insert(MeshMaterial3d(handle.clone()));
             }
@@ -51,6 +78,11 @@ impl PageMaterial {
 
 #[derive(SystemParam)]
 pub(super) struct PageAssets<'w> {
+    pub(super) storage: Res<'w, Storage>,
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+    buffers: Option<ResMut<'w, Assets<PageBuffer>>>,
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+    buffer_materials: Option<ResMut<'w, Assets<BufferMaterial>>>,
     materials: ResMut<'w, Assets<DtxMaterial>>,
     images: ResMut<'w, Assets<Image>>,
     pub(super) budget: Option<Res<'w, RenderAssetBytesPerFrame>>,
@@ -63,6 +95,22 @@ impl PageAssets<'_> {
         transforms: Vec<u8>,
         count: usize,
     ) -> (PageMaterial, PageResources) {
+        #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+        if *self.storage == Storage::Buffer {
+            let buffers = self.buffers.as_deref_mut().expect("DTX buffer assets");
+            let materials = self
+                .buffer_materials
+                .as_deref_mut()
+                .expect("DTX buffer materials");
+            let handles = [geometry, transforms, vec![0; count.next_multiple_of(4)]]
+                .map(|bytes| buffers.add(PageBuffer(bytes)));
+            let resources = PageResources::Buffer(handles.each_ref().map(Handle::id));
+            let mat = BufferMaterial {
+                look: material.clone(),
+                buffers: handles,
+            };
+            return (PageMaterial::Buffer(materials.add(mat)), resources);
+        }
         let mat = DtxMaterial {
             params: material.params,
             env: material.env.clone(),
@@ -112,6 +160,28 @@ fn texture(width: usize, format: TextureFormat, mut bytes: Vec<u8>) -> Image {
 mod tests {
     use super::*;
     use bevy::render::{mesh::RenderMesh, render_asset::RenderAsset};
+    #[test]
+    fn buffer_mask_uses_four_little_endian_rows_per_word() {
+        let resources = PageResources::Buffer([AssetId::default(); 3]);
+        for count in [4, 5, 6, 7, 8, 2047, 2048] {
+            let layout = PageLayout::new(Storage::Buffer, 192, count, 12);
+            let flags: Vec<u8> = (0..count)
+                .map(|row| if row % 3 == 0 { 0 } else { 255 })
+                .collect();
+            let bytes = resources.mask(&flags);
+            assert_eq!(layout.0, [192, count * 112, bytes.len(), 12]);
+            assert_eq!(bytes.len(), count.next_multiple_of(4));
+            for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+                let word = u32::from_le_bytes(chunk.try_into().unwrap());
+                for shift in 0..4 {
+                    assert_eq!(
+                        (word >> (shift * 8)) & 255,
+                        u32::from(flags.get(i * 4 + shift).copied().unwrap_or(0))
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn texture_accounting_matches_the_four_assets() {
         let layout = PageLayout::new(Storage::Texture, 192, 5, 12);

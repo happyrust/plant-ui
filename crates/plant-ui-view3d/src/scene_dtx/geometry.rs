@@ -535,7 +535,7 @@ mod tests {
                 &mesh
             ));
         }
-        let expected = TEXTURE_WIDTH * 16 + MIN_OBJECTS * (OBJECT_BYTES + 24 * 4 + 36 * 2);
+        let expected = storage::TEXTURE_WIDTH * 16 + MIN_OBJECTS * (OBJECT_BYTES + 24 * 4 + 36 * 2);
         assert_eq!(builder.layout(Storage::Texture).bytes(), expected);
         assert!(builder.admitted(builder.layout(Storage::Texture), MAX_BYTES - expected));
         assert!(!builder.admitted(builder.layout(Storage::Texture), MAX_BYTES - expected + 1));

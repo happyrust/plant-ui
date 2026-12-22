@@ -1,15 +1,15 @@
-//! E3D 数据纹理绘制。按空间和实际材质分页，页内相同网格共享局部几何。
+//! E3D 分页绘制。按空间和实际材质分页，页内相同网格共享局部几何。
 //! 原始实体始终承担拾取和工程状态。只在主相机可见列表中替换已就绪的对象。
 use super::*;
 use bevy::ecs::system::SystemParam;
 #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
 mod buffer;
+#[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+use buffer::{BufferMaterial, GpuPageBuffer, PageBuffer};
 mod geometry;
 mod storage;
 use geometry::{ADDRESS, PageBuilder, Part, plan};
-use storage::{
-    PageAssets, PageLayout, PageMaterial, PageResources, Storage, TEXTURE_WIDTH, TRANSFORM_BYTES,
-};
+use storage::{PageAssets, PageLayout, PageMaterial, PageResources, Storage, TRANSFORM_BYTES};
 
 use crate::e3d_look::material::SglLookParams;
 use bevy::{
@@ -66,10 +66,17 @@ impl Material for DtxMaterial {
         layout: &MeshVertexBufferLayoutRef,
         _: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        descriptor.vertex.buffers = vec![layout.0.get_layout(&[ADDRESS.at_shader_location(0)])?];
-        descriptor.primitive.cull_mode = None;
-        Ok(())
+        specialize_page(descriptor, layout)
     }
+}
+
+fn specialize_page(
+    descriptor: &mut RenderPipelineDescriptor,
+    layout: &MeshVertexBufferLayoutRef,
+) -> Result<(), SpecializedMeshPipelineError> {
+    descriptor.vertex.buffers = vec![layout.0.get_layout(&[ADDRESS.at_shader_location(0)])?];
+    descriptor.primitive.cull_mode = None;
+    Ok(())
 }
 
 use bevy::pbr::{SpecializedMaterialPipelineCache, SpecializedPrepassMaterialPipelineCache};
@@ -85,7 +92,7 @@ use std::any::TypeId;
 use std::sync::Mutex;
 
 #[derive(Resource, Clone, Default)]
-struct Ready(Arc<Mutex<HashMap<Entity, Receipt>>>);
+struct Ready(Arc<Mutex<HashMap<(Entity, u64), Receipt>>>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Receipt {
@@ -95,6 +102,7 @@ enum Receipt {
 
 #[derive(Clone)]
 struct Pending {
+    generation: u64,
     entity: Entity,
     resources: PageResources,
     uploaded: bool,
@@ -111,6 +119,7 @@ struct Updates {
 
 #[derive(Component)]
 pub(super) struct Page {
+    generation: u64,
     material: AssetId<SglLookMaterial>,
     resources: PageResources,
     uploaded: bool,
@@ -203,6 +212,15 @@ pub(super) fn install(app: &mut App) {
         return;
     }
     embedded_asset!(app, "dtx.wesl");
+    let storage = Storage::Texture;
+    #[cfg(all(target_arch = "wasm32", feature = "dtx-buffer"))]
+    let storage = if scene_hints::enabled("scene_dtx_buffer", false) {
+        buffer::install(app);
+        Storage::Buffer
+    } else {
+        storage
+    };
+    app.insert_resource(storage);
     let ready = Ready::default();
     app.add_plugins(MaterialPlugin::<DtxMaterial>::default())
         .insert_resource(Threshold(if scene_hints::enabled("scene_dtx", false) {
@@ -244,24 +262,48 @@ pub(super) fn install(app: &mut App) {
     }
 }
 
-fn write_masks(
-    updates: Res<Updates>,
-    images: Res<RenderAssets<GpuImage>>,
-    queue: Res<RenderQueue>,
-) {
+#[derive(SystemParam)]
+struct PageUploads<'w> {
+    images: Res<'w, RenderAssets<GpuImage>>,
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+    buffers: Option<Res<'w, RenderAssets<GpuPageBuffer>>>,
+}
+impl PageUploads<'_> {
+    fn uploaded(&self, resources: PageResources) -> bool {
+        match resources {
+            PageResources::Texture(ids) => ids.iter().all(|id| self.images.get(*id).is_some()),
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+            PageResources::Buffer(ids) => self
+                .buffers
+                .as_deref()
+                .is_some_and(|buffers| ids.iter().all(|id| buffers.get(*id).is_some())),
+        }
+    }
+}
+
+fn write_masks(updates: Res<Updates>, assets: PageUploads, queue: Res<RenderQueue>) {
     for (resources, mask) in &updates.masks {
-        let PageResources::Texture([_, _, id]) = resources;
-        if let Some(gpu) = images.get(*id) {
-            queue.write_texture(
-                gpu.texture.as_image_copy(),
-                mask,
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(mask.len() as u32),
-                    rows_per_image: Some(1),
-                },
-                gpu.texture_descriptor.size,
-            );
+        match resources {
+            PageResources::Texture([_, _, id]) => {
+                if let Some(gpu) = assets.images.get(*id) {
+                    queue.write_texture(
+                        gpu.texture.as_image_copy(),
+                        mask,
+                        TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(mask.len() as u32),
+                            rows_per_image: Some(1),
+                        },
+                        gpu.texture_descriptor.size,
+                    );
+                }
+            }
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+            PageResources::Buffer([_, _, id]) => {
+                if let Some(gpu) = assets.buffers.as_deref().and_then(|b| b.get(*id)) {
+                    queue.write_buffer(&gpu.0, 0, mask);
+                }
+            }
         }
     }
 }
@@ -270,7 +312,7 @@ fn write_masks(
 fn confirm(
     updates: Res<Updates>,
     ready: Res<Ready>,
-    images: Res<RenderAssets<GpuImage>>,
+    assets: PageUploads,
     pipelines: Res<PipelineCache>,
     forward: Res<SpecializedMaterialPipelineCache>,
     prepass: Res<SpecializedPrepassMaterialPipelineCache>,
@@ -280,12 +322,11 @@ fn confirm(
     }
     let mut ready = ready.0.lock().unwrap_or_else(|e| e.into_inner());
     for waiting in &updates.pending {
-        let PageResources::Texture(ids) = waiting.resources;
-        if !waiting.uploaded && !ids.iter().all(|id| images.get(*id).is_some()) {
+        if !waiting.uploaded && !assets.uploaded(waiting.resources) {
             continue;
         }
-        let id = waiting.entity;
-        let key = MainEntity::from(id);
+        let id = (waiting.entity, waiting.generation);
+        let key = MainEntity::from(waiting.entity);
         if forward.iter().any(|(view, map)| {
             map.get(&key)
                 .is_some_and(|&p| pipelines.get_render_pipeline(p).is_some())
@@ -297,7 +338,7 @@ fn confirm(
         }) {
             ready.insert(id, Receipt::Pipelines);
         } else if !waiting.uploaded {
-            // 纹理上传可能晚于空闲停画。只在上传完成时唤醒一次，让相机为该页创建管线。
+            // 数据上传可能晚于空闲停画。只在上传完成时唤醒一次，让相机为该页创建管线。
             ready.entry(id).or_insert(Receipt::Uploaded);
         }
     }
@@ -466,7 +507,7 @@ fn prepare(
                 builder.push(&part, mesh);
             }
         }
-        let layout = builder.layout(Storage::Texture);
+        let layout = builder.layout(*assets.storage);
         let bytes = layout.bytes();
         if !builder.admitted(layout, cache.bytes) {
             if start.elapsed() >= Duration::from_millis(4) {
@@ -493,6 +534,7 @@ fn prepare(
             cache.slots.insert(source, (entity, row));
         }
         let page = Page {
+            generation: cache.generation,
             material: id,
             resources,
             uploaded: false,
@@ -533,9 +575,10 @@ fn prepare(
         });
     }
     let mut receipts = ready.0.lock().unwrap_or_else(|e| e.into_inner());
-    for (id, receipt) in receipts.drain() {
+    for ((id, generation), receipt) in receipts.drain() {
         if cache.pages.contains(&id)
             && let Ok(mut page) = pages.get_mut(id)
+            && page.generation == generation
             && page.receive(receipt)
         {
             if page.ready {
@@ -628,7 +671,7 @@ fn filter_draws(
     parts: Query<(&MeshMaterial3d<SglLookMaterial>, Has<RenderLayers>), With<ModelMesh>>,
 ) {
     updates.masks.clear();
-    // 停画时仍须把上一次可见的待预热页交给渲染世界，直到纹理上传完毕。
+    // 停画时仍须把上一次可见的待预热页交给渲染世界，直到数据上传完毕。
     if cache.pages.is_empty() || cache.suspended {
         updates.pending.clear();
     }
@@ -657,6 +700,7 @@ fn filter_draws(
                     in_view.insert(entity);
                 } else {
                     updates.pending.push(Pending {
+                        generation: page.generation,
                         entity,
                         resources: page.resources,
                         uploaded: page.uploaded,
@@ -716,7 +760,9 @@ fn filter_draws(
         }
         for mut page in &mut pages {
             if page.active != page.next {
-                updates.masks.push((page.resources, page.next.clone()));
+                updates
+                    .masks
+                    .push((page.resources, page.resources.mask(&page.next)));
                 let page = &mut *page;
                 std::mem::swap(&mut page.active, &mut page.next);
             }
