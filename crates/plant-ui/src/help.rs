@@ -218,6 +218,19 @@ pub fn show(
     cmds
 }
 
+const FOOTER_SEPARATOR_SPACING: f32 = 6.0;
+
+// 两个方向都允许滚动，避免长内容或像素取整撑宽窗口。
+fn scroll_size(ui: &Ui, d: Density) -> egui::Vec2 {
+    // 底栏超出预留空间时，egui 会把多出的高度计入下一帧的窗口尺寸。
+    let button_h = d.btn_h().max(ui.spacing().interact_size.y);
+    let footer_h = button_h + FOOTER_SEPARATOR_SPACING + 2.0 * ui.spacing().item_spacing.y;
+    vec2(
+        ui.available_width(),
+        (ui.available_height() - footer_h).max(0.0),
+    )
+}
+
 fn show_help_window(
     ctx: &egui::Context,
     t: &Tokens,
@@ -247,9 +260,8 @@ fn show_help_window(
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = vec2(space::S2, space::S2);
 
-            let scroll_h = (ui.available_height() - d.px(42.0)).max(d.px(120.0));
-            ui.allocate_ui(vec2(ui.available_width(), scroll_h), |ui| {
-                egui::ScrollArea::vertical()
+            ui.allocate_ui(scroll_size(ui, d), |ui| {
+                egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -352,7 +364,7 @@ fn show_help_window(
                     });
             });
 
-            ui.separator();
+            ui.add(egui::Separator::default().spacing(FOOTER_SEPARATOR_SPACING));
             ui.horizontal(|ui| {
                 if ui
                     .add(widgets::button(t, d, ABOUT_TITLE).icon(ph::INFO))
@@ -408,9 +420,8 @@ fn show_about_window(
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = vec2(space::S2, space::S2);
 
-            let scroll_h = (ui.available_height() - d.px(42.0)).max(d.px(120.0));
-            ui.allocate_ui(vec2(ui.available_width(), scroll_h), |ui| {
-                egui::ScrollArea::vertical()
+            ui.allocate_ui(scroll_size(ui, d), |ui| {
+                egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -593,7 +604,7 @@ fn show_about_window(
                     });
             });
 
-            ui.separator();
+            ui.add(egui::Separator::default().spacing(FOOTER_SEPARATOR_SPACING));
             ui.horizontal(|ui| {
                 let refresh_label = if vm.versions.loading {
                     "正在获取…"
@@ -670,7 +681,17 @@ fn version_badge_row(ui: &mut Ui, t: &Tokens, d: Density, label: &str, value: &s
                 .color(t.text_secondary),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(widgets::status_tag(t, d, value, status));
+            let (fg, bg) = t.status(status);
+            egui::Frame::new()
+                .fill(bg)
+                .corner_radius(d.px(9.0) as u8)
+                .inner_margin(Margin::symmetric(d.px(7.0) as i8, d.px(2.0) as i8))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(value).font(Font::mono_micro(d)).color(fg))
+                            .truncate(),
+                    );
+                });
         });
     });
 }
@@ -690,6 +711,7 @@ fn kv_row(ui: &mut Ui, t: &Tokens, d: Density, label: &str, value: &str, mono: b
             };
             ui.add(
                 egui::Label::new(RichText::new(value).font(font).color(t.text_secondary))
+                    .wrap()
                     .selectable(true),
             );
         });
@@ -764,30 +786,54 @@ mod tests {
     }
 
     #[test]
-    fn help_and_about_windows_render_headless_without_panicking() {
-        let ctx = egui::Context::default();
+    fn help_and_about_windows_keep_their_size_across_frames() {
         let tokens = Tokens::light();
-        let density = Density::Standard;
-        let mut vm = WorkbenchVm::default();
-        vm.versions.backend_version = "0.1.55".into();
-        vm.versions.data_service_version = "0.2".into();
-        let mut state = State {
-            help_open: true,
-            about_open: true,
-            copied_feedback: false,
-        };
-        for _ in 0..2 {
-            ctx.begin_pass(egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, 800.0),
-                )),
-                ..Default::default()
-            });
-            let _ = show(&ctx, &tokens, density, &vm, &mut state);
-            // 这一帧不上屏，纹理增量没人应用；不清掉，egui 在 debug 构建里丢弃它时会断言。
-            ctx.end_pass().textures_delta.clear();
+        for density in Density::ALL {
+            let ctx = egui::Context::default();
+            // 非整数缩放下，滚动区的像素取整也不应撑宽父窗口。
+            ctx.set_pixels_per_point(1.75);
+            crate::style::theme_tokens::apply(&ctx, &tokens, density);
+            let mut vm = WorkbenchVm::default();
+            vm.versions.loading = true;
+            let mut state = State::default();
+            state.open_help();
+            state.open_about();
+
+            for frame in 0..16 {
+                if frame == 3 {
+                    vm.versions.loading = false;
+                    vm.versions.backend_version = "0.1.55".into();
+                    vm.versions.backend_build_id = "abcdef0123456789".repeat(10);
+                    vm.versions.data_service_version = format!("0.2+{}", "a".repeat(100));
+                    vm.access_point.model_api_url =
+                        format!("https://example.org/{}", "a".repeat(120));
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    let _ = show(ui.ctx(), &tokens, density, &vm, &mut state);
+                })
+                .drop_without_applying_deltas();
+
+                for (name, w, h) in [
+                    ("plant-about-window", 520.0, 460.0),
+                    ("plant-help-guide-window", 560.0, 480.0),
+                ] {
+                    let id = egui::Id::unique(name);
+                    let size = ctx.memory(|m| m.area_rect(id).unwrap().size());
+                    assert_eq!(
+                        size,
+                        egui::vec2(density.px(w), density.px(h)),
+                        "{name}, {density:?}, frame {frame}"
+                    );
+                }
+            }
+            assert!(state.help_open && state.about_open);
         }
-        assert!(state.help_open && state.about_open);
     }
 }
