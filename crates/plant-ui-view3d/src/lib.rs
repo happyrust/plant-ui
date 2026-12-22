@@ -70,6 +70,8 @@ pub use model_lines::ModelLinesOp;
 mod mesh_fetch;
 pub mod mesh_source;
 mod render_gate;
+#[cfg(any(test, all(target_arch = "wasm32", feature = "viewport-bench")))]
+mod replay_gate;
 #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
 mod replay;
 #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
@@ -5959,6 +5961,114 @@ mod tests {
         app.world_mut().resource_mut::<View3d>().load(vec![row(23)]);
         app.update();
         assert_ne!(epoch(&app), loaded);
+    }
+
+    #[test]
+    fn adaptive_lod_survives_queued_append_refresh_and_cancel_but_not_replace() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _root = mesh_source::tests::root_guard();
+        use bevy::picking::mesh_picking::ray_cast::SimplifiedMesh;
+
+        let mut view = test_view();
+        view.size = UVec2::splat(800);
+        view.pixels_per_point = 1.;
+        view.look.mode = LookMode::E3d;
+        view.clip_from_world = bevy::math::proj::orthographic(-90., 90., -90., 90., 100., 0.01);
+        let mut app = load_models_app(view);
+        app.init_resource::<room_clip::RoomClip>()
+            .init_resource::<virtual_hole::HolePreview>()
+            .insert_resource(mesh_lod::DisplayMeshes::for_test("lod=adaptive"))
+            .add_systems(PostUpdate, mesh_lod::select);
+        let row = |id| test_model(RefU64(id), RefU64(id));
+        app.world_mut().resource_mut::<View3d>().load(vec![row(21)]);
+        app.update();
+        let fine = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Sphere::new(1.).mesh().uv(32, 24));
+        let current_root = |app: &mut App| {
+            let world = app.world_mut();
+            world
+                .query_filtered::<Entity, With<SceneRoot>>()
+                .single(world)
+                .unwrap()
+        };
+        let populate = |app: &mut App, count: usize| {
+            let root = current_root(app);
+            (0..count)
+                .map(|_| {
+                    app.world_mut()
+                        .spawn((
+                            ChildOf(root),
+                            mesh_lod::DisplayMesh::new(fine.clone()),
+                            Mesh3d(fine.clone()),
+                            GlobalTransform::from_translation(Vec3::new(0., 0., -15.)),
+                            InheritedVisibility::VISIBLE,
+                        ))
+                        .id()
+                })
+                .collect::<Vec<_>>()
+        };
+        let root = current_root(&mut app);
+        let entities = populate(&mut app, 8192);
+        let shown = |app: &App, e| app.world().get::<Mesh3d>(e).unwrap().0.id();
+        app.update();
+        let first = entities[0];
+        let proxy = shown(&app, first);
+        assert_ne!(proxy, fine.id());
+        app.world_mut()
+            .entity_mut(entities[8191])
+            .insert(InheritedVisibility::HIDDEN);
+        app.update();
+        assert_eq!(shown(&app, first), proxy);
+        let camera = |app: &mut App| {
+            let world = app.world_mut();
+            *world
+                .query_filtered::<&Transform, With<ViewCamera>>()
+                .single(world)
+                .unwrap()
+        };
+        let pose = camera(&mut app);
+        app.world_mut().resource_mut::<View3d>().stop_scene_load();
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .append(vec![row(22)]);
+        app.update();
+        let old = model_roots(&mut app, RefU64(22));
+        assert_eq!(old.len(), 1);
+        assert_eq!(shown(&app, first), proxy);
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .refresh(vec![RefU64(22)], vec![row(22)]);
+        app.update();
+        assert_ne!(model_roots(&mut app, RefU64(22)), old);
+        assert_eq!(current_root(&mut app), root);
+        assert_eq!(camera(&mut app), pose);
+        assert_eq!(shown(&app, first), proxy);
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .append(vec![row(23)]);
+        assert!(
+            app.world_mut()
+                .resource_mut::<View3d>()
+                .stop_scene_load()
+                .contains(&RefU64(23))
+        );
+        app.update();
+        assert!(model_roots(&mut app, RefU64(23)).is_empty());
+        assert_eq!(shown(&app, first), proxy);
+        assert_eq!(
+            app.world().get::<SimplifiedMesh>(first).unwrap().0.id(),
+            fine.id()
+        );
+        app.world_mut().resource_mut::<View3d>().load(vec![row(24)]);
+        app.update();
+        assert!(app.world().get_entity(first).is_err());
+        assert_ne!(current_root(&mut app), root);
+        let replacements = populate(&mut app, 8191);
+        app.update();
+        assert_eq!(shown(&app, replacements[0]), fine.id());
+        assert!(app.world().get::<SimplifiedMesh>(replacements[0]).is_none());
     }
 
     #[test]

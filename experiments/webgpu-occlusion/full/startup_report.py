@@ -8,7 +8,7 @@ from pathlib import Path
 from cpu_report import summarize
 from run import checked, check_mesh_requests, verify_snapshot
 
-GATES = ("waitScene", "waitMeshes", "waitPipelines", "waitDisplay", "waitPrecise", "settling")
+GATES = ("waitScene", "waitCamera", "waitMeshes", "waitPipelines", "waitDisplay", "waitPrecise", "settling")
 
 
 def timeline(row, *keys):

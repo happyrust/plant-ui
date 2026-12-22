@@ -18,7 +18,7 @@ struct Replay {
     total: u32,
     expected: Vec<RefU64>,
     interact: bool,
-    stable_frames: u32,
+    gate: replay_gate::Readiness,
 }
 pub(super) fn install(app: &mut App) {
     if get("__plantRecords").is_string() {
@@ -118,6 +118,7 @@ fn drive(
         return;
     }
     if v.has_pending_scene() {
+        s.gate.observe(false);
         cpu_probe::mark(if !v.pending_models.is_empty() {
             "waitScene"
         } else {
@@ -130,9 +131,13 @@ fn drive(
         return;
     }
     let Some((min, max)) = v.scene_aabb else {
+        s.gate.observe(false);
+        cpu_probe::mark("waitScene");
         return;
     };
     let Ok((mut tr, mut proj)) = cameras.single_mut() else {
+        s.gate.observe(false);
+        cpu_probe::mark("waitCamera");
         return;
     };
     if !s.active {
@@ -146,14 +151,8 @@ fn drive(
         } else {
             None
         };
-        if let Some(reason) = blocked {
-            cpu_probe::mark(reason);
-            s.stable_frames = 0;
-            return;
-        }
-        cpu_probe::mark("settling");
-        s.stable_frames += 1;
-        if s.stable_frames < 4 {
+        cpu_probe::mark(blocked.unwrap_or("settling"));
+        if !s.gate.observe(blocked.is_none()) {
             return;
         }
         s.active = true;

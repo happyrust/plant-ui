@@ -39,6 +39,27 @@ class Startup(unittest.TestCase):
         self.assertEqual(x["lastReceiptMs"], 21)
         self.assertEqual(x["lastConversionMs"], 19)
 
+    def test_an_interruption_requires_four_new_stable_frames(self):
+        from startup_report import GATES
+
+        for gate in GATES:
+            if gate == "settling":
+                continue
+            data = fixture()
+            rows = data["cpu"]["startupFrames"]
+            # Last four frames include an interruption and only two ready frames.
+            rows[2].pop("settling")
+            rows[2].update({"gate": gate, gate: 52})
+            with self.subTest(gate=gate), self.assertRaisesRegex(ValueError, "stable"):
+                startup(data, ["a.mesh"])
+            rows[-1].pop("tick")
+            for t in [80, 90]:
+                rows.append(dict(first=t, next=t + 10, gate="settling", settling=t + 2))
+            rows[-1]["tick"] = 0
+            data["startup"]["ready"] = 94
+            data["loadingMs"] = 74
+            self.assertEqual(startup(data, ["a.mesh"])["modelMs"], 74)
+
     def test_corrupt_evidence(self):
         original = fixture()
         for key, value, index in [
