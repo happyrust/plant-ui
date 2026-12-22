@@ -4,18 +4,56 @@ use bevy::{
     ecs::system::{SystemParamItem, lifetimeless::SRes},
     render::{
         render_asset::{AssetExtractionError, PrepareAssetError, RenderAsset},
-        render_resource::{Buffer, BufferInitDescriptor, BufferUsages},
+        render_resource::{Buffer, BufferDescriptor, BufferUsages},
     },
 };
+
+pub(super) fn check_limits(
+    limits: &bevy::render::render_resource::WgpuLimits,
+    vertex_limit: Option<u32>,
+) -> Result<(), &'static str> {
+    // 前向和预处理均需 Bevy 的三个槽位及 DTX 的三个顶点只读槽位。
+    if limits.max_bind_groups < 4 || limits.max_bindings_per_bind_group < 6 {
+        Err("bind_groups")
+    } else if limits.max_storage_buffers_per_shader_stage < 6 || vertex_limit.is_some_and(|n| n < 6)
+    {
+        Err("vertex_storage")
+    } else if limits.max_storage_buffer_binding_size < geometry::MAX_BINDING_BYTES {
+        Err("binding_size")
+    } else if limits.max_buffer_size < geometry::MAX_BINDING_BYTES {
+        Err("buffer_size")
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Asset, TypePath, Clone, Debug)]
 pub(super) struct PageBuffer(pub Vec<u8>);
 
-pub(super) struct GpuPageBuffer(pub Buffer);
+use std::sync::atomic::AtomicU8;
+
+const CHECKING: u8 = 0;
+const VALID: u8 = 1;
+const FAILED: u8 = 2;
+
+pub(super) struct GpuPageBuffer {
+    pub(super) data: Buffer,
+    validation: Arc<AtomicU8>,
+}
+
+impl GpuPageBuffer {
+    pub(super) fn validated(&self) -> Result<bool, &'static str> {
+        match self.validation.load(Ordering::Acquire) {
+            FAILED => Err("buffer_upload"),
+            VALID => Ok(true),
+            _ => Ok(false),
+        }
+    }
+}
 
 impl RenderAsset for GpuPageBuffer {
     type SourceAsset = PageBuffer;
-    type Param = SRes<RenderDevice>;
+    type Param = (SRes<RenderDevice>, SRes<RenderQueue>);
 
     fn asset_usage(_: &PageBuffer) -> RenderAssetUsages {
         RenderAssetUsages::RENDER_WORLD
@@ -38,16 +76,44 @@ impl RenderAsset for GpuPageBuffer {
     fn prepare_asset(
         source: PageBuffer,
         _: AssetId<PageBuffer>,
-        device: &mut SystemParamItem<Self::Param>,
+        (device, queue): &mut SystemParamItem<Self::Param>,
         _: Option<&Self>,
     ) -> Result<Self, PrepareAssetError<PageBuffer>> {
-        Ok(Self(device.create_buffer_with_data(
-            &BufferInitDescriptor {
-                label: Some("DTX page data"),
-                contents: &source.0,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            },
-        )))
+        // 避免 mappedAtCreation 失败后继续访问无效映射。作用域仅包住本资产的分配与上传。
+        #[cfg(all(target_arch = "wasm32", feature = "dtx-buffer"))]
+        let scopes = {
+            let raw = device.wgpu_device();
+            (
+                raw.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
+                raw.push_error_scope(wgpu::ErrorFilter::Internal),
+                raw.push_error_scope(wgpu::ErrorFilter::Validation),
+            )
+        };
+        let data = device.create_buffer(&BufferDescriptor {
+            label: Some("DTX page data"),
+            size: source.0.len() as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&data, 0, &source.0);
+        let validation = Arc::new(AtomicU8::new(CHECKING));
+        #[cfg(all(target_arch = "wasm32", feature = "dtx-buffer"))]
+        {
+            // 立即按后进先出顺序结束，异步只等待结果，不能捕获别的材质的错误。
+            let validation_error = scopes.2.pop();
+            let internal_error = scopes.1.pop();
+            let oom = scopes.0.pop();
+            let result = validation.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let failed = validation_error.await.is_some()
+                    || internal_error.await.is_some()
+                    || oom.await.is_some();
+                result.store(if failed { FAILED } else { VALID }, Ordering::Release);
+            });
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "dtx-buffer")))]
+        validation.store(VALID, Ordering::Release);
+        Ok(Self { data, validation })
     }
 }
 
@@ -97,10 +163,16 @@ impl AsBindGroup for BufferMaterial {
         else {
             return Err(AsBindGroupError::RetryNextUpdate);
         };
+        if [geometry, objects, mask]
+            .iter()
+            .any(|b| b.validated() != Ok(true))
+        {
+            return Err(AsBindGroupError::RetryNextUpdate);
+        }
         self.look
             .build_bind_group(layout, device, &mut param.0, force_no_bindless, output)?;
         for (binding, gpu) in (3..=5).zip([geometry, objects, mask]) {
-            output.push((binding, UnpreparedBindingResource::Buffer(gpu.0.clone())));
+            output.push((binding, UnpreparedBindingResource::Buffer(gpu.data.clone())));
         }
         Ok(())
     }
@@ -147,6 +219,7 @@ impl Material for BufferMaterial {
         layout: &MeshVertexBufferLayoutRef,
         _: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.label = Some("DTX buffer pipeline".into());
         specialize_page(descriptor, layout)
     }
 }
@@ -157,6 +230,63 @@ mod tests {
     use bevy::render::render_asset::{
         ExtractedAssets, PrepareNextFrameAssets, RenderAssetBytesPerFrameLimiter, prepare_assets,
     };
+
+    #[test]
+    fn full_pages_require_all_vertex_bindings_and_fit_device_limits() {
+        use bevy::render::render_resource::WgpuLimits;
+        let max = geometry::MAX_BINDING_BYTES;
+        assert_eq!(max, 9_437_184);
+        let limits = WgpuLimits {
+            max_bind_groups: 4,
+            max_bindings_per_bind_group: 6,
+            max_storage_buffers_per_shader_stage: 6,
+            max_storage_buffer_binding_size: max,
+            max_buffer_size: max,
+            ..default()
+        };
+        assert_eq!(check_limits(&limits, Some(6)), Ok(()));
+        assert_eq!(check_limits(&limits, None), Ok(()));
+        assert_eq!(check_limits(&limits, Some(5)), Err("vertex_storage"));
+        for (limited, reason) in [
+            (
+                WgpuLimits {
+                    max_bind_groups: 3,
+                    ..limits.clone()
+                },
+                "bind_groups",
+            ),
+            (
+                WgpuLimits {
+                    max_bindings_per_bind_group: 5,
+                    ..limits.clone()
+                },
+                "bind_groups",
+            ),
+            (
+                WgpuLimits {
+                    max_storage_buffers_per_shader_stage: 5,
+                    ..limits.clone()
+                },
+                "vertex_storage",
+            ),
+            (
+                WgpuLimits {
+                    max_storage_buffer_binding_size: max - 1,
+                    ..limits.clone()
+                },
+                "binding_size",
+            ),
+            (
+                WgpuLimits {
+                    max_buffer_size: max - 1,
+                    ..limits.clone()
+                },
+                "buffer_size",
+            ),
+        ] {
+            assert_eq!(check_limits(&limited, None), Err(reason));
+        }
+    }
 
     // 复用真实的队列和 byte_len，仅将最后一步设备分配替换为可观测的字节数。
     struct Prepared(usize);

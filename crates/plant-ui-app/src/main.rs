@@ -512,6 +512,10 @@ fn run(
     let _ = canvas;
 
     let mut app = BevyApp::new();
+    #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+    if let bevy::render::settings::RenderCreation::Manual(resources) = &renderer {
+        plant_ui_view3d::configure_dtx_device(&mut app, &resources.0);
+    }
     // 网格走自己的资产源。**必须先于 `AssetPlugin` 注册**：源是在那个插件建起来的那一刻
     // 定型的，晚一步 Bevy 只会打一行 error 然后无视。
     // 桌面端这个源读本地目录，根目录可以在设置里改；浏览器端它向站点的资产根取，管住同时

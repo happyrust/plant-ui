@@ -16,6 +16,9 @@ const ROW_SHIFT: u32 = 19;
 const VERTEX_MASK: u32 = (1 << ROW_SHIFT) - 1;
 const _: () = assert!(LINEAR_VERTICES <= 1 << ROW_SHIFT && PAGE_OBJECTS <= 1 << (32 - ROW_SHIFT));
 const VERTEX_BYTES: usize = 24;
+#[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+pub(super) const MAX_BINDING_BYTES: u64 = (LINEAR_VERTICES * VERTEX_BYTES) as u64;
+const _: () = assert!(LINEAR_VERTICES * VERTEX_BYTES >= PAGE_OBJECTS * TRANSFORM_BYTES);
 const PAGE_INDICES: usize = 384 * 1024;
 const PAGE_OBJECTS: usize = 2048;
 const MAX_VERTICES: usize = PAGE_VERTICES;

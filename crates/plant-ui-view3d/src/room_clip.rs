@@ -2373,6 +2373,7 @@ mod tests {
             .resource_mut::<View3d>()
             .set_room_truncation(false);
         app.update();
+        assert!(!app.world().resource::<RoomClip>().needs_exact_meshes());
         assert_eq!(transform_of(&app, tube), Transform::IDENTITY);
         assert_eq!(extras(&mut app), (0, 0));
         let status = status(&app);
@@ -2385,6 +2386,7 @@ mod tests {
             .resource_mut::<View3d>()
             .set_room_truncation(true);
         app.update();
+        assert!(app.world().resource::<RoomClip>().needs_exact_meshes());
         app.update();
         assert_eq!(extras(&mut app), (1, 2));
     }

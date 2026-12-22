@@ -124,7 +124,7 @@ fn app_with_parts() -> (App, Handle<SglLookMaterial>) {
     app.insert_resource(view)
         .insert_resource(materials)
         .insert_resource(Threshold(MIN_OBJECTS))
-        .init_resource::<Storage>()
+        .init_resource::<Selection>()
         .init_resource::<Assets<Mesh>>()
         .init_resource::<room_clip::RoomClip>()
         .init_resource::<Assets<StandardMaterial>>()
@@ -357,7 +357,7 @@ fn overview_transition_reports_even_one_object_without_repeating_identical_count
 
 fn buffer_app() -> (App, Handle<SglLookMaterial>) {
     let (mut app, mat) = app_with_parts();
-    app.insert_resource(Storage::Buffer)
+    app.insert_resource(Selection::choose(true, Ok(())))
         .init_resource::<Assets<PageBuffer>>()
         .init_resource::<Assets<BufferMaterial>>();
     (app, mat)
@@ -415,4 +415,214 @@ fn buffer_pages_use_only_counted_assets_and_keep_their_own_generation_on_append(
     assert!(!app.world().get::<Page>(entity).unwrap().ready);
     deliver(&mut app, entity, Receipt::Pipelines);
     assert_eq!(app.world().resource::<Cache>().ready_count, 1);
+}
+
+#[test]
+fn requested_storage_respects_the_backend_and_retryable_shaders() {
+    use bevy::shader::ShaderCacheError;
+    assert_eq!(
+        Selection::choose(false, Ok(())).active,
+        Some(Storage::Texture)
+    );
+    assert_eq!(Selection::choose(false, Err("backend")).reason, "");
+    let unsupported = Selection::choose(true, Err("backend"));
+    assert_eq!(unsupported.active, Some(Storage::Texture));
+    assert_eq!(unsupported.reason, "backend");
+    assert_eq!(pipeline_ready(&CachedPipelineState::Queued), Ok(false));
+    for error in [
+        ShaderCacheError::ShaderNotLoaded(AssetId::default()),
+        ShaderCacheError::ShaderImportNotYetAvailable,
+    ] {
+        assert_eq!(pipeline_ready(&CachedPipelineState::Err(error)), Ok(false));
+    }
+    for error in [
+        ShaderCacheError::ProcessShaderError(String::new()),
+        ShaderCacheError::CreateShaderModule(String::new()),
+    ] {
+        assert_eq!(
+            pipeline_ready(&CachedPipelineState::Err(error)),
+            Err("shader")
+        );
+    }
+}
+
+#[test]
+fn fallback_retires_a_generation_once_and_keeps_the_originals() {
+    let (mut app, mat) = buffer_app();
+    let parts = add_objects(&mut app, &mat, 10);
+    settle(&mut app);
+    let cache = app.world().resource::<Cache>();
+    let page = cache.slots[&parts[0]].0;
+    let version = cache.generation;
+    app.world()
+        .resource::<Ready>()
+        .0
+        .lock()
+        .unwrap()
+        .insert((page, version + 1), Receipt::Failed("stale"));
+    app.update();
+    assert_eq!(
+        app.world().resource::<Selection>().active,
+        Some(Storage::Buffer)
+    );
+    deliver(&mut app, page, Receipt::Failed("buffer_upload"));
+    let w = app.world();
+    assert!(w.get_entity(page).is_err());
+    assert!(w.resource::<Cache>().slots.is_empty());
+    assert!(w.resource::<Cache>().staged.is_empty());
+    assert!(w.resource::<scene_batches::SpatialBatches>().redraw);
+    assert_eq!(w.resource::<Selection>().active, Some(Storage::Texture));
+    assert!(parts.iter().all(|&e| w.get::<Mesh3d>(e).is_some()));
+    settle(&mut app);
+    let page2 = app.world().resource::<Cache>().slots[&parts[0]].0;
+    assert!(matches!(
+        app.world().get::<Page>(page2).unwrap().resources,
+        PageResources::Texture(_)
+    ));
+    deliver(&mut app, page, Receipt::Failed("stale"));
+    assert_eq!(
+        app.world().resource::<Selection>().active,
+        Some(Storage::Texture)
+    );
+    deliver(&mut app, page2, Receipt::Failed("shader"));
+    add_objects(&mut app, &mat, 100);
+    settle(&mut app);
+    let w = app.world();
+    assert_eq!(w.resource::<Selection>().active, None);
+    assert!(w.resource::<Cache>().pages.is_empty());
+    assert!(parts.iter().all(|&e| w.get::<Mesh3d>(e).is_some()));
+}
+
+#[test]
+fn both_stores_suspend_for_clearance_and_measurement_and_retire_for_lod_or_pbr() {
+    for use_buffer in [false, true] {
+        let (mut app, mat) = if use_buffer {
+            buffer_app()
+        } else {
+            app_with_parts()
+        };
+        let parts = add_objects(&mut app, &mat, 100);
+        settle(&mut app);
+        let page = app.world().resource::<Cache>().slots[&parts[0]].0;
+        deliver(&mut app, page, Receipt::Pipelines);
+        for action in 0..4 {
+            {
+                let mut view = app.world_mut().resource_mut::<View3d>();
+                match action {
+                    0 => {
+                        view.clearance_targets.insert(RefU64(100), [255; 4]);
+                    }
+                    1 => view.clearance_targets.clear(),
+                    2 => view.load_tracker.measuring = true,
+                    _ => view.load_tracker.measuring = false,
+                }
+            }
+            app.update();
+            let cache = app.world().resource::<Cache>();
+            assert_eq!(cache.suspended, action % 2 == 0);
+            assert_eq!(cache.slots[&parts[0]].0, page);
+            assert!(app.world().get::<Page>(page).unwrap().ready);
+        }
+        for (mode, lod) in [
+            (LookMode::Pbr, false),
+            (LookMode::E3d, true),
+            (LookMode::E3d, false),
+        ] {
+            let mut v = app.world_mut().resource_mut::<View3d>();
+            v.look.mode = mode;
+            v.look.mesh_lod = lod;
+            settle(&mut app);
+            let w = app.world();
+            assert_eq!(
+                w.resource::<Cache>().pages.len(),
+                usize::from(mode == LookMode::E3d && !lod)
+            );
+            assert!(parts.iter().all(|&e| w.get::<Mesh3d>(e).is_some()));
+            assert_eq!(
+                w.resource::<Selection>().active == Some(Storage::Buffer),
+                use_buffer
+            );
+        }
+    }
+}
+
+#[test]
+fn isolated_buffer_rows_and_highlights_update_only_the_changed_mask() {
+    let (mut app, mat) = buffer_app();
+    let sources = add_objects(&mut app, &mat, 200);
+    settle(&mut app);
+    let page = app.world().resource::<Cache>().slots[&sources[0]].0;
+    let mesh = app.world().resource::<Cache>().staged[0].mesh.id();
+    app.world_mut()
+        .resource_mut::<scene_upload::Uploads>()
+        .prepared
+        .insert(mesh);
+    app.update();
+    deliver(&mut app, page, Receipt::Pipelines);
+    let key = TypeId::of::<Mesh3d>();
+    let list = |items: &[Entity]| {
+        let mut v = VisibleEntities::default();
+        v.get_mut(key).extend_from_slice(items);
+        v.get_mut(key).push(page);
+        v
+    };
+    let camera = app
+        .world_mut()
+        .spawn((ViewCamera, Camera::default(), list(&sources)))
+        .id();
+    app.init_resource::<Updates>()
+        .add_systems(Update, filter_draws);
+    app.update();
+    let actual = |app: &App| {
+        app.world()
+            .get::<VisibleEntities>(camera)
+            .unwrap()
+            .get(key)
+            .to_vec()
+    };
+    assert_eq!(actual(&app), [page]);
+    let tint = app
+        .world()
+        .resource::<Assets<SglLookMaterial>>()
+        .get(&mat)
+        .unwrap()
+        .clone()
+        .tint();
+    let tint = app
+        .world_mut()
+        .resource_mut::<Assets<SglLookMaterial>>()
+        .add(tint);
+    app.world_mut()
+        .entity_mut(sources[0])
+        .insert(MeshMaterial3d(tint));
+    app.world_mut()
+        .entity_mut(camera)
+        .insert(list(&sources[..2]));
+    app.update();
+    assert_eq!(actual(&app), [sources[0], page]);
+    let original = app.world().get::<Page>(page).unwrap();
+    assert_eq!(original.visible_sources().collect::<Vec<_>>(), [sources[1]]);
+    let row = app.world().resource::<Cache>().slots[&sources[1]].1;
+    let masks = &app.world().resource::<Updates>().masks;
+    assert_eq!(masks.len(), 1);
+    assert_eq!(masks[0].1[row], 255);
+    assert_eq!(masks[0].1.iter().filter(|&&v| v != 0).count(), 1);
+    app.world_mut()
+        .entity_mut(camera)
+        .insert(list(&sources[..2]));
+    app.update();
+    assert!(app.world().resource::<Updates>().masks.is_empty());
+    app.world_mut().entity_mut(camera).insert(list(&[]));
+    app.update();
+    assert!(actual(&app).is_empty());
+    app.world_mut()
+        .entity_mut(sources[0])
+        .insert(MeshMaterial3d(mat));
+    app.world_mut().entity_mut(camera).insert(list(&sources));
+    app.update();
+    assert_eq!(actual(&app), [page]);
+    assert_eq!(
+        app.world().resource::<Updates>().masks[0].1,
+        [255; MIN_OBJECTS]
+    );
 }

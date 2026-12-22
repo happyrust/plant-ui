@@ -592,7 +592,68 @@ const server = createServer(async (request, response) => {
   createReadStream(file).pipe(response);
 });
 
-async function checkScene(browser, mode, backend) {
+// 仅测试页注入设备限制或故障。记录真实绑定和队列写入，避免开关生效但仍在用纹理。
+function observeDtx(scenario) {
+  const stats = (window.dtxProbe = { buffers: 0, groups: 0, maskWrites: 0, invalid: 0, failures: 0 });
+  if (!globalThis.GPUDevice) return;
+  if (scenario === "limited") {
+    Object.defineProperty(GPUSupportedLimits.prototype, "maxStorageBuffersInVertexStage", {
+      configurable: true,
+      get: () => 5,
+    });
+  }
+  const layouts = new WeakSet();
+  const masks = new WeakSet();
+  const device = GPUDevice.prototype;
+  const layout = device.createBindGroupLayout;
+  device.createBindGroupLayout = function (desc) {
+    const value = layout.call(this, desc);
+    if (desc.label === "DtxBufferMaterial") {
+      layouts.add(value);
+      for (const slot of [3, 4, 5]) {
+        const e = desc.entries.find((entry) => entry.binding === slot);
+        if (e?.buffer?.type !== "read-only-storage" || e.visibility !== GPUShaderStage.VERTEX)
+          stats.invalid++;
+      }
+    }
+    return value;
+  };
+  const create = device.createBuffer;
+  device.createBuffer = function (desc) {
+    if (desc.label === "DTX page data") {
+      stats.buffers++;
+      if (scenario === "failed" && stats.buffers === 1) {
+        // 去掉 COPY_DST，让本次 writeBuffer 触发真实的 GPUValidationError。
+        stats.failures++;
+        return create.call(this, { ...desc, usage: GPUBufferUsage.STORAGE });
+      }
+    }
+    return create.call(this, desc);
+  };
+  const bind = device.createBindGroup;
+  device.createBindGroup = function (desc) {
+    const group = bind.call(this, desc);
+    if (layouts.has(desc.layout)) {
+      stats.groups++;
+      for (const slot of [3, 4, 5]) {
+        const buffer = desc.entries.find((entry) => entry.binding === slot)?.resource.buffer;
+        if (buffer?.label !== "DTX page data") stats.invalid++;
+        else if (slot === 5) masks.add(buffer);
+      }
+    }
+    return group;
+  };
+  const write = GPUQueue.prototype.writeBuffer;
+  GPUQueue.prototype.writeBuffer = function (...args) {
+    if (masks.has(args[0])) {
+      stats.maskWrites++;
+      if (args[0].size % 4 !== 0 || args[0].size > 2048) stats.invalid++;
+    }
+    return write.apply(this, args);
+  };
+}
+
+async function checkScene(browser, mode, backend, storage = "default") {
   scenario = mode;
   requests.length = 0;
   transport = { active: 0, peak: 0, requested: [], arrived: [] };
@@ -602,6 +663,7 @@ async function checkScene(browser, mode, backend) {
   loadedBeforeLast = false;
   seen = [];
   const page = await browser.newPage({ viewport: { width: 1300, height: 810 } });
+  if (checkDtx) await page.addInitScript(observeDtx, storage);
   await page.route("**/*", (route) => {
     const u = new URL(route.request().url());
     if (u.origin === "http://127.0.0.1:" + server.address().port) return route.continue();
@@ -620,7 +682,10 @@ async function checkScene(browser, mode, backend) {
       (s.includes("[scene]") || s.includes("plant-stream") || s.includes("plant-load"))
     )
       console.error(s.slice(0, 500));
-    if (s.startsWith("[plant-batch]")) dtx.push(JSON.parse(s.slice(s.indexOf("{"))));
+    if (s.startsWith("[plant-batch]")) {
+      dtx.push(JSON.parse(s.slice(s.indexOf("{"))));
+      if (process.env.PLANT_SCENE_DEBUG) console.error(s);
+    }
     if (s.startsWith("[plant-cull]")) culling.push(JSON.parse(s.slice(s.indexOf("{"))));
     if (s.startsWith("[plant-stream]")) streams.push(JSON.parse(s.slice(s.indexOf("{"))));
     if (s.startsWith("[plant-frame]")) snapshots.push(JSON.parse(s.slice(s.indexOf("{"))));
@@ -732,7 +797,9 @@ async function checkScene(browser, mode, backend) {
       }, mode);
     }
     const flags = checkDtx
-      ? "scene_stream=0&scene_cull=0&scene_batch=0&scene_dtx=" + Number(mode === "dtx")
+      ? "scene_stream=0&scene_cull=0&scene_batch=0&scene_dtx=" +
+        Number(mode === "dtx") +
+        (storage === "default" ? "" : "&scene_dtx_buffer=1")
       : checkCamera
         ? "scene_stream=0&scene_upload=" +
           Number(cameraUpload) +
@@ -1117,6 +1184,25 @@ async function checkScene(browser, mode, backend) {
         const ready = dtx.find((v) => v.objects === rowCount && v.pages > 0 && v.ready === v.pages);
         assert.ok(ready, "未确认主通道和深度通道已完成准备");
         assert.equal(ready.triangles, rowCount * 12);
+        assert.equal(ready.buffer_requested, storage !== "default");
+        const expected = backend === "webgpu" && storage === "buffer" ? "buffer" : "texture";
+        assert.equal(ready.storage, expected);
+        const reason = storage === "default" ? "" : backend === "webgl2" ? "backend" :
+          ({ limited: "vertex_storage", failed: "buffer_upload" }[storage] ?? "");
+        assert.equal(ready.fallback_reason, reason);
+        assert.equal(ready.backlog, 0);
+        // 已就绪的旧页保留在缓存中。每个上传窗口仅应覆盖此窗口的新增页。
+        let cachedBytes = 0;
+        for (const batch of dtx.filter((v) => v.objects && v.pages === v.ready)) {
+          assert.ok(batch.bytes >= cachedBytes);
+          assert.ok(batch.render_upload_bytes >= batch.bytes - cachedBytes, "上传预算遗漏 DTX 资产");
+          cachedBytes = batch.bytes;
+        }
+        assert.equal(dtx.filter((v) => v.event === "fallback").length, Number(storage === "failed"));
+        if (storage === "failed") {
+          const failed = dtx.findIndex((v) => v.event === "fallback");
+          assert.ok(dtx.slice(0, failed).every((v) => !v.replaced), "失效缓冲区不应替换原件");
+        }
         assert.ok(dtx.some((v) => v.event === "draw" && v.replaced === rowCount));
       }
       await page.mouse.move(760, 425);
@@ -1193,9 +1279,27 @@ async function checkScene(browser, mode, backend) {
         );
         for (let i = 0; i < 6; i++)
           await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r())));
-        assert.equal(dtx.filter((v) => v.event === "reset").length, 0, "转动、松手和显隐不应重建 DTX");
+        assert.equal(dtx.filter((v) => v.event === "reset").length, Number(storage === "failed"),
+          "转动、松手和显隐不应重建 DTX");
         result.dtx = dtx.filter((v) => v.pages && v.ready === v.pages).at(-1);
         assert.equal(result.dtx.objects, rowCount);
+        assert.ok(dtx.some((v) => v.event === "mask" && v.writes > 0 && v.bytes > 0));
+      }
+      if (checkDtx) {
+        result.storageScenario = storage;
+        const probe = (result.probe = await page.evaluate(() => window.dtxProbe));
+        assert.equal(probe.invalid, 0);
+        if (mode === "unique") assert.equal(dtx.length, 0);
+        if (result.dtx?.storage === "buffer") {
+          assert.equal(probe.buffers, result.dtx.pages * 3);
+          assert.ok(probe.groups >= result.dtx.pages && probe.maskWrites > 0);
+        } else if (storage === "failed") {
+          assert.equal(probe.failures, 1);
+          assert.ok(probe.buffers > 0);
+        } else {
+          assert.equal(probe.buffers, 0);
+          assert.equal(probe.groups, 0);
+        }
       }
       assert.deepEqual(failures, []);
       drawResults.push(result);
@@ -1288,13 +1392,17 @@ try {
   }
   if (checkDtx) {
     for (const backend of ["webgpu", "webgl2"]) {
-      for (const mode of ["unique", "dtx"]) await checkScene(browser, mode, backend);
-      const [original, batched] = drawResults.slice(-2);
+      await checkScene(browser, "unique", backend, "buffer");
+      const original = drawResults.at(-1);
       assert.ok(original.meanDraws > rowCount);
-      assert.ok(
-        batched.meanDraws < original.meanDraws * 0.5,
-        "DTX 未达到独立网格对照一半以下的提交次数",
-      );
+      const scenarios = backend === "webgpu"
+        ? ["default", "buffer", "limited", "failed"]
+        : ["default", "buffer"];
+      for (const storage of scenarios) {
+        await checkScene(browser, "dtx", backend, storage);
+        assert.ok(drawResults.at(-1).meanDraws < original.meanDraws * 0.5,
+          "DTX 未达到独立网格对照一半以下的提交次数");
+      }
     }
   }
   if (

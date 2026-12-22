@@ -5,12 +5,73 @@ use bevy::render::render_asset::RenderAssetBytesPerFrame;
 pub(super) const TEXTURE_WIDTH: usize = 1024;
 pub(super) const TRANSFORM_BYTES: usize = 7 * 16;
 
-#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Storage {
     #[default]
     Texture,
     #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
     Buffer,
+}
+
+impl Storage {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Texture => "texture",
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+            Self::Buffer => "buffer",
+        }
+    }
+}
+
+/// 本次应用会话的选择独立于模型缓存。降级后不能因追加、卸载或外观切换再次试错。
+#[derive(Resource, Clone, Copy)]
+pub(super) struct Selection {
+    pub(super) requested: bool,
+    pub(super) active: Option<Storage>,
+    pub(super) reason: &'static str,
+}
+impl Default for Selection {
+    fn default() -> Self {
+        Self {
+            requested: false,
+            active: Some(Storage::Texture),
+            reason: "",
+        }
+    }
+}
+impl Selection {
+    pub(super) fn choose(requested: bool, support: Result<(), &'static str>) -> Self {
+        if !requested {
+            return Self::default();
+        }
+        let mut result = Self {
+            requested,
+            ..default()
+        };
+        match support {
+            Err(reason) => result.reason = reason,
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+            Ok(()) => result.active = Some(Storage::Buffer),
+            #[cfg(not(any(test, all(target_arch = "wasm32", feature = "dtx-buffer"))))]
+            Ok(()) => result.reason = "backend",
+        }
+        result
+    }
+
+    pub(super) fn fallback(&mut self, reason: &'static str) {
+        self.active = match self.active {
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+            Some(Storage::Buffer) => Some(Storage::Texture),
+            Some(Storage::Texture) => None,
+            None => return,
+        };
+        self.reason = reason;
+        log(format!(
+            r#"[plant-batch] {{"event":"fallback","storage":"{}","fallback_reason":"{}"}}"#,
+            self.active.map_or("original", Storage::name),
+            reason
+        ));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -78,7 +139,7 @@ impl PageMaterial {
 
 #[derive(SystemParam)]
 pub(super) struct PageAssets<'w> {
-    pub(super) storage: Res<'w, Storage>,
+    pub(super) selection: ResMut<'w, Selection>,
     #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
     buffers: Option<ResMut<'w, Assets<PageBuffer>>>,
     #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
@@ -96,7 +157,7 @@ impl PageAssets<'_> {
         count: usize,
     ) -> (PageMaterial, PageResources) {
         #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
-        if *self.storage == Storage::Buffer {
+        if self.selection.active == Some(Storage::Buffer) {
             let buffers = self.buffers.as_deref_mut().expect("DTX buffer assets");
             let materials = self
                 .buffer_materials
@@ -171,8 +232,8 @@ mod tests {
             let bytes = resources.mask(&flags);
             assert_eq!(layout.0, [192, count * 112, bytes.len(), 12]);
             assert_eq!(bytes.len(), count.next_multiple_of(4));
-            for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-                let word = u32::from_le_bytes(chunk.try_into().unwrap());
+            for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                let word = u32::from_le_bytes(*chunk);
                 for shift in 0..4 {
                     assert_eq!(
                         (word >> (shift * 8)) & 255,

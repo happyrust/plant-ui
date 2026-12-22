@@ -9,7 +9,9 @@ use buffer::{BufferMaterial, GpuPageBuffer, PageBuffer};
 mod geometry;
 mod storage;
 use geometry::{ADDRESS, PageBuilder, Part, plan};
-use storage::{PageAssets, PageLayout, PageMaterial, PageResources, Storage, TRANSFORM_BYTES};
+use storage::{
+    PageAssets, PageLayout, PageMaterial, PageResources, Selection, Storage, TRANSFORM_BYTES,
+};
 
 use crate::e3d_look::material::SglLookParams;
 use bevy::{
@@ -83,7 +85,7 @@ use bevy::pbr::{SpecializedMaterialPipelineCache, SpecializedPrepassMaterialPipe
 use bevy::render::{
     extract_resource::{ExtractResource, ExtractResourcePlugin},
     render_asset::RenderAssets,
-    render_resource::{PipelineCache, TexelCopyBufferLayout},
+    render_resource::{CachedPipelineState, PipelineCache, TexelCopyBufferLayout},
     renderer::RenderQueue,
     sync_world::MainEntity,
     texture::GpuImage,
@@ -98,6 +100,7 @@ struct Ready(Arc<Mutex<HashMap<(Entity, u64), Receipt>>>);
 enum Receipt {
     Uploaded,
     Pipelines,
+    Failed(&'static str),
 }
 
 #[derive(Clone)]
@@ -115,6 +118,8 @@ struct Updates {
     masks: Vec<(PageResources, Vec<u8>)>,
     pending: Vec<Pending>,
     normal_prepass: bool,
+    timing: bool,
+    generation: u64,
 }
 
 #[derive(Component)]
@@ -199,6 +204,33 @@ impl Cache {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", feature = "dtx-buffer"))]
+#[derive(Resource)]
+struct DeviceSupport(Result<(), &'static str>);
+
+/// 网页将已成功申请的 WebGPU 设备交给 Bevy 前，读取设备实际获准的限额。
+#[cfg(all(target_arch = "wasm32", feature = "dtx-buffer"))]
+pub fn configure_dtx_device(app: &mut App, device: &RenderDevice) {
+    if !enabled() || !scene_hints::enabled("scene_dtx_buffer", false) {
+        return;
+    }
+    let support = device
+        .wgpu_device()
+        .as_webgpu()
+        .ok_or("backend")
+        .and_then(|gpu| {
+            // 兼容模式可另行限制顶点阶段。wgpu 30 的通用 Limits 尚未包含此字段。
+            let limits = js_sys::Reflect::get(gpu.as_ref(), &"limits".into())
+                .map_err(|_| "device_limits")?;
+            let vertex = js_sys::Reflect::get(&limits, &"maxStorageBuffersInVertexStage".into())
+                .map_err(|_| "device_limits")?
+                .as_f64()
+                .map(|v| v as u32);
+            buffer::check_limits(&device.limits(), vertex)
+        });
+    app.insert_resource(DeviceSupport(support));
+}
+
 /// 网页的大型 E3D 场景自动使用 DTX。显式请求旧合批保留旧行为。
 pub(super) fn enabled() -> bool {
     scene_hints::enabled(
@@ -212,15 +244,20 @@ pub(super) fn install(app: &mut App) {
         return;
     }
     embedded_asset!(app, "dtx.wesl");
-    let storage = Storage::Texture;
+    let requested = scene_hints::enabled("scene_dtx_buffer", false);
     #[cfg(all(target_arch = "wasm32", feature = "dtx-buffer"))]
-    let storage = if scene_hints::enabled("scene_dtx_buffer", false) {
+    let support = app
+        .world()
+        .get_resource::<DeviceSupport>()
+        .map_or(Err("device_unavailable"), |s| s.0);
+    #[cfg(not(all(target_arch = "wasm32", feature = "dtx-buffer")))]
+    let support = Err("backend");
+    let selection = Selection::choose(requested, support);
+    #[cfg(all(target_arch = "wasm32", feature = "dtx-buffer"))]
+    if selection.active == Some(Storage::Buffer) {
         buffer::install(app);
-        Storage::Buffer
-    } else {
-        storage
-    };
-    app.insert_resource(storage);
+    }
+    app.insert_resource(selection);
     let ready = Ready::default();
     app.add_plugins(MaterialPlugin::<DtxMaterial>::default())
         .insert_resource(Threshold(if scene_hints::enabled("scene_dtx", false) {
@@ -269,19 +306,39 @@ struct PageUploads<'w> {
     buffers: Option<Res<'w, RenderAssets<GpuPageBuffer>>>,
 }
 impl PageUploads<'_> {
-    fn uploaded(&self, resources: PageResources) -> bool {
+    fn uploaded(&self, resources: PageResources) -> Result<bool, &'static str> {
         match resources {
-            PageResources::Texture(ids) => ids.iter().all(|id| self.images.get(*id).is_some()),
+            PageResources::Texture(ids) => Ok(ids.iter().all(|id| self.images.get(*id).is_some())),
             #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
-            PageResources::Buffer(ids) => self
-                .buffers
-                .as_deref()
-                .is_some_and(|buffers| ids.iter().all(|id| buffers.get(*id).is_some())),
+            PageResources::Buffer(ids) => {
+                let buffers = self.buffers.as_deref().ok_or("buffer_unavailable")?;
+                let mut ready = true;
+                for id in ids {
+                    ready &= match buffers.get(id) {
+                        Some(gpu) => gpu.validated()?,
+                        None => false,
+                    };
+                }
+                Ok(ready)
+            }
         }
     }
 }
 
-fn write_masks(updates: Res<Updates>, assets: PageUploads, queue: Res<RenderQueue>) {
+fn write_masks(
+    updates: Res<Updates>,
+    assets: PageUploads,
+    queue: Res<RenderQueue>,
+    mut totals: Local<(u64, u64, u64)>,
+) {
+    if updates.masks.is_empty() {
+        return;
+    }
+    if totals.0 != updates.generation {
+        *totals = (updates.generation, 0, 0);
+    }
+    let first = totals.1 == 0;
+    let before = totals.1;
     for (resources, mask) in &updates.masks {
         match resources {
             PageResources::Texture([_, _, id]) => {
@@ -296,15 +353,38 @@ fn write_masks(updates: Res<Updates>, assets: PageUploads, queue: Res<RenderQueu
                         },
                         gpu.texture_descriptor.size,
                     );
+                } else {
+                    continue;
                 }
             }
             #[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
             PageResources::Buffer([_, _, id]) => {
                 if let Some(gpu) = assets.buffers.as_deref().and_then(|b| b.get(*id)) {
-                    queue.write_buffer(&gpu.0, 0, mask);
+                    queue.write_buffer(&gpu.data, 0, mask);
+                } else {
+                    continue;
                 }
             }
         }
+        totals.1 += 1;
+        totals.2 += mask.len() as u64;
+    }
+    if updates.timing && totals.1 != before && (first || totals.1 / 1024 != before / 1024) {
+        log(format!(
+            r#"[plant-batch] {{"event":"mask","generation":{},"writes":{},"bytes":{}}}"#,
+            totals.0, totals.1, totals.2
+        ));
+    }
+}
+
+fn pipeline_ready(state: &CachedPipelineState) -> Result<bool, &'static str> {
+    use bevy::shader::ShaderCacheError;
+    match state {
+        CachedPipelineState::Ok(_) => Ok(true),
+        CachedPipelineState::Err(
+            ShaderCacheError::ProcessShaderError(_) | ShaderCacheError::CreateShaderModule(_),
+        ) => Err("shader"),
+        _ => Ok(false),
     }
 }
 
@@ -322,24 +402,43 @@ fn confirm(
     }
     let mut ready = ready.0.lock().unwrap_or_else(|e| e.into_inner());
     for waiting in &updates.pending {
-        if !waiting.uploaded && !assets.uploaded(waiting.resources) {
-            continue;
-        }
         let id = (waiting.entity, waiting.generation);
+        if !waiting.uploaded {
+            match assets.uploaded(waiting.resources) {
+                Ok(false) => continue,
+                Err(reason) => {
+                    ready.insert(id, Receipt::Failed(reason));
+                    continue;
+                }
+                Ok(true) => {
+                    // 数据上传可能晚于空闲停画，只在完成时唤醒一次。
+                    ready.entry(id).or_insert(Receipt::Uploaded);
+                }
+            }
+        }
         let key = MainEntity::from(waiting.entity);
-        if forward.iter().any(|(view, map)| {
-            map.get(&key)
-                .is_some_and(|&p| pipelines.get_render_pipeline(p).is_some())
-                && (!updates.normal_prepass
-                    || prepass
-                        .get(view)
-                        .and_then(|m| m.get(&key))
-                        .is_some_and(|(_, p, _)| pipelines.get_render_pipeline(*p).is_some()))
-        }) {
-            ready.insert(id, Receipt::Pipelines);
-        } else if !waiting.uploaded {
-            // 数据上传可能晚于空闲停画。只在上传完成时唤醒一次，让相机为该页创建管线。
-            ready.entry(id).or_insert(Receipt::Uploaded);
+        for (view, map) in forward.iter() {
+            let Some(&p) = map.get(&key) else {
+                continue;
+            };
+            let main = pipeline_ready(pipelines.get_render_pipeline_state(p));
+            let depth = if updates.normal_prepass {
+                prepass
+                    .get(view)
+                    .and_then(|m| m.get(&key))
+                    .map_or(Ok(false), |(_, p, _)| {
+                        pipeline_ready(pipelines.get_render_pipeline_state(*p))
+                    })
+            } else {
+                Ok(true)
+            };
+            let receipt = match (main, depth) {
+                (Err(reason), _) | (_, Err(reason)) => Receipt::Failed(reason),
+                (Ok(true), Ok(true)) => Receipt::Pipelines,
+                _ => continue,
+            };
+            ready.insert(id, receipt);
+            break;
         }
     }
 }
@@ -428,7 +527,33 @@ fn prepare(
     ready: Res<Ready>,
     mut pages: Query<&mut Page>,
 ) {
-    let supported = view.look.mode == LookMode::E3d && !view.look.mesh_lod;
+    let mut progress = false;
+    let mut failed = false;
+    {
+        let mut receipts = ready.0.lock().unwrap_or_else(|e| e.into_inner());
+        for ((id, generation), receipt) in receipts.drain() {
+            let Ok(mut page) = pages.get_mut(id) else {
+                continue;
+            };
+            if generation != page.generation || !cache.pages.contains(&id) {
+                continue;
+            }
+            if let Receipt::Failed(reason) = receipt {
+                assets.selection.fallback(reason);
+                failed = true;
+                break;
+            }
+            if page.receive(receipt) {
+                if page.ready {
+                    cache.ready_count += 1;
+                    commands.entity(id).remove::<NoFrustumCulling>();
+                }
+                progress = true;
+            }
+        }
+    }
+    let supported =
+        assets.selection.active.is_some() && view.look.mode == LookMode::E3d && !view.look.mesh_lod;
     // 测量等暂时使用原始绘制。选中、悬停、隔离、X-Ray 根据实际材质和可见名单逐件回退。
     let suspend = view.load_tracker.measuring
         || !view.clearance_targets.is_empty()
@@ -436,8 +561,11 @@ fn prepare(
         || holes.needs_exact_meshes();
     let pending = view.has_pending_scene();
     let (source_changed, appended, retired) = changes.read(&cache, &pages);
-    let reset =
-        source_changed || retired || !supported || cache.look.is_some_and(|look| look != view.look);
+    let reset = failed
+        || source_changed
+        || retired
+        || !supported
+        || cache.look.is_some_and(|look| look != view.look);
     if reset && (cache.planned || !cache.inputs.is_empty()) {
         if view.load_tracker.timing && !cache.pages.is_empty() {
             log(format!(
@@ -458,10 +586,10 @@ fn prepare(
         };
         spatial.redraw = true;
     }
-    if !supported {
+    let Some(storage) = assets.selection.active.filter(|_| supported) else {
         return;
-    }
-    let mut redraw = cache.suspended != suspend;
+    };
+    let mut redraw = progress || cache.suspended != suspend;
     cache.suspended = suspend;
     if appended || pending {
         cache.planned = false;
@@ -507,7 +635,7 @@ fn prepare(
                 builder.push(&part, mesh);
             }
         }
-        let layout = builder.layout(*assets.storage);
+        let layout = builder.layout(storage);
         let bytes = layout.bytes();
         if !builder.admitted(layout, cache.bytes) {
             if start.elapsed() >= Duration::from_millis(4) {
@@ -574,21 +702,6 @@ fn prepare(
             false
         });
     }
-    let mut receipts = ready.0.lock().unwrap_or_else(|e| e.into_inner());
-    for ((id, generation), receipt) in receipts.drain() {
-        if cache.pages.contains(&id)
-            && let Ok(mut page) = pages.get_mut(id)
-            && page.generation == generation
-            && page.receive(receipt)
-        {
-            if page.ready {
-                cache.ready_count += 1;
-                commands.entity(id).remove::<NoFrustumCulling>();
-            }
-            redraw = true;
-        }
-    }
-    drop(receipts);
     let warmup = cache.needs_warmup(redraw);
     if redraw || warmup {
         spatial.redraw = true;
@@ -611,7 +724,7 @@ fn prepare(
             };
             let totals = uploads.as_deref().map(|u| u.totals).unwrap_or_default();
             let msg = format!(
-                r#"[plant-batch] {{"pages":{},"ready":{},"objects":{},"triangles":{},"bytes":{},"backlog":{},"oversized_assets":{},"ready_ms":{},"render_upload_bytes":{},"over_budget_frames":{}}}"#,
+                r#"[plant-batch] {{"pages":{},"ready":{},"objects":{},"triangles":{},"bytes":{},"backlog":{},"oversized_assets":{},"ready_ms":{},"render_upload_bytes":{},"over_budget_frames":{},"storage":"{}","buffer_requested":{},"fallback_reason":"{}","generation":{}}}"#,
                 mark.0,
                 mark.1,
                 cache.slots.len(),
@@ -623,7 +736,11 @@ fn prepare(
                 totals.bytes.saturating_sub(cache.initial_totals.bytes),
                 totals
                     .over_budget_frames
-                    .saturating_sub(cache.initial_totals.over_budget_frames)
+                    .saturating_sub(cache.initial_totals.over_budget_frames),
+                storage.name(),
+                assets.selection.requested,
+                assets.selection.reason,
+                cache.generation
             );
             log(msg);
         }
@@ -671,6 +788,8 @@ fn filter_draws(
     parts: Query<(&MeshMaterial3d<SglLookMaterial>, Has<RenderLayers>), With<ModelMesh>>,
 ) {
     updates.masks.clear();
+    updates.timing = view.as_ref().is_some_and(|v| v.load_tracker.timing);
+    updates.generation = cache.generation;
     // 停画时仍须把上一次可见的待预热页交给渲染世界，直到数据上传完毕。
     if cache.pages.is_empty() || cache.suspended {
         updates.pending.clear();
@@ -739,7 +858,7 @@ fn filter_draws(
         list.retain(|entity| {
             !matches!(pages.get(*entity), Ok(page) if page.ready && !page.next.contains(&255))
         });
-        if view.as_ref().is_some_and(|v| v.load_tracker.timing)
+        if updates.timing
             && cache.planned
             && cache.queue.is_empty()
             && last.is_none_or(|prev| draw.changed(prev, cache.slots.len()))

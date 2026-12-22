@@ -56,6 +56,8 @@ pub use scene_preview::{PreviewBudget, ScenePreview};
 mod scene_upload;
 mod scene_batches;
 mod scene_dtx;
+#[cfg(all(target_arch = "wasm32", feature = "dtx-buffer"))]
+pub use scene_dtx::configure_dtx_device;
 mod scene_blocks;
 pub use scene_load::Counters as SceneCounters;
 pub mod scene_hints;
