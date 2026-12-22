@@ -194,3 +194,160 @@ fn missing_source_preview_is_not_pickable_and_is_withdrawn_before_edits() {
         assert_eq!(hits[0].0, FRONT);
     }
 }
+
+fn pending_transition() -> (App, Entity, Handle<Mesh>, Handle<Mesh>) {
+    let (mut app, [front, back], fine, _) = scene();
+    app.world_mut().despawn(back);
+    app.world_mut().resource_mut::<View3d>().clip_from_world =
+        bevy::math::proj::orthographic(-90., 90., -90., 90., 100., 0.01);
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<DisplayMesh>(front)
+            .unwrap()
+            .active
+            .unwrap()
+            .0,
+        Level::Two
+    );
+    app.init_resource::<Uploads>();
+    // L1 is still in flight when the first zoom leaves L2.
+    let request = app.world().resource::<Assets<Mesh>>().reserve_handle();
+    let mut cache = app.world_mut().resource_mut::<DisplayMeshes>();
+    cache.requested.insert(fine.id(), request.clone());
+    cache.loading.insert(fine.id());
+    app.world_mut().resource_mut::<View3d>().clip_from_world =
+        bevy::math::proj::orthographic(-20., 20., -20., 20., 100., 0.01);
+    (app, front, fine, request)
+}
+
+#[test]
+fn zoom_waits_on_the_original_without_moving_the_entity_twice() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _root = crate::mesh_source::tests::root_guard();
+    let (mut app, entity, fine, coarse) = pending_transition();
+    let table = app.world().entity(entity).location().table_id;
+    let exact = pick(&mut app, 0.6);
+    assert_eq!(exact.len(), 1);
+    app.update();
+    assert_eq!(shown(&app, entity), fine.id());
+    assert_eq!(app.world().entity(entity).location().table_id, table);
+    assert_eq!(
+        app.world().get::<SimplifiedMesh>(entity).unwrap().0.id(),
+        fine.id()
+    );
+    assert_eq!(pick(&mut app, 0.6), exact);
+    app.world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .insert(coarse.id(), Mesh::from(Cuboid::new(0.2, 0.2, 0.2)))
+        .unwrap();
+    app.update();
+    assert_eq!(shown(&app, entity), fine.id());
+    app.world_mut()
+        .resource_mut::<Uploads>()
+        .prepared
+        .insert(coarse.id());
+    app.update();
+    assert_eq!(shown(&app, entity), coarse.id());
+    assert_eq!(app.world().entity(entity).location().table_id, table);
+    assert_eq!(pick(&mut app, 0.6), exact);
+    assert!(!app.world().resource::<DisplayMeshes>().busy());
+}
+
+#[test]
+fn a_waiting_zoom_releases_picking_overrides_on_selection_or_edit() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _root = crate::mesh_source::tests::root_guard();
+    for edit in [false, true] {
+        let (mut app, entity, fine, coarse) = pending_transition();
+        app.update();
+        assert_eq!(shown(&app, entity), fine.id());
+        assert!(app.world().get::<NoAutoAabb>(entity).is_some());
+        let expected = if edit {
+            let replacement = app
+                .world_mut()
+                .resource_mut::<Assets<Mesh>>()
+                .add(Cuboid::default());
+            app.world_mut()
+                .entity_mut(entity)
+                .insert(Mesh3d(replacement.clone()));
+            app.world_mut()
+                .resource_mut::<View3d>()
+                .set_room_truncation(true);
+            replacement.id()
+        } else {
+            app.world_mut()
+                .resource_mut::<View3d>()
+                .set_selection(vec![FRONT], Some(FRONT));
+            fine.id()
+        };
+        app.world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .insert(coarse.id(), Mesh::from(Cuboid::default()))
+            .unwrap();
+        app.world_mut()
+            .resource_mut::<Uploads>()
+            .prepared
+            .insert(coarse.id());
+        app.update();
+        assert_eq!(shown(&app, entity), expected);
+        assert!(app.world().get::<NoAutoAabb>(entity).is_none());
+        assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+    }
+}
+
+#[test]
+fn failed_transition_drops_the_temporary_overrides_while_the_view_is_still() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _root = crate::mesh_source::tests::root_guard();
+    let (mut app, entity, fine, _) = pending_transition();
+    app.update();
+    assert!(app.world().get::<NoAutoAabb>(entity).is_some());
+    // Model the completion of a failed upstream request and a failed local
+    // simplification, without moving the camera or changing the source asset.
+    let mut cache = app.world_mut().resource_mut::<DisplayMeshes>();
+    cache.loading.remove(&fine.id());
+    cache.failed.insert(fine.id());
+    cache.generate.push_back((fine.id(), Level::One));
+    app.world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .get_mut_untracked(fine.id())
+        .unwrap()
+        .remove_attribute(Mesh::ATTRIBUTE_NORMAL);
+    app.update();
+    assert_eq!(shown(&app, entity), fine.id());
+    assert!(app.world().get::<NoAutoAabb>(entity).is_none());
+    assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+    assert!(!app.world().resource::<DisplayMeshes>().busy());
+}
+
+#[test]
+fn a_ready_proxy_waits_for_upload_and_never_overwrites_a_late_edit() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _root = crate::mesh_source::tests::root_guard();
+    let (mut app, entity, fine, coarse) = pending_transition();
+    let table = app.world().entity(entity).location().table_id;
+    app.world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .insert(coarse.id(), Mesh::from(Cuboid::default()))
+        .unwrap();
+    app.update();
+    assert_eq!(shown(&app, entity), fine.id());
+    assert_eq!(app.world().entity(entity).location().table_id, table);
+    let replacement = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Cuboid::default());
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(Mesh3d(replacement.clone()));
+    app.world_mut()
+        .resource_mut::<Uploads>()
+        .prepared
+        .insert(coarse.id());
+    app.update();
+    assert_eq!(shown(&app, entity), replacement.id());
+    assert!(app.world().get::<NoAutoAabb>(entity).is_none());
+    assert!(app.world().get::<SimplifiedMesh>(entity).is_none());
+    assert!(!app.world().resource::<DisplayMeshes>().busy());
+}

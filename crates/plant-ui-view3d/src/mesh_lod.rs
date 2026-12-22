@@ -76,6 +76,8 @@ pub(super) struct DisplayMesh {
     original: Handle<Mesh>,
     // 区分首次投影和已有滞回状态。等待副本时仍显示 L0。
     previous: Option<Level>,
+    // The mesh currently owned by LOD. Full is temporary while changing
+    // proxies, so an edit can still revoke the picking and bounds overrides.
     active: Option<(Level, AssetId<Mesh>)>,
 }
 
@@ -154,7 +156,7 @@ fn projected(clip: Mat4, height: f32, transform: &GlobalTransform, bounds: &Aabb
 fn restore(commands: &mut Commands, entity: Entity, state: &mut DisplayMesh, mesh: &mut Mesh3d) {
     if state
         .active
-        .is_some_and(|(_, handle)| handle == mesh.0.id())
+        .is_some_and(|(_, handle)| handle == mesh.0.id() && handle != state.original.id())
     {
         mesh.0 = state.original.clone();
     }
@@ -633,23 +635,30 @@ pub(super) fn select(
             }) {
                 continue;
             }
-            if cache
-                .ready
-                .get(&job)
-                .and_then(Option::as_ref)
-                .is_some_and(|proxy| !prepared(proxy.handle.id()))
-            {
+            let proxy = cache.ready.get(&job).and_then(Option::as_ref);
+            if proxy.is_some_and(|p| !prepared(p.handle.id())) {
                 cache.pending_upload.insert(job);
                 cache.waiting.entry(job).or_default().push(entity);
+            } else if let Some(proxy) = proxy.filter(|p| meshes.contains(p.handle.id())) {
+                install(&mut commands, entity, &mut state, &mut mesh, job.1, proxy);
                 state.previous = want;
                 continue;
             }
-            if let Some(Some(proxy)) = cache.ready.get(&job)
-                && meshes.contains(proxy.handle.id())
-            {
-                install(&mut commands, entity, &mut state, &mut mesh, job.1, proxy);
-            } else if state.active.is_some() {
-                restore(&mut commands, entity, &mut state, &mut mesh);
+            if state.active.is_some() {
+                if matches!(cache.mode, Mode::Adaptive | Mode::Auto)
+                    && cache.waiting.contains_key(&job)
+                {
+                    // A zoom can move thousands of instances between two proxies
+                    // at once. Show L0 during the wait without migrating entities
+                    // to another table and back just to drop the picking handle.
+                    if mesh.0.id() != id {
+                        mesh.0 = state.original.clone();
+                        state.active = Some((Level::Full, id));
+                        commands.entity(entity).insert(facts.bounds);
+                    }
+                } else {
+                    restore(&mut commands, entity, &mut state, &mut mesh);
+                }
             }
             if state.previous != want {
                 state.previous = want;
@@ -698,14 +707,11 @@ pub(super) fn select(
             .and_then(|mesh| levels::generate(mesh, job.1));
         #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
         super::cpu_probe::mark("proxyEnd");
-        if let Some(copy) = generated
-            && cache.accept(job, meshes.add(copy), &meshes)
-        {
-            completed.push(job);
-        } else {
+        if !generated.is_some_and(|copy| cache.accept(job, meshes.add(copy), &meshes)) {
             cache.ready.insert(job, None);
-            cache.waiting.remove(&job);
         }
+        // Failed jobs must also release temporary L0 overrides on a still view.
+        completed.push(job);
     }
     // 相机静止时只处理本帧有副本到达的实体。
     for job in &completed {
@@ -720,16 +726,20 @@ pub(super) fn select(
             continue;
         }
         let waiting = cache.waiting.remove(job).unwrap_or_default();
-        let Some(Some(proxy)) = cache.ready.get(job) else {
-            continue;
-        };
+        let proxy = cache.ready.get(job).and_then(Option::as_ref);
         for entity in waiting {
             if let Ok((_, mut state, mut mesh, _, visible, _)) = models.get_mut(entity)
                 && visible.get()
                 && state.original.id() == job.0
                 && state.previous == Some(job.1)
             {
-                install(&mut commands, entity, &mut state, &mut mesh, job.1, proxy);
+                if state.active == Some((Level::Full, job.0))
+                    && (proxy.is_none() || mesh.0.id() != job.0)
+                {
+                    restore(&mut commands, entity, &mut state, &mut mesh);
+                } else if let Some(proxy) = proxy {
+                    install(&mut commands, entity, &mut state, &mut mesh, job.1, proxy);
+                }
             }
         }
     }
