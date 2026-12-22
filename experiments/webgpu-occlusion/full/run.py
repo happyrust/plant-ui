@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlencode, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from browser import run_browser, data_path
+from lod_policy import MissingEvidence, inventory
 
 
 def digest(f):
@@ -187,17 +188,18 @@ def checked(d, opts, info, *, stock=False):
         raise ValueError("forced occlusion did not stay active")
 
     phases = sorted(i * opts["count"] // 4 for i in range(4))
+    inventory(d, phases)
     if (
         sorted(c["phase"] for c in d["captures"]) != phases
         or len({c["file"] for c in d["captures"]}) != 4
         or any(Path(c["file"]).name != c["file"] for c in d["captures"])
     ):
-        raise ValueError("invalid capture phases or files")
+        raise MissingEvidence("invalid capture phases or files")
     if gpu:
         if sorted(x["phase"] for x in d["draws"]) != phases or any(
             x["instances"] <= 0 or x["triangles"] <= 0 for x in d["draws"]
         ):
-            raise ValueError("missing opaque draw")
+            raise MissingEvidence("missing opaque draw")
         if any(x.get("invalidIndexedDraws", 0) for x in d["draws"]):
             raise ValueError("nonempty indirect draw has no indices")
         snapshots = d.get("lodSnapshots", [])
@@ -230,8 +232,9 @@ def checked(d, opts, info, *, stock=False):
         x["phase"]
         for x in d["draws"]
         if x["instances"] > 0 and x.get("vertices", 0) > 0 and x.get("offscreen")
+        and x.get("model") is True and x.get("pass") == "main"
     } != set(phases):
-        raise ValueError("missing WebGL model draws")
+        raise MissingEvidence("missing WebGL model draws")
 
     pipelines = d["pipelines"]
     early, late = (

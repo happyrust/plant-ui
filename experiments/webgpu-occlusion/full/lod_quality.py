@@ -12,7 +12,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from matrix import adaptive_reference, evidence
+from matrix import evidence
+from lod_policy import check_reduction, validate_case, validate_policy
 from run import check_mesh_requests, checked, digest, verify_snapshot
 
 
@@ -92,26 +93,6 @@ def snapshots(site, folder):
     }
 
 
-def validate_policy(lod, look, expected, rows):
-    """Cold replay starts with no hysteresis history. Check the rendered levels."""
-    fallback = lod == "adaptive" and adaptive_reference(look, expected) == "C"
-    if not rows or any(
-        not isinstance(level, list)
-        or len(level) != 4
-        or any(type(n) is not int or n < 0 for n in level[:3])
-        or sum(level[:3]) != expected
-        or not 0 < level[3] <= 1
-        for level in rows
-    ):
-        raise ValueError("Incomplete LOD inventory")
-    if fallback:
-        if any(level != [expected, 0, 0, 1] for level in rows):
-            raise ValueError("Adaptive fallback used a proxy")
-    elif not any(sum(level[1:3]) and level[3] < 1 for level in rows):
-        raise ValueError("No evidence of LOD reduction in the selected sample")
-    return fallback
-
-
 def compare(site, full, auto):
     a, qa = snapshots(site, full)
     b, qb = snapshots(site, auto)
@@ -148,29 +129,21 @@ def compare(site, full, auto):
         return {c["phase"]: folder / c["file"] for c in d["captures"]}
 
     x, y = captures(full, a), captures(auto, b)
-    if oa["backend"] == "webgpu":
-        def draws(d):
-            return {row["phase"]: row["instances"] for row in d["draws"]}
-
-        if draws(a) != draws(b):
-            raise ValueError("LOD changed the number of drawn instances")
-        reference = [row["levels"] for row in a["lodSnapshots"]]
-        candidate = [row["levels"] for row in b["lodSnapshots"]]
-    else:
-        reference, candidate = [a["lod"]], [b["lod"]]
-    if not reference or any(level != [a["expected"], 0, 0, 1] for level in reference):
-        raise ValueError("Reference used a proxy")
-    fallback = validate_policy(ob["lod"], ob["look"], b["expected"], candidate)
-    if fallback and optional[auto]:
-        raise ValueError("Unexpected coarse mesh request during fallback")
+    validate_case(a, oa, info, optional[full])
+    outcome = validate_case(b, ob, info, optional[auto])
+    check_reduction(a, b, oa["backend"], outcome)
+    fallback = outcome == "full"
     results = []
     for phase in sorted(x):
         with Image.open(x[phase]) as left, Image.open(y[phase]) as right:
             images = [np.asarray(im.convert("RGB")) for im in (left, right)]
         row = metrics(*images, oa["look"])
+        row["lodOutcome"] = outcome
         if fallback:
             row["fallback"] = True
             row["changed"] = int(np.any(images[0] != images[1], axis=2).sum())
+            if row["changed"]:
+                raise ValueError(f"Adaptive fallback changed {row['changed']} pixels at phase {phase}")
         if (
             oa["scene"] == "wall"
             and oa["look"] == "e3d"

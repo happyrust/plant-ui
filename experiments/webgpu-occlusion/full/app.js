@@ -164,6 +164,23 @@ function webgpu(){
 }
 function webgl(){
  const proto=WebGL2RenderingContext.prototype;
+ // Match the Bevy mesh program, not egui or the full-screen post-processing passes.
+ // A missing binding is insufficient evidence. Never guess from draw size.
+ const programs=new WeakMap();
+ function modelPass(gl){
+    const program=gl.getParameter(gl.CURRENT_PROGRAM);
+    if(!program)return null;
+    if(programs.has(program))return programs.get(program);
+    const count=gl.getProgramParameter(program,gl.ACTIVE_UNIFORM_BLOCKS);
+    const mesh=Array.from({length:count},(_,i)=>gl.getActiveUniformBlockName(program,i))
+      .some(name=>name?.includes('MeshMetadata'));
+    const attrs=gl.getProgramParameter(program,gl.ACTIVE_ATTRIBUTES);
+    const normal=mesh&&Array.from({length:attrs},(_,i)=>gl.getActiveAttrib(program,i))
+      .some(a=>a.type===gl.FLOAT_VEC3&&gl.getAttribLocation(program,a.name)===1);
+    const pass=mesh?(normal?'main':'prepass'):null;
+    programs.set(program,pass);
+    return pass;
+ }
  for(const k of ['drawElementsInstanced','drawArraysInstanced','drawElements','drawArrays'])wrap(proto,k,function(orig,...a){
     if(!result.adapter){
       const ext=this.getExtension('WEBGL_debug_renderer_info');
@@ -172,10 +189,21 @@ function webgl(){
       result.adapter={vendor,arch:renderer,fallback:/SwiftShader|llvmpipe|software rasterizer|WARP/i.test(renderer),unmasked:!!ext};
     }
     status();const ret=orig(...a),idx=frame()-warm;
-    if(observe()){inc(result.passes,k);if(a[0]===this.TRIANGLES)result.draws.push({phase:idx,mode:k,instances:k.endsWith('Instanced')?a.at(-1):1,vertices:k.includes('Elements')?a[1]:a[2],offscreen:this.getParameter(this.DRAW_FRAMEBUFFER_BINDING)!==null})}
+    if(observe()){
+      inc(result.passes,k);
+      if(a[0]===this.TRIANGLES){
+        const offscreen=this.getParameter(this.DRAW_FRAMEBUFFER_BINDING)!==null;
+        const pass=offscreen&&k.includes('Elements')&&this.isEnabled(this.DEPTH_TEST)
+          ?modelPass(this):null;
+        result.draws.push({phase:idx,mode:k,instances:k.endsWith('Instanced')?a.at(-1):1,
+          vertices:k.includes('Elements')?a[1]:a[2],offscreen,pass,model:pass==='main'});
+      }
+    }
     if(this.getParameter(this.DRAW_FRAMEBUFFER_BINDING)!==null)seen.add(frame());
     else if(observe()&&!shots.has(idx)){
-        shots.add(idx);const gl=this;queueMicrotask(()=>{
+        shots.add(idx);
+        (result.lodSnapshots??=[]).push({phase:idx,levels:globalThis.__plantLod,status:globalThis.__plantAuto});
+        const gl=this;queueMicrotask(()=>{
         const w=gl.drawingBufferWidth,h=gl.drawingBufferHeight,raw=new Uint8Array(w*h*4),prev=gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,raw);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,prev);
         result.captures.push({phase:idx,png:pixels(raw,w,h,w*4,false,true)})})

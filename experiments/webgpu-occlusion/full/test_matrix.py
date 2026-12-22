@@ -85,7 +85,7 @@ class Checks(unittest.TestCase):
             **d,
             "adapter": dict(fallback=False, unmasked=True),
             "draws": [
-                dict(phase=k, instances=2, offscreen=True, vertices=18)
+                {"phase": k, "instances": 2, "offscreen": True, "model": True, "pass": "main", "vertices": 18}
                 for k in range(0, 32, 8)
             ],
         }
@@ -193,6 +193,12 @@ class Matrix(unittest.TestCase):
     def emit(self, site, folder, query, timeout):
         folder.mkdir(parents=True, exist_ok=True)
         d = sample()
+        if parse_qs(query).get("lod") == ["auto"]:
+            d["lod"] = [2, 2, 0, 0.6]
+            for row in d["lodSnapshots"]:
+                row["levels"] = d["lod"]
+            for draw in d["draws"]:
+                draw["triangles"] = 6
         if parse_qs(query)["audit"] == ["0"]:
             d.update(draws=[], captures=[], auto=None)
             if parse_qs(query)["gpu"] == ["1"]:
@@ -209,6 +215,77 @@ class Matrix(unittest.TestCase):
 
     def summary(self):
         return json.loads((self.out / "summary.json").read_bytes())
+
+    def _large_scene(self, fault=None):
+        info = {"summary": {"instances": 8192}, "meshHash": {"a.mesh": "test"}}
+        if fault == "no_opportunity":
+            info["lodReduction"] = "none"
+        self.enterContext(patch("matrix.verify_snapshot", return_value=info))
+        original = self.emit
+
+        def emit(site, folder, query, timeout):
+            d = original(site, folder, query, timeout)
+            mode = parse_qs(query).get("lod", ["off"])[0]
+            reduced = mode in ("auto", "adaptive") and fault not in ("both", "no_opportunity")
+            d.update(expected=8192, visible=[8192] * 32)
+            d["lod"] = [4096, 4096, 0, 0.75] if reduced else [8192, 0, 0, 1]
+            for row in d["lodSnapshots"]:
+                row["levels"] = d["lod"]
+            for row in d["draws"]:
+                row.update(instances=8192, triangles=7500 if reduced and fault != "no_draw" else 10000)
+            if mode == "adaptive" and fault == "missing":
+                d["lodSnapshots"].pop(1)
+            if mode == "adaptive" and fault == "middle":
+                d["lodSnapshots"][1]["levels"] = [8192, 0, 0, 1]
+            (folder / "result.json").write_text(json.dumps(d), encoding="utf-8")
+            return d
+
+        self.browser.side_effect = emit
+        return dict(self.options, variants="S", looks=["e3d"])
+
+    def test_both_auto_and_adaptive_staying_full_must_fail(self):
+        opts = self._large_scene("both")
+        for order in ["S", "SC", "CS"]:
+            out = self.out / order
+            with self.subTest(order=order), self.assertRaisesRegex(ValueError, "no evidence"):
+                run_matrix(**dict(opts, out=out, variants=order))
+            failure = json.loads((out / "failure.json").read_bytes())
+            self.assertEqual((failure["status"], failure["variant"]), ("failed", "D"))
+
+    def test_single_auto_needs_an_independent_control(self):
+        opts = self._large_scene("both")
+        with self.assertRaisesRegex(ValueError, "no evidence"):
+            run_matrix(**dict(opts, variants="D"))
+
+    def test_missing_phase_is_insufficient(self):
+        with self.assertRaisesRegex(ValueError, "Missing or duplicate"):
+            run_matrix(**self._large_scene("missing"))
+        self.assertEqual(json.loads((self.out / "failure.json").read_bytes())["status"], "insufficient")
+
+    def test_mid_orbit_fallback_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "different LOD geometry"):
+            run_matrix(**self._large_scene("middle"))
+
+    def test_unchanged_draws_cannot_claim_inventory_savings(self):
+        with self.assertRaisesRegex(ValueError, "No visible geometry"):
+            run_matrix(**self._large_scene("no_draw"))
+
+    def test_declared_no_opportunity_is_not_a_speedup(self):
+        self.assertEqual(run_matrix(**self._large_scene("no_opportunity")), 0)
+        self.assertEqual(self.summary()["checks"][-1]["lodOutcome"], "no_opportunity")
+
+    def test_webgl_ui_draw_is_not_a_model(self):
+        d = sample()
+        d["adapter"]["unmasked"] = True
+        d["draws"] = [
+            {"phase": k, "instances": 1, "vertices": 120, "offscreen": True,
+             "model": True, "pass": "main"} for k in range(0, 32, 8)
+        ]
+        opts = dict(OPTIONS, backend="webgl2", gpu=0)
+        checked(d, opts, INFO)
+        d["draws"][1].update(model=False)
+        with self.assertRaisesRegex(ValueError, "missing WebGL"):
+            checked(d, opts, INFO)
 
     def test_adaptive_checks_the_correct_cold_start_reference(self):
         from matrix import adaptive_reference

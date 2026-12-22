@@ -21,6 +21,9 @@ from run import (
     verify_snapshot,
 )
 from PIL import Image, ImageChops, ImageStat
+from lod_policy import (
+    MissingEvidence, adaptive_reference, check_reduction, geometry, validate_case,
+)
 
 OPTIONS = {
     "A": {},
@@ -67,7 +70,7 @@ def check_levels(control, case):
         return {r["phase"]: r.get("levels") for r in data.get("lodSnapshots", [])}
 
     a, b = levels(control), levels(case)
-    if a != b or any(not value or len(value) != 4 for value in a.values()):
+    if not a or a != b or any(not value or len(value) != 4 for value in a.values()):
         raise ValueError("different LOD geometry at the same phase")
 
 
@@ -103,15 +106,12 @@ def pixels(base, case):
     return result
 
 
-def adaptive_reference(look, instances):
-    """Cold replay of a fully visible snapshot, before any hysteresis."""
-    return "D" if look == "e3d" and instances >= 8192 else "C"
-
-
 def audit_order(variants):
     selected = set(variants)
     if "S" in selected:
         selected.update(("C", "D"))
+    elif "D" in selected:
+        selected.add("C")
     selected.update(REFERENCE[v] for v in variants if v in LOSSLESS)
     ordered = []
 
@@ -252,6 +252,7 @@ def run_matrix(
         "clock": clock,
         "audit": audit,
         "harness": digest(site / "app.js"),
+        "lod_policy": digest(Path(__file__).with_name("lod_policy.py")),
     }
     f = out / "request.json"
     if f.exists() and json.loads(f.read_bytes()) != manifest:
@@ -354,10 +355,17 @@ def run_matrix(
         )
         if diagnostic:
             ref = v if repeat else REFERENCE.get(v)
-            if v == "S" and not repeat:
-                ref = adaptive_reference(look, d["expected"])
-                if ref == "C" and coarse_fallbacks:
-                    raise ValueError("Unexpected coarse request in adaptive fallback")
+            if v in ("C", "D", "S") and ("S" in variants or "D" in variants):
+                target = adaptive_reference(look, d["expected"])
+                if not repeat and v == "S":
+                    ref = target
+                if v != "D" or target == "D" or "D" in variants:
+                    row["lodOutcome"] = validate_case(d, opts, infos[scene], coarse_fallbacks)
+                    if v == "D" and "C" in ordered:
+                        exact = json.loads((out / f"{scene}-{look}-C-0/result.json").read_bytes())
+                        if exact["visible"] != d["visible"]:
+                            raise ValueError("LOD changed the visible trajectory")
+                        check_reduction(exact, d, backend, row["lodOutcome"])
             if repeat:
                 row["repeat"] = True
             if ref in ordered:
@@ -365,20 +373,16 @@ def run_matrix(
                 strict = repeat or v in LOSSLESS or v == "S"
                 if strict:
                     control = json.loads((baseline / "result.json").read_bytes())
-                    if backend == "webgpu":
-                        check_levels(control, d)
+                    check_levels(control, d)
                     if v == "S":
-                        if control["visible"] != d["visible"] or not d.get("lod") or control.get("lod") != d["lod"]:
+                        if (
+                            control["visible"] != d["visible"]
+                            or not d.get("lod")
+                            or control.get("lod") != d["lod"]
+                        ):
                             raise ValueError("Adaptive LOD disagrees with the reference")
-                        if backend == "webgpu":
-                            def geometry(data):
-                                return sorted(
-                                    (r["phase"], r["instances"], r["triangles"])
-                                    for r in data["draws"]
-                                )
-
-                            if geometry(control) != geometry(d):
-                                raise ValueError("Adaptive LOD changed the drawn geometry")
+                        if geometry(control, backend) != geometry(d, backend):
+                            raise ValueError("Adaptive LOD changed the drawn geometry")
                 row.update(reference=ref, diffs=pixels(baseline, folder))
                 if strict and any(
                     x["changed"] for x in row["diffs"]
@@ -413,11 +417,19 @@ def run_matrix(
         for look in looks:
             for scene in scenes:
                 for v in ordered:
-                    measure(scene, v, look, 0)
-                    if repeat_baseline and (
-                        v in references or REFERENCE.get(v) not in ordered
-                    ):
-                        measure(scene, v, look, 0, repeat=True)
+                    try:
+                        measure(scene, v, look, 0)
+                        if repeat_baseline and (
+                            v in references or REFERENCE.get(v) not in ordered
+                        ):
+                            measure(scene, v, look, 0, repeat=True)
+                    except (ValueError, RuntimeError) as exc:
+                        write_json(out / "failure.json", {
+                            "scene": scene, "look": look, "variant": v,
+                            "status": "insufficient" if isinstance(exc, MissingEvidence) else "failed",
+                            "reason": str(exc),
+                        })
+                        raise
     for i in range(rounds):
         r = i % len(variants)
         order = variants[r:] + variants[:r]
@@ -434,7 +446,10 @@ def run_matrix(
             w.writerows(rows)
     if len(rows) != len(looks) * len(scenes) * len(variants) * rounds:
         raise ValueError("missing results")
-    write_json(out / "summary.json", dict(rows=rows, checks=checks, differences=issues))
+    status = "failed" if issues else ("passed" if audit else "timing_only")
+    write_json(out / "summary.json", dict(
+        rows=rows, checks=checks, differences=issues, status=status
+    ))
     print("COMPLETE", len(rows), len(checks), "pixel differences", issues, flush=True)
     return 1 if issues else 0
 
