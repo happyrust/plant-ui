@@ -2,6 +2,8 @@
 //! 原始实体始终承担拾取和工程状态。只在主相机可见列表中替换已就绪的对象。
 use super::*;
 use bevy::ecs::system::SystemParam;
+#[cfg(any(test, all(target_arch = "wasm32", feature = "dtx-buffer")))]
+mod buffer;
 mod geometry;
 use geometry::{ADDRESS, PageBuilder, Part, plan};
 
@@ -163,6 +165,9 @@ struct Cache {
     last_report: Option<(usize, usize)>,
     ready_count: usize,
     warmup_frames: u8,
+    building_since: Option<Instant>,
+    oversized: usize,
+    initial_totals: scene_upload::RenderTotals,
 }
 
 impl Cache {
@@ -358,6 +363,13 @@ impl Changes<'_, '_> {
     }
 }
 
+#[derive(SystemParam)]
+struct PageAssets<'w> {
+    materials: ResMut<'w, Assets<DtxMaterial>>,
+    images: ResMut<'w, Assets<Image>>,
+    budget: Option<Res<'w, bevy::render::render_asset::RenderAssetBytesPerFrame>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare(
     mut commands: Commands,
@@ -366,8 +378,7 @@ fn prepare(
     parts: Parts,
     mut meshes: ResMut<Assets<Mesh>>,
     materials: Res<Assets<SglLookMaterial>>,
-    mut dtx: ResMut<Assets<DtxMaterial>>,
-    mut images: ResMut<Assets<Image>>,
+    mut assets: PageAssets,
     threshold: Res<Threshold>,
     uploads: Option<Res<scene_upload::Uploads>>,
     mut changes: Changes,
@@ -426,6 +437,11 @@ fn prepare(
                 if !additional.is_empty() {
                     cache.generation = cache.generation.wrapping_add(1);
                     cache.last_report = None;
+                    if view.load_tracker.timing && cache.building_since.is_none() {
+                        cache.building_since = Some(Instant::now());
+                        cache.initial_totals =
+                            uploads.as_deref().map(|u| u.totals).unwrap_or_default();
+                    }
                     for p in additional.iter().flatten() {
                         cache.mesh_ids.insert(p.mesh);
                         cache.inputs.insert(p.entity, (p.mesh, p.world));
@@ -459,9 +475,12 @@ fn prepare(
             continue;
         }
         cache.bytes += bytes;
+        if let Some(limit) = assets.budget.as_ref().and_then(|b| b.max_bytes) {
+            cache.oversized += builder.asset_bytes().iter().filter(|&&n| n > limit).count();
+        }
         uploaded += bytes;
         cache.triangles += builder.triangles();
-        let (mesh, material, sources) = builder.finish(mat, &mut images);
+        let (mesh, material, sources) = builder.finish(mat, &mut assets.images);
         let count = sources.len();
         let entity = commands.spawn_empty().id();
         for (row, &source) in sources.iter().enumerate() {
@@ -484,7 +503,7 @@ fn prepare(
         cache.staged.push(StagedPage {
             entity,
             mesh: meshes.add(mesh),
-            material: dtx.add(material),
+            material: assets.materials.add(material),
         });
         cache.pages.insert(entity);
         if uploaded >= 6 * 1024 * 1024 || start.elapsed() >= Duration::from_millis(5) {
@@ -536,13 +555,29 @@ fn prepare(
         let mark = (cache.pages.len(), cache.ready_count);
         if cache.last_report != Some(mark) && (cache.last_report.is_none() || mark.0 == mark.1) {
             cache.last_report = Some(mark);
+            let ready_ms = if mark.0 == mark.1 {
+                cache
+                    .building_since
+                    .take()
+                    .map_or(0, |t| t.elapsed().as_millis())
+            } else {
+                0
+            };
+            let totals = uploads.as_deref().map(|u| u.totals).unwrap_or_default();
             let msg = format!(
-                r#"[plant-batch] {{"pages":{},"ready":{},"objects":{},"triangles":{},"bytes":{}}}"#,
+                r#"[plant-batch] {{"pages":{},"ready":{},"objects":{},"triangles":{},"bytes":{},"backlog":{},"oversized_assets":{},"ready_ms":{},"render_upload_bytes":{},"over_budget_frames":{}}}"#,
                 mark.0,
                 mark.1,
                 cache.slots.len(),
                 cache.triangles,
-                cache.bytes
+                cache.bytes,
+                mark.0.saturating_sub(mark.1),
+                cache.oversized,
+                ready_ms,
+                totals.bytes.saturating_sub(cache.initial_totals.bytes),
+                totals
+                    .over_budget_frames
+                    .saturating_sub(cache.initial_totals.over_budget_frames)
             );
             log(msg);
         }

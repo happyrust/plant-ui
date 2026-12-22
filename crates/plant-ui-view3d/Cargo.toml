@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [features]
+dtx-buffer = []
 # `--look-demo` / `?look_demo=1` 的演示厂（E3D 外观移植计划）：debug 构建总带着；release 构建要它时开这个
 #（浏览器端的像素验收是 release wasm）。
 look-demo = []

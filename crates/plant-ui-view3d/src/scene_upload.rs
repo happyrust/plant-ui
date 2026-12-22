@@ -11,6 +11,7 @@ struct Exchange {
     waiting: HashSet<AssetId<Mesh>>,
     arrived: Vec<AssetId<Mesh>>,
     bytes: usize,
+    totals: RenderTotals,
     limit: Allowance,
     ranks: Option<Arc<HashMap<AssetId<Mesh>, u8>>>,
     stats: UploadStats,
@@ -19,11 +20,19 @@ struct Exchange {
 #[derive(Resource, Default, Clone)]
 struct Mailbox(Arc<Mutex<Exchange>>);
 
+// 包含整个渲染世界中提供 byte_len 的资产，不能再加上 DTX 逻辑载荷。
+#[derive(Default, Clone, Copy)]
+pub(super) struct RenderTotals {
+    pub bytes: u64,
+    pub over_budget_frames: u64,
+}
+
 #[derive(Resource, Default)]
 pub(super) struct Uploads {
     pub(super) prepared: HashSet<AssetId<Mesh>>,
     pub(super) arrived: Vec<AssetId<Mesh>>,
     pub(super) last_bytes: usize,
+    pub(super) totals: RenderTotals,
     pub(super) stats: UploadStats,
 }
 impl Uploads {
@@ -79,6 +88,10 @@ fn publish(
 ) {
     let mut exchange = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
     exchange.bytes = budget.bytes_written.load(Ordering::Relaxed);
+    exchange.totals.bytes += exchange.bytes as u64;
+    if budget.max_bytes.is_some_and(|limit| exchange.bytes > limit) {
+        exchange.totals.over_budget_frames += 1;
+    }
     let Exchange {
         waiting, arrived, ..
     } = &mut *exchange;
@@ -99,6 +112,7 @@ fn receive(
 ) {
     let mut exchange = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
     uploads.last_bytes = exchange.bytes;
+    uploads.totals = exchange.totals;
     uploads.stats = exchange.stats;
     let Uploads {
         prepared, arrived, ..

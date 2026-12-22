@@ -149,12 +149,17 @@ impl PageBuilder {
                 }
             && self.indices.len() + part.indices <= PAGE_INDICES
     }
+    // 与 Bevy 实际的四个上传资产一一对应，整张网格只记一次。
+    pub(super) fn asset_bytes(&self) -> [usize; 4] {
+        [
+            self.geometry.len().next_multiple_of(TEXELS * 16),
+            self.transforms.len(),
+            self.sources.len(),
+            self.addresses.len() * 4 + self.indices.len() * 2,
+        ]
+    }
     pub(super) fn bytes(&self) -> usize {
-        self.geometry.len().next_multiple_of(TEXELS * 16)
-            + self.transforms.len()
-            + self.addresses.len() * 4
-            + self.indices.len() * 2
-            + self.sources.len()
+        self.asset_bytes().into_iter().sum()
     }
     pub(super) fn push(&mut self, part: &Part, mesh: &Mesh) -> bool {
         if !self.fits(part) {
