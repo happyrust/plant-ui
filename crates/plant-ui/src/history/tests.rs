@@ -1,0 +1,375 @@
+use super::*;
+use std::collections::BTreeMap;
+
+#[test]
+fn references_are_canonical_and_never_treated_as_a_database_number() {
+    let id = Id::parse("=24384/22399").unwrap();
+    assert_eq!(id.to_string(), "24384_22399");
+    assert_eq!(id.reference().get_0(), 24384);
+    assert_eq!(id.wire(), "24384%2F22399");
+    for invalid in ["", "0_0", "abc_2", "2_-1", "1_2/3", "4294967296_1", "1_"] {
+        assert!(Id::parse(invalid).is_err(), "{invalid}");
+    }
+}
+#[test]
+fn branch_search_reveals_ancestors_and_rejects_inconsistent_repeats() {
+    let mut tree = Tree::default();
+    for i in 1..=5 {
+        tree.add(Node {
+            refno: Id(i),
+            parent: (i != 1).then(|| Id(i - 1)),
+            name: Some(format!("p-{i}")),
+            noun: "BOX".into(),
+            unit: None,
+            has_children: i < 5,
+            source_dbnum: None,
+        })
+        .unwrap();
+    }
+    assert_eq!(tree.rows(Id(1), &HashSet::new(), "").len(), 1);
+    assert_eq!(tree.rows(Id(1), &HashSet::new(), "P-5").len(), 5);
+    let mut row = tree.nodes[&Id(2)].clone();
+    tree.add(row.clone()).unwrap();
+    assert_eq!(tree.children[&Id(1)].len(), 1);
+    row.parent = Some(Id(3));
+    assert!(tree.add(row).is_err());
+}
+fn fixture(ids: &[(u64, u64, f32)]) -> Frame {
+    let mut units = BTreeMap::new();
+    for &(unit, id, x) in ids {
+        let p = Primitive {
+            id: Id(id),
+            unit: Id(unit),
+            mesh: "box".into(),
+            world: glam::Mat4::from_translation(glam::Vec3::X * x).to_cols_array(),
+            local: glam::Mat4::IDENTITY.to_cols_array(),
+            bounds: [[0.; 3]; 2],
+            invalid_tube: false,
+            ancestors: vec![Id(1)],
+        };
+        let u = units.entry(Id(unit)).or_insert_with(|| {
+            Arc::new(Unit {
+                key: "k".into(),
+                primitives: vec![],
+            })
+        });
+        Arc::make_mut(u).primitives.push(p);
+    }
+    Frame {
+        manifest: Arc::new(Manifest {
+            root: Id(1),
+            pin: Pin {
+                dbnum: 8000,
+                sesno: 15,
+                revision: "rev".into(),
+            },
+            sources: Default::default(),
+            exists: true,
+            units: vec![],
+            threshold: 20,
+        }),
+        tree: Default::default(),
+        units,
+        scope: Scope::Subtree,
+        metrics: Default::default(),
+    }
+}
+#[test]
+fn reparented_and_moved_components_are_counted_once_and_order_is_immaterial() {
+    let a = fixture(&[(2, 7, 0.), (2, 8, 0.), (2, 9, 1.), (2, 9, 2.), (4, 11, 0.)]);
+    let b = fixture(&[
+        (3, 7, 0.),
+        (2, 8, 3000.),
+        (2, 9, 2.),
+        (2, 9, 1.),
+        (4, 12, 0.),
+    ]);
+    let delta = differences(&a, &b);
+    assert_eq!(delta.len(), 5);
+    assert_eq!(delta[&Id(7)], Difference::Modified);
+    assert_eq!(delta[&Id(8)], Difference::Modified);
+    assert_eq!(delta[&Id(9)], Difference::Same);
+    assert_eq!(delta[&Id(11)], Difference::Deleted);
+    assert_eq!(delta[&Id(12)], Difference::Added);
+    assert_eq!(differences(&b, &a)[&Id(11)], Difference::Added);
+}
+#[test]
+fn leaf_cannot_accidentally_show_another_member_of_its_owner() {
+    let mut frame = fixture(&[(2, 7, 0.), (2, 8, 0.)]);
+    frame.scope = Scope::Own;
+    Arc::make_mut(&mut frame.manifest).root = Id(7);
+    assert_eq!(frame.objects().map(|p| p.id).collect::<Vec<_>>(), [Id(7)]);
+}
+#[test]
+fn filters_preserve_real_saves_and_combine_attribute_and_change_kind() {
+    let save=serde_json::from_value::<Save>(serde_json::json!({"sesno":15,"impact":"noop","attribute_only":true,"change_keys":[{"refno":"24384_24776","name":"equipment","noun":"EQUI","kind":"metadata","attributes":["UDA:2902d6e2"]}]})).unwrap();
+    let t = Timeline {
+        root: Id(1),
+        db: 8000,
+        scope: Scope::Subtree,
+        noun: "SITE".into(),
+        unit: None,
+        warnings: vec![],
+        saves: vec![
+            Save {
+                sesno: 10,
+                ..Default::default()
+            },
+            save,
+        ],
+    };
+    let mut state = Studio {
+        timeline: Some(Arc::new(t)),
+        ..Default::default()
+    };
+    state.pos.kind = "metadata".into();
+    state.pos.filter = "uda:2902".into();
+    assert_eq!(
+        state.matched().iter().map(|s| s.sesno).collect::<Vec<_>>(),
+        [15]
+    );
+    state.pos.kind = "deleted".into();
+    assert!(state.matched().is_empty());
+    assert_eq!(state.timeline.as_ref().unwrap().saves.len(), 2);
+}
+#[test]
+fn active_egui_layout_is_valid_for_both_narrow_and_wide_viewports() {
+    for width in [390., 820., 1280., 1920.] {
+        let ctx = egui::Context::default();
+        let mut state = Studio::default();
+        state.scene = Some(Arc::new(Scene::new(
+            1,
+            Some(Arc::new(fixture(&[(2, 7, 1.)]))),
+            Arc::new(fixture(&[(2, 7, 2.)])),
+        )));
+        state.view.split = true;
+        for idx in 0..3 {
+            state.side_tab = idx;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 720.),
+                    )),
+                    ..Default::default()
+                },
+                |parent| {
+                    let ctx = parent.ctx();
+                    egui::Area::new(egui::Id::unique("history-test"))
+                        .fixed_pos(egui::Pos2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.set_max_size(egui::vec2(width, 700.));
+                            let _ = show(ui, &mut state);
+                        });
+                },
+            );
+            output.textures_delta.clear();
+        }
+    }
+}
+
+#[test]
+fn inline_history_keeps_transport_inside_scene_and_filters_out_of_playback() {
+    let mut frame = fixture(&[(2, 7, 1.)]);
+    Arc::make_mut(&mut frame.manifest).pin.sesno = 15;
+    let tree = Arc::make_mut(&mut frame.tree);
+    tree.previous = Some(14);
+    tree.changes = (0..2500)
+        .map(|i| Change {
+            refno: Id(i + 100),
+            name: Some(format!("pipe-{i}")),
+            noun: "PIPE".into(),
+            kind: if i % 2 == 0 { "added" } else { "metadata" }.into(),
+            before_owner: None,
+            after_owner: None,
+            source_dbnum: None,
+            attributes: vec![],
+        })
+        .collect();
+    let mut s = Studio::default();
+    s.timeline = Some(Arc::new(Timeline {
+        root: Id(1),
+        db: 8000,
+        noun: "SITE".into(),
+        unit: None,
+        scope: Scope::Subtree,
+        warnings: vec![],
+        saves: [5, 10, 15, 221]
+            .into_iter()
+            .map(|sesno| Save {
+                sesno,
+                ..Default::default()
+            })
+            .collect(),
+    }));
+    s.tab = Tab::Changes;
+    s.pos.cursor = Some(15);
+    s.pos.range = Some((10, 221));
+    s.pos.filter = "no-saves-match".into();
+    s.set_scene(Arc::new(Scene::new(8, None, Arc::new(frame))));
+    s.target = Some(221);
+    s.loading = true;
+    let ctx = egui::Context::default();
+    for width in [1600., 1366., 1000., 780., 390.] {
+        for collapsed in [false, true] {
+            s.inline.panel_closed = collapsed;
+            s.inline.change_kind = if collapsed { "metadata" } else { "" }.into();
+            s.inline.drawer = if width < 1000. && !collapsed {
+                Some(Side::B)
+            } else {
+                None
+            };
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 750.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show(ui, &mut s);
+                },
+            );
+            output.textures_delta.clear();
+            let bounds = &s.inline.bounds;
+            let rect = |k: &str| {
+                let [x, y, w, h] = bounds[k];
+                egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+            };
+            assert!(rect("viewport").contains_rect(rect("transport")));
+            assert!(rect("transport").contains_rect(rect("track")));
+            assert_eq!(bounds.contains_key("historyPane"), !collapsed);
+            if !collapsed {
+                assert_eq!(s.inline.matched, 2500);
+                assert!(bounds.keys().filter(|k| k.starts_with("change-")).count() < 30);
+            }
+            assert_eq!(s.saves().len(), 3);
+            assert!(s.matched().is_empty());
+            assert_eq!(s.pos.cursor, Some(15));
+            assert_eq!(s.scene.as_ref().unwrap().b.sesno(), 15);
+        }
+    }
+}
+
+#[test]
+fn scrub_release_wins_over_an_intermediate_frame_swap() {
+    use egui::{Event, Modifiers, PointerButton, Pos2};
+    let ctx = egui::Context::default();
+    let mut s = Studio::default();
+    s.pos.cursor = Some(222);
+    s.timeline = Some(Arc::new(Timeline {
+        root: Id(1),
+        db: 8000,
+        noun: "BRAN".into(),
+        unit: None,
+        scope: Scope::Subtree,
+        warnings: vec![],
+        saves: [5, 10, 221, 222, 223, 224, 229, 230, 286, 287]
+            .into_iter()
+            .map(|sesno| Save {
+                sesno,
+                ..Default::default()
+            })
+            .collect(),
+    }));
+    let draw = |s: &mut Studio, events: Vec<Event>| {
+        let mut actions = vec![];
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(1440., 744.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                actions = show(ui, s);
+            },
+        );
+        output.textures_delta.clear();
+        actions
+    };
+    draw(&mut s, vec![]);
+    let [x, y, w, h] = s.inline.bounds["track"];
+    let at = |fraction| Pos2::new(x + w * fraction, y + h * 0.5);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    draw(
+        &mut s,
+        vec![Event::PointerMoved(at(0.)), button(at(0.), true)],
+    );
+    assert!(s.inline.scrubbing);
+    s.loading = true;
+    s.target = Some(229);
+    draw(&mut s, vec![Event::PointerMoved(at(0.67))]);
+    s.loading = false;
+    s.target = None;
+    s.pos.cursor = Some(229);
+    let actions = draw(
+        &mut s,
+        vec![Event::PointerMoved(at(1.)), button(at(1.), false)],
+    );
+    assert!(
+        actions.iter().any(|a| matches!(a, Action::Seek(287))),
+        "{actions:?}"
+    );
+    assert!(!s.inline.scrubbing);
+    assert_eq!(s.view.controls.drag, [0.; 2]);
+    assert!(s.view.controls.pick.is_none());
+}
+
+#[test]
+fn a_branch_with_a_removed_implicit_tube_still_exists() {
+    let first = fixture(&[(42, 42, 0.)]);
+    let mut second = fixture(&[]);
+    Arc::make_mut(&mut second.tree)
+        .add(Node {
+            refno: Id(42),
+            parent: None,
+            name: None,
+            noun: "BRAN".into(),
+            unit: Some(Id(42)),
+            has_children: false,
+            source_dbnum: None,
+        })
+        .unwrap();
+    assert_eq!(differences(&first, &second)[&Id(42)], Difference::Modified);
+    assert_eq!(differences(&second, &first)[&Id(42)], Difference::Modified);
+}
+
+#[test]
+fn a_range_start_and_the_same_save_have_no_fictitious_previous_frame() {
+    let mut studio = Studio::default();
+    let make = |at: u32| {
+        let mut f = fixture(&[(2, 7, 100.)]);
+        Arc::make_mut(&mut f.manifest).pin.sesno = at;
+        Arc::new(Scene::new(at as u64, None, Arc::new(f)))
+    };
+    studio.set_scene(make(5));
+    studio.pos.range = Some((221, 224));
+    studio.set_scene(make(221));
+    assert_eq!(studio.changes_since, None);
+    studio.set_scene(make(222));
+    assert_eq!(studio.changes_since, Some(221));
+    studio.set_scene(make(222));
+    assert_eq!(studio.changes_since, None);
+}
+
+#[test]
+fn geometry_reuse_does_not_reuse_the_attribute_session() {
+    let mut first = fixture(&[(2, 7, 100.)]);
+    let mut second = first.clone();
+    Arc::make_mut(&mut first.manifest).pin.sesno = 10;
+    Arc::make_mut(&mut second.manifest).pin.sesno = 15;
+    assert!(Arc::ptr_eq(&first.units[&Id(2)], &second.units[&Id(2)]));
+    let scene = Scene::new(123, Some(Arc::new(first)), Arc::new(second));
+    assert_eq!(scene.diff[&Id(7)], Difference::Same);
+    assert_eq!(scene.frame(Side::A).pin_for(Id(7)).unwrap().sesno, 10);
+    assert_eq!(scene.frame(Side::B).pin_for(Id(7)).unwrap().sesno, 15);
+}

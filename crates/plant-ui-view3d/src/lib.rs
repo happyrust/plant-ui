@@ -48,6 +48,7 @@ use plant_ui::{
 
 pub mod e3d_look;
 mod batch_stats;
+pub mod history;
 mod look_materials;
 mod mesh_opt;
 mod occlusion;
@@ -239,6 +240,7 @@ impl Plugin for View3dPlugin {
                 4 * 1024 * 1024,
             ));
         }
+        history::install(app);
         let options = mesh_opt::Options::startup();
         occlusion::install(app, options);
         #[cfg(any(target_arch = "wasm32", test))]
