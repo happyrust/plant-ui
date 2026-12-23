@@ -373,3 +373,87 @@ fn geometry_reuse_does_not_reuse_the_attribute_session() {
     assert_eq!(scene.frame(Side::A).pin_for(Id(7)).unwrap().sesno, 10);
     assert_eq!(scene.frame(Side::B).pin_for(Id(7)).unwrap().sesno, 15);
 }
+#[test]
+fn previous_geometry_requires_matching_scope_revision_membership_and_source() {
+    let mut prior = fixture(&[(2, 7, 0.)]);
+    Arc::make_mut(&mut prior.manifest).pin.sesno = 644;
+    let mut current = fixture(&[]);
+    Arc::make_mut(&mut current.manifest).pin.sesno = 645;
+    let tree = Arc::make_mut(&mut current.tree);
+    tree.previous = Some(644);
+    tree.changes.push(Change {
+        refno: Id(7),
+        name: None,
+        noun: "FTUB".to_owned(),
+        kind: "left".to_owned(),
+        before_owner: Some(Id(2)),
+        after_owner: None,
+        source_dbnum: None,
+        attributes: vec![],
+    });
+    let resolve = |f: &Frame, prev: &Frame, id: Id| {
+        OutlineState::resolve(
+            &Scene::new(12, None, Arc::new(f.clone())),
+            id,
+            Arc::new(prev.clone()),
+        )
+    };
+    assert_eq!(
+        resolve(&current, &prior, Id(7))
+            .ready()
+            .unwrap()
+            .objects()
+            .count(),
+        1
+    );
+    assert!(matches!(
+        resolve(&current, &prior, Id(9)),
+        OutlineState::None
+    ));
+    for kind in ["deleted", "tombstone", "left"] {
+        Arc::make_mut(&mut current.tree).changes[0].kind = kind.into();
+        assert!(resolve(&current, &prior, Id(7)).ready().is_some());
+    }
+    let mut wrong = prior.clone();
+    Arc::make_mut(&mut wrong.manifest)
+        .pin
+        .revision
+        .push_str("-other");
+    assert!(matches!(
+        resolve(&current, &wrong, Id(7)),
+        OutlineState::Unavailable
+    ));
+    let mut wrong = prior.clone();
+    wrong.scope = if prior.scope == Scope::Own {
+        Scope::Subtree
+    } else {
+        Scope::Own
+    };
+    assert!(matches!(
+        resolve(&current, &wrong, Id(7)),
+        OutlineState::Unavailable
+    ));
+    let pin = Pin {
+        dbnum: 7998,
+        sesno: 647,
+        revision: "foreign".into(),
+    };
+    let tree = Arc::make_mut(&mut current.tree);
+    tree.changes[0].source_dbnum = Some(7998);
+    tree.previous_sources.insert(7998, pin.clone());
+    assert!(matches!(
+        resolve(&current, &prior, Id(7)),
+        OutlineState::Unavailable
+    ));
+    Arc::make_mut(&mut prior.manifest).sources.insert(7998, pin);
+    assert!(resolve(&current, &prior, Id(7)).ready().is_some());
+    Arc::make_mut(&mut prior.manifest)
+        .sources
+        .get_mut(&7998)
+        .unwrap()
+        .sesno += 1;
+    assert!(matches!(
+        resolve(&current, &prior, Id(7)),
+        OutlineState::Unavailable
+    ));
+}

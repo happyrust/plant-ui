@@ -133,7 +133,7 @@ pub struct Renderer {
     dark: bool,
     hide_changes: bool,
     highlights: HashMap<Id, usize>,
-    previous: Option<Arc<plant_ui::history::Frame>>,
+    previous: Option<plant_ui::history::PreviousOutline>,
     ghost_key: Option<(u64, Id, u32)>,
     ghost_count: usize,
     ghost_bounds: Option<(Vec3, Vec3)>,
@@ -164,7 +164,7 @@ impl Renderer {
         self.dark = view.dark;
         self.dirty |= self.hide_changes != view.hide_changes;
         self.hide_changes = view.hide_changes;
-        self.previous = view.previous.clone();
+        self.previous = view.outline.ready().cloned();
         view.ghost_count = self.ghost_count;
         view.status = self.anim.output.clone();
         self.desired = scene;
@@ -603,24 +603,15 @@ fn previous_geometry(
     let request = r
         .previous
         .as_ref()
-        .zip(r.live.as_ref())
-        .zip(r.selection)
-        .filter(|((a, b), (side, id))| {
-            *side == Side::B
-                && b.a.is_none()
-                && r.displayed == Some(b.id)
-                && r.desired.as_ref().is_some_and(|v| v.id == b.id)
-                && b.b.tree.previous == Some(a.sesno())
-                && a.manifest.root == b.b.manifest.root
-                && a.manifest.pin.revision == b.b.manifest.pin.revision
-                && a.manifest.pin.dbnum == b.b.manifest.pin.dbnum
-                && a.scope == b.b.scope
-                && b.b.tree.changes.iter().any(|c| {
-                    c.refno == *id && matches!(c.kind.as_str(), "deleted" | "left" | "tombstone")
-                })
+        .filter(|o| {
+            let (scene, selected, _) = o.key();
+            r.selection == Some((Side::B, selected))
+                && r.displayed == Some(scene)
+                && r.live.as_ref().is_some_and(|s| s.id == scene)
+                && r.desired.as_ref().is_some_and(|s| s.id == scene)
         })
-        .map(|((a, b), (_, id))| ((b.id, id, a.sesno()), a.clone()));
-    let key = request.as_ref().map(|(k, _)| *k);
+        .cloned();
+    let key = request.as_ref().map(|o| o.key());
     if r.ghost_key == key {
         return;
     }
@@ -631,15 +622,12 @@ fn previous_geometry(
     r.ghost_meshes.clear();
     r.ghost_count = 0;
     r.ghost_bounds = None;
-    let Some(((_, id, _), frame)) = request else {
+    let Some(outline) = request else {
         return;
     };
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    for p in frame
-        .objects()
-        .filter(|p| p.id == id || p.unit == id || p.ancestors.contains(&id))
-    {
+    for p in outline.objects() {
         let mat = Mat4::from_cols_array(&p.world) * Mat4::from_cols_array(&p.local);
         let mesh = if p.invalid_tube {
             meshes.add(invalid_tubi_fallback_line_mesh(
@@ -860,7 +848,7 @@ mod tests {
             ..default()
         };
         for (at, count) in [(643, 0), (644, 1), (643, 0)] {
-            v.previous = Some(frame(at, 200.));
+            v.outline = plant_ui::history::OutlineState::resolve(&scene, Id(42), frame(at, 200.));
             app.world_mut()
                 .resource_mut::<Renderer>()
                 .submit(Some(scene.clone()), &mut v, false);

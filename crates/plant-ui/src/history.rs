@@ -11,11 +11,13 @@ mod cinema;
 mod range;
 pub use range::{RangePicker, SaveRange};
 mod panel;
+mod previous;
 pub use cinema::{
     MovieInput, MovieOutput, Phase, Presentation, SPEED_NAMES, Spot, change_label, reveal_order,
     speed, spots, timeline_position,
 };
 pub use panel::{entry, show, version_menu};
+pub use previous::{OutlineState, PreviousOutline};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(try_from = "String")]
@@ -537,7 +539,7 @@ pub struct View {
     pub camera_rot: [[f32; 3]; 3],
     pub camera_seed: Option<crate::CameraPose>,
     /// A separate, non-pickable previous snapshot for the explicitly selected deletion.
-    pub previous: Option<Arc<Frame>>,
+    pub outline: OutlineState,
     pub ghost_count: usize,
     pub selected: Option<Id>,
     pub controls: Controls,
@@ -623,8 +625,6 @@ pub struct Inline {
     pub matched: usize,
     pub index_key: Option<(u64, String)>,
     pub rows: [Vec<usize>; 6],
-    pub ghost_error: Option<String>,
-    pub loading_previous: bool,
     /// Logical egui coordinates for browser interaction tests, independent of DPI.
     pub bounds: BTreeMap<String, [f32; 4]>,
 }
@@ -778,9 +778,7 @@ impl Studio {
             .iter()
             .map(|c| (c.refno, c.kind.clone()))
             .collect();
-        self.view.previous = None;
-        self.inline.loading_previous = false;
-        self.inline.ghost_error = None;
+        self.view.outline = OutlineState::None;
         self.inline.scroll_save = true;
         self.inline.scroll_change = self.view.selected;
         self.scene = Some(scene);

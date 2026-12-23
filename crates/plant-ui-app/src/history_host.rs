@@ -299,8 +299,7 @@ impl History {
                 s.submitted_at = Some(Instant::now());
                 self.retry = Some(query.clone());
             } else if lane == Lane::Previous {
-                s.inline.loading_previous = true;
-                s.inline.ghost_error = None;
+                s.view.outline = OutlineState::Loading;
             } else if lane != Lane::Prefetch {
                 s.busy_detail = true;
                 s.detail_error = None;
@@ -367,9 +366,7 @@ impl History {
         self.returning = None;
         self.approval = None;
         let s = self.studio.as_mut().unwrap();
-        s.inline.loading_previous = false;
-        s.inline.ghost_error = None;
-        s.view.previous = None;
+        s.view.outline = OutlineState::None;
         if auto {
             s.presentation.pause_after_seek = false;
         } else {
@@ -603,33 +600,14 @@ impl History {
         let job = self.pending.remove(&lane).unwrap();
         let Some(s) = &mut self.studio else { return };
         if lane == Lane::Previous {
-            s.inline.loading_previous = false;
-            let (Some(sc), Some(id)) = (&s.scene, s.view.selected) else {
+            let (Some(scene), Some(id)) = (&s.scene, s.view.selected) else {
                 return;
             };
-            match result.map(|r| *r) {
-                Ok(Reply::Frame(f))
-                    if sc.a.is_none()
-                        && sc.b.tree.previous == Some(f.sesno())
-                        && f.manifest.root == sc.b.manifest.root
-                        && f.manifest.pin.dbnum == sc.b.manifest.pin.dbnum
-                        && f.manifest.pin.revision == sc.b.manifest.pin.revision
-                        && f.scope == sc.b.scope =>
-                {
-                    if f.objects()
-                        .any(|p| p.id == id || p.unit == id || p.ancestors.contains(&id))
-                    {
-                        s.view.previous = Some(Arc::new(f));
-                    } else {
-                        s.inline.ghost_error = Some("前次保存没有该构件的可显示几何。".into());
-                    }
-                }
-                Ok(Reply::Confirm(..)) => {
-                    s.inline.ghost_error =
-                        Some("前次保存范围较大，请用「查看变更前」确认加载。".into())
-                }
-                _ => s.inline.ghost_error = Some("变更前几何暂不可用，可打开前后对比重试。".into()),
-            }
+            s.view.outline = match result.map(|r| *r) {
+                Ok(Reply::Frame(f)) => OutlineState::resolve(scene, id, Arc::new(f)),
+                Ok(Reply::Confirm(..)) => OutlineState::NeedsConfirmation,
+                _ => OutlineState::Unavailable,
+            };
             return;
         }
         if lane == Lane::Prefetch {
@@ -1152,8 +1130,7 @@ impl History {
                 s.confirm_pair = false;
                 s.view.preparing = false;
                 s.busy_detail = false;
-                s.inline.loading_previous = false;
-                s.view.previous = None;
+                s.view.outline = OutlineState::None;
                 if s.presentation.enabled && s.scene.is_some() {
                     s.presentation.pause_after_seek = true;
                 }
@@ -1194,9 +1171,7 @@ impl History {
                 let s = self.studio.as_mut().unwrap();
                 s.playing = false;
                 s.presentation.automatic = false;
-                s.inline.loading_previous = false;
-                s.inline.ghost_error = None;
-                s.view.previous = None;
+                s.view.outline = OutlineState::None;
                 s.view.selected = Some(id);
                 s.detail_error = None;
                 s.inline.scroll_change = Some(id);
@@ -1225,7 +1200,7 @@ impl History {
                 {
                     s.presentation.group = i;
                 }
-                let removed = matches!(change.kind.as_str(), "deleted" | "tombstone" | "left");
+                let removed = change.removed();
                 let focus = if removed {
                     change.before_owner.unwrap_or(id)
                 } else {
@@ -1237,14 +1212,13 @@ impl History {
                     && let Some(at) = frame.tree.previous
                     && let Some(load) = self.load(at)
                 {
-                    if let Some(prior) = self.adjacent.as_ref().filter(|f| {
-                        f.sesno() == at
-                            && f.manifest.root == frame.manifest.root
-                            && f.scope == frame.scope
-                            && f.manifest.pin.dbnum == frame.manifest.pin.dbnum
-                            && f.manifest.pin.revision == frame.manifest.pin.revision
-                    }) {
-                        self.studio.as_mut().unwrap().view.previous = Some(prior.clone());
+                    if let Some(prior) = self
+                        .adjacent
+                        .as_ref()
+                        .filter(|f| f.immediately_precedes(frame))
+                    {
+                        self.studio.as_mut().unwrap().view.outline =
+                            OutlineState::resolve(&sc, id, prior.clone());
                     } else {
                         self.send(Lane::Previous, Query::Frame(load), bridge);
                     }
@@ -1252,9 +1226,7 @@ impl History {
             }
             Action::Deselect => {
                 s.view.selected = None;
-                s.view.previous = None;
-                s.inline.loading_previous = false;
-                s.inline.ghost_error = None;
+                s.view.outline = OutlineState::None;
                 s.props = None;
                 s.delta = None;
                 s.detail_error = None;
@@ -1627,8 +1599,8 @@ fn publish_status(s: &Studio) {
     state["inline"] = serde_json::json!({
         "active":true,"bounds":s.inline.bounds,"matched":s.inline.matched,"changes":sc.map(|v|v.frame(s.view.side).tree.changes.len()),
         "save":sc.map(|v|v.frame(s.view.side).sesno()),"follow":!s.inline.detached,
-        "ghost":s.view.ghost_count,"previousGeometry":s.view.previous.as_ref().map(|f|f.sesno()),
-        "ghostFailed":s.inline.ghost_error.is_some(),"projection":s.view.orthographic,"camera":s.view.camera_rot,
+        "ghost":s.view.ghost_count,"previousGeometry":s.view.outline.ready().map(|o|o.key().2),
+        "ghostFailed":matches!(s.view.outline,OutlineState::MissingGeometry|OutlineState::NeedsConfirmation|OutlineState::Unavailable),"projection":s.view.orthographic,"camera":s.view.camera_rot,
         "highlight":!s.view.hide_changes,"detail":s.delta.as_ref().map(|(id,_)|id.to_string()),
         "buttons":s.tab==Tab::Changes,"detailFailed":s.detail_error.is_some()
     });
@@ -2069,6 +2041,74 @@ mod tests {
         assert!(!share(&p, true).contains("cursor"));
         assert!(parse_position("unit_refno=24384_22402&scope=oops&cursor=12").is_none());
     }
+    #[test]
+    fn missing_removal_geometry_has_identical_feedback_on_cache_hit_and_read() {
+        let root = Id::parse("24384_22399").unwrap();
+        let id = Id::parse("24384_26496").unwrap();
+        let make = |at: u32| {
+            let mut tree = Tree::default();
+            if at == 645 {
+                tree.previous = Some(644);
+                tree.changes.push(Change {
+                    refno: id,
+                    name: None,
+                    noun: "BRAN".into(),
+                    kind: "deleted".into(),
+                    before_owner: Some(root),
+                    after_owner: None,
+                    source_dbnum: None,
+                    attributes: vec![],
+                });
+            }
+            Frame {
+                scope: Scope::Subtree,
+                units: Default::default(),
+                tree: Arc::new(tree),
+                metrics: Default::default(),
+                manifest: Arc::new(Manifest {
+                    root,
+                    pin: Pin {
+                        dbnum: 8000,
+                        sesno: at,
+                        revision: "sample".into(),
+                    },
+                    exists: true,
+                    units: vec![],
+                    sources: Default::default(),
+                    threshold: 20,
+                }),
+            }
+        };
+        for cached in [false, true] {
+            let (mut host, bridge, rx) = setup();
+            let mut studio = Studio::default();
+            studio.pos.cursor = Some(645);
+            studio.timeline = Some(Arc::new(timeline(root)));
+            studio.set_scene(Arc::new(Scene::new(42, None, Arc::new(make(645)))));
+            host.studio = Some(studio);
+            if cached {
+                host.adjacent = Some(Arc::new(make(644)));
+            }
+            host.action(Action::Select(Side::B, id), &bridge);
+            let mut previous_reads = 0;
+            while let Ok(Req::History(job)) = rx.try_recv() {
+                if let Query::Frame(load) = job.query {
+                    previous_reads += 1;
+                    assert_eq!(load.sesno, 644);
+                    host.receive(job.token, Ok(Box::new(Reply::Frame(make(644)))), &bridge);
+                }
+            }
+            let s = host.studio.as_ref().unwrap();
+            assert_eq!(previous_reads, usize::from(!cached));
+            assert!(
+                matches!(s.view.outline, OutlineState::MissingGeometry),
+                "missing no-geometry feedback, cached={cached}"
+            );
+            assert!(s.view.outline.ready().is_none());
+            assert_eq!(s.pos.cursor, Some(645));
+        }
+    }
+
     #[test]
     fn stepping_does_not_replace_the_database_previous_save_with_a_visible_tick() {
         let mut s = Studio::default();

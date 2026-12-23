@@ -190,12 +190,7 @@ pub(super) fn begin(
     // visible tick for the physical predecessor. Both sides are already loaded.
     let predecessor = saved_orbit
         .and_then(|_| r.live.as_ref()?.a.clone())
-        .filter(|a| {
-            scene.b.tree.previous == Some(a.sesno())
-                && scene.b.manifest.root == a.manifest.root
-                && scene.b.manifest.pin.dbnum == a.manifest.pin.dbnum
-                && scene.b.manifest.pin.revision == a.manifest.pin.revision
-        });
+        .filter(|a| a.immediately_precedes(&scene.b));
     let incremental = r.anim.done
         && r.anim.id == old_scene.as_ref().map(|v| v.id)
         && r.anim.id.is_some()
