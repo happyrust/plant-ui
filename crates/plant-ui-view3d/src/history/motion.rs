@@ -1020,12 +1020,13 @@ mod tests {
     }
     #[test]
     fn hold_time_does_not_run_while_paused() {
-        use plant_ui::history::Presentation;
-        let mut p = Presentation::default();
+        let mut p = plant_ui::history::PlaybackState::default();
         let t = Instant::now();
-        p.committed(t);
+        p.start(false);
+        p.hold(t);
+        p.pause();
         assert!(!p.tick(t + Duration::from_secs(60), 0, false));
-        assert_eq!(p.hold_left, 1.);
+        p.resume(t + Duration::from_secs(60));
         assert!(!p.tick(t + Duration::from_millis(60100), 4, true));
         assert!(p.tick(t + Duration::from_millis(60130), 4, true));
     }

@@ -11,12 +11,14 @@ mod cinema;
 mod range;
 pub use range::{RangePicker, SaveRange};
 mod panel;
+mod playback;
 mod previous;
 pub use cinema::{
     MovieInput, MovieOutput, Phase, Presentation, SPEED_NAMES, Spot, change_label, reveal_order,
     speed, spots, timeline_position,
 };
 pub use panel::{entry, show, version_menu};
+pub use playback::PlaybackState;
 pub use previous::{OutlineState, PreviousOutline};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
@@ -543,7 +545,6 @@ pub struct View {
     pub ghost_count: usize,
     pub selected: Option<Id>,
     pub controls: Controls,
-    pub preparing: bool,
     pub progress: (usize, usize),
 }
 #[derive(Debug, Default, Clone)]
@@ -656,9 +657,7 @@ pub struct Studio {
     pub frame_changes: [usize; 3],
     pub manual: [String; 2],
     pub tree_input: String,
-    pub playing: bool,
-    pub loading: bool,
-    pub target: Option<u32>,
+    pub playback: PlaybackState,
     pub next: Option<Instant>,
     pub error: Option<String>,
     pub notice: String,
@@ -687,28 +686,12 @@ impl Studio {
         if !self.presentation.enabled {
             return Phase::Idle;
         }
-        if self.error.is_some() {
-            return Phase::Failed;
-        }
-        if self.presentation.ended {
-            return Phase::Ended;
-        }
-        if self.loading || self.confirm.is_some() {
-            if self.view.preparing
-                && matches!(
-                    self.view.status.phase,
-                    Phase::Empty | Phase::Reveal | Phase::Transition
-                )
-            {
-                return self.view.status.phase;
-            }
-            return if self.pos.cursor.is_some() {
-                Phase::Buffering
-            } else {
-                Phase::Preparing
-            };
-        }
-        self.view.status.phase
+        self.playback.phase(
+            self.pos.cursor.is_some(),
+            self.confirm.is_none(),
+            self.error.is_some(),
+            &self.view.status,
+        )
     }
     pub fn pair(&self) -> Option<(u32, u32)> {
         let (a, b) = (self.pos.a?, self.pos.b?);

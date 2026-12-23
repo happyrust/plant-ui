@@ -207,8 +207,7 @@ fn inline_history_keeps_transport_inside_scene_and_filters_out_of_playback() {
     s.pos.range = Some((10, 221));
     s.pos.filter = "no-saves-match".into();
     s.set_scene(Arc::new(Scene::new(8, None, Arc::new(frame))));
-    s.target = Some(221);
-    s.loading = true;
+    s.playback.read(Some(221));
     let ctx = egui::Context::default();
     for width in [1600., 1366., 1000., 780., 390.] {
         for collapsed in [false, true] {
@@ -305,11 +304,9 @@ fn scrub_release_wins_over_an_intermediate_frame_swap() {
         vec![Event::PointerMoved(at(0.)), button(at(0.), true)],
     );
     assert!(s.inline.scrubbing);
-    s.loading = true;
-    s.target = Some(229);
+    s.playback.read(Some(229));
     draw(&mut s, vec![Event::PointerMoved(at(0.67))]);
-    s.loading = false;
-    s.target = None;
+    s.playback.received();
     s.pos.cursor = Some(229);
     let actions = draw(
         &mut s,

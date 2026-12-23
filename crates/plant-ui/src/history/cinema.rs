@@ -74,53 +74,17 @@ pub struct Spot {
 #[derive(Default)]
 pub struct Presentation {
     pub enabled: bool,
-    pub intro: bool,
     pub looped: bool,
     pub full: bool,
-    pub ended: bool,
-    pub pause_after_seek: bool,
-    pub skip: bool,
     pub group: usize,
-    pub automatic: bool,
-    pub hold_left: f32,
-    pub last_tick: Option<web_time::Instant>,
     pub scroll_to: Option<Id>,
     pub revealed: HashSet<Id>,
 }
 impl Presentation {
-    pub fn begin(&mut self) {
-        self.enabled = true;
-        self.intro = true;
-        self.ended = false;
-        self.automatic = true;
-        self.pause_after_seek = false;
-        self.skip = false;
-        self.group = 0;
-        self.hold_left = 0.;
-        self.last_tick = None;
-        self.scroll_to = None;
-        self.revealed.clear();
-    }
-    pub fn committed(&mut self, at: web_time::Instant) {
-        self.intro = false;
-        self.skip = false;
-        self.pause_after_seek = false;
-        self.hold_left = 1.;
-        self.last_tick = Some(at);
-        self.automatic = false;
+    pub fn reset_focus(&mut self) {
         self.group = 0;
         self.scroll_to = None;
         self.revealed.clear();
-    }
-    pub fn tick(&mut self, now: web_time::Instant, rate: usize, running: bool) -> bool {
-        let previous = self.last_tick.replace(now).unwrap_or(now);
-        if !running {
-            return false;
-        }
-        self.hold_left = (self.hold_left
-            - now.saturating_duration_since(previous).as_secs_f32() * speed(rate))
-        .max(0.);
-        self.hold_left <= 0.
     }
 }
 /// Use the same mapping for the thumb and hit testing, even on a two-save node.

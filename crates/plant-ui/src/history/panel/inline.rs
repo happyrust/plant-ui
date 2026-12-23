@@ -484,7 +484,7 @@ fn changes(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
         .selected
         .or_else(|| s.delta.as_ref().map(|(id, _)| *id))
         .or_else(|| {
-            (!s.loading)
+            (!s.playback.loading())
                 .then(|| {
                     s.view
                         .status
@@ -612,7 +612,7 @@ fn detail(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, frame: &Frame) {
     });
     ui.horizontal_wrapped(|ui| {
         let prev = ui.add_enabled(
-            frame.tree.previous.is_some() && !s.loading,
+            frame.tree.previous.is_some() && !s.playback.loading(),
             egui::Button::new("查看变更前"),
         );
         s.inline.mark("previous", prev.rect);

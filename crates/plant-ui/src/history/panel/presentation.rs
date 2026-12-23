@@ -22,19 +22,19 @@ fn badge(s: &Studio) -> &'static str {
     if s.error.is_some() {
         return "读取失败";
     }
-    if s.presentation.ended {
+    if s.playback.ended() {
         return "播放结束";
     }
-    if !s.playing && s.pos.cursor.is_some() && !s.loading {
+    if !s.playback.playing() && s.pos.cursor.is_some() && !s.playback.loading() {
         return "已暂停";
     }
     match s.phase() {
         Phase::Empty => "空场",
         Phase::Reveal => "初始展示",
-        Phase::Transition if !s.playing => "已暂停",
+        Phase::Transition if !s.playback.playing() => "已暂停",
         Phase::Transition => "过渡中",
-        _ if s.loading => "读取中",
-        _ if s.playing => "播放中",
+        _ if s.playback.loading() => "读取中",
+        _ if s.playback.playing() => "播放中",
         _ => "只读",
     }
 }
@@ -83,7 +83,8 @@ fn button(
 fn go(s: &Studio, key: egui::Key) -> Option<Action> {
     let saves = s.saves();
     let idx = s
-        .target
+        .playback
+        .target()
         .or(s.pos.cursor)
         .and_then(|at| saves.binary_search_by_key(&at, |v| v.sesno).ok());
     let to = match key {
@@ -92,7 +93,7 @@ fn go(s: &Studio, key: egui::Key) -> Option<Action> {
         egui::Key::ArrowLeft => idx?.checked_sub(1)?,
         egui::Key::ArrowRight => idx.map_or(0, |i| i + 1),
         egui::Key::Space if !saves.is_empty() => {
-            return Some(if s.playing {
+            return Some(if s.playback.playing() {
                 Action::Stop
             } else {
                 Action::Play
@@ -200,7 +201,8 @@ fn scrub(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
         painter.circle(pos2(at(i), y), 6., t.accent, Stroke::new(2., t.bg_panel));
     }
     if let Some(i) = s
-        .target
+        .playback
+        .target()
         .filter(|at| Some(*at) != s.pos.cursor)
         .and_then(|v| saves.binary_search_by_key(&v, |row| row.sesno).ok())
     {
@@ -275,11 +277,11 @@ fn scrub(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
             as usize;
         let row = &saves[i];
         if captured || resp.clicked() || resp.dragged() || resp.drag_started() || released {
-            if s.target.or(s.pos.cursor) != Some(row.sesno)
-                || s.loading && (s.playing || resp.clicked() || released)
+            if s.playback.target().or(s.pos.cursor) != Some(row.sesno)
+                || s.playback.loading() && (s.playback.playing() || resp.clicked() || released)
             {
                 out.push(Action::Seek(row.sesno));
-            } else if s.playing {
+            } else if s.playback.playing() {
                 out.push(Action::Stop);
             }
         }
@@ -356,8 +358,12 @@ fn transport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool) {
             (
                 Space,
                 "play",
-                if s.playing { ph::PAUSE } else { ph::PLAY },
-                if s.playing {
+                if s.playback.playing() {
+                    ph::PAUSE
+                } else {
+                    ph::PLAY
+                },
+                if s.playback.playing() {
                     "暂停  空格"
                 } else {
                     "播放  空格"
@@ -460,7 +466,7 @@ fn transport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool) {
             {
                 out.push(Action::ToggleFull);
             }
-            if s.presentation.intro && width > 615. && s.confirm.is_none() {
+            if s.playback.intro() && width > 615. && s.confirm.is_none() {
                 let skip = ui.small_button("跳过初始展示");
                 s.inline.mark("skip", skip.rect);
                 if skip.clicked() {
@@ -484,7 +490,7 @@ fn options(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
             out.push(Action::FromStart);
             s.inline.more = false;
         }
-        if s.presentation.intro {
+        if s.playback.intro() {
             let r = ui.button("跳过初始展示");
             s.inline.mark("skip", r.rect);
             if r.clicked() {
@@ -645,7 +651,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
     let pop = s.range_picker.is_some() || s.inline.more;
     let alert = s.confirm.is_some() || s.error.is_some();
     let blocking = pop || alert || s.inline.drawer.is_some() || egui::Popup::is_any_open(ui.ctx());
-    let msg = !s.notice.is_empty() || s.loading;
+    let msg = !s.notice.is_empty() || s.playback.loading();
     let tools = Rect::from_min_size(r.right_top() + vec2(-52., 113.), vec2(42., 196.));
     let large = tools.bottom() + 8. < bar.top() && r.width() > 396.;
     let cube = if large {
@@ -658,7 +664,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
         vec2(
             (r.width() - if large { 144. } else { 20. }).clamp(
                 1.,
-                if s.can_back || s.presentation.intro {
+                if s.can_back || s.playback.intro() {
                     360.
                 } else {
                     280.
@@ -714,7 +720,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
         let empty = if !show_texture {
             if phase == Phase::Empty {
                 "空场 · 尚未展示初始模型"
-            } else if s.loading {
+            } else if s.playback.loading() {
                 "正在准备历史快照…"
             } else if s.error.is_some() {
                 "历史读取失败"
@@ -723,7 +729,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
             }
         } else if let Some(f) = frame
             && f.objects().next().is_none()
-            && !s.loading
+            && !s.playback.loading()
         {
             if f.manifest.exists {
                 "此时没有可显示的几何"
@@ -768,7 +774,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
             s.view.controls.zoom = ui.input(|i| i.smooth_scroll_delta.y);
         }
         if response.clicked()
-            && !s.loading
+            && !s.playback.loading()
             && let Some(p) = response.interact_pointer_pos()
         {
             pending_pick = Some((
@@ -785,7 +791,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
         out.push(Action::Stop);
     }
     if !s.view.hide_changes
-        && !s.loading
+        && !s.playback.loading()
         && !compare
         && s.view.selected.is_none()
         && let Some([x, y]) = s.view.status.center
@@ -816,7 +822,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
                 out.push(Action::Back);
             }
             ui.colored_label(t.accent, "历史只读");
-            let label = if s.presentation.intro {
+            let label = if s.playback.intro() {
                 format!(
                     "{}   {}/{} 图元",
                     badge(s),
@@ -926,7 +932,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
     if msg && !alert {
         layer(ui, notice, "message", |ui| {
             ui.horizontal(|ui| {
-                if s.loading {
+                if s.playback.loading() {
                     ui.spinner();
                     let r = ui.small_button("取消");
                     s.inline.mark("cancel", r.rect);
@@ -934,13 +940,16 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
                         out.push(Action::Cancel);
                     }
                 }
-                let message = if s.loading {
-                    let (a, b) = if s.view.preparing {
+                let message = if s.playback.loading() {
+                    let (a, b) = if s.playback.preparing() {
                         s.view.progress
                     } else {
                         s.read_progress
                     };
-                    let at = s.target.map_or(String::new(), |n| format!(" #{n}"));
+                    let at = s
+                        .playback
+                        .target()
+                        .map_or(String::new(), |n| format!(" #{n}"));
                     let units = if b > 0 {
                         format!("  {a}/{b}")
                     } else {

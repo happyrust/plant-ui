@@ -473,7 +473,10 @@ fn pins(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                 out.push(Action::ResetPair);
             }
         }
-        let compare = ui.add_enabled(s.pair().is_some() && !s.loading, egui::Button::new("对比"));
+        let compare = ui.add_enabled(
+            s.pair().is_some() && !s.playback.loading(),
+            egui::Button::new("对比"),
+        );
         s.inline.mark("compare", compare.rect);
         if compare.clicked() {
             out.push(Action::Compare)
