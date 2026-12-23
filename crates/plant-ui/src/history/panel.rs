@@ -1,10 +1,6 @@
 use super::*;
 use crate::style::tokens::Tokens;
 
-/// The 3D render target has a fixed dark background, even in a light workbench.
-/// Text and change labels outside the viewport follow the user's theme.
-const VIEW: Tokens = Tokens::dark().workbench();
-
 fn difference_color(ui: &Ui, difference: Difference) -> Color32 {
     let theme = Tokens::of(ui.visuals().dark_mode).workbench();
     match difference {
@@ -15,6 +11,7 @@ fn difference_color(ui: &Ui, difference: Difference) -> Color32 {
     }
 }
 
+mod inline;
 mod presentation;
 mod range_picker;
 use crate::{Cmd, settings::ReadFaceKind, vm::WorkbenchVm};
@@ -157,168 +154,25 @@ pub fn entry(ui: &mut Ui, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
 }
 
 pub fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
-    if s.presentation.enabled {
-        return presentation::show(ui, s);
-    }
-    let mut out = Vec::new();
-    let area = ui.available_rect_before_wrap();
-    ui.painter().rect_filled(area, 0., ui.visuals().panel_fill);
-    ui.spacing_mut().item_spacing = vec2(6., 5.);
-    ui.horizontal_wrapped(|ui| {
-        ui.heading("版本管理");
-        if s.can_back && ui.button("返回上级").clicked() {
-            out.push(Action::Back)
-        }
-        if s.can_return && ui.button("返回回放").clicked() {
-            out.push(Action::Return)
-        }
-        let go = field(ui, &mut s.input, "参考号", 112.);
-        if go || ui.button("查询").clicked() {
-            out.push(Action::Open(
-                s.input.clone(),
-                s.pos.replay.then_some(Scope::Subtree),
-                s.pos.replay,
-            ));
-        }
-        if let Some(t) = &s.timeline {
-            ui.strong(format!("{}  ·  库 {}", t.noun, t.db));
-            for (scope, text) in [(Scope::Own, "仅自身"), (Scope::Subtree, "所有子节点")] {
-                if ui.selectable_label(t.scope == scope, text).clicked() && t.scope != scope {
-                    out.push(Action::Open(t.root.to_string(), Some(scope), s.pos.replay));
-                }
-            }
-            if ui
-                .button("播放生长动画")
-                .on_hover_text("按选定时间范围播放，包含首次保存时从空场开始")
-                .clicked()
-            {
-                out.push(Action::FromStart);
-            }
-            if ui.button("复制链接").clicked() {
-                out.push(Action::Share)
-            }
-        }
-        if let Some(t) = &s.timeline
-            && let Some(at) = s.pos.cursor
-            && let Some(row) = t.saves.iter().find(|v| v.sesno == at)
-        {
-            ui.weak(format!(
-                "保存 {at}  ·  {}  ·  {}",
-                short_time(row.session_time.as_deref()),
-                row.user
-            ));
-        }
-        range_picker::button(ui, s, &mut out);
-        if ui.button("退出历史模式").clicked() {
-            out.push(Action::Close)
-        }
-    });
-    range_picker::show(ui, s, &mut out);
-    if let Some(err) = &s.error {
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("重试").clicked() {
-                out.push(Action::Retry)
-            }
-            ui.add(
-                egui::Label::new(RichText::new(err).color(ui.visuals().error_fg_color)).truncate(),
-            )
-            .on_hover_text(err);
-            if ui.button("重新查询").clicked() {
-                out.push(Action::Open(s.pos.root.clone(), s.pos.scope, s.pos.replay))
-            }
-        });
-    }
-    if !s.notice.is_empty() {
-        ui.weak(&s.notice);
-    }
-    if let Some(count) = s.confirm {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("将加载 {count} 个历史单元，可能需要较长时间"));
-            if ui.button("全部加载").clicked() {
-                out.push(Action::Confirm(false))
-            }
-            if s.confirm_pair && count > 20 && ui.button("仅加载变化最大的 20 个").clicked()
-            {
-                out.push(Action::Confirm(true))
-            }
-            if ui.button("取消").clicked() {
-                out.push(Action::Cancel)
-            }
-        });
-    }
-    ui.separator();
-    let h = ui.available_height();
-    let narrow = ui.available_width() < 900.;
-    if narrow {
-        ui.horizontal(|ui| {
-            for (i, text) in ["模型", "历史树", "变更与属性"].iter().enumerate() {
-                ui.selectable_value(&mut s.side_tab, i, *text);
-            }
-        });
-    }
-    let body = (ui.available_height()
-        - if ui.available_width() < 590. {
-            230.
-        } else if narrow {
-            188.
-        } else {
-            138.
-        })
-    .max(80.);
-    let width = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(vec2(width, body), Sense::hover());
-    let side_tab = s.side_tab;
-    let mut zone = |a: f32, b: f32, draw: fn(&mut Ui, &mut Studio, &mut Vec<Action>)| {
-        let rect =
-            egui::Rect::from_min_max(r.left_top() + vec2(a, 0.), r.left_bottom() + vec2(b, 0.));
-        let mut sub = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(rect)
-                .layout(Layout::top_down(Align::Min))
-                .id_salt(("zone", a.to_bits())),
-        );
-        sub.set_clip_rect(rect.intersect(ui.clip_rect()));
-        draw(&mut sub, s, &mut out);
-    };
-    if narrow {
-        zone(
-            0.,
-            width,
-            match side_tab {
-                1 => tree,
-                2 => inspector,
-                _ => viewport,
-            },
-        );
-    } else {
-        let left = (width * 0.21).clamp(200., 340.);
-        let right = (width * 0.28).clamp(295., 470.);
-        zone(0., left - 4., tree);
-        zone(left, width - right - 6., viewport);
-        zone(width - right, width, inspector);
-    }
-    ui.separator();
-    ScrollArea::vertical()
-        .id_salt("history-controls")
-        .max_height(h)
-        .show(ui, |ui| timeline(ui, s, &mut out));
-    out
+    inline::show(ui, s)
 }
 fn short_time(stamp: Option<&str>) -> String {
     super::range::clock_text(stamp)
 }
 fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        ui.strong(if s.scene.as_ref().is_some_and(|v| v.a.is_some()) {
-            "差异树"
+    if let Some(sc) = &s.scene {
+        let frame = sc.frame(s.view.side);
+        let side = if sc.a.is_some() {
+            s.view.side.label()
         } else {
-            "历史模型树"
-        });
-        if let Some(sc) = &s.scene {
-            let frame = sc.frame(s.view.side);
-            ui.weak(format!("{} · {} 项", frame.sesno(), frame.tree.total));
-        }
-    });
+            ""
+        };
+        ui.weak(format!(
+            "{side} 保存 #{}  ·  {} 项",
+            frame.sesno(),
+            frame.tree.total
+        ));
+    }
     ui.horizontal(|ui| {
         if field(
             ui,
@@ -346,8 +200,7 @@ fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
     let mut area = ScrollArea::both()
         .id_salt(("history-tree", s.view.side))
         .auto_shrink([false, false]);
-    if s.presentation.enabled
-        && let Some(id) = s.presentation.scroll_to.take()
+    if let Some(id) = s.presentation.scroll_to.take()
         && let Some(i) = s.tree_rows.iter().position(|v| v.0 == id)
     {
         let y = (24. + ui.spacing().item_spacing.y) * i as f32;
@@ -366,8 +219,7 @@ fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                         if ui
                             .small_button(
                                 if s.pos.expanded.contains(&id)
-                                    || (s.presentation.enabled
-                                        && s.presentation.revealed.contains(&id))
+                                    || s.presentation.revealed.contains(&id)
                                 {
                                     "−"
                                 } else {
@@ -391,14 +243,10 @@ fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                             name.to_owned()
                         }
                     ));
-                    if s.presentation.enabled
-                        && s.view
-                            .status
-                            .groups
-                            .get(s.presentation.group)
-                            .is_some_and(|g| g.nodes.contains(&id) || g.unit == id)
+                    if !s.view.hide_changes
+                        && let Some(c) = s.inline.change_index.get(&id)
                     {
-                        title = title.color(VIEW.success);
+                        title = title.color(presentation::color(ui, c));
                     }
                     if let Some(d) = sc.diff.get(&id)
                         && *d != Difference::Same
@@ -408,6 +256,7 @@ fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                     let r = ui
                         .selectable_label(s.view.selected == Some(id), title)
                         .on_hover_text(format!("{id} · 双击定位 · 右键查看子树历史"));
+                    s.inline.mark(format!("node-{id}"), r.rect);
                     if r.clicked() {
                         out.push(Action::Select(s.view.side, id))
                     }
@@ -427,243 +276,12 @@ fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
         }
     });
 }
-fn viewport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
-    let compare = s.scene.as_ref().is_some_and(|sc| sc.a.is_some());
-    ui.horizontal_wrapped(|ui| {
-        if compare {
-            for side in [Side::A, Side::B] {
-                if ui
-                    .selectable_label(!s.view.split && s.view.side == side, side.label())
-                    .clicked()
-                {
-                    s.view.split = false;
-                    s.view.side = side;
-                    s.update_tree();
-                    if let Some(id) = s.view.selected {
-                        out.push(Action::Select(side, id))
-                    }
-                }
-            }
-            ui.selectable_value(&mut s.view.split, true, "双视口");
-            ui.checkbox(&mut s.view.diff_only, "只看差异");
-            if ui.button("刷新环境").clicked() {
-                out.push(Action::RefreshEnvironment)
-            }
-        }
-        if !compare && let Some(prev) = s.changes_since {
-            let [added, modified, deleted] = s.frame_changes;
-            ui.weak(format!(
-                "与上一帧 {prev} 比 · 新增 {added}  修改 {modified}  删除 {deleted}"
-            ));
-        }
-        if ui.button("适合窗口").clicked() {
-            s.view.controls.fit = true;
-        }
-        if let Some(id) = s.view.selected
-            && ui.button("定位").clicked()
-        {
-            s.view.controls.focus = Some(id)
-        }
-        if s.loading || s.view.preparing {
-            ui.spinner();
-            if let Some(at) = s.target {
-                ui.label(format!("正在读取 {at}"));
-            } else {
-                ui.label("正在读取保存历史…");
-            }
-            if s.view.preparing {
-                ui.label(format!("网格 {}/{}", s.view.progress.0, s.view.progress.1));
-            }
-            if let Some(since) = s.submitted_at {
-                let sec = since.elapsed().as_secs();
-                if sec >= 2 {
-                    ui.weak(format!("已用 {sec} 秒"));
-                }
-            }
-            if ui.small_button("取消").clicked() {
-                out.push(Action::Cancel)
-            }
-        }
-    });
-    if compare {
-        ui.horizontal_wrapped(|ui| {
-            for d in [Difference::Added, Difference::Deleted, Difference::Modified] {
-                ui.colored_label(difference_color(ui, d), format!("● {}", d.text()));
-            }
-            ui.weak("周边为打开时的当前模型");
-        });
-    }
-    let size = ui.available_size().max(vec2(1., 1.));
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, 5., VIEW.viewport_top);
-    let Some(scene) = s.scene.as_ref() else {
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            if s.loading {
-                "正在准备历史数据…"
-            } else {
-                "点击时间轴浏览，或选择 A / B 对比"
-            },
-            egui::TextStyle::Body.resolve(ui.style()),
-            VIEW.text_secondary,
-        );
-        return;
-    };
-    let split = compare && s.view.split;
-    for side in [Side::A, Side::B] {
-        if !split && side != s.view.side {
-            continue;
-        }
-        let mut r = rect;
-        if split {
-            if side == Side::A {
-                r.max.x = rect.center().x - 1.
-            } else {
-                r.min.x = rect.center().x + 1.
-            }
-        }
-        let ppp = ui.ctx().pixels_per_point();
-        s.view.controls.size = [(r.width() * ppp) as u32, (r.height() * ppp) as u32];
-        if let Some(texture) = s.view.textures[side.index()] {
-            egui::Image::new((texture, r.size())).paint_at(ui, r);
-        }
-        let frame = scene.frame(side);
-        let badge = format!(
-            "{}保存 {}  ·  {} 个单元",
-            if compare {
-                format!("{}  ", side.label())
-            } else {
-                String::new()
-            },
-            frame.sesno(),
-            frame.units.len()
-        );
-        let p = r.left_top() + vec2(10., 9.);
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(p, vec2(195f32.min(r.width() - 12.), 25.)),
-            5.,
-            VIEW.bg_chrome,
-        );
-        ui.painter().text(
-            p + vec2(8., 5.),
-            egui::Align2::LEFT_TOP,
-            badge,
-            egui::TextStyle::Body.resolve(ui.style()),
-            VIEW.text_primary,
-        );
-        if !frame.manifest.exists || frame.objects().next().is_none() {
-            ui.painter().text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
-                if frame.manifest.exists {
-                    "此范围暂无可显示几何"
-                } else {
-                    "此时节点不存在"
-                },
-                egui::TextStyle::Body.resolve(ui.style()),
-                VIEW.text_primary,
-            );
-        }
-        let resp = ui.interact(
-            r,
-            ui.scope_id().with(("history-view", side)),
-            Sense::click_and_drag(),
-        );
-        if resp.dragged() {
-            let delta = ui.input(|i| i.pointer.delta());
-            if resp.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
-                s.view.controls.drag = [delta.x, delta.y];
-            } else {
-                s.view.controls.pan = [delta.x, delta.y];
-            }
-        }
-        if resp.hovered() {
-            s.view.controls.zoom = ui.input(|i| i.smooth_scroll_delta.y);
-        }
-        if resp.clicked()
-            && let Some(p) = resp.interact_pointer_pos()
-        {
-            s.view.controls.pick = Some((
-                side,
-                [(p.x - r.left()) / r.width(), (p.y - r.top()) / r.height()],
-            ));
-        }
-    }
-}
 
-fn inspector(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
+fn compare_details(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
     ui.horizontal_wrapped(|ui| {
-        for (tab, text) in [
-            (Tab::Saves, "保存记录"),
-            (Tab::Changes, "本次变更"),
-            (Tab::Attributes, "属性"),
-            (Tab::Model, "模型差异"),
-        ] {
-            if s.presentation.enabled && tab == Tab::Model {
-                continue;
-            }
-            ui.selectable_value(&mut s.tab, tab, text);
-        }
+        ui.selectable_value(&mut s.tab, Tab::Model, "模型差异");
+        ui.selectable_value(&mut s.tab, Tab::Attributes, "属性");
     });
-    if s.busy_detail {
-        ui.spinner();
-    }
-    if let Some(msg) = &s.detail_error {
-        ui.colored_label(ui.visuals().error_fg_color, msg);
-    }
-    if s.tab == Tab::Saves {
-        let matched = s.matched();
-        ui.weak(format!("{} 次保存 · UTC", matched.len()));
-        ScrollArea::vertical().id_salt("history-saves").show_rows(
-            ui,
-            51.,
-            matched.len(),
-            |ui, range| {
-                for i in range {
-                    let row = matched[i];
-                    let at = row.sesno;
-                    ui.push_id(at, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(
-                                    s.pos.cursor == Some(at),
-                                    format!("#{at}  {}", short_time(row.session_time.as_deref())),
-                                )
-                                .clicked()
-                            {
-                                out.push(Action::Seek(at))
-                            }
-                            for side in [Side::A, Side::B] {
-                                if s.presentation.enabled {
-                                    break;
-                                }
-                                if ui.small_button(side.label()).clicked() {
-                                    out.push(Action::Pin(side, at))
-                                }
-                            }
-                        });
-                        ui.add(
-                            egui::Label::new(format!(
-                                "{} · {} 项  {}  {}",
-                                if row.attribute_only {
-                                    "仅属性"
-                                } else {
-                                    label(&row.impact)
-                                },
-                                row.changed_nodes,
-                                row.user,
-                                row.comment
-                            ))
-                            .truncate(),
-                        )
-                        .on_hover_text(&row.comment);
-                    });
-                }
-            },
-        );
-        return;
-    }
     ScrollArea::vertical()
         .id_salt(("history-inspector", s.tab as u8))
         .show(ui, |ui| {
@@ -750,81 +368,8 @@ fn inspector(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                                 Side::B
                             };
                             out.push(Action::Select(side, id));
-                            s.view.controls.focus = Some(id);
                         }
                     }
-                }
-            } else if s.tab == Tab::Changes {
-                if let Some(scene) = &s.scene {
-                    let frame = scene.frame(s.view.side);
-                    ui.strong(format!(
-                        "保存 {} · 变化 {} 项",
-                        frame.sesno(),
-                        frame.tree.changes.len()
-                    ));
-                    if let Some(prev) = frame.tree.previous {
-                        ui.weak(format!("与库内上一次保存 {prev} 比较"));
-                    }
-                    if s.presentation.enabled
-                        && s.changes_since.is_none()
-                        && frame.tree.changes.len() > 100
-                    {
-                        ui.weak("初始模型已完整显示。在历史树中选择构件查看属性。");
-                        return;
-                    }
-                    let q = s.pos.filter.trim().to_lowercase();
-                    for c in &frame.tree.changes {
-                        if !c.matches(&s.pos.kind, &q)
-                            && !s
-                                .timeline
-                                .as_ref()
-                                .and_then(|t| t.saves.iter().find(|v| v.sesno == frame.sesno()))
-                                .is_some_and(|v| {
-                                    v.change_keys
-                                        .iter()
-                                        .any(|k| k.refno == c.refno && k.matches(&s.pos.kind, &q))
-                                })
-                        {
-                            continue;
-                        }
-                        ui.push_id(c.refno, |ui| {
-                            ui.strong(format!(
-                                "{} · {} {}",
-                                label(&c.kind),
-                                c.noun,
-                                c.name.as_deref().unwrap_or("")
-                            ));
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.link(c.refno.to_string()).clicked() {
-                                    out.push(Action::Select(s.view.side, c.refno))
-                                }
-                                if ui.small_button("前后值").clicked() {
-                                    out.push(Action::Inspect(c.refno))
-                                }
-                                if matches!(c.kind.as_str(), "deleted" | "left")
-                                    && frame.tree.previous.is_some()
-                                    && ui.small_button("回到变更前").clicked()
-                                {
-                                    out.push(Action::Previous(c.refno))
-                                }
-                                if c.refno != frame.manifest.root
-                                    && ui.small_button("历史").clicked()
-                                {
-                                    out.push(Action::Drill(c.refno))
-                                }
-                            });
-                            if c.before_owner != c.after_owner {
-                                ui.weak(format!(
-                                    "归属 {} → {}",
-                                    id_text(c.before_owner),
-                                    id_text(c.after_owner)
-                                ));
-                            }
-                            ui.separator();
-                        });
-                    }
-                } else {
-                    ui.label("请先选择一次保存。");
                 }
             } else {
                 if let Some((id, d)) = &s.delta {
@@ -896,179 +441,8 @@ fn delta(ui: &mut Ui, d: &Delta) {
         ui.separator();
     }
 }
-fn timeline(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
-    if let Some(t) = &s.timeline {
-        for warning in &t.warnings {
-            ui.label(warning);
-        }
-    }
-    let compact = ui.available_width() < 910.;
-    ui.horizontal_wrapped(|ui| {
-        let at = s.pos.cursor;
-        let saves = s.matched();
-        let i = at.and_then(|n| saves.iter().position(|v| v.sesno == n));
-        for (label, idx) in [
-            ("首帧", Some(0)),
-            ("上一帧", i.and_then(|v| v.checked_sub(1))),
-            ("下一帧", Some(i.map_or(0, |v| v + 1))),
-            ("末帧", saves.len().checked_sub(1)),
-        ] {
-            let to = idx.and_then(|i| saves.get(i));
-            if ui
-                .add_enabled(to.is_some(), egui::Button::new(label))
-                .clicked()
-                && let Some(save) = to
-            {
-                out.push(Action::Seek(save.sesno))
-            }
-        }
-        if ui
-            .add_enabled(
-                !saves.is_empty(),
-                egui::Button::new(if s.playing { "暂停" } else { "播放" }),
-            )
-            .clicked()
-        {
-            out.push(if s.playing {
-                Action::Stop
-            } else {
-                Action::Play
-            })
-        }
-        ui.strong(format!(
-            "{} / {}  ·  当前 {}",
-            i.map_or(0, |i| i + 1),
-            saves.len(),
-            at.map_or("—".into(), |n| n.to_string())
-        ));
-        egui::ComboBox::from_id_salt("history-speed")
-            .width(54.)
-            .selected_text(SPEED_NAMES[s.pos.speed])
-            .show_ui(ui, |ui| {
-                for (n, text) in SPEED_NAMES.iter().enumerate() {
-                    ui.selectable_value(&mut s.pos.speed, n, *text);
-                }
-            });
-        let old = s.pos.kind.clone();
-        egui::ComboBox::from_id_salt("history-kind")
-            .width(82.)
-            .selected_text(label(&s.pos.kind))
-            .show_ui(ui, |ui| {
-                for (k, v) in KINDS {
-                    ui.selectable_value(&mut s.pos.kind, k.into(), v);
-                }
-            });
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut s.pos.filter)
-                    .hint_text("类型、名称、参考号、属性名")
-                    .desired_width(if compact { 124. } else { 178. }),
-            )
-            .changed()
-            || old != s.pos.kind
-        {
-            out.push(Action::Stop)
-        }
-        if !compact && ui.available_width() >= 175. {
-            ui.add(
-                egui::Slider::new(&mut s.pos.zoom, 1.0..=12.0)
-                    .show_value(false)
-                    .text("缩放"),
-            );
-        } else {
-            if ui.small_button("−").on_hover_text("缩小时间轴").clicked() {
-                s.pos.zoom = (s.pos.zoom * 0.5).max(1.)
-            }
-            if ui.small_button("+").on_hover_text("放大时间轴").clicked() {
-                s.pos.zoom = (s.pos.zoom * 2.).min(12.)
-            }
-        }
-    });
-    let saves = s.matched();
-    if !saves.is_empty() {
-        let (r, resp) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::click_and_drag());
-        let n = saves.len();
-        let len = ((n as f32 / s.pos.zoom.max(1.)).ceil() as usize).clamp(1, n);
-        let idx = saves
-            .iter()
-            .position(|v| Some(v.sesno) == s.pos.cursor)
-            .unwrap_or(0);
-        let start = idx.saturating_sub(len / 2).min(n - len);
-        let x = |i: usize| r.left() + 7. + (i as f32 / (len - 1).max(1) as f32) * (r.width() - 14.);
-        let y = r.center().y;
-        ui.painter().hline(
-            r.x_range(),
-            y,
-            Stroke::new(1., ui.visuals().weak_text_color()),
-        );
-        let dense = (r.width() / len as f32) < 6.;
-        for (i, row) in saves[start..start + len].iter().enumerate() {
-            let pt = egui::pos2(x(i), y);
-            let active = Some(row.sesno) == s.pos.cursor;
-            let color = if active {
-                Tokens::of(ui.visuals().dark_mode).workbench().accent
-            } else {
-                ui.visuals().text_color()
-            };
-            let radius = if active {
-                5.
-            } else if dense {
-                1.
-            } else {
-                3.
-            };
-            if row.attribute_only && !active {
-                ui.painter()
-                    .circle_stroke(pt, radius, Stroke::new(1., color));
-            } else {
-                ui.painter().circle_filled(pt, radius, color);
-            }
-            if s.pos.a == Some(row.sesno) || s.pos.b == Some(row.sesno) {
-                let a = s.pos.a == Some(row.sesno);
-                let pos = if dense {
-                    pt + vec2(if a { -5. } else { 5. }, -3.)
-                } else {
-                    pt - vec2(0., 4.)
-                };
-                ui.painter().text(
-                    pos,
-                    egui::Align2::CENTER_BOTTOM,
-                    if a { "A" } else { "B" },
-                    egui::TextStyle::Small.resolve(ui.style()),
-                    color,
-                );
-            }
-        }
-        if let Some(p) = resp.hover_pos().or_else(|| resp.interact_pointer_pos()) {
-            let i = (((p.x - r.left() - 7.) / (r.width() - 14.).max(1.)).clamp(0., 1.)
-                * (len - 1) as f32)
-                .round() as usize
-                + start;
-            let save = saves[i];
-            if (resp.clicked() || resp.dragged())
-                && Some(save.sesno) != s.target
-                && Some(save.sesno) != s.pos.cursor
-            {
-                out.push(Action::Seek(save.sesno))
-            }
-            resp.on_hover_text(format!(
-                "保存 {}  {}  {}  {}",
-                save.sesno,
-                save.session_time.as_deref().unwrap_or("时间未知"),
-                save.user,
-                save.comment
-            ));
-        }
-        if !ui.ctx().text_edit_focused() {
-            if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) && idx > 0 {
-                out.push(Action::Seek(saves[idx - 1].sesno))
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) && idx + 1 < n {
-                out.push(Action::Seek(saves[idx + 1].sesno))
-            }
-        }
-    }
+
+fn pins(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
     ui.horizontal_wrapped(|ui| {
         for side in [Side::A, Side::B] {
             if ui
@@ -1085,7 +459,7 @@ fn timeline(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
             if ui
                 .add(
                     egui::TextEdit::singleline(input)
-                        .desired_width(63.)
+                        .desired_width(52.)
                         .hint_text("会话号"),
                 )
                 .changed()
@@ -1099,29 +473,15 @@ fn timeline(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                 out.push(Action::ResetPair);
             }
         }
-        if ui
-            .add_enabled(s.pair().is_some(), egui::Button::new("对比"))
-            .clicked()
-        {
+        let compare = ui.add_enabled(s.pair().is_some() && !s.loading, egui::Button::new("对比"));
+        s.inline.mark("compare", compare.rect);
+        if compare.clicked() {
             out.push(Action::Compare)
         }
         if field(ui, &mut s.time_input, "YYYY-MM-DD HH:mm:ss", 170.)
             || ui.button("时间定位").clicked()
         {
             out.push(Action::Resolve(s.time_input.trim().into()))
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.weak(format!(
-            "已显示 {} 帧 · 几何读取 {} · 复用 {} · 取消 {}",
-            s.displayed, s.queries, s.reuse, s.canceled
-        ));
-        if let Some(sc) = &s.scene {
-            let m = &sc.frame(s.view.side).metrics;
-            ui.weak(format!(
-                "清单 {} ms · 历史树 {} ms · 几何 {} ms · 视口 {} ms",
-                m.manifest_ms, m.tree_ms, m.geometry_ms, s.viewport_ms
-            ));
         }
     });
 }

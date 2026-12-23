@@ -1,812 +1,1032 @@
-//! Playback transport, overview, and a second camera sharing the same historical scene.
+//! Three-dimensional history in the workbench viewport. Camera input is limited to
+//! the scene. The transport, popovers and panels have their own hit regions.
 use super::*;
-use egui::{Align2, Pos2, Rect, StrokeKind, TextStyle};
-/// Changes use the same semantic colors in the detail card and on the overview.
-fn marker_color(kind: &str) -> Color32 {
+use crate::style::{theme_tokens::Font, tokens::Density};
+use egui::{Align2, Rect, TextStyle, pos2};
+use egui_phosphor::regular as ph;
+
+pub(super) fn color(ui: &Ui, kind: &str) -> Color32 {
+    let t = Tokens::of(ui.visuals().dark_mode).workbench();
     match kind {
-        "deleted" | "left" => VIEW.danger,
-        "entered" | "added" => VIEW.success,
-        "metadata" => VIEW.accent,
-        _ => VIEW.warn,
+        "deleted" | "left" | "tombstone" => t.danger,
+        "entered" | "added" | "created" => t.success,
+        "metadata" => t.accent,
+        _ => t.warn,
     }
 }
 
-fn text(ui: &Ui, pos: Pos2, align: Align2, body: impl ToString, style: TextStyle, color: Color32) {
-    ui.painter()
-        .text(pos, align, body, style.resolve(ui.style()), color);
-}
-fn btn(ui: &mut Ui, label: &str, on: bool) -> bool {
-    let b = egui::Button::new(
-        RichText::new(label)
-            .font(TextStyle::Body.resolve(ui.style()))
-            .color(if on { VIEW.bg_app } else { VIEW.text_primary }),
-    )
-    .min_size(vec2(0., 28.))
-    .fill(if on { VIEW.success } else { VIEW.bg_elevated })
-    .stroke(Stroke::new(1., if on { VIEW.success } else { VIEW.border }));
-    ui.add(b).clicked()
-}
-fn current(s: &Studio) -> Option<&Save> {
-    let at = if s.phase() == Phase::Transition {
-        s.target
-    } else {
-        s.pos.cursor
-    }?;
-    s.timeline.as_ref()?.saves.iter().find(|v| v.sesno == at)
-}
-fn stamp(s: &Studio) -> String {
-    let Some(t) = &s.timeline else {
-        return "读取保存记录…".into();
-    };
-    let saves = t.window(s.pos.range);
-    let i = s
-        .pos
-        .cursor
-        .and_then(|v| saves.binary_search_by_key(&v, |row| row.sesno).ok())
-        .map_or(0, |i| i + 1);
-    format!("{i} / {} 帧", saves.len())
-}
-fn label_phase(s: &Studio) -> &'static str {
+fn badge(s: &Studio) -> &'static str {
     if s.confirm.is_some() {
-        return "等待加载确认";
+        return "等待确认";
     }
-    if !s.playing
-        && !s.presentation.ended
-        && s.error.is_none()
-        && matches!(
-            s.phase(),
-            Phase::Empty | Phase::Reveal | Phase::Holding | Phase::Transition
-        )
-    {
+    if s.error.is_some() {
+        return "读取失败";
+    }
+    if s.presentation.ended {
+        return "播放结束";
+    }
+    if !s.playing && s.pos.cursor.is_some() && !s.loading {
         return "已暂停";
     }
     match s.phase() {
-        Phase::Idle | Phase::Preparing => "准备中",
         Phase::Empty => "空场",
-        Phase::Reveal => "初始模型分步展示",
-        Phase::Transition => "变化过渡",
-        Phase::Holding => "历史回放",
-        Phase::Buffering => "缓冲中",
-        Phase::Ended => "播放结束",
-        Phase::Failed => "加载失败",
+        Phase::Reveal => "初始展示",
+        Phase::Transition if !s.playing => "已暂停",
+        Phase::Transition => "过渡中",
+        _ if s.loading => "读取中",
+        _ if s.playing => "播放中",
+        _ => "只读",
     }
 }
-fn seed_path(ui: &mut Ui, s: &Studio) {
-    ui.strong("初始模型层级");
-    ui.add_space(8.);
-    let Some(f) = &s.preview else {
-        ui.label(&s.pos.root);
-        ui.weak("等待首份历史快照");
-        return;
-    };
-    let mut id = s.view.status.seed.unwrap_or(f.manifest.root);
-    let mut chain = vec![];
-    for _ in 0..64 {
-        let Some(n) = f.tree.nodes.get(&id) else {
-            break;
-        };
-        chain.push(n);
-        let Some(parent) = n.parent else { break };
-        id = parent;
-    }
-    if chain.is_empty() {
-        ui.label(format!("交付单元 {id}"));
-    }
-    for (i, n) in chain.iter().rev().enumerate() {
-        ui.horizontal(|ui| {
-            ui.add_space(i.min(7) as f32 * 10.);
-            ui.colored_label(
-                if i + 1 == chain.len() {
-                    VIEW.success
-                } else {
-                    VIEW.text_secondary
-                },
-                format!(
-                    "{}  {}",
-                    n.noun,
-                    n.name.clone().unwrap_or_else(|| n.refno.to_string())
-                ),
-            );
-        });
-    }
-    ui.separator();
-    ui.weak(format!(
-        "保存 {} · {} 个交付单元",
-        f.sesno(),
-        f.manifest.units.len()
-    ));
-    ui.weak("完成开场后显示完整历史树");
-}
-fn thumbnail(ui: &mut Ui, s: &Studio, r: Rect) {
-    ui.painter().rect_filled(r, 6., VIEW.bg_app);
-    if s.view.status.detail
-        && let Some(tex) = s.view.textures[0]
-    {
-        let [w, h] = s.view.controls.size;
-        let aspect = if w > 1 && h > 1 {
-            w as f32 / h as f32
+fn button(
+    ui: &mut Ui,
+    s: &mut Studio,
+    key: &str,
+    icon: &str,
+    hint: &str,
+    active: bool,
+    enabled: bool,
+) -> bool {
+    let d = s.inline.density.unwrap_or(Density::Standard);
+    let t = Tokens::of(ui.visuals().dark_mode).workbench();
+    let primary = key == "play";
+    let size = if primary { 30. } else { 25. };
+    let icon = RichText::new(icon)
+        .font(Font::icon(d, if primary { 18. } else { 16. }))
+        .color(if primary {
+            t.accent_ink
+        } else if active {
+            t.accent
         } else {
-            1.
-        };
-        let k = (r.width() / aspect).min(r.height());
-        let image = Rect::from_center_size(r.center(), vec2(k * aspect, k));
-        egui::Image::new((tex, image.size())).paint_at(ui, image);
-    } else {
-        text(
-            ui,
-            r.center(),
-            Align2::CENTER_CENTER,
-            if s.phase() == Phase::Reveal {
-                "按历史层级分批显示"
-            } else if s.view.status.groups.is_empty() {
-                "全景展示"
-            } else {
-                "本次变化无独立几何"
-            },
-            TextStyle::Body,
-            VIEW.text_secondary,
-        );
-    }
-    ui.painter()
-        .rect_stroke(r, 6., Stroke::new(1., VIEW.border), StrokeKind::Inside);
-}
-fn details(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        ui.strong("局部特写");
-        let n = s.view.status.groups.len();
-        if n > 1 && !s.loading {
-            let i = s.presentation.group.min(n - 1);
-            if btn(ui, "‹", false) {
-                out.push(Action::Spot((i + n - 1) % n))
-            }
-            ui.label(format!("{} / {n}", i + 1));
-            if btn(ui, "›", false) {
-                out.push(Action::Spot((i + 1) % n))
-            }
-        }
-    });
-    let h = (ui.available_height() * 0.32).clamp(90., 240.);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    thumbnail(ui, s, r);
-    if let Some(g) = s.view.status.groups.get(s.presentation.group) {
-        let color = marker_color(&g.kind);
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(color, change_label(&g.kind));
-            ui.strong(&g.title);
+            t.text_primary
         });
-        ui.label(format!("{}  ·  {} 项变化", g.focus, g.changes));
-        if let (Some(from), Some(to)) = (s.view.status.start, s.view.status.position) {
-            let [x, y, z] = std::array::from_fn(|i| to[i] - from[i]);
-            ui.add(
-                egui::Label::new(format!("位移 (mm)   X {x:+.1}   Y {y:+.1}   Z {z:+.1}"))
-                    .truncate(),
-            );
-        }
-        if let Some((a, b)) = g.owner {
-            ui.label(format!("归属  {a} → {b}"));
-        }
-        if matches!(g.kind.as_str(), "deleted" | "left") {
-            ui.colored_label(
-                color,
-                if s.view.status.detail {
-                    "特写保留变更前的位置"
+    let r = ui
+        .add_enabled(
+            enabled,
+            egui::Button::new(icon)
+                .min_size(vec2(size, size))
+                .corner_radius(if primary { 15. } else { 4. })
+                .fill(if primary {
+                    t.accent
+                } else if active {
+                    t.accent_bg
                 } else {
-                    "可回到变更前查看该构件"
-                },
-            );
-            if !s.loading
-                && s.scene
-                    .as_ref()
-                    .is_some_and(|v| v.b.tree.previous.is_some())
-                && btn(ui, "回到变更前", false)
+                    Color32::TRANSPARENT
+                })
+                .stroke(Stroke::NONE),
+        )
+        .on_hover_text(hint);
+    s.inline.mark(key, r.rect);
+    r.clicked()
+}
+
+fn go(s: &Studio, key: egui::Key) -> Option<Action> {
+    let saves = s.saves();
+    let idx = s
+        .target
+        .or(s.pos.cursor)
+        .and_then(|at| saves.binary_search_by_key(&at, |v| v.sesno).ok());
+    let to = match key {
+        egui::Key::Home => 0,
+        egui::Key::End => saves.len().checked_sub(1)?,
+        egui::Key::ArrowLeft => idx?.checked_sub(1)?,
+        egui::Key::ArrowRight => idx.map_or(0, |i| i + 1),
+        egui::Key::Space if !saves.is_empty() => {
+            return Some(if s.playing {
+                Action::Stop
+            } else {
+                Action::Play
+            });
+        }
+        _ => return None,
+    };
+    Some(Action::Seek(saves.get(to)?.sesno))
+}
+
+pub(super) fn shortcuts(ui: &mut Ui, s: &mut Studio, actions: &mut Vec<Action>) {
+    use egui::Key::*;
+    let ctx = ui.ctx();
+    if !ui.is_enabled()
+        || ctx.text_edit_focused()
+        || crate::settings::shortcuts::composing(ctx)
+        || egui::Popup::is_any_open(ctx)
+        || ui.memory(|m| m.top_modal_layer().is_some())
+    {
+        return;
+    }
+    let consume = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+    if consume(Escape) {
+        if s.inline.editing {
+            return;
+        }
+        if s.range_picker.take().is_some()
+            || std::mem::take(&mut s.inline.more)
+            || s.inline.drawer.take().is_some()
+        {
+            return;
+        }
+        actions.push(if s.presentation.full {
+            Action::ToggleFull
+        } else if s.can_return {
+            Action::Return
+        } else {
+            Action::Close
+        });
+    } else if s.range_picker.is_none()
+        && !s.inline.more
+        && s.confirm.is_none()
+        && !s.scene.as_ref().is_some_and(|v| v.a.is_some())
+    {
+        for key in [Space, Home, End, ArrowLeft, ArrowRight] {
+            if consume(key)
+                && let Some(action) = go(s, key)
             {
-                out.push(Action::Previous(g.focus));
+                actions.push(action);
             }
         }
-        if let Some(save) = current(s) {
-            let fields = save
-                .change_keys
-                .iter()
-                .find(|c| c.refno == g.focus)
-                .map(|c| c.attributes.join("、"))
-                .unwrap_or_default();
-            if !fields.is_empty() {
-                ui.add(egui::Label::new(format!("变化属性  {fields}")).truncate())
-                    .on_hover_text(fields);
-            }
-        }
-        if let Some((id, d)) = &s.delta
-            && s.phase() != Phase::Transition
-            && *id == g.focus
-        {
-            for item in d.changes.iter().filter(|v| !v.stamp).take(2) {
-                ui.add(
-                    egui::Label::new(format!(
-                        "{}   {} → {}",
-                        item.name,
-                        item.before.as_deref().unwrap_or("未设置"),
-                        item.after.as_deref().unwrap_or("未设置")
-                    ))
-                    .truncate(),
-                );
-            }
-        }
-        if !s.loading && btn(ui, "查看前后值", false) {
-            out.push(Action::Spot(s.presentation.group))
-        }
-    } else if s.presentation.intro {
-        ui.label("初始快照按历史树顺序展示。分批顺序仅用于演示。");
-    } else if let Some(sc) = &s.scene {
-        ui.label(format!(
-            "保存 {} · {} 个单元",
-            sc.b.sesno(),
-            sc.b.units.len()
-        ));
     }
-    if s.presentation.intro || s.phase() == Phase::Transition {
+}
+
+fn scrub(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
+    let t = Tokens::of(ui.visuals().dark_mode).workbench();
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 35.));
+    let resp = ui.interact(
+        rect,
+        egui::Id::unique("history-scrub-track"),
+        Sense::click_and_drag(),
+    );
+    let r = rect.shrink2(vec2(8., 0.));
+    s.inline.mark("track", r);
+    let Some(timeline) = &s.timeline else {
+        s.inline.scrubbing = false;
+        return;
+    };
+    let saves = timeline.window(s.pos.range);
+    let n = saves.len();
+    if n == 0 {
         return;
     }
-    ui.separator();
-    if ui.available_height() > 95. {
-        super::inspector(ui, s, out);
-    }
-}
-fn overview(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, small: bool) {
-    let avail = ui.available_size().max(vec2(1., 1.));
-    let (r, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-    ui.painter().rect_filled(r, 6., VIEW.viewport_top);
-    let ppp = ui.ctx().pixels_per_point();
-    s.view.controls.size = [(r.width() * ppp) as u32, (r.height() * ppp) as u32];
-    let phase = s.phase();
-    let empty = matches!(phase, Phase::Empty | Phase::Preparing)
-        || s.pos.cursor.is_none() && phase == Phase::Failed;
-    if !empty && let Some(texture) = s.view.textures[1] {
-        egui::Image::new((texture, r.size())).paint_at(ui, r);
-    }
-    if empty || phase == Phase::Reveal {
-        let floor = r.top() + r.height() * 0.73;
-        let color = VIEW
-            .viewport_grid
-            .gamma_multiply(if phase == Phase::Reveal { 0.25 } else { 0.55 });
-        let paint = ui.painter().with_clip_rect(r);
-        for k in -16..=16 {
-            let x = r.center().x + k as f32 * r.width() / 13.;
-            paint.line_segment(
-                [
-                    egui::pos2(x, r.bottom()),
-                    egui::pos2(r.center().x + (x - r.center().x) * 0.27, floor),
-                ],
-                Stroke::new(1., color),
-            );
-        }
-        for i in 0..9 {
-            let y = floor + (i as f32 / 8.).powi(2) * (r.bottom() - floor);
-            paint.hline(r.x_range(), y, Stroke::new(1., color));
-        }
-        if empty {
-            let zero = egui::pos2(r.left() + 36., r.bottom() - 38.);
-            for (v, axis, color) in [
-                (vec2(26., 4.), "X", VIEW.danger),
-                (vec2(-16., 11.), "Y", VIEW.success),
-                (vec2(0., -26.), "Z", VIEW.accent),
-            ] {
-                paint.arrow(zero, v, Stroke::new(1.5, color));
-                text(
-                    ui,
-                    zero + v * 1.4,
-                    Align2::CENTER_CENTER,
-                    axis,
-                    TextStyle::Small,
-                    color,
-                );
-            }
-            text(
-                ui,
-                r.center() - vec2(0., 25.),
-                Align2::CENTER_CENTER,
-                &s.pos.root,
-                TextStyle::Heading,
-                VIEW.text_primary,
-            );
-            text(
-                ui,
-                r.center() + vec2(0., 10.),
-                Align2::CENTER_CENTER,
-                if s.confirm.is_some() {
-                    "确认后开始"
-                } else if phase == Phase::Empty {
-                    "空场 · 尚未展示初始模型"
-                } else if s.error.is_some() {
-                    "历史读取失败"
-                } else {
-                    "正在准备首个历史快照…"
-                },
-                TextStyle::Body,
-                VIEW.text_secondary,
-            );
-        }
-    }
-    if !s.presentation.intro
-        && !s.loading
-        && s.scene
-            .as_ref()
-            .is_some_and(|sc| sc.b.objects().next().is_none())
-    {
-        text(
-            ui,
-            r.center(),
-            Align2::CENTER_CENTER,
-            "此时没有可显示的几何",
-            TextStyle::Body,
-            VIEW.text_primary,
-        );
-    }
-    let place = r.left_top() + vec2(12., 12.);
-    let caption = if phase == Phase::Preparing {
-        let (ready, total) = s.read_progress;
-        if total > 0 {
-            format!("读取交付单元  ·  {ready} / {total}")
-        } else {
-            label_phase(s).to_string()
-        }
-    } else if s.presentation.intro {
-        format!(
-            "{}  ·  {}/{} 个图元",
-            label_phase(s),
-            s.view.status.visible,
-            s.view.status.total
-        )
-    } else if let Some(row) = current(s) {
-        format!(
-            "保存 {}  ·  {}  ·  {}",
-            row.sesno,
-            short_time(row.session_time.as_deref()),
-            row.user
-        )
-    } else {
-        label_phase(s).to_string()
-    };
-    let rect = Rect::from_min_size(place, vec2((r.width() - 24.).clamp(1., 326.), 30.));
-    ui.painter().rect_filled(rect, 5., VIEW.bg_chrome);
-    text(
-        ui,
-        place + vec2(10., 15.),
-        Align2::LEFT_CENTER,
-        caption,
-        TextStyle::Body,
-        VIEW.text_primary,
-    );
-    if phase == Phase::Reveal || phase == Phase::Empty {
-        let msg = "初始模型分步展示 · 演示顺序不代表实际施工顺序";
-        text(
-            ui,
-            r.center_bottom() - vec2(0., 26.),
-            Align2::CENTER_CENTER,
-            msg,
-            TextStyle::Small,
-            VIEW.success,
-        );
-    } else if let Some(save) = current(s) {
-        let [a, m, d] = s.frame_changes;
-        let info = if phase == Phase::Transition {
-            format!(
-                "正在切换至保存 {}  ·  {} 项变化",
-                save.sesno, save.changed_nodes
-            )
-        } else if save.attribute_only {
-            format!("仅属性变化  ·  {} 个节点", save.changed_nodes)
-        } else if s.changes_since.is_some() {
-            format!("新增 {a}     修改 {m}     删除 {d}")
-        } else if s
-            .timeline
-            .as_ref()
-            .and_then(|t| t.saves.first())
-            .is_some_and(|v| v.sesno == save.sesno)
-        {
-            format!(
-                "初始快照  ·  {} 个节点",
-                s.scene.as_ref().map_or(0, |sc| sc.b.tree.total)
-            )
-        } else {
-            format!("保存 {}  ·  {} 项变化", save.sesno, save.changed_nodes)
-        };
-        let p = r.left_bottom() + vec2(12., -42.);
-        ui.painter()
-            .rect_filled(Rect::from_min_size(p, vec2(240., 29.)), 4., VIEW.bg_chrome);
-        text(
-            ui,
-            p + vec2(8., 14.),
-            Align2::LEFT_CENTER,
-            info,
-            TextStyle::Body,
-            VIEW.text_primary,
-        );
-    }
-    if let Some([x, y]) = s.view.status.center
-        && s.view.status.detail
-        && !s.presentation.intro
-    {
-        let pt = r.min + vec2(x * r.width(), y * r.height());
-        let mark = s
-            .view
-            .status
-            .groups
-            .get(s.presentation.group)
-            .map_or(VIEW.warn, |g| marker_color(&g.kind));
-        let overlay = ui.painter().with_clip_rect(r);
-        overlay.circle_stroke(pt, 13., Stroke::new(3.5, VIEW.bg_chrome));
-        overlay.circle_stroke(pt, 13., Stroke::new(1.5, mark));
-        for delta in [vec2(1., 0.), vec2(-1., 0.), vec2(0., 1.), vec2(0., -1.)] {
-            overlay.line_segment([pt + delta * 10., pt + delta * 17.], Stroke::new(1.5, mark));
-        }
-    }
-    if small && s.view.status.detail && r.width() > 240. && r.height() > 180. {
-        let width = (r.width() * 0.28).clamp(110., 260.);
-        let card = Rect::from_min_size(
-            r.right_top() + vec2(-width - 12., 55.),
-            vec2(width, width * 0.7),
-        );
-        thumbnail(ui, s, card);
-        if let Some(g) = s.view.status.groups.get(s.presentation.group) {
-            text(
-                ui,
-                card.center_bottom() + vec2(0., 10.),
-                Align2::CENTER_TOP,
-                format!("{} · {}", change_label(&g.kind), g.focus),
-                TextStyle::Small,
-                VIEW.success,
-            );
-        }
-    }
-    if response.dragged() {
-        let v = ui.input(|i| i.pointer.delta());
-        if response.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
-            s.view.controls.drag = [v.x, v.y]
-        } else {
-            s.view.controls.pan = [v.x, v.y]
-        }
-    }
-    if response.hovered() {
-        s.view.controls.zoom = ui.input(|i| i.smooth_scroll_delta.y);
-    }
-    if response.double_clicked() {
-        s.view.controls.fit = true
-    }
-    if response.clicked()
-        && !s.loading
-        && let Some(p) = response.interact_pointer_pos()
-    {
-        out.push(Action::Stop);
-        s.view.controls.pick = Some((
-            Side::B,
-            [(p.x - r.left()) / r.width(), (p.y - r.top()) / r.height()],
-        ));
-    }
-}
-pub(super) fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
-    let mut out = Vec::new();
-    let mut style = ui.style().as_ref().clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.override_text_color = Some(VIEW.text_primary);
-    style.visuals.selection.bg_fill = VIEW.accent_bg;
-    style.spacing.item_spacing = vec2(7., 6.);
-    ui.set_style(style);
-    ui.painter()
-        .rect_filled(ui.max_rect().expand(8.), 0., VIEW.bg_app);
-    let compact = ui.available_width() < 880.;
-    let phone = ui.available_width() < 580.;
-    let phase = s.phase();
-    ui.horizontal_wrapped(|ui| {
-        ui.heading(
-            RichText::new("模型生长动画")
-                .color(VIEW.text_primary)
-                .font(TextStyle::Heading.resolve(ui.style())),
-        );
-        if !phone {
-            ui.label(format!(
-                "{}  {}",
-                s.timeline.as_ref().map(|v| v.noun.as_str()).unwrap_or(""),
-                s.pos.root
-            ));
-        }
-        ui.colored_label(VIEW.success, label_phase(s));
-        ui.strong(stamp(s));
-        if !compact {
-            ui.add_space(8.);
-        }
-        if btn(
-            ui,
-            if s.presentation.full {
-                "退出全屏"
-            } else {
-                "全屏演示"
-            },
-            false,
-        ) {
-            out.push(Action::ToggleFull)
-        }
-        if s.can_back && btn(ui, "返回上级", false) {
-            out.push(Action::Back);
-        }
-        if btn(ui, "退出回放", false) {
-            out.push(Action::Close)
-        }
-        if !phone && btn(ui, "复制链接", false) {
-            out.push(Action::Share)
-        }
-        super::range_picker::button(ui, s, &mut out);
-        if s.timeline.is_some() && btn(ui, "历史记录", false) {
-            out.push(Action::Records);
-        }
-    });
-    super::range_picker::show(ui, s, &mut out);
-    if let Some(count) = s.confirm {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("首次需要加载 {count} 个历史单元"));
-            if btn(ui, "全部加载", true) {
-                out.push(Action::Confirm(false))
-            }
-            if btn(ui, "取消", false) {
-                out.push(Action::Cancel)
-            }
-        });
-    }
-    if let Some(err) = &s.error {
-        ui.horizontal_wrapped(|ui| {
-            if btn(ui, "重试", true) {
-                out.push(Action::Retry)
-            }
-            if btn(ui, "重新查询", false) {
-                out.push(Action::Open(s.pos.root.clone(), s.pos.scope, true))
-            }
-            ui.colored_label(VIEW.danger, err);
-        });
-    } else if !s.notice.is_empty() {
-        ui.label(&s.notice);
-    }
-    if compact && !s.presentation.full {
-        ui.horizontal(|ui| {
-            for (i, name) in ["全景", "历史树", "局部与变更"].iter().enumerate() {
-                ui.selectable_value(&mut s.side_tab, i, *name);
-            }
-        });
-    }
-    let width = ui.available_width();
-    let height = (ui.available_height()
-        - if phone {
-            175.
-        } else if compact {
-            143.
-        } else {
-            115.
-        })
-    .max(70.);
-    let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    ui.painter().rect_filled(r, 6., VIEW.bg_panel);
-    let single = compact || s.presentation.full;
-    let left = (width * 0.19).clamp(185., 306.);
-    let right = (width * 0.26).clamp(280., 395.);
-    for i in [1, 0, 2] {
-        if single && i != if s.presentation.full { 0 } else { s.side_tab } {
-            continue;
-        }
-        let (x, w) = if single {
-            (0., width)
-        } else {
-            match i {
-                1 => (0., left),
-                2 => (width - right, right),
-                _ => (left, width - left - right),
-            }
-        };
-        let cell = Rect::from_min_size(r.left_top() + vec2(x, 0.), vec2(w, r.height()))
-            .shrink(if i == 0 { 2. } else { 9. });
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(cell)
-                .id_salt(("movie", i))
-                .layout(Layout::top_down(Align::Min)),
-        );
-        child.set_clip_rect(cell.intersect(ui.clip_rect()));
-        match i {
-            1 if s.presentation.intro => seed_path(&mut child, s),
-            1 => super::tree(&mut child, s, &mut out),
-            2 => details(&mut child, s, &mut out),
-            _ => overview(&mut child, s, &mut out, single),
-        }
-    }
-    let n = s.saves().len();
-    let index = s
+    let y = r.top() + 10.;
+    let at = |i| r.left() + r.width() * timeline_position(i, n);
+    let current = s
         .pos
         .cursor
-        .and_then(|at| s.saves().binary_search_by_key(&at, |v| v.sesno).ok());
-    let (r, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::click_and_drag());
-    let line = r.shrink2(vec2(9., 11.));
-    let pos = index.map_or(0., |i| timeline_position(i, n));
-    if s.presentation.intro {
-        let base = r.shrink2(vec2(9., 0.));
-        let end = base.left() + base.width() * s.view.status.progress;
-        ui.painter().hline(
-            base.left()..=end,
-            r.top() + 1.,
-            Stroke::new(2., VIEW.text_secondary),
+        .and_then(|v| saves.binary_search_by_key(&v, |row| row.sesno).ok());
+    let painter = ui.painter();
+    painter.hline(r.x_range(), y, Stroke::new(2., t.border_strong));
+    if let Some(i) = current {
+        painter.hline(r.left()..=at(i), y, Stroke::new(2., t.accent));
+    }
+    let stride = ((n as f32 * 8. / r.width().max(1.)).ceil() as usize).max(1);
+    for i in (0..n).step_by(stride).chain([n - 1]) {
+        let p = pos2(at(i), y);
+        let color = if current.is_some_and(|c| i <= c) {
+            t.accent
+        } else {
+            t.border_strong
+        };
+        painter.circle(
+            p,
+            2.8,
+            if saves[i].attribute_only {
+                t.bg_panel
+            } else {
+                color
+            },
+            Stroke::new(1.4, color),
         );
     }
-    ui.painter().rect_filled(line, 2., VIEW.border);
-    if let Some(t) = &s.timeline {
-        let saves = t.window(s.pos.range);
-        let stride = saves.len().div_ceil(line.width().max(1.) as usize).max(1);
-        for (i, save) in saves.iter().enumerate().step_by(stride) {
-            let x = line.left() + line.width() * timeline_position(i, n);
-            let tall = save.attribute_only || n <= 80;
-            let h = if tall { 7. } else { 3. };
-            ui.painter().vline(
-                x,
-                line.center().y - h..=line.center().y + h,
-                Stroke::new(
-                    1.,
-                    if save.attribute_only {
-                        VIEW.accent
-                    } else {
-                        VIEW.text_secondary
-                    },
-                ),
-            );
-        }
+    if let Some(i) = current {
+        painter.circle(pos2(at(i), y), 6., t.accent, Stroke::new(2., t.bg_panel));
     }
-    let x = line.left() + line.width() * pos;
-    ui.painter().rect_filled(
-        Rect::from_min_max(line.min, egui::pos2(x, line.bottom())),
-        2.,
-        VIEW.success,
-    );
-    ui.painter()
-        .circle_filled(egui::pos2(x, line.center().y), 5.5, VIEW.success);
-    if let Some(p) = response
-        .hover_pos()
-        .or_else(|| response.interact_pointer_pos())
-        && let Some(t) = s.timeline.as_ref()
-        && n > 0
+    if let Some(i) = s
+        .target
+        .filter(|at| Some(*at) != s.pos.cursor)
+        .and_then(|v| saves.binary_search_by_key(&v, |row| row.sesno).ok())
     {
-        let i = (((p.x - line.left()) / line.width().max(1.)).clamp(0., 1.) * (n - 1) as f32)
-            .round() as usize;
-        let row = &t.window(s.pos.range)[i];
-        // Releasing over an in-flight target is an explicit seek too. A paused
-        // transition must resolve to that save even when its number did not change.
-        if response.clicked() || response.dragged() || response.drag_stopped() {
-            if Some(row.sesno) == s.pos.cursor && !s.loading {
+        painter.circle_stroke(pos2(at(i), y), 5., Stroke::new(1.5, t.warn));
+    }
+    let divisions = ((r.width() / 145.) as usize)
+        .clamp(1, 6)
+        .min(n.saturating_sub(1));
+    let mut last_x = f32::NEG_INFINITY;
+    let mut last_day = String::new();
+    for step in 0..=divisions {
+        let i = step * (n - 1) / divisions.max(1);
+        let align = if i == n - 1 {
+            Align2::RIGHT_TOP
+        } else if i == 0 {
+            Align2::LEFT_TOP
+        } else {
+            Align2::CENTER_TOP
+        };
+        let stamp = short_time(saves[i].session_time.as_deref());
+        if i != n - 1 && (at(i) - last_x < 116. || at(n - 1) - at(i) < 116.) {
+            continue;
+        }
+        let day = stamp.get(0..10).unwrap_or("");
+        let title = if day.is_empty() {
+            format!("#{}", saves[i].sesno)
+        } else if day == last_day {
+            stamp.get(11..19).unwrap_or(day).to_owned()
+        } else {
+            day.to_owned()
+        };
+        last_day = day.to_owned();
+        last_x = at(i);
+        painter.text(
+            pos2(at(i), y + 8.),
+            align,
+            title,
+            TextStyle::Small.resolve(ui.style()),
+            t.text_secondary,
+        );
+    }
+    // Keep capture through redraws. A fast drag may deliver a move and release in
+    // the same egui pass, before the next frame's Response has seen a drag.
+    let (press, down, latest, origin) = ui.input(|i| {
+        let ptr = &i.pointer;
+        (
+            ptr.button_pressed(egui::PointerButton::Primary),
+            ptr.primary_down(),
+            ptr.latest_pos(),
+            ptr.press_origin(),
+        )
+    });
+    if press {
+        s.inline.scrubbing = ui.is_enabled()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && origin
+                .or(latest)
+                .is_some_and(|pos| rect.contains(pos) && ui.clip_rect().contains(pos));
+    }
+    let captured = s.inline.scrubbing;
+    let released = resp.drag_stopped() || captured && !down;
+    if !down {
+        s.inline.scrubbing = false;
+    }
+    let pointer = if captured || released {
+        latest
+    } else {
+        resp.interact_pointer_pos().or_else(|| resp.hover_pos())
+    };
+    if let Some(p) = pointer {
+        let i = (((p.x - r.left()) / r.width().max(1.)).clamp(0., 1.) * (n - 1) as f32).round()
+            as usize;
+        let row = &saves[i];
+        if captured || resp.clicked() || resp.dragged() || resp.drag_started() || released {
+            if s.target.or(s.pos.cursor) != Some(row.sesno)
+                || s.loading && (s.playing || resp.clicked() || released)
+            {
+                out.push(Action::Seek(row.sesno));
+            } else if s.playing {
                 out.push(Action::Stop);
-            } else if Some(row.sesno) != s.target || !s.presentation.pause_after_seek {
-                out.push(Action::Seek(row.sesno))
             }
         }
-        response.on_hover_text(format!(
-            "第 {} 帧 · 保存 {} · {}",
-            i + 1,
+        resp.on_hover_text(format!(
+            "#{}   {} UTC\n{}  {}",
             row.sesno,
-            short_time(row.session_time.as_deref())
+            short_time(row.session_time.as_deref()),
+            row.user,
+            row.comment
         ));
     }
-    ui.horizontal_wrapped(|ui| {
-        if btn(
-            ui,
-            if s.pos.range.is_some() {
-                "重播区间"
+}
+
+fn transport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool) {
+    use egui::Key::{ArrowLeft, ArrowRight, End, Home, Space};
+    let width = ui.available_width();
+    let n = s.saves().len();
+    let idx = s
+        .pos
+        .cursor
+        .and_then(|v| s.saves().binary_search_by_key(&v, |row| row.sesno).ok())
+        .map_or(0, |i| i + 1);
+    let info = s.pos.cursor.map_or_else(
+        || format!("{}  ·  等待首帧", badge(s)),
+        |v| {
+            let save = s.saves().get(idx.wrapping_sub(1));
+            let time = save
+                .map(|r| short_time(r.session_time.as_deref()))
+                .unwrap_or_default();
+            if width < 510. {
+                format!("{}   #{v}", badge(s))
             } else {
-                "从头播放"
-            },
-            false,
-        ) {
-            out.push(Action::FromStart)
-        }
-        if s.presentation.intro && s.confirm.is_none() && btn(ui, "跳过开场", false) {
-            out.push(Action::SkipIntro)
-        }
-        if s.confirm.is_none()
-            && btn(
+                format!(
+                    "{}   #{v}    {time} UTC    {}",
+                    badge(s),
+                    save.map_or("", |r| r.comment.as_str())
+                )
+            }
+        },
+    );
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if button(ui, s, "close", ph::X, "退出历史回放  Esc", false, true) {
+                out.push(Action::Close);
+            }
+            if button(
                 ui,
+                s,
+                "more",
+                ph::DOTS_THREE,
+                "回放选项与版本查询",
+                s.inline.more,
+                true,
+            ) {
+                s.inline.more = !s.inline.more;
+                s.range_picker = None;
+                out.push(Action::Stop);
+            }
+            range_picker::button(ui, s, out);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(&info).strong()).truncate())
+                    .on_hover_text(info);
+            });
+        });
+    });
+    scrub(ui, s, out);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().button_padding = vec2(3., 2.);
+        ui.spacing_mut().item_spacing.x = if width < 430. { 1. } else { 5. };
+        for (key, name, icon, hint) in [
+            (Home, "first", ph::SKIP_BACK, "首帧  Home"),
+            (ArrowLeft, "prev", ph::CARET_LEFT, "上一帧  ←"),
+            (
+                Space,
+                "play",
+                if s.playing { ph::PAUSE } else { ph::PLAY },
                 if s.playing {
-                    "暂停"
-                } else if s.presentation.ended {
-                    "重播"
+                    "暂停  空格"
                 } else {
-                    "继续"
+                    "播放  空格"
                 },
+            ),
+            (ArrowRight, "next", ph::CARET_RIGHT, "下一帧  →"),
+            (End, "last", ph::SKIP_FORWARD, "末帧  End"),
+        ] {
+            let act = go(s, key);
+            if button(
+                ui,
+                s,
+                name,
+                icon,
+                hint,
+                false,
+                act.is_some() && s.confirm.is_none(),
+            ) && let Some(a) = act
+            {
+                out.push(a);
+            }
+        }
+        ui.strong(format!("{idx}/{n}"));
+        let speed = egui::ComboBox::from_id_salt("clock-speed")
+            .width(48.)
+            .selected_text(SPEED_NAMES[s.pos.speed])
+            .show_ui(ui, |ui| {
+                for i in [3, 0, 1, 2, 4] {
+                    let r = ui.selectable_value(&mut s.pos.speed, i, SPEED_NAMES[i]);
+                    s.inline.mark(format!("speed-{i}"), r.rect);
+                }
+            });
+        s.inline.mark("speed", speed.response.rect);
+        if width > 365.
+            && button(
+                ui,
+                s,
+                "loop",
+                ph::REPEAT,
+                "循环播放",
+                s.presentation.looped,
                 true,
             )
         {
-            out.push(if s.playing {
-                Action::Stop
-            } else {
-                Action::Play
-            })
+            s.presentation.looped = !s.presentation.looped;
         }
-        for (name, idx) in [
-            ("首帧", Some(0)),
-            ("上一帧", index.and_then(|i| i.checked_sub(1))),
-            ("下一帧", Some(index.map_or(0, |i| i + 1))),
-            ("末帧", n.checked_sub(1)),
-        ] {
-            if btn(ui, name, false)
-                && let Some(save) = idx.and_then(|i| s.saves().get(i))
-            {
-                out.push(Action::Seek(save.sesno))
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if button(
+                ui,
+                s,
+                "panel",
+                ph::SIDEBAR_SIMPLE,
+                "展开或收起版本历史",
+                !narrow && !s.inline.panel_closed,
+                true,
+            ) {
+                super::inline::toggle(s, narrow, Side::B);
             }
-        }
-        egui::ComboBox::from_id_salt("movie-speed")
-            .width(60.)
-            .selected_text(SPEED_NAMES[s.pos.speed])
-            .show_ui(ui, |ui| {
-                for (i, name) in SPEED_NAMES.iter().enumerate() {
-                    ui.selectable_value(&mut s.pos.speed, i, *name);
+            if width > 350.
+                && button(
+                    ui,
+                    s,
+                    "records",
+                    ph::LIST,
+                    "全部保存记录",
+                    s.tab == Tab::Saves,
+                    true,
+                )
+            {
+                s.tab = Tab::Saves;
+                s.inline.scroll_save = true;
+                s.inline.panel_closed = false;
+                if narrow {
+                    s.inline.drawer = Some(Side::B);
                 }
-            });
-        ui.checkbox(&mut s.presentation.looped, "循环");
-        if btn(ui, "全景复位", false) {
-            s.view.controls.fit = true
+            }
+            if width > 425.
+                && button(
+                    ui,
+                    s,
+                    "highlight",
+                    ph::CROSSHAIR_SIMPLE,
+                    "高亮本次变化",
+                    !s.view.hide_changes,
+                    true,
+                )
+            {
+                s.view.hide_changes = !s.view.hide_changes;
+            }
+            if width > 520.
+                && button(
+                    ui,
+                    s,
+                    "full",
+                    ph::CORNERS_OUT,
+                    "专注播放",
+                    s.presentation.full,
+                    true,
+                )
+            {
+                out.push(Action::ToggleFull);
+            }
+            if s.presentation.intro && width > 615. && s.confirm.is_none() {
+                let skip = ui.small_button("跳过初始展示");
+                s.inline.mark("skip", skip.rect);
+                if skip.clicked() {
+                    out.push(Action::SkipIntro);
+                }
+            }
+        });
+    });
+}
+
+fn options(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("回放选项");
+        if ui.button("收起").clicked() {
+            s.inline.more = false;
         }
-        if btn(ui, "版本对比", false) {
-            out.push(Action::Open(s.pos.root.clone(), s.pos.scope, false))
+        if ui.button("复制链接").clicked() {
+            out.push(Action::Share);
+        }
+        if ui.button("从头播放").clicked() {
+            out.push(Action::FromStart);
+            s.inline.more = false;
+        }
+        if s.presentation.intro {
+            let r = ui.button("跳过初始展示");
+            s.inline.mark("skip", r.rect);
+            if r.clicked() {
+                out.push(Action::SkipIntro);
+                s.inline.more = false;
+            }
         }
     });
     ui.horizontal_wrapped(|ui| {
-        if s.confirm.is_none() && s.loading && matches!(phase, Phase::Preparing | Phase::Buffering)
-        {
-            ui.spinner();
-            let at = s.target.map_or("…".into(), |v| v.to_string());
-            let (read, total) = s.read_progress;
-            ui.label(if s.view.preparing && s.view.progress.1 > 0 {
-                format!(
-                    "正在准备保存 {at}  ·  网格 {}/{}",
-                    s.view.progress.0, s.view.progress.1
-                )
-            } else if total > 0 {
-                format!("正在读取保存 {at}  ·  交付单元 {read}/{total}")
-            } else if s.target.is_some() {
-                format!("正在读取保存 {at} 的历史清单…")
+        ui.checkbox(&mut s.presentation.looped, "循环");
+        let mut highlight = !s.view.hide_changes;
+        if ui.checkbox(&mut highlight, "高亮变化").changed() {
+            s.view.hide_changes = !highlight;
+        }
+        if ui
+            .button(if s.presentation.full {
+                "恢复侧栏"
             } else {
-                "正在读取保存记录…".into()
-            });
-            if btn(ui, "取消", false) {
-                out.push(Action::Cancel)
-            }
-        } else if let Some(row) = current(s) {
-            ui.colored_label(
-                VIEW.text_secondary,
-                format!(
-                    "保存 {}  ·  {}  ·  {}  ·  {} 项变化",
-                    row.sesno,
-                    short_time(row.session_time.as_deref()),
-                    row.user,
-                    row.changed_nodes
-                ),
-            );
-            if !row.comment.is_empty() && row.comment != "Default session comment" {
-                ui.add(egui::Label::new(&row.comment).truncate());
-            }
-        } else {
-            ui.colored_label(VIEW.text_secondary, "空场和开场动画不计入历史帧数。");
+                "专注播放"
+            })
+            .clicked()
+        {
+            out.push(Action::ToggleFull);
+            s.inline.more = false;
+        }
+        if ui.button("适合窗口").clicked() {
+            s.view.controls.fit = true;
+            s.inline.more = false;
+        }
+        if ui
+            .button(if s.view.orthographic {
+                "切换透视"
+            } else {
+                "切换正交"
+            })
+            .clicked()
+        {
+            s.view.controls.toggle_projection = true;
         }
     });
-    if !ui.ctx().text_edit_focused() && !egui::Popup::is_any_open(ui.ctx()) {
-        if ui.input(|i| i.key_pressed(egui::Key::Space)) {
-            out.push(if s.playing {
-                Action::Stop
-            } else {
-                Action::Play
-            })
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        let submitted = field(ui, &mut s.input, "节点参考号", 126.);
+        if submitted || ui.button("查询").clicked() {
+            out.push(Action::Open(s.input.clone(), s.pos.scope, true));
         }
-        for (key, idx) in [
-            (egui::Key::ArrowLeft, index.and_then(|i| i.checked_sub(1))),
-            (egui::Key::ArrowRight, Some(index.map_or(0, |i| i + 1))),
-        ] {
-            if ui.input(|i| i.key_pressed(key))
-                && let Some(save) = idx.and_then(|i| s.saves().get(i))
-            {
-                out.push(Action::Seek(save.sesno))
+        if let Some(t) = &s.timeline {
+            for (scope, name) in [(Scope::Own, "仅自身"), (Scope::Subtree, "含子节点")] {
+                if ui.selectable_label(t.scope == scope, name).clicked() && t.scope != scope {
+                    out.push(Action::Open(t.root.to_string(), Some(scope), true));
+                }
             }
         }
+    });
+    pins(ui, s, out);
+    ui.weak(format!(
+        "已显示 {} 帧 · 读取 {} · 复用 {} · 取消 {}",
+        s.displayed, s.queries, s.reuse, s.canceled
+    ));
+    if let Some(t) = &s.timeline {
+        for warning in &t.warnings {
+            ui.label(warning);
+        }
     }
-    out
+}
+
+fn compare_bar(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool) {
+    ui.horizontal_wrapped(|ui| {
+        if s.can_return {
+            let back = ui.button("返回回放");
+            s.inline.mark("return", back.rect);
+            if back.clicked() {
+                out.push(Action::Return);
+            }
+        }
+        for side in [Side::A, Side::B] {
+            let r = ui.selectable_label(!s.view.split && s.view.side == side, side.label());
+            s.inline.mark(side.label(), r.rect);
+            if r.clicked() {
+                s.view.split = false;
+                s.view.side = side;
+                s.update_tree();
+                if let Some(id) = s.view.selected {
+                    out.push(Action::Select(side, id));
+                }
+            }
+        }
+        let r = ui.selectable_value(&mut s.view.split, true, "双视口");
+        s.inline.mark("split", r.rect);
+        ui.checkbox(&mut s.view.diff_only, "只看差异");
+        if ui
+            .button("刷新环境")
+            .on_hover_text("仅对比时使用当前模型作为周边参照")
+            .clicked()
+        {
+            out.push(Action::RefreshEnvironment);
+        }
+        if button(ui, s, "panel", ph::SIDEBAR_SIMPLE, "版本历史", false, true) {
+            super::inline::toggle(s, narrow, Side::B);
+        }
+        if button(ui, s, "close", ph::X, "退出历史", false, true) {
+            out.push(Action::Close);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for d in [Difference::Added, Difference::Modified, Difference::Deleted] {
+            ui.colored_label(difference_color(ui, d), format!("● {}", d.text()));
+        }
+        if !s.view.diff_only {
+            ui.weak("周边为打开时的当前模型");
+        }
+    });
+}
+
+fn layer(ui: &mut Ui, rect: Rect, name: &str, draw: impl FnOnce(&mut Ui)) {
+    let t = Tokens::of(ui.visuals().dark_mode).workbench();
+    let mut sub = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(name)
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    sub.set_clip_rect(rect.intersect(ui.clip_rect()));
+    sub.painter().rect(
+        rect,
+        8.,
+        t.bg_panel,
+        Stroke::new(1., t.border_strong),
+        egui::StrokeKind::Inside,
+    );
+    let mut inner = sub.new_child(egui::UiBuilder::new().max_rect(rect.shrink(8.)));
+    inner.spacing_mut().item_spacing = vec2(5., 4.);
+    draw(&mut inner);
+}
+
+pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool) {
+    let r = ui.available_rect_before_wrap();
+    if r.width() < 8. || r.height() < 8. {
+        return;
+    }
+    s.inline.mark("viewport", r);
+    let t = Tokens::of(ui.visuals().dark_mode).workbench();
+    let d = s.inline.density.unwrap_or(Density::Standard);
+    s.view.dark = t.dark;
+    let compare = s.scene.as_ref().is_some_and(|sc| sc.a.is_some());
+    let split = compare && s.view.split;
+    let pad = if r.width() < 590. { 5. } else { 16. };
+    let h = if compare {
+        if r.width() < 550. { 118. } else { 84. }
+    } else {
+        124.
+    };
+    let bar = Rect::from_min_max(
+        pos2(r.left() + pad, (r.bottom() - h - pad).max(r.top())),
+        r.right_bottom() - vec2(pad, pad),
+    );
+    s.inline.mark("transport", bar);
+    let pop = s.range_picker.is_some() || s.inline.more;
+    let alert = s.confirm.is_some() || s.error.is_some();
+    let blocking = pop || alert || s.inline.drawer.is_some() || egui::Popup::is_any_open(ui.ctx());
+    let msg = !s.notice.is_empty() || s.loading;
+    let tools = Rect::from_min_size(r.right_top() + vec2(-52., 113.), vec2(42., 196.));
+    let large = tools.bottom() + 8. < bar.top() && r.width() > 396.;
+    let cube = if large {
+        Rect::from_min_size(r.right_top() + vec2(-120., 0.), vec2(120., 113.))
+    } else {
+        Rect::NOTHING
+    };
+    let title = Rect::from_min_size(
+        r.left_top() + vec2(10., 10.),
+        vec2(
+            (r.width() - if large { 144. } else { 20. }).clamp(
+                1.,
+                if s.can_back || s.presentation.intro {
+                    360.
+                } else {
+                    280.
+                },
+            ),
+            41.,
+        ),
+    );
+    let ppp = ui.ctx().pixels_per_point();
+    let mut pending_pick = None;
+    ui.painter().rect_filled(r, 0., t.viewport_top);
+    let mut occupied = vec![bar, title, cube];
+    if large {
+        occupied.push(tools);
+    }
+    let notice = Rect::from_min_size(title.left_bottom() + vec2(0., 5.), vec2(title.width(), 42.));
+    if msg {
+        occupied.push(notice);
+    }
+    for side in [Side::A, Side::B] {
+        if !split && side != s.view.side {
+            continue;
+        }
+        let mut rect = r;
+        if split {
+            if side == Side::A {
+                rect.max.x = r.center().x - 1.;
+            } else {
+                rect.min.x = r.center().x + 1.;
+            }
+        }
+        s.view.controls.size = [(rect.width() * ppp) as u32, (rect.height() * ppp) as u32];
+        s.inline
+            .mark(if side == Side::A { "viewA" } else { "viewB" }, rect);
+        let phase = s.phase();
+        let show_texture = (s.scene.is_some() || phase == Phase::Reveal) && phase != Phase::Empty;
+        if show_texture && let Some(texture) = s.view.textures[side.index()] {
+            egui::Image::new((texture, rect.size())).paint_at(ui, rect);
+        }
+        let frame = s.scene.as_ref().map(|sc| sc.frame(side));
+        if compare && let Some(f) = frame {
+            let pos = rect.left_bottom() + vec2(10., -(h + pad + 26.));
+            ui.painter()
+                .rect_filled(Rect::from_min_size(pos, vec2(105., 22.)), 4., t.bg_panel);
+            ui.painter().text(
+                pos + vec2(6., 10.),
+                Align2::LEFT_CENTER,
+                format!("{}   #{}", side.label(), f.sesno()),
+                TextStyle::Body.resolve(ui.style()),
+                t.text_primary,
+            );
+        }
+        let empty = if !show_texture {
+            if phase == Phase::Empty {
+                "空场 · 尚未展示初始模型"
+            } else if s.loading {
+                "正在准备历史快照…"
+            } else if s.error.is_some() {
+                "历史读取失败"
+            } else {
+                "选择保存记录或对比版本"
+            }
+        } else if let Some(f) = frame
+            && f.objects().next().is_none()
+            && !s.loading
+        {
+            if f.manifest.exists {
+                "此时没有可显示的几何"
+            } else {
+                "此时节点不存在"
+            }
+        } else {
+            ""
+        };
+        if !empty.is_empty() {
+            ui.painter().with_clip_rect(rect).text(
+                pos2(rect.center().x, (rect.top() + bar.top()) * 0.5),
+                Align2::CENTER_CENTER,
+                empty,
+                TextStyle::Body.resolve(ui.style()),
+                t.text_primary,
+            );
+        }
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with(("history-view", side)),
+            Sense::click_and_drag(),
+        );
+        let on_overlay = |p| occupied.iter().any(|rect| rect.contains(p));
+        let over = ui.input(|i| i.pointer.hover_pos().is_some_and(on_overlay));
+        let started = ui.input(|i| i.pointer.press_origin().is_some_and(on_overlay));
+        if blocking || started || over {
+            continue;
+        }
+        if response.dragged() {
+            let delta = ui.input(|i| i.pointer.delta());
+            if !s.inline.pan
+                && response.dragged_by(egui::PointerButton::Primary)
+                && !ui.input(|i| i.modifiers.shift)
+            {
+                s.view.controls.drag = [delta.x, delta.y];
+            } else {
+                s.view.controls.pan = [delta.x, delta.y];
+            }
+        }
+        if response.hovered() {
+            s.view.controls.zoom = ui.input(|i| i.smooth_scroll_delta.y);
+        }
+        if response.clicked()
+            && !s.loading
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            pending_pick = Some((
+                side,
+                [
+                    (p.x - rect.left()) / rect.width(),
+                    (p.y - rect.top()) / rect.height(),
+                ],
+            ));
+        }
+    }
+    if let Some(pick) = pending_pick {
+        s.view.controls.pick = Some(pick);
+        out.push(Action::Stop);
+    }
+    if !s.view.hide_changes
+        && !s.loading
+        && !compare
+        && s.view.selected.is_none()
+        && let Some([x, y]) = s.view.status.center
+        && let Some(spot) = s.view.status.groups.get(s.presentation.group)
+    {
+        let point = r.min + vec2(x * r.width(), y * r.height());
+        let ink = color(ui, &spot.kind);
+        ui.painter()
+            .circle(point, 6., ink, Stroke::new(1.5, t.bg_panel));
+        ui.painter()
+            .circle_stroke(point, 10., Stroke::new(1.5, ink));
+    }
+    layer(ui, title, "history-title", |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding = vec2(3., 1.);
+            if button(
+                ui,
+                s,
+                "tree",
+                ph::TREE_STRUCTURE,
+                "展开或收起历史模型树",
+                !narrow && !s.inline.tree_closed,
+                true,
+            ) {
+                super::inline::toggle(s, narrow, Side::A);
+            }
+            if s.can_back && ui.small_button("上级").clicked() {
+                out.push(Action::Back);
+            }
+            ui.colored_label(t.accent, "历史只读");
+            let label = if s.presentation.intro {
+                format!(
+                    "{}   {}/{} 图元",
+                    badge(s),
+                    s.view.status.visible,
+                    s.view.status.total
+                )
+            } else {
+                format!(
+                    "{}   {}",
+                    s.pos.root,
+                    s.pos.cursor.map(|v| format!("#{v}")).unwrap_or_default()
+                )
+            };
+            ui.add(egui::Label::new(label).truncate());
+        });
+    });
+    if large {
+        let mut camera_cmds = Vec::new();
+        let cube_rect = crate::workbench::viewcube::show_rotation(
+            ui,
+            &t,
+            d,
+            s.view.camera_rot,
+            r,
+            ui.scope_id().with("history-cube"),
+            &mut camera_cmds,
+        );
+        s.inline.mark("cube", cube_rect);
+        if !blocking {
+            for cmd in camera_cmds {
+                if let Cmd::SnapView { forward, fit, .. } = cmd {
+                    let [x, y, z] = forward;
+                    s.view.controls.direction = Some([
+                        if x.abs() + z.abs() < 1e-5 {
+                            0.
+                        } else {
+                            (-x).atan2(-z)
+                        },
+                        (-y).asin(),
+                    ]);
+                    s.view.controls.fit = fit;
+                }
+            }
+        }
+        layer(ui, tools, "camera-tools", |ui| {
+            ui.spacing_mut().button_padding = vec2(2., 2.);
+            if button(
+                ui,
+                s,
+                "locate",
+                ph::CROSSHAIR_SIMPLE,
+                "定位选中构件",
+                false,
+                s.view.selected.is_some(),
+            ) {
+                s.view.controls.focus = s.view.selected;
+            }
+            if button(
+                ui,
+                s,
+                "pan",
+                ph::HAND,
+                "平移 · 也可按住 Shift 拖动",
+                s.inline.pan,
+                true,
+            ) {
+                s.inline.pan = !s.inline.pan;
+            }
+            if button(
+                ui,
+                s,
+                "zoomIn",
+                ph::MAGNIFYING_GLASS_PLUS,
+                "放大",
+                false,
+                true,
+            ) {
+                s.view.controls.zoom = 90.;
+            }
+            if button(
+                ui,
+                s,
+                "zoomOut",
+                ph::MAGNIFYING_GLASS_MINUS,
+                "缩小",
+                false,
+                true,
+            ) {
+                s.view.controls.zoom = -90.;
+            }
+            if button(ui, s, "fit", ph::CORNERS_OUT, "适合窗口", false, true) {
+                s.view.controls.fit = true;
+            }
+            if button(
+                ui,
+                s,
+                "projection",
+                ph::CUBE,
+                "正交 / 透视",
+                s.view.orthographic,
+                true,
+            ) {
+                s.view.controls.toggle_projection = true;
+            }
+        });
+    }
+    if msg && !alert {
+        layer(ui, notice, "message", |ui| {
+            ui.horizontal(|ui| {
+                if s.loading {
+                    ui.spinner();
+                    let r = ui.small_button("取消");
+                    s.inline.mark("cancel", r.rect);
+                    if r.clicked() {
+                        out.push(Action::Cancel);
+                    }
+                }
+                let message = if s.loading {
+                    let (a, b) = if s.view.preparing {
+                        s.view.progress
+                    } else {
+                        s.read_progress
+                    };
+                    let at = s.target.map_or(String::new(), |n| format!(" #{n}"));
+                    let units = if b > 0 {
+                        format!("  {a}/{b}")
+                    } else {
+                        String::new()
+                    };
+                    format!("{}{at}{units}", badge(s))
+                } else {
+                    s.notice.clone()
+                };
+                ui.add(egui::Label::new(&message).truncate())
+                    .on_hover_text(message);
+            });
+        });
+    }
+    layer(ui, bar, "transport", |ui| {
+        if compare {
+            compare_bar(ui, s, out, narrow);
+        } else {
+            transport(ui, s, out, narrow);
+        }
+    });
+    if s.range_picker.is_some() || s.inline.more || alert {
+        let w = (r.width() - 2. * pad).clamp(1., if alert { 490. } else { 540. });
+        let end = if bar.top() - r.top() > 220. {
+            bar.top() - 6.
+        } else {
+            r.bottom() - pad
+        };
+        let height = if alert {
+            114.
+        } else if s.range_picker.is_some() {
+            if w < 440. { 224. } else { 186. }
+        } else {
+            258.
+        };
+        let popup = Rect::from_min_max(
+            pos2(r.right() - pad - w, (end - height).max(r.top() + pad)),
+            pos2(r.right() - pad, end),
+        );
+        s.inline.mark("popover", popup);
+        layer(ui, popup, "history-options", |ui| {
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if let Some(count) = s.confirm {
+                        ui.strong(format!("将加载 {count} 个历史单元"));
+                        ui.label("首次读取大范围模型可能需要较长时间。");
+                        ui.horizontal_wrapped(|ui| {
+                            let ok = ui.button("全部加载");
+                            s.inline.mark("confirm", ok.rect);
+                            if ok.clicked() {
+                                out.push(Action::Confirm(false));
+                            }
+                            if s.confirm_pair
+                                && count > 20
+                                && ui.button("仅加载变化最大的 20 个").clicked()
+                            {
+                                out.push(Action::Confirm(true));
+                            }
+                            if ui.button("取消").clicked() {
+                                out.push(Action::Cancel);
+                            }
+                        });
+                    } else if let Some(err) = &s.error {
+                        ui.horizontal_wrapped(|ui| {
+                            let retry = ui.button("重试");
+                            s.inline.mark("retry", retry.rect);
+                            if retry.clicked() {
+                                out.push(Action::Retry);
+                            }
+                            if ui.button("重新查询").clicked() {
+                                out.push(Action::Open(
+                                    s.pos.root.clone(),
+                                    s.pos.scope,
+                                    s.pos.replay,
+                                ));
+                            }
+                        });
+                        ui.colored_label(t.danger, err);
+                    } else if s.range_picker.is_some() {
+                        s.inline.more = false;
+                        range_picker::show(ui, s, out);
+                    } else {
+                        options(ui, s, out);
+                    }
+                });
+        });
+    }
 }

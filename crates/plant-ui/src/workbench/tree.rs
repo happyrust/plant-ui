@@ -1082,6 +1082,18 @@ pub(super) fn element_menu(
         ui.close();
     }
     if refno.is_valid() {
+        if ui
+            .add_enabled(
+                vm.access_point.read_face == crate::settings::ReadFaceKind::Service,
+                egui::Button::new(format!("{}  查看历史版本", ph::CLOCK)),
+            )
+            .on_hover_text("打开此节点及其子节点的全部历史记录")
+            .on_disabled_hover_text("请在设置中切换到服务供数")
+            .clicked()
+        {
+            cmds.push(Cmd::OpenHistory(refno, true));
+            ui.close();
+        }
         ui.menu_button(format!("{}  版本管理", ph::CLOCK), |ui| {
             crate::history::version_menu(ui, vm, Some(refno), cmds);
         });
@@ -1430,7 +1442,7 @@ mod tests {
     use aios_core::RefU64;
 
     #[test]
-    fn entity_nodes_offer_read_only_increment_changes_without_3d() {
+    fn entity_nodes_offer_increment_changes_and_history_without_3d() {
         let t = crate::style::theme_tokens::current();
         let menu = |id: RefU64, noun: &str| {
             super::super::painted_text(|ui| {
@@ -1458,9 +1470,13 @@ mod tests {
         };
         let id = RefU64::from_two_nums(24384, 101);
         for noun in ["SITE", "ZONE", "VALV"] {
-            assert!(menu(id, noun).contains("查看增量变化"));
+            let actions = menu(id, noun);
+            assert!(actions.contains("查看增量变化"));
+            assert!(actions.contains("查看历史版本"));
+            assert!(actions.contains("版本管理"));
         }
         assert!(!menu(RefU64(0), "SITE").contains("查看增量变化"));
+        assert!(!menu(RefU64(0), "SITE").contains("查看历史版本"));
         assert!(!menu(id, "").contains("查看增量变化"));
     }
 

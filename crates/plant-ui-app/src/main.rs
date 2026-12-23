@@ -1014,7 +1014,9 @@ fn show_app(
     view3d.set_measuring(app.vm.measuring);
     // 屏幕缩放一并下发：选中描边的宽度按逻辑点定，高分屏上要乘它。
     view3d.set_pixels_per_point(ctx.pixels_per_point());
-    view3d.set_work_area(workbench::view_region(ctx));
+    if app.history.studio.is_none() {
+        view3d.set_work_area(workbench::view_region(ctx));
+    }
     // 同一入口覆盖重新生成、卸载及树节点删除。在途请求也要作废。
     if app.vm.dimensions.refno().is_some() {
         let affected = |id: &RefU64| {
@@ -5840,6 +5842,11 @@ impl App {
     fn handle_cmds(&mut self, ctx: &egui::Context, cmds: Vec<Cmd>) {
         let mut dirty = false;
         for cmd in cmds {
+            // Opening history can be the first command of a live viewport batch.
+            // Never apply a trailing pick, edit or measurement to the live model.
+            if self.history.studio.is_some() {
+                break;
+            }
             match cmd {
                 Cmd::SelectElement(_)
                 | Cmd::ChooseViewport { .. }
@@ -14161,10 +14168,24 @@ impl App {
             self.finish_camera_move();
         }
         self.pump_events(ui.ctx());
-        if self.history.studio.is_some() {
-            self.history.ui(ui, &self.bridge);
-            return;
+        self.history.tick(ui, &self.bridge);
+        if let Some(studio) = self.history.studio.as_mut() {
+            let actions = workbench::show_history(
+                ui,
+                &theme_tokens::current(),
+                self.settings_state.preview().density,
+                &self.vm,
+                &self.queue,
+                &mut self.state,
+                studio,
+            );
+            self.history.handle_actions(ui, &self.bridge, actions);
+        } else {
+            self.live_workbench(ui);
         }
+    }
+
+    fn live_workbench(&mut self, ui: &mut egui::Ui) {
         self.vm.scene_loading =
             !self.model_scope_pending.is_empty() || !self.model_show_waiting.is_empty();
         if !self.settings_state.saved.follow_selection {

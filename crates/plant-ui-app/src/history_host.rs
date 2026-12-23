@@ -14,6 +14,7 @@ enum Lane {
     Main,
     Details,
     Branch,
+    Previous,
     Prefetch,
 }
 #[derive(Debug)]
@@ -40,6 +41,8 @@ pub struct History {
     approved: bool,
     pair: Option<Pair>,
     returning: Option<Arc<Scene>>,
+    return_selection: Option<Id>,
+    return_pins: Option<(Option<u32>, Option<u32>)>,
     stack: Vec<Position>,
     prefetched: Option<Arc<Frame>>,
     adjacent: Option<Arc<Frame>>,
@@ -195,7 +198,13 @@ impl History {
         }
     }
     fn cancel_all(&mut self) {
-        for lane in [Lane::Main, Lane::Details, Lane::Branch, Lane::Prefetch] {
+        for lane in [
+            Lane::Main,
+            Lane::Details,
+            Lane::Branch,
+            Lane::Prefetch,
+            Lane::Previous,
+        ] {
             self.cancel(lane)
         }
         self.stage = None;
@@ -219,6 +228,8 @@ impl History {
         self.cancel_all();
         self.studio = None;
         self.stack.clear();
+        self.return_selection = None;
+        self.return_pins = None;
         self.returning = None;
         self.initial_cursor = None;
         self.approved = false;
@@ -244,6 +255,7 @@ impl History {
         let requested = pos.cursor.take();
         self.initial_cursor = requested;
         self.studio = Some(Studio {
+            tab: if pos.replay { Tab::Changes } else { Tab::Saves },
             input: root.to_string(),
             tree_input: pos.search.clone(),
             pos: Position {
@@ -286,6 +298,9 @@ impl History {
                 s.confirm = None;
                 s.submitted_at = Some(Instant::now());
                 self.retry = Some(query.clone());
+            } else if lane == Lane::Previous {
+                s.inline.loading_previous = true;
+                s.inline.ghost_error = None;
             } else if lane != Lane::Prefetch {
                 s.busy_detail = true;
                 s.detail_error = None;
@@ -341,6 +356,10 @@ impl History {
         self.cancel(Lane::Main);
         self.cancel(Lane::Details);
         self.cancel(Lane::Branch);
+        self.cancel(Lane::Previous);
+        self.pending_selection = None;
+        self.return_selection = None;
+        self.return_pins = None;
         self.pair = None;
         self.restoring_movie = false;
         self.stage = None;
@@ -348,7 +367,12 @@ impl History {
         self.returning = None;
         self.approval = None;
         let s = self.studio.as_mut().unwrap();
-        if !auto {
+        s.inline.loading_previous = false;
+        s.inline.ghost_error = None;
+        s.view.previous = None;
+        if auto {
+            s.presentation.pause_after_seek = false;
+        } else {
             s.playing = false;
             if s.presentation.enabled {
                 s.presentation.intro = false;
@@ -447,6 +471,7 @@ impl History {
         s.confirm = None;
         s.busy_detail = false;
         if from_replay && self.returning.is_none() {
+            self.return_selection = s.view.selected;
             self.returning = s.scene.clone();
         }
         load.selected = units.clone();
@@ -521,7 +546,9 @@ impl History {
         s.props = None;
         s.detail_error = None;
         let single = s.tab == Tab::Changes;
-        s.tab = Tab::Attributes;
+        if !single {
+            s.tab = Tab::Attributes;
+        }
         let Some(t) = s.timeline.as_ref() else { return };
         let mut from = s.pair().map(|v| v.0);
         let mut to = s.pair().map(|v| Pin {
@@ -575,6 +602,36 @@ impl History {
         };
         let job = self.pending.remove(&lane).unwrap();
         let Some(s) = &mut self.studio else { return };
+        if lane == Lane::Previous {
+            s.inline.loading_previous = false;
+            let (Some(sc), Some(id)) = (&s.scene, s.view.selected) else {
+                return;
+            };
+            match result.map(|r| *r) {
+                Ok(Reply::Frame(f))
+                    if sc.a.is_none()
+                        && sc.b.tree.previous == Some(f.sesno())
+                        && f.manifest.root == sc.b.manifest.root
+                        && f.manifest.pin.dbnum == sc.b.manifest.pin.dbnum
+                        && f.manifest.pin.revision == sc.b.manifest.pin.revision
+                        && f.scope == sc.b.scope =>
+                {
+                    if f.objects()
+                        .any(|p| p.id == id || p.unit == id || p.ancestors.contains(&id))
+                    {
+                        s.view.previous = Some(Arc::new(f));
+                    } else {
+                        s.inline.ghost_error = Some("前次保存没有该构件的可显示几何。".into());
+                    }
+                }
+                Ok(Reply::Confirm(..)) => {
+                    s.inline.ghost_error =
+                        Some("前次保存范围较大，请用「查看变更前」确认加载。".into())
+                }
+                _ => s.inline.ghost_error = Some("变更前几何暂不可用，可打开前后对比重试。".into()),
+            }
+            return;
+        }
         if lane == Lane::Prefetch {
             match result.map(|r| *r) {
                 Ok(Reply::Frame(f)) => self.prefetched = Some(Arc::new(f)),
@@ -871,7 +928,7 @@ impl History {
                 let keep = Id::parse(&root).ok() == Id::parse(&s.pos.root).ok();
                 let mut pos = Position {
                     range: if keep { s.pos.range } else { None },
-                    growth: replay && keep && s.presentation.enabled,
+                    growth: replay && keep && s.presentation.enabled && scope != Some(Scope::Own),
                     speed: s.pos.speed,
                     root,
                     scope,
@@ -919,11 +976,43 @@ impl History {
                 s.presentation.last_tick = None;
             }
             Action::Play if s.presentation.enabled => {
-                if s.presentation.ended {
+                if s.presentation.ended
+                    || (!s.loading && s.pos.cursor.is_some() && next_save(s, false).is_none())
+                {
                     self.restart_movie(bridge)
                 } else if s.confirm.is_none() && s.error.is_none() {
                     s.playing = true;
                     s.presentation.last_tick = Some(Instant::now())
+                }
+            }
+            Action::Play
+                if s.timeline
+                    .as_ref()
+                    .is_some_and(|t| t.scope == Scope::Subtree)
+                    && !s.loading
+                    && s.confirm.is_none()
+                    && s.scene.as_ref().is_none_or(|sc| sc.a.is_none()) =>
+            {
+                let first = s.saves().first().map(|v| v.sesno);
+                if s.pos.cursor.is_none() || s.pos.cursor == first || next_save(s, false).is_none()
+                {
+                    self.restart_movie(bridge);
+                } else {
+                    s.pos.replay = true;
+                    s.pos.growth = true;
+                    s.presentation.begin();
+                    s.presentation.intro = false;
+                    s.presentation.pause_after_seek = true;
+                    s.playing = true;
+                    // Transfer the already displayed snapshot into the motion renderer
+                    // without reading it again or counting an extra save.
+                    s.presentation.committed(Instant::now());
+                    s.presentation.pause_after_seek = true;
+                    s.view.selected = None;
+                    s.props = None;
+                    s.delta = None;
+                    s.notice.clear();
+                    self.cancel(Lane::Details);
                 }
             }
             Action::Play => {
@@ -1063,6 +1152,11 @@ impl History {
                 s.confirm_pair = false;
                 s.view.preparing = false;
                 s.busy_detail = false;
+                s.inline.loading_previous = false;
+                s.view.previous = None;
+                if s.presentation.enabled && s.scene.is_some() {
+                    s.presentation.pause_after_seek = true;
+                }
                 self.cancel_all();
             }
             Action::Retry => {
@@ -1088,11 +1182,85 @@ impl History {
                 }
             }
             Action::Select(side, id) => {
-                if s.presentation.enabled {
-                    s.playing = false;
+                let Some(sc) = s.scene.clone() else {
+                    return;
+                };
+                if s.loading {
+                    // Rows refer to the last committed frame, even while a new one is loading.
+                    self.action(Action::Cancel, bridge);
                 }
-                s.tab = Tab::Attributes;
-                self.properties(side, id, bridge)
+                self.cancel(Lane::Previous);
+                self.cancel(Lane::Details);
+                let s = self.studio.as_mut().unwrap();
+                s.playing = false;
+                s.presentation.automatic = false;
+                s.inline.loading_previous = false;
+                s.inline.ghost_error = None;
+                s.view.previous = None;
+                s.view.selected = Some(id);
+                s.detail_error = None;
+                s.inline.scroll_change = Some(id);
+                s.busy_detail = self.pending.contains_key(&Lane::Branch);
+                if sc.a.is_some() {
+                    s.tab = Tab::Attributes;
+                    self.properties(side, id, bridge);
+                    return;
+                }
+                s.view.side = Side::B;
+                s.tab = Tab::Changes;
+                let frame = &sc.b;
+                let Some(change) = frame.tree.changes.iter().find(|c| c.refno == id) else {
+                    self.properties(Side::B, id, bridge);
+                    if let Some(s) = &mut self.studio {
+                        s.follow_change(id);
+                    }
+                    return;
+                };
+                if let Some(i) = s
+                    .view
+                    .status
+                    .groups
+                    .iter()
+                    .position(|g| g.focus == id || g.nodes.contains(&id))
+                {
+                    s.presentation.group = i;
+                }
+                let removed = matches!(change.kind.as_str(), "deleted" | "tombstone" | "left");
+                let focus = if removed {
+                    change.before_owner.unwrap_or(id)
+                } else {
+                    id
+                };
+                s.follow_change(focus);
+                self.inspect(id, bridge);
+                if removed
+                    && let Some(at) = frame.tree.previous
+                    && let Some(load) = self.load(at)
+                {
+                    if let Some(prior) = self.adjacent.as_ref().filter(|f| {
+                        f.sesno() == at
+                            && f.manifest.root == frame.manifest.root
+                            && f.scope == frame.scope
+                            && f.manifest.pin.dbnum == frame.manifest.pin.dbnum
+                            && f.manifest.pin.revision == frame.manifest.pin.revision
+                    }) {
+                        self.studio.as_mut().unwrap().view.previous = Some(prior.clone());
+                    } else {
+                        self.send(Lane::Previous, Query::Frame(load), bridge);
+                    }
+                }
+            }
+            Action::Deselect => {
+                s.view.selected = None;
+                s.view.previous = None;
+                s.inline.loading_previous = false;
+                s.inline.ghost_error = None;
+                s.props = None;
+                s.delta = None;
+                s.detail_error = None;
+                s.busy_detail = self.pending.contains_key(&Lane::Branch);
+                self.cancel(Lane::Details);
+                self.cancel(Lane::Previous);
             }
             Action::Inspect(id) => {
                 s.playing = false;
@@ -1102,6 +1270,7 @@ impl History {
                 if let Some(sc) = &s.scene
                     && let Some(at) = sc.frame(s.view.side).tree.previous
                 {
+                    self.return_pins = Some((s.pos.a, s.pos.b));
                     s.pos.a = Some(at);
                     s.pos.b = Some(sc.frame(s.view.side).sesno());
                     sync_pins(s);
@@ -1135,6 +1304,14 @@ impl History {
             Action::Return => {
                 if let Some(scene) = self.returning.take() {
                     let movie = self.resume_presentation;
+                    if let Some((a, b)) = self.return_pins.take() {
+                        s.pos.a = a;
+                        s.pos.b = b;
+                        sync_pins(s);
+                    }
+                    s.view.selected = self.return_selection.take();
+                    s.view.diff_only = false;
+                    s.tab = Tab::Changes;
                     self.cancel_all();
                     if movie && let Some(s) = &mut self.studio {
                         // Keep A/B active until the single-view scene is committed.
@@ -1144,8 +1321,6 @@ impl History {
                         s.presentation.ended = false;
                         s.presentation.intro = false;
                         s.playing = false;
-                        s.view.selected = None;
-                        s.view.diff_only = false;
                         s.tab = Tab::Changes;
                     }
                     self.stage(None, scene.b.clone())
@@ -1164,9 +1339,7 @@ impl History {
                 }
             }
             Action::Expand(id) => {
-                if s.presentation.enabled {
-                    s.pos.expanded.extend(s.presentation.revealed.drain());
-                }
+                s.pos.expanded.extend(s.presentation.revealed.drain());
                 if !s.pos.expanded.remove(&id) {
                     s.pos.expanded.insert(id);
                     if let Some(sc) = &s.scene {
@@ -1204,7 +1377,15 @@ impl History {
             Action::RefreshEnvironment => self.reset_environment = true,
         }
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui, bridge: &Bridge) {
+    #[cfg(test)]
+    fn ui(&mut self, ui: &mut egui::Ui, bridge: &Bridge) {
+        self.tick(ui, bridge);
+        if let Some(s) = &mut self.studio {
+            let actions = plant_ui::history::show(ui, s);
+            self.handle_actions(ui, bridge, actions);
+        }
+    }
+    pub fn tick(&mut self, ui: &mut egui::Ui, bridge: &Bridge) {
         let Some(s) = &mut self.studio else { return };
         if s.presentation.enabled {
             s.read_progress = match self.pending.get(&Lane::Main).map(|j| &j.query) {
@@ -1226,29 +1407,10 @@ impl History {
         if s.loading || s.view.preparing || s.busy_detail {
             ui.ctx().request_repaint_after(Duration::from_millis(32));
         }
-        publish_status(s);
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0., ui.visuals().panel_fill);
-        let mut area = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(ui.max_rect().shrink(8.))
-                .id_salt("model-history"),
-        );
-        let actions = plant_ui::history::show(&mut area, s);
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if self
-                .studio
-                .as_mut()
-                .is_some_and(|s| s.range_picker.take().is_some())
-            {
-                return;
-            }
-            if self.studio.as_ref().is_some_and(|s| s.presentation.full) {
-                self.action(Action::ToggleFull, bridge)
-            } else {
-                self.close()
-            }
-            return;
+    }
+    pub fn handle_actions(&mut self, ui: &mut egui::Ui, bridge: &Bridge, actions: Vec<Action>) {
+        if let Some(s) = &self.studio {
+            publish_status(s);
         }
         for a in actions {
             self.action(a, bridge)
@@ -1308,6 +1470,12 @@ impl History {
             s.error = None;
             s.notice.clear();
             s.view.split = scene.a.is_some();
+            if s.view.split {
+                s.tab = Tab::Model;
+            }
+            if !s.view.split && s.playing {
+                s.view.selected = None;
+            }
             s.can_return = self.returning.is_some();
             s.view.side = if self.pending_selection.is_some() {
                 Side::A
@@ -1334,7 +1502,8 @@ impl History {
             s.view.selected = self.pending_selection.take().or(s.view.selected);
             let frame = scene.frame(s.view.side);
             s.view.selected = s.view.selected.filter(|v| {
-                frame.tree.nodes.contains_key(v)
+                frame.tree.changes.iter().any(|c| c.refno == *v)
+                    || frame.tree.nodes.contains_key(v)
                     || frame.tree.partial && frame.objects().any(|o| o.id == *v)
             });
             s.props = None;
@@ -1357,12 +1526,15 @@ impl History {
             } else if s.playing {
                 s.next = Some(Instant::now() + Duration::from_secs_f32(0.75 / speed(s.pos.speed)));
             }
-            if let Some(id) = s.view.selected {
-                if s.view.side == Side::A {
-                    s.view.controls.focus = Some(id);
-                }
+            let selection = s.view.selected;
+            if let Some(id) = selection {
                 let side = s.view.side;
-                self.properties(side, id, bridge)
+                if s.view.split {
+                    s.tab = Tab::Attributes;
+                    self.properties(side, id, bridge);
+                } else {
+                    self.action(Action::Select(side, id), bridge);
+                }
             }
             if partial {
                 self.send(
@@ -1371,7 +1543,9 @@ impl History {
                     bridge,
                 );
             }
-            self.update_spot(bridge);
+            if selection.is_none() {
+                self.update_spot(bridge);
+            }
             self.prefetch(bridge);
             ctx.request_repaint();
         }
@@ -1450,6 +1624,14 @@ fn publish_status(s: &Studio) {
     if let (Some(state), serde_json::Value::Object(movie)) = (state.as_object_mut(), movie) {
         state.extend(movie);
     }
+    state["inline"] = serde_json::json!({
+        "active":true,"bounds":s.inline.bounds,"matched":s.inline.matched,"changes":sc.map(|v|v.frame(s.view.side).tree.changes.len()),
+        "save":sc.map(|v|v.frame(s.view.side).sesno()),"follow":!s.inline.detached,
+        "ghost":s.view.ghost_count,"previousGeometry":s.view.previous.as_ref().map(|f|f.sesno()),
+        "ghostFailed":s.inline.ghost_error.is_some(),"projection":s.view.orthographic,"camera":s.view.camera_rot,
+        "highlight":!s.view.hide_changes,"detail":s.delta.as_ref().map(|(id,_)|id.to_string()),
+        "buttons":s.tab==Tab::Changes,"detailFailed":s.detail_error.is_some()
+    });
     let state = state.to_string();
     if canvas.get_attribute("data-history").as_deref() != Some(state.as_str()) {
         let _ = canvas.set_attribute("data-history", &state);

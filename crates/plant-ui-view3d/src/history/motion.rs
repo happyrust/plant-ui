@@ -237,15 +237,24 @@ pub(super) fn begin(
             .as_ref()
             .is_some_and(|s| s.b.objects().next().is_none())
     {
-        r.orbit = Orbit {
-            yaw: 0.62,
-            pitch: 0.57,
-            distance: 12.,
-            focus: Vec3::ZERO,
-        };
-        r.orbit.fit(&scene, None, aspect);
+        if let Some(seed) = r.seed.filter(|_| r.live.is_none()) {
+            r.orbit = seed;
+        } else {
+            if r.live.is_none() {
+                r.orbit = Orbit {
+                    yaw: 0.62,
+                    pitch: 0.57,
+                    distance: 12.,
+                    ..default()
+                };
+            }
+            r.orbit.fit(&scene, None, aspect);
+        }
     } else if !manual {
-        if let Some(target) = fit_change(&r.orbit, &scene.b, aspect) {
+        if r.orbit.ortho.is_none()
+            && r.seed.is_none()
+            && let Some(target) = fit_change(&r.orbit, &scene.b, aspect)
+        {
             r.anim.start_camera = Some((r.orbit.focus, r.orbit.distance));
             r.anim.target_camera = Some(target);
         }
@@ -496,6 +505,7 @@ fn set_detail(r: &mut Renderer, commands: &mut Commands, group: usize) {
         r.anim.detail = Orbit {
             yaw: 0.61,
             pitch: 0.46,
+            ortho: None,
             distance: ((hi - lo).length() * MODEL_SCALE * 1.45 / aspect.clamp(0.15, 1.)).max(0.12),
             focus: scene_transform().transform_point((lo + hi) * 0.5),
         };
@@ -656,6 +666,7 @@ pub(super) fn animate(mut state: ResMut<Renderer>, mut commands: Commands) {
         r.anim.output.phase = Phase::Holding;
         r.anim.output.progress = 1.;
         r.displayed = r.anim.id;
+        r.dirty = true;
         r.anim.tracks.clear();
         r.anim.groups = None;
         for p in r.anim.old.iter() {

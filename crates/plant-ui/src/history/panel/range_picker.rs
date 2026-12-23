@@ -9,11 +9,16 @@ pub(super) fn button(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
         Some((a, b)) => format!("时间范围  #{a} – #{b}"),
         None => "时间范围 · 全部".to_owned(),
     };
-    if ui
+    let label = if ui.available_width() < 204. {
+        "时间范围".to_owned()
+    } else {
+        label
+    };
+    let response = ui
         .selectable_label(s.range_picker.is_some(), label)
-        .on_hover_text("选择开始和结束保存，或按日期限定历史记录")
-        .clicked()
-    {
+        .on_hover_text("选择开始和结束保存，或按日期限定历史记录");
+    s.inline.mark("range", response.rect);
+    if response.clicked() {
         if s.range_picker.take().is_none() {
             s.range_picker = Some(RangePicker::new(t, s.pos.range));
             out.push(Action::Stop);
@@ -43,7 +48,9 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                     }
                     p.by_date = false;
                 }
-                if ui.selectable_label(p.by_date, "按日期").clicked() && !p.by_date {
+                let dates = ui.selectable_label(p.by_date, "按日期");
+                s.inline.mark("dates", dates.rect);
+                if dates.clicked() && !p.by_date {
                     p.refresh_dates(t);
                     p.by_date = true;
                 }
@@ -59,10 +66,18 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                     for (name, value) in [("开始", &mut p.start), ("结束", &mut p.end)] {
                         ui.push_id(name, |ui| {
                             ui.label(name);
-                            ui.add(
+                            let edit = ui.add(
                                 egui::TextEdit::singleline(value)
                                     .desired_width(180.)
                                     .hint_text("YYYY-MM-DD HH:mm:ss"),
+                            );
+                            s.inline.mark(
+                                if name == "开始" {
+                                    "dateStart"
+                                } else {
+                                    "dateEnd"
+                                },
+                                edit.rect,
                             );
                         });
                     }
@@ -76,9 +91,18 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                                 ui.push_id(name, |ui| {
                                     ui.label(name);
                                     ui.spacing_mut().slider_width = (w - 245.).clamp(50., 285.);
-                                    ui.add(egui::Slider::new(index, 0..=last).show_value(false));
+                                    let slider = ui
+                                        .add(egui::Slider::new(index, 0..=last).show_value(false));
+                                    s.inline.mark(
+                                        if name == "开始" {
+                                            "rangeStart"
+                                        } else {
+                                            "rangeEnd"
+                                        },
+                                        slider.rect,
+                                    );
                                     egui::ComboBox::from_id_salt("save")
-                                        .width(196.)
+                                        .width((w - 96.).clamp(100., 196.))
                                         .selected_text(slot(&t.saves[*index]))
                                         .show_ui(ui, |ui| {
                                             ScrollArea::vertical()
@@ -102,22 +126,24 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
             });
             let value = p.resolve(t);
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        value.is_ok(),
-                        egui::Button::new(if s.presentation.enabled {
-                            "应用并播放"
-                        } else {
-                            "应用范围"
-                        }),
-                    )
-                    .clicked()
+                let apply = ui.add_enabled(
+                    value.is_ok(),
+                    egui::Button::new(if s.presentation.enabled {
+                        "应用并播放"
+                    } else {
+                        "应用范围"
+                    }),
+                );
+                s.inline.mark("applyRange", apply.rect);
+                if apply.clicked()
                     && let Ok(range) = value
                 {
                     out.push(Action::ApplyRange(Some(range)));
                     close = true;
                 }
-                if ui.button("全部时间").clicked() {
+                let all = ui.button("全部时间");
+                s.inline.mark("allTime", all.rect);
+                if all.clicked() {
                     reset = true;
                     close = true;
                 }

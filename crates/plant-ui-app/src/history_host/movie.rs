@@ -69,7 +69,12 @@ impl History {
         s.scene = None;
         s.preview = None;
         s.summary = None;
-        s.view = View::default();
+        s.view = View {
+            hide_changes: s.view.hide_changes,
+            camera_seed: s.view.camera_seed,
+            dark: s.view.dark,
+            ..View::default()
+        };
         s.displayed = 0;
         s.reuse = 0;
         s.queries = 0;
@@ -173,7 +178,10 @@ impl History {
                 .filter(|p| frame.tree.nodes.contains_key(p))
                 .unwrap_or(spot.unit)
         };
-        s.follow_change(tree_focus);
+        s.inline.scroll_change = Some(id);
+        if !s.inline.detached {
+            s.follow_change(tree_focus);
+        }
         if fields {
             if let Some(pin) = frame.pin_for(id).cloned() {
                 let previous = if pin.dbnum == frame.manifest.pin.dbnum {

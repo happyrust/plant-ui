@@ -15,7 +15,7 @@ const {values}=parseArgs({options:{
 const {url,chrome,out,mode,renderer:backend}=values;
 assert(url&&chrome&&out&&path.isAbsolute(out)&&path.isAbsolute(chrome));
 assert(["webgpu","webgl2"].includes(backend));
-assert(["site","bounds","single","loop","flow","start","compare","date","points","tree","compact","full-link"].includes(mode));
+assert(["site","bounds","single","loop","flow","start","compare","date","points","tree","tree-direct","compact","full-link"].includes(mode));
 const origin=new URL(url);
 assert(["127.0.0.1","localhost"].includes(origin.hostname));
 assert(!fs.existsSync(out),"Use a fresh evidence folder");
@@ -44,6 +44,13 @@ const click=async(x,y,d=360)=>{
 };
 const key=async(k,d=290)=>{await page.keyboard.press(k);await sleep(d)};
 const type=async(x,y,v)=>{await click(x,y,backend==='webgl2'?690:360);await key('Control+a',backend==='webgl2'?420:150);await page.keyboard.type(v,{delay:backend==="webgl2"?95:39});await sleep(backend==="webgl2"?750:310)};
+async function control(name,x=.5,y=.5){
+ const b=(await state())?.inline.bounds[name];
+ assert(b, "missing inline control "+name);
+ return [b[0]+b[2]*x,b[1]+b[3]*y];
+}
+const hit=async(name,x,y)=>click(...await control(name,x,y));
+const fill=async(name,value)=>type(...await control(name),value);
 const nav=async query=>{
  origin.search='renderer='+backend+'&'+query;
  await page.goto(origin.toString(),{waitUntil:'domcontentloaded',timeout:90000});
@@ -74,7 +81,7 @@ function cleanup(){
   await nav(site+'&growth=1&from_save=626&to_save=630&speed=2');
   let s=await wait(v=>v.confirm||v.frames||v.phase==='ended');
   assert.equal(s.windowCount,3);
-  await snap('confirm');if(s.confirm)await click(224,57);
+  await snap('confirm');if(s.confirm)await hit('confirm');
   await wait(s=>s.phase==='ended',400000);await snap('end');
   let trace=await page.evaluate(()=>window.records);const rows=trace.filter((v,i)=>v.frames>0&&v.frames!==trace[i-1]?.frames);
   assert.deepEqual(rows.map(v=>v.displayed),[626,628,630]);
@@ -90,7 +97,7 @@ function cleanup(){
   console.log('rows',rows.map(r=>r.displayed));
   assert.deepEqual(rows.map(r=>r.displayed),[221,222,223,224]);
   await key('ArrowLeft');await wait(s=>s.displayed===223&&!s.loading);await snap('prev');
-  await click(655,22);await wait(s=>s.rangePicker);await snap('range');
+  await hit('range');await wait(s=>s.rangePicker);await snap('range');
   await page.setViewportSize({width:390,height:820});await snap('small',1400);
  }else if(mode==='single'){
   await nav(branch+'&growth=1&from_save=222&to_save=222&speed=8');
@@ -102,7 +109,7 @@ function cleanup(){
   await nav(branch+'&growth=1&from_save=221&to_save=224&speed=4');
   await wait(s=>s.phase==='ended');
 
-   await click(474,829);await key('Space');await sleep(7100);await snap('loop');
+   await hit('loop');await key('Space');await sleep(7100);await snap('loop');
    let trace=await page.evaluate(()=>window.records);let commits=trace.filter((v,i)=>v.frames&&v.frames!==trace[i-1]?.frames).map(x=>x.displayed);
    console.log('loop commits',commits);assert(commits.length>=6);assert(commits.every((s,i)=>s===[221,222,223,224][i%4]));
    assert(reads.filter(v=>v[1]).every(v=>[221,222,223,224].includes(+v[1])));
@@ -126,52 +133,52 @@ function cleanup(){
    assert.equal(s.root,'24384_22402');await snap('compare');
   }else{
    await click(1160,127);
-   const list=await wait(s=>s.records&&!s.growth&&s.displayed===5&&!s.loading);
+   const list=await wait(s=>!s.growth&&s.displayed===5&&!s.loading);
    assert.equal(list.windowCount,10);assert.equal(list.root,'24384_22402');await snap('list',1300);
-   await click(977,21);await wait(s=>s.rangePicker,16000);await snap('range');
-   await click(214,62,1100);
+   await hit('range');await wait(s=>s.rangePicker,16000);await snap('range');
+   await hit('dates');
    await snap('date-empty');
-   await type(119,95,'2026-08-14 09:27:51');
-   await type(337,95,'2026-08-14 10:41:08');
+   await fill('dateStart','2026-08-14 09:27:51');
+   await fill('dateEnd','2026-08-14 10:41:08');
    await snap('date',1000);
-   await click(42,125,1050);
+   await hit('applyRange');
    await wait(s=>!s.rangePicker&&s.displayed===221&&s.windowCount===4&&!s.loading,30000);await snap('filtered',700);
-   await click(555,21);
+   await hit('play');
    await wait(s=>s.growth&&s.windowCount===4&&s.playing,20000);
    const end=await wait(s=>s.growth&&s.phase==='ended',55000);assert.equal(end.displayed,224);
    await snap('end',700);
    const trace=await page.evaluate(()=>window.records);
    assert.deepEqual([...new Set(trace.filter(v=>v.growth&&v.displayed).map(v=>v.displayed))],[221,222,223,224]);
    assert(!trace.some(s=>s.growth&&(s.phase==='empty'||s.phase==='reveal')));
-   await click(784,22);const back=await wait(s=>!s.growth&&s.records&&!s.loading,18000);
+   await hit('records');const back=await wait(s=>s.growth&&s.records&&!s.loading,18000);
    assert.equal(back.displayed,224);assert.deepEqual(back.range,[221,224]);assert.equal(back.windowCount,4);
    await snap('back',800);
-   await click(996,22);await wait(s=>s.rangePicker,6000);
-   await click(126,125,1050);const reset=await wait(s=>!s.rangePicker&&s.windowCount===10&&!s.loading,45000);
+   await hit('range');await wait(s=>s.rangePicker,6000);
+   await hit('allTime');const reset=await wait(s=>!s.rangePicker&&s.windowCount===10&&!s.loading,45000);
    assert.equal(reset.range,null);await snap('reset');
   }
  }else if(mode==='date'){
   await nav(branch+'&growth=1&from_save=221&to_save=224&speed=4');
-  await wait(s=>s.phase==='ended');await click(661,22);await wait(s=>s.rangePicker);
-  await click(228,65);
-  await type(108,100,'2026-09-06');await type(339,100,'2026-09-05');await click(52,132);await snap('invalid');assert((await state()).rangePicker);
-  await type(108,100,'2026-09-05');await snap('by-date');await click(52,132);
+  await wait(s=>s.phase==='ended');await hit('range');await wait(s=>s.rangePicker);
+  await hit('dates');
+  await fill('dateStart','2026-09-06');await fill('dateEnd','2026-09-05');await hit('applyRange');await snap('invalid');assert((await state()).rangePicker);
+  await fill('dateStart','2026-09-05');await snap('by-date');await hit('applyRange');
   await wait(s=>s.windowCount===2&&s.phase==='ended',35000);let s=await state();assert.deepEqual(s.range,[286,287]);assert.equal(s.frames,2);assert.equal(s.displayed,287);
-  await snap('two');await click(652,22);await wait(v=>v.rangePicker);await click(141,132);
+  await snap('two');await hit('range');await wait(v=>v.rangePicker);await hit('allTime');
   await wait(v=>v.range===null&&v.windowCount===10,15000);
   await wait(v=>v.phase==='reveal'||v.displayed===5);await snap('reset');
  }else if(mode==='points'){
   await nav(branch+'&growth=1&from_save=221&to_save=224&speed=4');
   await wait(s=>s.phase==='ended');
-  await click(661,22);await wait(s=>s.rangePicker);
-  await click(472,99);await snap('picker');
-  await click(398,228);await snap('picked');
-  await click(50,132);await wait(s=>s.windowCount===3&&s.phase==='ended',50000);
+  await hit('range');await wait(s=>s.rangePicker);
+  await snap('picker');
+  await hit('rangeStart',.31);await snap('picked');
+  await hit('applyRange');await wait(s=>s.windowCount===3&&s.phase==='ended',50000);
   const v=await state();assert.deepEqual(v.range,[222,224]);assert.equal(v.displayed,224);assert.equal(v.frames,3);
   await snap('applied');
-  await click(661,22);await wait(v=>v.rangePicker);await key('Escape');
+  await hit('range');await wait(v=>v.rangePicker);await key('Escape');
   assert(!(await state()).rangePicker);assert.deepEqual((await state()).range,[222,224]);
- }else if(mode==='tree'||mode==='compact'){
+ }else if(mode==='tree'||mode==='tree-direct'||mode==='compact'){
   await nav(branch+'&playback=1&cursor=222');
   await wait(s=>s.displayed===222&&!s.loading);
   await key('Escape',2400);assert.equal(await state(),null);
@@ -179,11 +186,28 @@ function cleanup(){
     await page.setViewportSize({width:510,height:870});await sleep(1350);
     await click(494,52,730);await page.mouse.move(390,411);await snap('compact-menu',900);
   }else{
-    await page.mouse.click(114,266,{button:'right'});await sleep(630);
-    await page.mouse.move(212,516);await snap('context-menu',1000);
-    await page.mouse.move(286,553,{steps:12});await click(315,553);
-    const s=await wait(s=>s.records&&!s.growth&&s.root==='9304_2'&&s.saves>0,95000);
-    assert.equal(s.windowCount,s.saves);await snap('context-records');
+    // Select a different row first. The command must target the right-clicked SITE.
+    await click(99,296,750);
+    await page.mouse.click(114,266,{button:'right'});
+    await sleep(800);
+    if(mode==='tree-direct'){
+      await page.mouse.move(191,514);
+      await snap('direct-menu',500);
+      await click(191,514);
+    }else{
+      // The version submenu follows the direct shortcut by one row.
+      await page.mouse.move(212,544);
+      await snap('context-menu',900);
+      await page.mouse.move(288,584,{steps:12});
+      await click(315,584);
+    }
+    const s=await wait(s=>!s.growth&&s.root==='9304_2'&&s.saves>0,65000);
+    assert.equal(s.windowCount,s.saves);
+    assert.equal(s.playing,false);
+    assert.equal(s.range,null);
+    await snap('context-records',850);
+    await key('Escape',1250);
+    assert.equal(await state(),null);
   }
  }else if(mode==='full-link'){
   await nav(branch+'&growth=1&speed=8');

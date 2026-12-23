@@ -169,6 +169,162 @@ fn active_egui_layout_is_valid_for_both_narrow_and_wide_viewports() {
 }
 
 #[test]
+fn inline_history_keeps_transport_inside_scene_and_filters_out_of_playback() {
+    let mut frame = fixture(&[(2, 7, 1.)]);
+    Arc::make_mut(&mut frame.manifest).pin.sesno = 15;
+    let tree = Arc::make_mut(&mut frame.tree);
+    tree.previous = Some(14);
+    tree.changes = (0..2500)
+        .map(|i| Change {
+            refno: Id(i + 100),
+            name: Some(format!("pipe-{i}")),
+            noun: "PIPE".into(),
+            kind: if i % 2 == 0 { "added" } else { "metadata" }.into(),
+            before_owner: None,
+            after_owner: None,
+            source_dbnum: None,
+            attributes: vec![],
+        })
+        .collect();
+    let mut s = Studio::default();
+    s.timeline = Some(Arc::new(Timeline {
+        root: Id(1),
+        db: 8000,
+        noun: "SITE".into(),
+        unit: None,
+        scope: Scope::Subtree,
+        warnings: vec![],
+        saves: [5, 10, 15, 221]
+            .into_iter()
+            .map(|sesno| Save {
+                sesno,
+                ..Default::default()
+            })
+            .collect(),
+    }));
+    s.tab = Tab::Changes;
+    s.pos.cursor = Some(15);
+    s.pos.range = Some((10, 221));
+    s.pos.filter = "no-saves-match".into();
+    s.set_scene(Arc::new(Scene::new(8, None, Arc::new(frame))));
+    s.target = Some(221);
+    s.loading = true;
+    let ctx = egui::Context::default();
+    for width in [1600., 1366., 1000., 780., 390.] {
+        for collapsed in [false, true] {
+            s.inline.panel_closed = collapsed;
+            s.inline.change_kind = if collapsed { "metadata" } else { "" }.into();
+            s.inline.drawer = if width < 1000. && !collapsed {
+                Some(Side::B)
+            } else {
+                None
+            };
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 750.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show(ui, &mut s);
+                },
+            );
+            output.textures_delta.clear();
+            let bounds = &s.inline.bounds;
+            let rect = |k: &str| {
+                let [x, y, w, h] = bounds[k];
+                egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+            };
+            assert!(rect("viewport").contains_rect(rect("transport")));
+            assert!(rect("transport").contains_rect(rect("track")));
+            assert_eq!(bounds.contains_key("historyPane"), !collapsed);
+            if !collapsed {
+                assert_eq!(s.inline.matched, 2500);
+                assert!(bounds.keys().filter(|k| k.starts_with("change-")).count() < 30);
+            }
+            assert_eq!(s.saves().len(), 3);
+            assert!(s.matched().is_empty());
+            assert_eq!(s.pos.cursor, Some(15));
+            assert_eq!(s.scene.as_ref().unwrap().b.sesno(), 15);
+        }
+    }
+}
+
+#[test]
+fn scrub_release_wins_over_an_intermediate_frame_swap() {
+    use egui::{Event, Modifiers, PointerButton, Pos2};
+    let ctx = egui::Context::default();
+    let mut s = Studio::default();
+    s.pos.cursor = Some(222);
+    s.timeline = Some(Arc::new(Timeline {
+        root: Id(1),
+        db: 8000,
+        noun: "BRAN".into(),
+        unit: None,
+        scope: Scope::Subtree,
+        warnings: vec![],
+        saves: [5, 10, 221, 222, 223, 224, 229, 230, 286, 287]
+            .into_iter()
+            .map(|sesno| Save {
+                sesno,
+                ..Default::default()
+            })
+            .collect(),
+    }));
+    let draw = |s: &mut Studio, events: Vec<Event>| {
+        let mut actions = vec![];
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(1440., 744.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                actions = show(ui, s);
+            },
+        );
+        output.textures_delta.clear();
+        actions
+    };
+    draw(&mut s, vec![]);
+    let [x, y, w, h] = s.inline.bounds["track"];
+    let at = |fraction| Pos2::new(x + w * fraction, y + h * 0.5);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    draw(
+        &mut s,
+        vec![Event::PointerMoved(at(0.)), button(at(0.), true)],
+    );
+    assert!(s.inline.scrubbing);
+    s.loading = true;
+    s.target = Some(229);
+    draw(&mut s, vec![Event::PointerMoved(at(0.67))]);
+    s.loading = false;
+    s.target = None;
+    s.pos.cursor = Some(229);
+    let actions = draw(
+        &mut s,
+        vec![Event::PointerMoved(at(1.)), button(at(1.), false)],
+    );
+    assert!(
+        actions.iter().any(|a| matches!(a, Action::Seek(287))),
+        "{actions:?}"
+    );
+    assert!(!s.inline.scrubbing);
+    assert_eq!(s.view.controls.drag, [0.; 2]);
+    assert!(s.view.controls.pick.is_none());
+}
+
+#[test]
 fn a_branch_with_a_removed_implicit_tube_still_exists() {
     let first = fixture(&[(42, 42, 0.)]);
     let mut second = fixture(&[]);

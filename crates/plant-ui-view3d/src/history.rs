@@ -17,14 +17,47 @@ struct Object {
 }
 #[derive(Component)]
 struct Surrounding;
+#[derive(Component)]
+struct PreviousGeometry;
 #[derive(Default, Clone, Copy)]
 struct Orbit {
     yaw: f32,
     pitch: f32,
     distance: f32,
     focus: Vec3,
+    ortho: Option<f32>,
 }
 impl Orbit {
+    fn from_pose(seed: CameraPose) -> Option<Self> {
+        let rotation = Quat::from_array(seed.rotation);
+        let focus = Vec3::from_array(seed.focus);
+        let distance = Vec3::from_array(seed.position).distance(focus);
+        if !rotation.is_finite()
+            || !rotation.is_normalized()
+            || !distance.is_finite()
+            || distance < 0.025
+        {
+            return None;
+        }
+        let back = rotation * Vec3::Z;
+        Some(Self {
+            yaw: back.x.atan2(back.z),
+            pitch: back.y.clamp(-1., 1.).asin(),
+            distance,
+            focus,
+            ortho: seed.ortho_height.filter(|h| h.is_finite() && *h > 0.),
+        })
+    }
+    fn frame_bounds(&mut self, lo: Vec3, hi: Vec3, aspect: f32) {
+        if !lo.is_finite() || !hi.is_finite() {
+            return;
+        }
+        self.focus = scene_transform().transform_point((lo + hi) * 0.5);
+        self.distance = ((hi - lo).length() * MODEL_SCALE * 1.5 / aspect.clamp(0.15, 1.)).max(0.2);
+        if self.ortho.is_some() {
+            self.ortho = Some(self.distance * 0.85);
+        }
+    }
     fn fit(&mut self, scene: &Scene, focus: Option<Id>, aspect: f32) {
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
@@ -38,19 +71,35 @@ impl Orbit {
                 hi = hi.max(Vec3::from_array(p.bounds[1]));
             }
         }
-        if !lo.is_finite() || !hi.is_finite() {
-            return;
-        }
-        self.focus = scene_transform().transform_point((lo + hi) * 0.5);
-        self.distance = ((hi - lo).length() * MODEL_SCALE * 1.5 / aspect.clamp(0.15, 1.)).max(0.2);
+        self.frame_bounds(lo, hi, aspect);
     }
     fn apply(&mut self, c: Controls, h: f32) -> Transform {
+        if let Some([yaw, pitch]) = c.direction {
+            self.yaw = yaw;
+            self.pitch = pitch;
+        }
+        if c.toggle_projection {
+            let scale = 2. * std::f32::consts::FRAC_PI_8.tan();
+            if let Some(span) = self.ortho.take() {
+                self.distance = span / scale;
+            } else {
+                self.ortho = Some(self.distance * scale);
+            }
+        }
         self.yaw -= c.drag[0] * 0.009;
-        self.pitch = (self.pitch + c.drag[1] * 0.009).clamp(-1.54, 1.54);
-        self.distance = (self.distance * (-c.zoom * 0.0025).exp()).clamp(0.025, 1e8);
+        self.pitch = (self.pitch + c.drag[1] * 0.009)
+            .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+        let zoom = (-c.zoom * 0.0025).exp();
+        if let Some(span) = &mut self.ortho {
+            *span = (*span * zoom).clamp(0.001, 1e6);
+        } else {
+            self.distance = (self.distance * zoom).clamp(0.025, 1e8);
+        }
         let rotation = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(-self.pitch);
-        self.focus +=
-            rotation * Vec3::new(-c.pan[0], c.pan[1], 0.) * self.distance * 0.85 / h.max(1.);
+        self.focus += rotation
+            * Vec3::new(-c.pan[0], c.pan[1], 0.)
+            * self.ortho.unwrap_or(self.distance * 0.85)
+            / h.max(1.);
         Transform::from_translation(self.focus + rotation * Vec3::Z * self.distance)
             .with_rotation(rotation)
     }
@@ -80,6 +129,15 @@ pub struct Renderer {
     meshes: HashMap<String, Handle<Mesh>>,
     palette: Vec<Handle<StandardMaterial>>,
     orbit: Orbit,
+    seed: Option<Orbit>,
+    dark: bool,
+    hide_changes: bool,
+    highlights: HashMap<Id, usize>,
+    previous: Option<Arc<plant_ui::history::Frame>>,
+    ghost_key: Option<(u64, Id, u32)>,
+    ghost_count: usize,
+    ghost_bounds: Option<(Vec3, Vec3)>,
+    ghost_meshes: HashMap<String, Handle<Mesh>>,
     // Preserve the user's overview while inspecting the save before a removal.
     movie_orbit: Option<(Id, u32, Orbit)>,
     controls: Controls,
@@ -97,6 +155,17 @@ impl Renderer {
     }
     pub fn submit(&mut self, scene: Option<Arc<Scene>>, view: &mut View, refresh: bool) {
         self.anim.input = view.motion;
+        self.seed = view.camera_seed.and_then(Orbit::from_pose);
+        view.orthographic = self.orbit.ortho.is_some();
+        view.camera_rot = Mat3::from_quat(
+            Quat::from_rotation_y(self.orbit.yaw) * Quat::from_rotation_x(-self.orbit.pitch),
+        )
+        .to_cols_array_2d();
+        self.dark = view.dark;
+        self.dirty |= self.hide_changes != view.hide_changes;
+        self.hide_changes = view.hide_changes;
+        self.previous = view.previous.clone();
+        view.ghost_count = self.ghost_count;
         view.status = self.anim.output.clone();
         self.desired = scene;
         self.refresh |= refresh;
@@ -114,6 +183,8 @@ impl Renderer {
     }
     pub fn close(&mut self) {
         self.desired = None;
+        self.previous = None;
+        self.seed = None;
         self.controls = Controls::default();
         self.picked = None;
         self.failed = None;
@@ -126,11 +197,16 @@ impl Renderer {
 pub fn install_test_renderer(app: &mut App) {
     app.init_asset_loader::<super::MeshLoader>()
         .init_resource::<Renderer>()
-        .add_systems(Update, (prepare, paint, motion::animate).chain());
+        .add_systems(
+            Update,
+            (prepare, paint, motion::animate, previous_geometry).chain(),
+        );
 }
 pub(super) fn install(app: &mut App) {
-    app.init_resource::<Renderer>()
-        .add_systems(Update, (prepare, paint, motion::animate, interact).chain());
+    app.init_resource::<Renderer>().add_systems(
+        Update,
+        (prepare, paint, motion::animate, previous_geometry, interact).chain(),
+    );
 }
 fn retire(r: &mut Renderer, commands: &mut Commands) {
     for t in r.targets.drain(..) {
@@ -184,6 +260,7 @@ fn prepare(
             r.environment.clear();
             r.meshes.clear();
             r.palette.clear();
+            r.highlights.clear();
             r.progress = (0, 0);
             r.selection = None;
             r.refresh = false;
@@ -301,6 +378,37 @@ fn prepare(
             }));
         }
     }
+    r.highlights.clear();
+    if scene.a.is_none() {
+        for c in &scene.b.tree.changes {
+            let slot = match c.kind.as_str() {
+                "added" | "created" | "entered" => 1,
+                "metadata" => 7,
+                "deleted" | "left" | "tombstone" => continue,
+                _ => 3,
+            };
+            r.highlights.insert(c.refno, slot);
+        }
+    }
+    if r.palette.len() == 6 {
+        for (color, alpha) in [
+            (Color::srgb_u8(224, 52, 68), 0.43),
+            (Color::srgb_u8(45, 139, 239), 1.),
+        ] {
+            r.palette.push(materials.add(StandardMaterial {
+                base_color: color.with_alpha(alpha),
+                alpha_mode: if alpha < 1. {
+                    AlphaMode::Blend
+                } else {
+                    AlphaMode::Opaque
+                },
+                unlit: true,
+                cull_mode: None,
+                double_sided: true,
+                ..default()
+            }));
+        }
+    }
     if animate {
         motion::begin(
             r,
@@ -313,28 +421,34 @@ fn prepare(
         return;
     }
     if scene.a.is_some()
-        && r.anim.id.is_some()
-        && let Some(previous) = &r.live
+        && let Some(previous) = r.live.as_ref().filter(|v| v.a.is_none())
     {
         r.movie_orbit = Some((previous.b.manifest.root, previous.b.sesno(), r.orbit));
-    } else if scene.a.is_none() {
-        r.movie_orbit = None;
     }
+    let restore = if scene.a.is_none() {
+        r.movie_orbit
+            .take()
+            .filter(|(id, at, _)| *id == scene.b.manifest.root && *at == scene.b.sesno())
+    } else {
+        None
+    };
     r.anim = motion::Animation::default();
-    if r.live.is_none() {
-        r.orbit = Orbit {
+    if let Some((_, _, pose)) = restore {
+        r.orbit = pose;
+    } else if r.live.is_none() {
+        r.orbit = r.seed.unwrap_or(Orbit {
             yaw: 0.65,
             pitch: 0.48,
             distance: 12.,
-            focus: Vec3::ZERO,
-        };
-    }
-    let first = r
-        .live
-        .as_ref()
-        .is_none_or(|s| s.b.units.is_empty() || s.a.is_none() != scene.a.is_none());
-    if first {
-        r.orbit.fit(&scene, None, size.x as f32 / size.y as f32)
+            ..default()
+        });
+        if r.seed.is_none() {
+            r.orbit.fit(&scene, None, size.x as f32 / size.y as f32);
+        }
+    } else if r.live.as_ref().is_some_and(|s| {
+        s.b.objects().next().is_none() || s.b.manifest.root != scene.b.manifest.root
+    }) {
+        r.orbit.fit(&scene, None, size.x as f32 / size.y as f32);
     }
     if scene.a.is_some() && (r.refresh || r.live.as_ref().is_none_or(|s| s.a.is_none())) {
         r.environment = context
@@ -458,7 +572,12 @@ fn paint(
         } else {
             Visibility::Visible
         };
-        mat.0 = r.palette[material_index(obj.diff, selected)].clone();
+        let index = if !r.hide_changes && !selected && obj.diff == Difference::Same {
+            r.highlights.get(&obj.id).copied().unwrap_or_default()
+        } else {
+            material_index(obj.diff, selected)
+        };
+        mat.0 = r.palette[index].clone();
     }
     if !r.anim.input.enabled {
         for mut vis in &mut surroundings {
@@ -471,24 +590,117 @@ fn paint(
     }
     r.dirty = false;
 }
+/// Ghost meshes never carry Object or ModelMesh. Their lifetime is restricted to
+/// a single selected deletion on one committed snapshot, even across a late read.
+fn previous_geometry(
+    mut commands: Commands,
+    mut state: ResMut<Renderer>,
+    server: Res<AssetServer>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    old: Query<Entity, With<PreviousGeometry>>,
+) {
+    let r = &mut *state;
+    let request = r
+        .previous
+        .as_ref()
+        .zip(r.live.as_ref())
+        .zip(r.selection)
+        .filter(|((a, b), (side, id))| {
+            *side == Side::B
+                && b.a.is_none()
+                && r.displayed == Some(b.id)
+                && r.desired.as_ref().is_some_and(|v| v.id == b.id)
+                && b.b.tree.previous == Some(a.sesno())
+                && a.manifest.root == b.b.manifest.root
+                && a.manifest.pin.revision == b.b.manifest.pin.revision
+                && a.manifest.pin.dbnum == b.b.manifest.pin.dbnum
+                && a.scope == b.b.scope
+                && b.b.tree.changes.iter().any(|c| {
+                    c.refno == *id && matches!(c.kind.as_str(), "deleted" | "left" | "tombstone")
+                })
+        })
+        .map(|((a, b), (_, id))| ((b.id, id, a.sesno()), a.clone()));
+    let key = request.as_ref().map(|(k, _)| *k);
+    if r.ghost_key == key {
+        return;
+    }
+    for e in &old {
+        commands.entity(e).despawn();
+    }
+    r.ghost_key = key;
+    r.ghost_meshes.clear();
+    r.ghost_count = 0;
+    r.ghost_bounds = None;
+    let Some(((_, id, _), frame)) = request else {
+        return;
+    };
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for p in frame
+        .objects()
+        .filter(|p| p.id == id || p.unit == id || p.ancestors.contains(&id))
+    {
+        let mat = Mat4::from_cols_array(&p.world) * Mat4::from_cols_array(&p.local);
+        let mesh = if p.invalid_tube {
+            meshes.add(invalid_tubi_fallback_line_mesh(
+                mat.z_axis.truncate().length(),
+            ))
+        } else {
+            r.ghost_meshes
+                .entry(p.mesh.clone())
+                .or_insert_with(|| server.load::<Mesh>(mesh_source::asset_path(&p.mesh)))
+                .clone()
+        };
+        commands.spawn((
+            PreviousGeometry,
+            Mesh3d(mesh),
+            MeshMaterial3d(r.palette[6].clone()),
+            Transform::from_matrix(scene_transform().to_matrix() * mat),
+            Visibility::Visible,
+            RenderLayers::layer(RIGHT),
+            NotShadowCaster,
+            NotShadowReceiver,
+        ));
+        lo = lo.min(p.bounds[0].into());
+        hi = hi.max(p.bounds[1].into());
+        r.ghost_count += 1;
+    }
+    if r.ghost_count > 0 {
+        r.ghost_bounds = Some((lo, hi));
+    }
+}
+
 fn interact(
     mut state: ResMut<Renderer>,
-    mut lenses: Query<(&Lens, &mut Camera, &mut Transform, &GlobalTransform)>,
+    mut lenses: Query<(
+        &Lens,
+        &mut Camera,
+        &mut Transform,
+        &GlobalTransform,
+        &mut Projection,
+    )>,
     objects: Query<&Object>,
     mut cast: MeshRayCast,
 ) {
     let r = &mut *state;
     let Some(scene) = r.live.clone() else { return };
     let c = std::mem::take(&mut r.controls);
-    if c.focus.is_some() || c.fit {
-        r.orbit
-            .fit(&scene, c.focus, r.size.x as f32 / r.size.y.max(1) as f32);
+    let aspect = r.size.x.max(1) as f32 / r.size.y.max(1) as f32;
+    if c.focus.is_some()
+        && let Some((lo, hi)) = r.ghost_bounds
+    {
+        r.orbit.frame_bounds(lo, hi, aspect);
+    } else if c.focus.is_some() || c.fit {
+        r.orbit.fit(&scene, c.focus, aspect);
     }
     let pose = r.orbit.apply(c, r.size.y as f32);
     // The two cameras share the same field of view. Project the focus centre into the overview.
     r.anim.output.center = r.anim.center.and_then(|center| {
         let offset = pose.rotation.inverse() * (center - pose.translation);
-        let h = -offset.z * (std::f32::consts::FRAC_PI_8).tan();
+        let h = r.orbit.ortho.map_or_else(
+            || -offset.z * std::f32::consts::FRAC_PI_8.tan(),
+            |span| span * 0.5,
+        );
         if h <= 0.0001 {
             return None;
         }
@@ -499,13 +711,16 @@ fn interact(
         ];
         uv.iter().all(|v| (0.0..=1.).contains(v)).then_some(uv)
     });
-    for (lens, mut camera, mut tr, global) in &mut lenses {
-        if r.anim.input.enabled && lens.0 == Side::A && scene.a.is_none() {
-            camera.is_active = r.anim.output.detail;
-            if camera.is_active {
-                *tr = r.anim.detail.apply(Controls::default(), r.size.y as f32);
-            }
-            continue;
+    for (lens, mut camera, mut tr, global, mut projection) in &mut lenses {
+        camera.clear_color = ClearColorConfig::Custom(if r.dark {
+            Color::srgb(0.108, 0.157, 0.22)
+        } else {
+            Color::srgb(0.89, 0.923, 0.96)
+        });
+        if let (Projection::Orthographic(p), Some(span)) = (&mut *projection, r.orbit.ortho) {
+            p.scale = span;
+        } else {
+            set_projection(&mut projection, r.orbit.ortho);
         }
         camera.is_active = r.visible[lens.0.index()] && (lens.0 == Side::B || scene.a.is_some());
         *tr = pose;
@@ -569,6 +784,94 @@ mod tests {
             .into(),
         })
     }
+    #[test]
+    fn valid_live_camera_keeps_projection_and_zoom_while_invalid_seeds_fall_back() {
+        let seed = CameraPose {
+            position: [0., 0., 12.],
+            focus: [0.; 3],
+            rotation: Quat::IDENTITY.to_array(),
+            ortho_height: Some(5.),
+        };
+        let mut orbit = Orbit::from_pose(seed).unwrap();
+        assert_eq!(
+            orbit
+                .apply(Controls::default(), 600.)
+                .translation
+                .to_array(),
+            seed.position
+        );
+        orbit.apply(
+            Controls {
+                zoom: 120.,
+                ..default()
+            },
+            600.,
+        );
+        assert!(orbit.ortho.unwrap() < 5.);
+        assert_eq!(orbit.distance, 12.);
+        orbit.apply(
+            Controls {
+                toggle_projection: true,
+                ..default()
+            },
+            600.,
+        );
+        assert!(orbit.ortho.is_none());
+        assert!(
+            Orbit::from_pose(CameraPose {
+                position: [f32::NAN; 3],
+                ..seed
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn selected_removal_uses_only_its_physical_predecessor_and_is_not_pickable() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+        app.init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_resource::<EguiUserTextures>()
+            .init_resource::<Renderer>()
+            .add_systems(
+                Update,
+                (prepare, paint, motion::animate, previous_geometry).chain(),
+            );
+        let mut current = frame(645, 0.);
+        let f = Arc::make_mut(&mut current);
+        f.units.clear();
+        let tree = Arc::make_mut(&mut f.tree);
+        tree.previous = Some(644);
+        tree.changes.push(plant_ui::history::Change {
+            refno: Id(42),
+            name: None,
+            noun: "BRAN".into(),
+            kind: "deleted".into(),
+            before_owner: None,
+            after_owner: None,
+            attributes: vec![],
+            source_dbnum: None,
+        });
+        let scene = Arc::new(Scene::new(10, None, current));
+        let mut v = View {
+            selected: Some(Id(42)),
+            ..default()
+        };
+        for (at, count) in [(643, 0), (644, 1), (643, 0)] {
+            v.previous = Some(frame(at, 200.));
+            app.world_mut()
+                .resource_mut::<Renderer>()
+                .submit(Some(scene.clone()), &mut v, false);
+            app.update();
+            let w = app.world_mut();
+            assert_eq!(w.resource::<Renderer>().ghost_count, count);
+            assert_eq!(w.query::<&Object>().iter(w).count(), 0);
+            assert_eq!(w.query::<&PreviousGeometry>().iter(w).count(), count);
+        }
+    }
+
     #[test]
     fn split_uses_shared_design_space_and_distinct_layers() {
         let scene = Scene::new(1, Some(frame(1217, 498500.)), frame(1219, 501500.));

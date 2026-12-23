@@ -519,6 +519,9 @@ pub struct Controls {
     pub focus: Option<Id>,
     pub fit: bool,
     pub size: [u32; 2],
+    /// Standard directions are expressed in the same scene coordinates as the main camera.
+    pub direction: Option<[f32; 2]>,
+    pub toggle_projection: bool,
 }
 #[derive(Debug, Default, Clone)]
 pub struct View {
@@ -528,6 +531,14 @@ pub struct View {
     pub split: bool,
     pub side: Side,
     pub diff_only: bool,
+    pub hide_changes: bool,
+    pub dark: bool,
+    pub orthographic: bool,
+    pub camera_rot: [[f32; 3]; 3],
+    pub camera_seed: Option<crate::CameraPose>,
+    /// A separate, non-pickable previous snapshot for the explicitly selected deletion.
+    pub previous: Option<Arc<Frame>>,
+    pub ghost_count: usize,
     pub selected: Option<Id>,
     pub controls: Controls,
     pub preparing: bool,
@@ -569,6 +580,7 @@ pub enum Action {
     Open(String, Option<Scope>, bool),
     Seek(u32),
     Select(Side, Id),
+    Deselect,
     Inspect(Id),
     Pin(Side, u32),
     Resolve(String),
@@ -590,8 +602,45 @@ pub enum Action {
     Cancel,
     RefreshEnvironment,
 }
+/// Transient layout and list state. Never serialized into the live workspace.
+#[derive(Default)]
+pub struct Inline {
+    pub editing: bool,
+    /// A frame swap can change surrounding egui widget IDs during the gesture.
+    pub scrubbing: bool,
+    pub tree_closed: bool,
+    pub panel_closed: bool,
+    pub drawer: Option<Side>,
+    pub pan: bool,
+    pub more: bool,
+    pub detached: bool,
+    pub change_filter: String,
+    pub change_kind: String,
+    pub change_index: HashMap<Id, String>,
+    pub density: Option<crate::style::tokens::Density>,
+    pub scroll_change: Option<Id>,
+    pub scroll_save: bool,
+    pub matched: usize,
+    pub index_key: Option<(u64, String)>,
+    pub rows: [Vec<usize>; 6],
+    pub ghost_error: Option<String>,
+    pub loading_previous: bool,
+    /// Logical egui coordinates for browser interaction tests, independent of DPI.
+    pub bounds: BTreeMap<String, [f32; 4]>,
+}
+impl Inline {
+    pub fn mark(&mut self, key: impl Into<String>, rect: egui::Rect) {
+        if cfg!(target_arch = "wasm32") || cfg!(test) {
+            self.bounds.insert(
+                key.into(),
+                [rect.left(), rect.top(), rect.width(), rect.height()],
+            );
+        }
+    }
+}
 #[derive(Default)]
 pub struct Studio {
+    pub inline: Inline,
     pub range_picker: Option<RangePicker>,
     pub presentation: Presentation,
     pub preview: Option<Arc<Frame>>,
@@ -681,7 +730,7 @@ impl Studio {
     /// in the user's own expansion set over a long playback.
     pub fn follow_change(&mut self, id: Id) {
         let Some(scene) = &self.scene else { return };
-        let f = &scene.b;
+        let f = scene.frame(self.view.side);
         if !self.pos.search.is_empty() || !f.tree.nodes.contains_key(&id) {
             return;
         }
@@ -722,6 +771,18 @@ impl Studio {
                 }
             }
         }
+        self.inline.change_index = scene
+            .frame(self.view.side)
+            .tree
+            .changes
+            .iter()
+            .map(|c| (c.refno, c.kind.clone()))
+            .collect();
+        self.view.previous = None;
+        self.inline.loading_previous = false;
+        self.inline.ghost_error = None;
+        self.inline.scroll_save = true;
+        self.inline.scroll_change = self.view.selected;
         self.scene = Some(scene);
         self.update_tree()
     }

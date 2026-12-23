@@ -75,11 +75,23 @@ async function shot(name) {
   pictures.push({name,before,after});
 }
 const key = async k => {await page.keyboard.press(k);await page.waitForTimeout(160)};
-const click = async (x,y) => {await page.mouse.click(x,y);await page.waitForTimeout(180)};
-const seek = async (i,n=10) => {
-  const x = Math.round(17+1406*i/(n-1));
-  await click(x,796);
-};
+const vTrack=s=>s.inline.bounds.track;
+async function hit(key, fraction=.5){
+  const r=(await state())?.inline?.bounds[key];
+  assert(r, "Missing control "+key);
+  await page.mouse.move(r[0]+r[2]*fraction, r[1]+r[3]/2);
+  await page.waitForTimeout(renderer==="webgl2"?210:80);
+  await page.mouse.down();await page.waitForTimeout(renderer==="webgl2"?180:50);
+  await page.mouse.up();await page.waitForTimeout(renderer==="webgl2"?600:270);
+}
+const seek=(i,n=10)=>hit("track",i/(n-1));
+async function skip(){
+  if(!(await state()).frames) {
+    if(!(await state()).inline.bounds.skip)await hit("more");
+    if((await state()).inline.bounds.skip)await hit("skip");
+    else {throw Error("Initial reveal control missing");}
+  }
+}
 const stable = async (at) => wait(s=>!s.loading && !s.playing && s.displayed===at && s.tree===at && s.b===at && s.layerCount===1,160000);
 async function pause() {
   if((await state()).playing) await key("Space");
@@ -145,6 +157,7 @@ try {
     const observe=()=>{
       const v=JSON.parse(document.getElementById("rs-plant")?.dataset.history||"null");
       if(!v?.growth)return;
+      if(!v.inline?.active||v.inline.save!==v.displayed)t.syncErrors++;
       if(v.frames>0 && (v.displayed!==v.tree||v.displayed!==v.b||v.layerCount!==1))t.syncErrors++;
       if(v.readProgress?.[0]>0&&v.readProgress[0]<v.readProgress[1])t.ready++;
       if(v.phase==="empty"&&!v.visibleParts&&!v.frames)t.empty++;
@@ -168,7 +181,7 @@ try {
   assert.equal(gpu,renderer==="webgpu","backend fallback");
   if(first.confirm){
     assert.equal(first.confirm,521);
-    await shot("confirm");await click(224,57);
+    await shot("confirm");await hit("confirm");
     await wait(s=>!s.confirm,10000);
   }
   if(mode==="full") {
@@ -188,6 +201,7 @@ try {
     trace=await page.evaluate(()=>window.growthTrace);
     const rows=trace.frames;
     assert.deepEqual(rows.map(v=>v.displayed),baseline);
+    assert(rows.every(v=>v.inline.save===v.displayed));
     assert.equal(rows.length,499);assert.equal(trace.syncErrors,0);
     assert(rows.every((v,i)=>v.frames===i+1&&v.visibleParts===v.totalParts));
     assert(trace.partial>0 && trace.empty>0 && trace.ready>0);
@@ -209,7 +223,7 @@ try {
     assert.equal(first.saves,499);
     await wait(s=>s.phase==="reveal"||s.frames,260000);
     await pause();
-    if(!(await state()).frames)await click(116,828);
+    if(!(await state()).frames)await skip();
     await stable(5);
     async function jump(at) {
       const i=baseline.indexOf(at);
@@ -246,12 +260,13 @@ try {
     await page.waitForTimeout(540);
     await shot("s645");
     timeline.push(a,b,prior,moved,before,deleted);
-    await click(1112,412);
-    if((await state()).growth && !(await state()).loading)await click(1110,401);
+    await hit("change-24384_26496");
+    await wait(s=>s.inline.ghost>0&&s.inline.previousGeometry===644,95000);
+    await shot("deletion-ghost");await hit("previous");
     const split=await wait(s=>s.split && s.a===644 && s.b===645 && !s.loading,95000);
     assert.equal(split.tree,644);
     await page.waitForTimeout(600);await shot("before-removal");
-    await click(123,22);const restored=await stable(645);
+    await hit("return");const restored=await stable(645);
     assert(restored.growth && !restored.split);
     assert(restored.detail && restored.spot===deleted.spot && restored.changeKind==="deleted");
     assert.equal(restored.spots,deleted.spots);
@@ -271,7 +286,7 @@ try {
     const a=await pause();assert(!a.frames && a.visibleParts>0 && a.visibleParts<a.totalParts);
     await shot("middle");await page.waitForTimeout(1050);
     assert.equal((await state()).phaseProgress,a.phaseProgress);
-    await click(117,829);await stable(5);await shot("first");
+    await skip();await stable(5);await shot("first");
     await key("ArrowRight");await stable(7);await key("ArrowRight");await stable(10);
     await wait(s=>s.deltaReady);await shot("s10");
     await key("ArrowRight");await stable(15);await wait(s=>s.deltaReady);await shot("s15");
@@ -303,7 +318,7 @@ try {
     await wait(s=>s.phase==="reveal"||s.frames>=1);
     if(mode!=="soak"){
       await pause();
-      if(!(await state()).frames)await click(115,830);
+      if(!(await state()).frames)await skip();
       await stable(5);
     } else {
       await wait(s=>s.frames>0);
@@ -326,17 +341,16 @@ try {
       await seek(9);
       const failed=await wait(s=>s.error,30000,true);
       assert.equal(failed.displayed,5);assert.equal(failed.tree,5);await shot("failed");
-      await page.unroute(route);await click(28,58);
+      await page.unroute(route);await hit("retry");
       await wait(s=>s.displayed!==5&&!s.error&&!s.loading,40000,true);await shot("retried");
     } else {
-      await click(473,829);await wait(s=>s.loop,12000);
+      await hit("loop");await wait(s=>s.loop,12000);
       await seek(9);const last=await wait(s=>s.displayed!==5&&!s.loading&&!s.playing,140000);
       await shot("last");await key("Space");
       await wait(s=>!s.frames && (s.phase==="empty"||s.phase==="reveal"),30000);
       await wait(s=>s.displayed===5&&!s.loading,30000);
       await pause();
-      await click(375,22);
-      if(!(await state()).full)await click(397,22);
+      await hit("full");
       await wait(s=>s.full,10000);
       await shot("fullscreen");await key("Escape");await wait(s=>!s.full);
       await seek(4);const mid=await wait(s=>s.displayed!==5&&!s.loading&&!s.playing);
@@ -353,9 +367,10 @@ try {
         for(let i=0;Date.now()-start<Number(values.seconds)*1000;i++){
           if(i%6===0){
             await pause();
-            await page.mouse.move(17+(i%8)*170,796);
+            const [x,y,width,height]=vTrack(await state());
+            await page.mouse.move(x+width*(i%8)/9,y+height/2);
             await page.mouse.down();
-            await page.mouse.move(1418-(i%5)*137,796,{steps:7});
+            await page.mouse.move(x+width*(1-(i%5)/10),y+height/2,{steps:7});
             await page.mouse.up();
             await wait(s=>!s.playing&&!s.loading);
             await key("Space");
