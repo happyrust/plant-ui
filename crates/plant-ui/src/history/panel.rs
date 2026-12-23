@@ -1,4 +1,20 @@
 use super::*;
+use crate::style::tokens::Tokens;
+
+/// The 3D render target has a fixed dark background, even in a light workbench.
+/// Text and change labels outside the viewport follow the user's theme.
+const VIEW: Tokens = Tokens::dark().workbench();
+
+fn difference_color(ui: &Ui, difference: Difference) -> Color32 {
+    let theme = Tokens::of(ui.visuals().dark_mode).workbench();
+    match difference {
+        Difference::Same => theme.text_secondary,
+        Difference::Added => theme.success,
+        Difference::Deleted => theme.danger,
+        Difference::Modified => theme.warn,
+    }
+}
+
 mod presentation;
 mod range_picker;
 use crate::{Cmd, settings::ReadFaceKind, vm::WorkbenchVm};
@@ -382,12 +398,12 @@ fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                             .get(s.presentation.group)
                             .is_some_and(|g| g.nodes.contains(&id) || g.unit == id)
                     {
-                        title = title.color(Color32::from_rgb(72, 218, 188));
+                        title = title.color(VIEW.success);
                     }
                     if let Some(d) = sc.diff.get(&id)
                         && *d != Difference::Same
                     {
-                        title = title.color(Color32::from_rgb(d.rgb()[0], d.rgb()[1], d.rgb()[2]));
+                        title = title.color(difference_color(ui, *d));
                     }
                     let r = ui
                         .selectable_label(s.view.selected == Some(id), title)
@@ -472,18 +488,14 @@ fn viewport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
     if compare {
         ui.horizontal_wrapped(|ui| {
             for d in [Difference::Added, Difference::Deleted, Difference::Modified] {
-                ui.colored_label(
-                    Color32::from_rgb(d.rgb()[0], d.rgb()[1], d.rgb()[2]),
-                    format!("● {}", d.text()),
-                );
+                ui.colored_label(difference_color(ui, d), format!("● {}", d.text()));
             }
             ui.weak("周边为打开时的当前模型");
         });
     }
     let size = ui.available_size().max(vec2(1., 1.));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter()
-        .rect_filled(rect, 5., Color32::from_rgb(29, 41, 57));
+    ui.painter().rect_filled(rect, 5., VIEW.viewport_top);
     let Some(scene) = s.scene.as_ref() else {
         ui.painter().text(
             rect.center(),
@@ -493,8 +505,8 @@ fn viewport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
             } else {
                 "点击时间轴浏览，或选择 A / B 对比"
             },
-            egui::FontId::proportional(14.),
-            Color32::LIGHT_GRAY,
+            egui::TextStyle::Body.resolve(ui.style()),
+            VIEW.text_secondary,
         );
         return;
     };
@@ -514,12 +526,7 @@ fn viewport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
         let ppp = ui.ctx().pixels_per_point();
         s.view.controls.size = [(r.width() * ppp) as u32, (r.height() * ppp) as u32];
         if let Some(texture) = s.view.textures[side.index()] {
-            ui.painter().image(
-                texture,
-                r,
-                egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
-                Color32::WHITE,
-            );
+            egui::Image::new((texture, r.size())).paint_at(ui, r);
         }
         let frame = scene.frame(side);
         let badge = format!(
@@ -536,14 +543,14 @@ fn viewport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
         ui.painter().rect_filled(
             egui::Rect::from_min_size(p, vec2(195f32.min(r.width() - 12.), 25.)),
             5.,
-            Color32::from_black_alpha(155),
+            VIEW.bg_chrome,
         );
         ui.painter().text(
             p + vec2(8., 5.),
             egui::Align2::LEFT_TOP,
             badge,
-            egui::FontId::proportional(13.),
-            Color32::WHITE,
+            egui::TextStyle::Body.resolve(ui.style()),
+            VIEW.text_primary,
         );
         if !frame.manifest.exists || frame.objects().next().is_none() {
             ui.painter().text(
@@ -554,8 +561,8 @@ fn viewport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                 } else {
                     "此时节点不存在"
                 },
-                egui::FontId::proportional(14.),
-                Color32::WHITE,
+                egui::TextStyle::Body.resolve(ui.style()),
+                VIEW.text_primary,
             );
         }
         let resp = ui.interact(
@@ -733,7 +740,7 @@ fn inspector(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                             .selectable_label(
                                 s.view.selected == Some(id),
                                 RichText::new(format!("{}   {id}", d.text()))
-                                    .color(Color32::from_rgb(d.rgb()[0], d.rgb()[1], d.rgb()[2])),
+                                    .color(difference_color(ui, d)),
                             )
                             .clicked()
                         {
@@ -1000,7 +1007,7 @@ fn timeline(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
             let pt = egui::pos2(x(i), y);
             let active = Some(row.sesno) == s.pos.cursor;
             let color = if active {
-                Color32::from_rgb(0, 180, 165)
+                Tokens::of(ui.visuals().dark_mode).workbench().accent
             } else {
                 ui.visuals().text_color()
             };
@@ -1028,7 +1035,7 @@ fn timeline(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                     pos,
                     egui::Align2::CENTER_BOTTOM,
                     if a { "A" } else { "B" },
-                    egui::FontId::proportional(12.),
+                    egui::TextStyle::Small.resolve(ui.style()),
                     color,
                 );
             }
