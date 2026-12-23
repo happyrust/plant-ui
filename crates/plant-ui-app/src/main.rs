@@ -14181,7 +14181,13 @@ impl App {
             );
             self.history.handle_actions(ui, &self.bridge, actions);
         } else {
+            #[cfg(target_arch = "wasm32")]
+            let probe = web_accessibility::begin_history_controls(ui.ctx());
             self.live_workbench(ui);
+            #[cfg(target_arch = "wasm32")]
+            if let Some(canvas)=probe {
+                web_accessibility::publish_history_controls(ui.ctx(),&canvas);
+            }
         }
     }
 

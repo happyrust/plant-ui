@@ -1,47 +1,8 @@
+import { openHistoryBrowser } from "./web-history-browser.mjs";
 import { strict as assert } from "node:assert";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve, isAbsolute } from "node:path";
+import { writeFileSync } from "node:fs";
+import { join, isAbsolute } from "node:path";
 import { parseArgs } from "node:util";
-import { createRequire } from "node:module";
-import { mkdtempSync, realpathSync, lstatSync, readdirSync, rmSync } from "node:fs";
-import { dirname, sep } from "node:path";
-import { tmpdir } from "node:os";
-const { chromium } = createRequire(import.meta.url)("playwright-core");
-
-function scratchDir(dir) {
-  const full = resolve(dir);
-  if (process.platform === "win32") {
-    assert(/^[DE]:\\/i.test(realpathSync.native(full)));
-    for (let p = full; dirname(p) !== p; p = dirname(p)) assert(!lstatSync(p).isSymbolicLink());
-  }
-  return full;
-}
-function cleanupProfile(base) {
-  assert.equal(dirname(scratchDir(base)), resolve(tmpdir()));
-  const root = realpathSync.native(base);
-  function verify(dir) {
-    for (const file of readdirSync(dir)) {
-      const p = join(dir, file);
-      const st = lstatSync(p);
-      assert(!st.isSymbolicLink() && realpathSync.native(p).startsWith(root + sep));
-      if (st.isDirectory()) verify(p);
-    }
-  }
-  verify(base);
-  rmSync(base, { recursive: true, maxRetries: 5, retryDelay: 250 });
-}
-async function control(name, fraction = .5) {
-  const rect = (await state())?.inline?.bounds[name];
-  assert(rect, "Missing control " + name);
-  const [x,y,w,h] = rect;
-  await page.mouse.move(x+w*fraction,y+h/2);
-  await page.waitForTimeout(renderer==="webgl2"?240:120);
-  await page.mouse.down();
-  await page.waitForTimeout(renderer==="webgl2"?160:70);
-  await page.mouse.up();
-  await page.waitForTimeout(renderer==="webgl2"?800:420);
-}
-
 const { values } = parseArgs({ options: {
   url: { type: "string" }, chrome: { type: "string" }, out: { type: "string" },
   renderer: { type: "string", default: "webgl2" }, args: { type: "string", multiple: true },
@@ -49,33 +10,14 @@ const { values } = parseArgs({ options: {
 const { url, chrome, out, renderer } = values;
 assert(url && chrome && out && isAbsolute(out), "Supply --url, --chrome and an absolute --out");
 assert(["webgl2", "webgpu"].includes(renderer));
-if (process.platform === "win32") {
-  for (const p of [out, process.env.TEMP, process.env.TMP, process.env.TMPDIR]) {
-    assert(p && isAbsolute(p) && !/^C:/i.test(resolve(p)), "Use non-system drive output and temp directories");
-  }
-}
 const site = new URL(url);
 assert(["127.0.0.1", "localhost"].includes(site.hostname), "Use an isolated local AMS fixture");
 site.search = new URLSearchParams({ renderer, unit_refno: "24384_26731", scope: "subtree",
   cursor: "1215", playback: "1", compare_a: "1217", compare_b: "1219" });
-scratchDir(dirname(out));
-mkdirSync(out, {recursive:true});
-scratchDir(out);
-const scratch=mkdtempSync(join(scratchDir(tmpdir()),"history-check-"));
-const context = await chromium.launchPersistentContext(join(scratch, "profile"), {
-  executablePath: chrome, headless: true, viewport: { width: 1440, height: 900 },
-  args: ["--disable-background-networking", "--no-first-run", "--disable-breakpad",
-    "--disable-crash-reporter", "--disk-cache-dir=" + join(scratch, "cache"),
-    "--crash-dumps-dir=" + join(scratch, "crashes"), ...(values.args || [])],
-}).catch(e=>{cleanupProfile(scratch);throw e;});
-const errors = [], frames = [], picks = [], queries = [];
-const page = context.pages()[0] ?? await context.newPage();
-let gpu = false, passed = false;
-page.on("console", m => {
-  if (m.text().includes("BrowserWebGpu")) gpu = true;
-  if (/Caught rendering error|Quitting the application due to|panicked at/.test(m.text())) errors.push(m.text().slice(0, 200));
-});
-page.on("pageerror", err => errors.push(String(err)));
+const browser=await openHistoryBrowser(values);
+const {page,errors,state,hit:control,wait:expectState}=browser;
+const frames=[],picks=[],queries=[];
+let passed=false;
 page.on("response", response => {
   const u = new URL(response.url());
   if (u.pathname.endsWith("/element/attributes-at")) {
@@ -83,21 +25,6 @@ page.on("response", response => {
   }
 
 });
-async function state() {
-  return page.evaluate(() => JSON.parse(document.querySelector("canvas")?.dataset.history || "null"));
-}
-async function expectState(predicate, timeout = 120000) {
-  const deadline = Date.now() + timeout;
-  let v;
-  while (Date.now() < deadline) {
-    v = await state();
-    assert.equal(errors.length, 0, errors.join("\n"));
-    if (v?.error) throw Error("History load failed " + JSON.stringify(v));
-    if (v && predicate(v)) return v;
-    await page.waitForTimeout(160);
-  }
-  throw Error("History timed out " + JSON.stringify(v));
-}
 async function snap(name) {
   await page.waitForTimeout(1250);
   return page.screenshot({ path: join(out, name + ".png"), timeout: 40000 });
@@ -139,7 +66,7 @@ try {
     if (n !== 1215) await page.keyboard.press("ArrowRight");
     await step(n);
   }
-  assert.equal(gpu, renderer === "webgpu", "Unexpected renderer fallback");
+  assert.equal(browser.gpu, renderer === "webgpu", "Unexpected renderer fallback");
   await page.keyboard.press("ArrowLeft");
   await expectState(v => v.displayed === 1219 && v.tree === 1219 && !v.loading);
   await control("savesTab");await control("compare");
@@ -159,7 +86,7 @@ try {
   await expectState(v => v.displayed === 1219 && v.layerCount === 1 && !v.loading);
   await snap("back");
   await page.keyboard.press("Escape");
-  await page.waitForTimeout(2000);
+  await browser.exitHistory();
   assert.equal(await state(),null);
   await snap("exit");
   assert.deepEqual(errors,[]);
@@ -169,6 +96,6 @@ try {
   await snap("failed").catch(() => {});
   throw err;
 } finally {
-  try { await context.close(); } finally { cleanupProfile(scratch); }
-  writeFileSync(join(out,"acceptance.json"), JSON.stringify({renderer,gpu,frames,picks,queries,errors,passed}, null, 2));
+  await browser.close();
+  writeFileSync(join(out,"acceptance.json"), JSON.stringify({renderer,gpu:browser.gpu,frames,picks,queries,errors,passed}, null, 2));
 }

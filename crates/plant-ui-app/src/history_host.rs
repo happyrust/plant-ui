@@ -1522,6 +1522,9 @@ fn publish_status(s: &Studio) {
     let Some(canvas) = status_canvas() else {
         return;
     };
+    if canvas.has_attribute("data-history-targets") {
+        let _ = canvas.remove_attribute("data-history-targets");
+    }
     let sc = s.scene.as_deref();
     let mut state = serde_json::json!({
         "displayed":s.pos.cursor,"target":s.playback.target(),"frames":s.displayed,"saves":s.timeline.as_ref().map(|v|v.saves.len()),

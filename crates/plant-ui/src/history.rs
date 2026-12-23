@@ -13,6 +13,7 @@ pub use range::{RangePicker, SaveRange};
 mod panel;
 mod playback;
 mod previous;
+pub mod targets;
 pub use cinema::{
     MovieInput, MovieOutput, Phase, Presentation, SPEED_NAMES, Spot, change_label, reveal_order,
     speed, spots, timeline_position,

@@ -61,11 +61,12 @@ pub fn version_menu(
         ui.weak(format!("当前节点  {}", id.to_e3d_id()));
         Some(id)
     } else {
-        ui.add(
+        let edit = ui.add(
             egui::TextEdit::singleline(&mut input)
                 .desired_width(194.)
                 .hint_text("输入参考号，如 24384_22399"),
         );
+        targets::mark(ui.ctx(), || "versions-input".into(), edit.rect);
         let id = Id::parse(&input).ok().map(Id::reference);
         ui.data_mut(|d| d.insert_temp(key, input));
         id
@@ -93,14 +94,19 @@ pub fn version_menu(
             id.map(|v| Cmd::OpenHistory(v, false)),
         ),
     ];
-    for (name, hint, command) in choices {
-        if ui
+    for ((name, hint, command), key) in
+        choices
+            .into_iter()
+            .zip(["versions-records", "versions-play", "versions-compare"])
+    {
+        let option = ui
             .add_enabled(
                 service && command.is_some(),
                 egui::Button::new(name).min_size(vec2(185., 28.)),
             )
-            .on_hover_text(hint)
-            .clicked()
+            .on_hover_text(hint);
+        targets::mark(ui.ctx(), || key.into(), option.rect);
+        if option.clicked()
             && let Some(command) = command
         {
             cmds.push(command);

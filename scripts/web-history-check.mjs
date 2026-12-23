@@ -1,46 +1,6 @@
-//! Browser acceptance uses the same state that drives the history workspace.
-// Run with node scripts/web-history-check.mjs --url=http://127.0.0.1:PORT --out=D:\...\evidence --chrome=... --mode=pair
-import { createRequire } from "node:module";
-import { mkdtempSync, realpathSync, lstatSync, readdirSync, rmSync } from "node:fs";
-import { dirname, sep } from "node:path";
-import { tmpdir } from "node:os";
-const { chromium } = createRequire(import.meta.url)("playwright-core");
-
-function scratchDir(dir) {
-  const full = resolve(dir);
-  if (process.platform === "win32") {
-    assert(/^[DE]:\\/i.test(realpathSync.native(full)));
-    for (let p = full; dirname(p) !== p; p = dirname(p)) assert(!lstatSync(p).isSymbolicLink());
-  }
-  return full;
-}
-function cleanupProfile(base) {
-  assert.equal(dirname(scratchDir(base)), resolve(tmpdir()));
-  const root = realpathSync.native(base);
-  function verify(dir) {
-    for (const file of readdirSync(dir)) {
-      const p = join(dir, file);
-      const st = lstatSync(p);
-      assert(!st.isSymbolicLink() && realpathSync.native(p).startsWith(root + sep));
-      if (st.isDirectory()) verify(p);
-    }
-  }
-  verify(base);
-  rmSync(base, { recursive: true, maxRetries: 5, retryDelay: 250 });
-}
-async function control(name, fraction = .5) {
-  const rect = (await state())?.inline?.bounds[name];
-  assert(rect, "Missing control " + name);
-  const [x,y,w,h] = rect;
-  await page.mouse.move(x+w*fraction,y+h/2);
-  await page.waitForTimeout(renderer==="webgl2"?240:120);
-  await page.mouse.down();
-  await page.waitForTimeout(renderer==="webgl2"?160:70);
-  await page.mouse.up();
-  await page.waitForTimeout(renderer==="webgl2"?800:420);
-}
-import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
-import {resolve,join,isAbsolute} from "node:path";
+import { openHistoryBrowser } from "./web-history-browser.mjs";
+import {readFileSync,writeFileSync} from "node:fs";
+import {join,isAbsolute} from "node:path";
 import {strict as assert} from "node:assert";
 import {parseArgs} from "node:util";
 const {values}=parseArgs({options:{
@@ -53,45 +13,19 @@ const origin=new URL(url);
 assert(["localhost","127.0.0.1"].includes(origin.hostname),"Use an isolated local history server");
 assert(["pair","playback","soak","recovery"].includes(mode));
 assert(["webgl2","webgpu"].includes(renderer));
-if(process.platform==="win32"){
-  for(const path of [out,process.env.TEMP,process.env.TMP,process.env.TMPDIR]){
-    assert(path&&isAbsolute(path)&&!/^[cC]:/.test(resolve(path)),"Use non-system disk output and temporary directories");
-  }
-}
-scratchDir(dirname(out));
-mkdirSync(out, {recursive:true});
-scratchDir(out);
-const scratch=mkdtempSync(join(scratchDir(tmpdir()),"history-check-"));
-const root=join(scratch,"profile");
 const target=mode==="playback"?"24384_22399":"24384_22402";
 origin.search=new URLSearchParams({unit_refno:target,scope:"subtree",cursor:mode==="playback"?"5":"222",
   playback:"1",compare_a:"221",compare_b:"222",renderer});
-const context=await chromium.launchPersistentContext(root,{executablePath:chrome,headless:true,
-  viewport:{width:1440,height:900},args:["--disable-background-networking","--no-first-run","--disable-breakpad",
-    "--disk-cache-dir="+join(scratch,"cache"),"--crash-dumps-dir="+join(scratch,"crashes"),...(values.args||[])]}).catch(e=>{cleanupProfile(scratch);throw e;});
-const page=context.pages()[0]??await context.newPage();
-const errors=[],history=[],reads=[];
-let gpu=false;
-page.on("pageerror",e=>errors.push(String(e)));
-page.on("console",m=>{if(m.text().includes("BrowserWebGpu"))gpu=true;});
+const browser=await openHistoryBrowser(values);
+const {page,errors,state,hit:control,click,shot}=browser;
+const history=[],reads=[];
 page.on("response",res=>{
   const u=new URL(res.url());
   if(/\/(history-tree|history-manifest|attributes-at|attribute-diff|history\/geometry)$/.test(u.pathname)){
     reads.push([u.pathname,u.searchParams.get("sesno"),res.status()]);
   }
 });
-const state=()=>page.evaluate(()=>JSON.parse(document.querySelector("canvas")?.dataset.history||"null"));
-async function wait(predicate,limit=180000){
-  const start=Date.now();
-  while(Date.now()-start<limit){
-    const s=await state();
-    if(s&&predicate(s))return s;
-    if(s?.error||errors.length)throw Error(JSON.stringify({s,errors}));
-    await page.waitForTimeout(150);
-  }
-  throw Error("Timeout "+JSON.stringify(await state()));
-}
-const shot=async name=>page.screenshot({path:join(out,name+".png"),timeout:60000});
+const wait=(predicate,ms=180000)=>browser.wait(predicate,ms,mode==="recovery");
 // Reparenting can leave only a thin tube in one pane. Use the actual
 // rendered pixels so both picks exercise geometry rather than the background.
 async function geometryPixel(side) {
@@ -118,7 +52,6 @@ async function geometryPixel(side) {
     return [best.x,best.y];
   },{png:png.toString("base64"),bounds});
 }
-async function click(x,y){await page.mouse.click(x,y);await page.waitForTimeout(500);}
 try{
   await page.goto(origin.toString(),{waitUntil:"domcontentloaded",timeout:90000});
   const first=await wait(s=>s.confirm||s.displayed);
@@ -126,7 +59,7 @@ try{
   await wait(s=>s.displayed&&!s.loading,250000);
   await page.waitForTimeout(2500);
   await shot("loaded");
-  assert.equal(gpu,renderer==="webgpu","unexpected renderer fallback");
+  assert.equal(browser.gpu,renderer==="webgpu","unexpected renderer fallback");
   if(mode==="pair"){
     await control("savesTab");await control("compare");
     await wait(s=>s.split&&s.a===221&&s.b===222&&!s.loading);
@@ -182,10 +115,10 @@ try{
     }
     assert(new Set(history.map(s=>s.displayed)).size>=3);
   }
-  await page.keyboard.press("Escape");await page.waitForTimeout(2500);
+  await page.keyboard.press("Escape");await browser.exitHistory();
   assert.equal(await state(),null);assert.deepEqual(errors,[]);
   await shot("exit");console.log("PASS",mode,renderer,history.length);
 }finally{
-  writeFileSync(join(out,"history.json"),JSON.stringify({mode,renderer,gpu,history,reads,errors}));
-  try { await context.close(); } finally { cleanupProfile(scratch); }
+  try {writeFileSync(join(out,"history.json"),JSON.stringify({mode,renderer,gpu:browser.gpu,history,reads,errors}));}
+  finally {await browser.close();}
 }
