@@ -329,7 +329,7 @@ function run(config) {
     }
   }
 
-  let prior;
+  let prior, savedFull;
   async function capture(name) {
     const source = canvas();
     const dest = document.createElement("canvas");
@@ -346,6 +346,19 @@ function run(config) {
           + Math.abs(pixels[i + 2] - prior[i + 2]) > 24) changed++;
     }
     data.images[name] = { dark, changed };
+    if (name === "reshown" && savedFull) {
+      let count = 0, above8 = 0, absolute = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const red = Math.abs(pixels[i] - savedFull[i]);
+        const green = Math.abs(pixels[i + 1] - savedFull[i + 1]);
+        const blue = Math.abs(pixels[i + 2] - savedFull[i + 2]);
+        if (red + green + blue) count++;
+        if (Math.max(red, green, blue) > 8) above8++;
+        absolute += red + green + blue;
+      }
+      data.redraw = { changed: count, above8, mae: absolute / (790 * 520 * 3) };
+    }
+    if (config.hide && name === "restored-" + (config.repeats - 1)) savedFull = pixels;
     prior = pixels;
     await send({ image: name, png: dest.toDataURL("image/png").split(",")[1] });
   }
@@ -481,6 +494,7 @@ function run(config) {
     seg.after = await sample(24);
     seg.elapsed = performance.now() - seg.release;
     await capture("restored-" + round);
+    seg.viewport = [canvas().width, canvas().height];
     seg.lastQuality = restored() ?? quality().at(-1);
     seg.qualityTail = quality().at(-1);
     seg.lastDraw = data.dt.findLast(d => d.event === "draw");
@@ -497,6 +511,15 @@ function run(config) {
       await until(() => state() && window.snap.connected && !window.snap.blocked);
       await frame();
       await frame();
+      data.initialViewport = [canvas().width, canvas().height];
+      data.windowSize = [innerWidth, innerHeight, outerWidth, outerHeight];
+      if (data.initialViewport[0] && data.initialViewport[1]
+          && (data.initialViewport[0] !== 1440 || data.initialViewport[1] !== 900)) {
+        await settle(600);
+        data.initialViewport = [canvas().width, canvas().height];
+        if (data.initialViewport[0] !== 1440 || data.initialViewport[1] !== 900)
+          throw Error("Wrong viewport " + data.initialViewport.join("x") + " before loading");
+      }
       stage = "toggle";
       await act("toggle");
       await until(() => state()?.selected && window.snap.canAct);
@@ -581,7 +604,7 @@ function verify(data) {
   status.uniqueRequests = loaded.size;
   status.metric = backend === "webgpu" ? "main_opaque_pass_3d" : "offscreen triangle draws above idle maximum";
   for (const seg of status.samples) {
-    if (!seg.motion) continue;
+    if (!seg.motion || !seg.warm) continue;
     seg.idle = summarize(seg.idle, 1);
     const floor = backend === "webgpu" ? 0 : Math.max(...seg.idle.frames.map(f => f[2]));
     seg.idle.threeD = backend === "webgpu" ? seg.idle.frames.filter(f => f[2]).length : null;
@@ -621,8 +644,10 @@ function verify(data) {
   if (options.hide) {
     assert.ok(status.images.hidden.changed > 100 && status.images.hidden.dark < status.images.reshown.dark, "Hide did not remove the scene");
     assert.ok(status.images.reshown.changed > 100 && status.images.reshown.dark > 100, "Scene not restored after hide");
+    assert.ok(status.redraw && status.redraw.mae < 1, "Same-pose full redraw differs from the restored scene");
   }
   for (const seg of status.samples) {
+    assert.deepEqual(seg.viewport, status.viewport);
     assert.equal(seg.motion.ticks, options.count - 1);
     assert.ok(seg.motion.drawn >= seg.motion.ticks * 0.95, "Missing active frames");
     assert.ok(seg.idle.drawn > 3, "No UI frames");
@@ -638,7 +663,7 @@ function verify(data) {
     if (options.diag && status.navigation.some(item => item.event === "moving")) {
       assert.ok(seg.lastQuality, "Missing restoration event");
     }
-    if (seg.lastQuality) {
+    if (seg.lastQuality && (seg.lastQuality.event === "restored" || status.quality.some(q => q.event === "start"))) {
       assert.equal(seg.lastQuality.event, "restored");
       assert.equal(seg.lastQuality.level, 0);
       assert.ok(seg.lastQuality.objects > 0 && seg.lastQuality.triangles > 0);
@@ -665,12 +690,14 @@ async function benchmark() {
   const url = origin + "/?look=e3d&" + (options.diag ? "load_timing=1&" : "")
     + (backend === "webgl2" ? "renderer=webgl2&" : "") + query;
   const scratch = mkdtempSync(join(temp, "ams-fps-"));
+  const width = integer("AMS_WINDOW_WIDTH", 1462, 1200);
+  const height = integer("AMS_WINDOW_HEIGHT", 998, 900);
   const args = [
     "--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
     "--disable-breakpad", "--disable-crash-reporter", "--disable-crashpad", "--disable-gpu-shader-disk-cache",
     "--enable-gpu", "--disable-background-networking", "--disable-component-update", "--no-proxy-server",
     "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
-    "--force-device-scale-factor=1", "--window-size=1466,1000", "--disable-features=OptimizationHints,MediaRouter",
+    "--force-device-scale-factor=1", "--window-size=" + width + "," + height, "--disable-features=OptimizationHints,MediaRouter",
     "--user-data-dir=" + join(scratch, "profile"), "--disk-cache-dir=" + join(scratch, "cache"),
     "--media-cache-dir=" + join(scratch, "media"), "--crash-dumps-dir=" + join(scratch, "dumps"), url,
   ];

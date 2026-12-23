@@ -19,7 +19,7 @@
 
 脚本依赖 Node.js、支持硬件加速的 Chrome、Python 和 Pillow。原始工程数据和凭据均不入库。快照目录需要同名的 `ams-all.json`、`ams-all.manifest.json` 和 `assets/meshes/*.mesh`。清单包含项目身份、模型记录 SHA-256、每份网格的 SHA-256、字节数及实例数。使用现成的真实导出清单。脚本拒绝合成数据、摘要不一致和重复使用的输出目录。
 
-在 Windows 上按仓库测试规则预建独立非 C 盘临时目录，把 TEMP、TMP、TMPDIR 和各工具缓存指向经检查的目录。设置 `PLANT_UI_CHROME` 为 Chrome 可执行文件的绝对路径。用 `PLANT_UI_PKG` 分别指定原包和新版包，其他设置保持相同。默认画布为 1440 × 900，24 个预热输入帧后采集 166 个输入帧，舍弃第一个交界样本。每个结果目录保存 JSON 和 PNG。
+在 Windows 上按仓库测试规则预建独立非 C 盘临时目录，把 TEMP、TMP、TMPDIR 和各工具缓存指向经检查的目录。设置 `PLANT_UI_CHROME` 为 Chrome 可执行文件的绝对路径。用 `PLANT_UI_PKG` 分别指定原包和新版包，其他设置保持相同。脚本在装载工程前检查画布，并在每次恢复时复查。默认浏览器外窗为 1462 × 998，若标题栏或边框尺寸不同，按实际画布与目标的差值调整 AMS_WINDOW_WIDTH 和 AMS_WINDOW_HEIGHT。有效画布固定为 1440 × 900，24 个预热输入帧后采集 166 个输入帧，舍弃第一个交界样本。每个结果目录保存 JSON 和 PNG。
 
 ```powershell
 $env:AMS_REPEATS = "5"
@@ -31,6 +31,8 @@ $env:PLANT_UI_PKG = $newPackage
 node.exe scripts/ams-fps.mjs $snapshot ams-all $after webgpu
 python.exe -B scripts/compare-ams-fps.py $before $after --strict
 ```
+
+连续滚轮由 egui 按帧平滑，相同的输入序列在不同帧率下可能产生不同机位。用 AMS_HIDE=1 在最后一轮恢复后隐藏再显示，记录同一机位下完全重绘与恢复图的差异。redraw.changed 为差异像素数，redraw.above8 为任一通道差值大于 8 的像素数，redraw.mae 为 8 位 RGB 通道平均绝对差。该检查拒绝平均差大于等于 1 的画面，精确一致仍需 changed 等于 0。
 
 在同一快照和同一轨迹上分别设置 `AMS_NEAR=1`、`AMS_PAN=1`、`AMS_ZOOM=1`、`AMS_HOVER=1`、`AMS_HIDE=1` 验证近景、平移、边旋转边缩放、悬停后拖动、隐藏再显示。每次复测前重置其余选项。`AMS_MULTI=1` 依次循环旋转、平移和旋转加缩放。切换 WebGL2 时将最后一个参数换成 `webgl2`。无诊断对照用 `AMS_DIAG=0` 并显式指定 `AMS_WAIT_MS`，这时缺少分页就绪回执，不能用于严格对比。
 
