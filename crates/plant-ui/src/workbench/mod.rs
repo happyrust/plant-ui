@@ -85,7 +85,7 @@ fn dock_side_of(pane: Pane) -> Option<DockSide> {
         }
         // 虚拟孔洞与属性 / 房间同一格页签：都是「选中一条记录看详情」的右侧面板。
         Pane::Properties | Pane::Room | Pane::VirtualHoles => Some(DockSide::Right),
-        Pane::CommandLine | Pane::Logs | Pane::TaskQueue | Pane::Jobs | Pane::IncrementRecords => {
+        Pane::CommandLine | Pane::Logs | Pane::TaskQueue | Pane::Jobs | Pane::IncrementRecords | Pane::History => {
             Some(DockSide::Bottom)
         }
         Pane::View3d => None,
@@ -260,6 +260,7 @@ fn build_dock(
             Pane::Jobs,
             Pane::Logs,
             Pane::IncrementRecords,
+            Pane::History,
         ];
         if !split {
             tabs.push(Pane::CommandLine);
@@ -498,6 +499,7 @@ impl WorkbenchState {
                     Pane::Jobs,
                     Pane::Logs,
                     Pane::IncrementRecords,
+                    Pane::History,
                     Pane::CommandLine,
                 ] {
                     if let Some(path) = dock.find_tab(&pane) {

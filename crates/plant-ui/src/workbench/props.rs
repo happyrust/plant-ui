@@ -34,6 +34,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Ve
 }
 
 fn contents(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+    if let Some(id) = vm.selection.primary()
+        && ui.add_enabled(vm.access_point.read_face == crate::settings::ReadFaceKind::Service,
+            egui::Button::new(format!("{}  历史版本", ph::CLOCK)))
+            .on_disabled_hover_text("请在设置中切换到服务供数").clicked() {
+        cmds.push(Cmd::OpenHistory(id, false));
+    }
     let classic = super::current_layout(ui.ctx()).1;
     if vm.selection.len() > 1 || (classic && !vm.selection.is_empty()) {
         egui::Frame::new()

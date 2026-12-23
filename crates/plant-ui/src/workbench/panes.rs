@@ -39,6 +39,7 @@ pub enum Pane {
     TaskQueue,
     Jobs,
     IncrementRecords,
+    History,
 }
 
 impl Pane {
@@ -58,6 +59,7 @@ impl Pane {
             Pane::TaskQueue => (ph::LIST_CHECKS, "任务队列"),
             Pane::Jobs => (ph::STACK, "作业跟踪"),
             Pane::IncrementRecords => (ph::GIT_COMMIT, "增量记录"),
+            Pane::History => (ph::CLOCK, "版本管理"),
         }
     }
 }
@@ -271,6 +273,7 @@ impl TabViewer for Viewer<'_> {
                 self.vm.regen_busy,
                 self.cmds,
             ),
+            Pane::History => crate::history::entry(ui, self.vm, self.cmds),
             Pane::IncrementRecords => {
                 let rect = ui.available_rect_before_wrap();
                 crate::increment_records::show(

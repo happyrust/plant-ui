@@ -128,6 +128,13 @@ pub enum ReadFace {
 }
 
 impl ReadFace {
+    pub(crate) async fn history(&self, client: &crate::history_api::Client, query: crate::history_api::Query) -> anyhow::Result<crate::history_api::Reply> {
+        match self {
+            Self::Service(_) => client.run(query).await,
+            Self::Store(_) => anyhow::bail!("历史版本仅支持服务供数，请在设置中切换供数模式"),
+        }
+    }
+
     pub fn new(kind: ReadFaceKind) -> Self {
         match kind {
             ReadFaceKind::Service => Self::Service(ServiceReadFace),

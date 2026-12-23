@@ -19,6 +19,8 @@ mod focus_bounds;
 #[cfg(not(target_arch = "wasm32"))]
 mod gallery;
 mod http;
+mod history_api;
+mod history_host;
 mod load_timing;
 mod logs;
 mod mbd_api;
@@ -836,6 +838,7 @@ fn show_app(
     mut contexts: EguiContexts,
     mut app: bevy::prelude::Local<Option<App>>,
     mut view3d: bevy::prelude::ResMut<plant_ui_view3d::View3d>,
+    mut history_renderer: bevy::prelude::ResMut<plant_ui_view3d::history::Renderer>,
     tasks: bevy_wasm_tasks::Tasks,
     windows: bevy::prelude::Query<&Window, bevy::prelude::With<bevy::window::PrimaryWindow>>,
 ) -> bevy::prelude::Result {
@@ -990,6 +993,7 @@ fn show_app(
         stats: view3d.stats().cloned(),
     });
     app.vm.scene_empty = app.loaded_models.is_empty() && !view3d.has_model_bounds();
+    app.history.sync(&mut history_renderer, &app.bridge, ctx);
     let size = ctx.content_rect().size();
     egui::Area::new(egui::Id::unique("plant-workbench"))
         .fixed_pos(egui::Pos2::ZERO)
@@ -1794,6 +1798,7 @@ impl SpoolingModel {
 }
 
 struct App {
+    history: history_host::History,
     vm: WorkbenchVm,
     state: WorkbenchState,
     model_update: ModelUpdateVm,
@@ -3152,6 +3157,7 @@ impl App {
                 ..Default::default()
             },
             state: WorkbenchState::with_tools(tools),
+            history: history_host::History::new(),
             model_update: ModelUpdateVm::default(),
             model_update_state: ModelUpdateState::default(),
             rooms_overview: RoomBrowserVm::default(),
@@ -3354,6 +3360,7 @@ impl App {
             .or_else(|| self.bridge.evt.try_recv().ok())
         {
             match evt {
+                data::Evt::History(token, result) => self.history.receive(token, result, &self.bridge),
                 data::Evt::SceneTile(epoch, target, tile) => {
                     if epoch == self.model_scope_epoch
                         && self.model_scope_pending.contains(&target)
@@ -3376,6 +3383,12 @@ impl App {
                     }
                 }
                 data::Evt::Ready(Ok(info)) => {
+                    self.history.connected(history_api::Client {
+                        base: self.model_api_url.clone(),
+                        project: info.project.clone(),
+                        mdb: info.mdb.clone(),
+                        namespace: info.ns.clone(),
+                    }, self.read_face == settings::ReadFaceKind::Service && !sim::enabled(), &self.bridge);
                     // 供数模式跟着说一句：库供数是保留档，连上了也该看得出这次是哪条路。
                     let msg = format!(
                         "已连接 {}（{}），根层 {} 个 SITE · {}",
@@ -3480,6 +3493,7 @@ impl App {
                     dirty = true;
                 }
                 data::Evt::Ready(Err(e)) => {
+                    self.history.disconnect();
                     self.vm.data_source_ok = false;
                     if self.room_browser_state.open {
                         self.rooms_overview =
@@ -6544,6 +6558,16 @@ impl App {
                 Cmd::SetTubeTruncation(on) => self.set_tube_truncation(on),
                 Cmd::SetRoomViewOnlyRoom(on) => self.set_room_view_only_room(on),
                 Cmd::SetViewportStats(on) => self.set_viewport_stats(on),
+                Cmd::PlayHistory(refno) => {
+                    if self.read_face == settings::ReadFaceKind::Service {
+                        self.history.start_movie(plant_ui::history::Id(refno.0), self.tree.dbnum_of(refno), &self.bridge);
+                    }
+                }
+                Cmd::OpenHistory(refno, replay) => {
+                    if self.read_face == settings::ReadFaceKind::Service {
+                        self.history.launch(plant_ui::history::Id(refno.0), self.tree.dbnum_of(refno), replay, &self.bridge);
+                    }
+                }
                 Cmd::ViewNodeChanges(refno) => {
                     // 右键落点可能不是多选集里的主选中，按命令携带的参考号解析。
                     if let Some(node) = self.tree.increment_node(refno) {
@@ -14137,6 +14161,10 @@ impl App {
             self.finish_camera_move();
         }
         self.pump_events(ui.ctx());
+        if self.history.studio.is_some() {
+            self.history.ui(ui, &self.bridge);
+            return;
+        }
         self.vm.scene_loading =
             !self.model_scope_pending.is_empty() || !self.model_show_waiting.is_empty();
         if !self.settings_state.saved.follow_selection {

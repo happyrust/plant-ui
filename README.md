@@ -4,6 +4,8 @@
 
 数据来自两处：模型本体库（SurrealDB）与 gen-model 服务（增量更新、按需生成）。gen-model 在另一个仓（`D:\work\plant-code\old\gen-model`，包名 `aios-database`），本仓只当它的客户端。术语口径统一在 `CONTEXT.md`，实现决策在 `docs/adr/`，施工顺序在 `docs/plans/`。
 
+[版本管理与模型生长动画图解](docs/ui/model-history.md) · 从「版本管理」查看节点及子树的全部保存，按日期或保存点限定播放时间，或选择两个版本对比。
+
 ## 仓库结构
 
 | crate | 包名 | 是什么 |

@@ -29,6 +29,7 @@ pub mod style;
 pub mod task_queue;
 /// 三维视口的渲染统计（显卡 / 帧率 / 三角形 / 网格实例）：宿主量、绘制层画，这里是两边共用的形状与文字。
 pub mod viewport_stats;
+pub mod history;
 pub mod virtual_hole;
 pub mod vm;
 pub mod workbench;
@@ -599,6 +600,8 @@ pub struct ModelLineBatch {
 /// UI 发出的命令：独立应用直接执行，接进 Bevy 后转成 Event。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
+    OpenHistory(aios_core::RefU64, bool),
+    PlayHistory(aios_core::RefU64),
     SelectElement(aios_core::RefU64),
     /// 导航历史：后退 / 前进 / 跳到某一条。
     ///

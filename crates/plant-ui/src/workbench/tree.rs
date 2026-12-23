@@ -1081,6 +1081,11 @@ pub(super) fn element_menu(
         cmds.push(Cmd::ViewNodeChanges(refno));
         ui.close();
     }
+    if refno.is_valid() {
+        ui.menu_button(format!("{}  版本管理", ph::CLOCK), |ui| {
+            crate::history::version_menu(ui, vm, Some(refno), cmds);
+        });
+    }
     room_menu_section(ui, t, d, refno, rooms, live, cmds);
     // 尺寸标注（计划 B2）：与房间归属同组——都是「看这个元素的一份数据」。只对管道
     // 元素出现（`branch` 有值），其余元素连灰项都不摆：一个永远点不了的项只会让人

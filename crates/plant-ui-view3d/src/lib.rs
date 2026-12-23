@@ -47,6 +47,7 @@ use plant_ui::{
 };
 
 pub mod e3d_look;
+pub mod history;
 mod look_materials;
 mod scene_load;
 mod scene_preview;
@@ -210,6 +211,7 @@ impl Plugin for View3dPlugin {
                 4 * 1024 * 1024,
             ));
         }
+        history::install(app);
         app.init_resource::<ViewportResizeSync>()
             .init_resource::<WorldAxesEnabled>()
             .init_resource::<IndirectDrawing>()
