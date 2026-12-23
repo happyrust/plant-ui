@@ -383,7 +383,7 @@ impl App {
             if seen.insert(*target) {
                 out.push(*target);
             }
-            for model in self.model_scopes.get(target).into_iter().flatten() {
+            for model in self.tree.eyes.scopes.get(target).into_iter().flatten() {
                 if seen.insert(*model) {
                     out.push(*model);
                 }
@@ -397,9 +397,9 @@ impl App {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for candidate in scope_roots.iter().chain(all_refnos.iter()) {
-            let active = self.model_scopes.contains_key(candidate)
+            let active = self.tree.eyes.scopes.contains_key(candidate)
                 || self.loaded_models.contains(candidate)
-                || self.model_scope_pending.contains(candidate);
+                || self.tree.eyes.querying.contains(candidate);
             if active && seen.insert(*candidate) {
                 out.push(*candidate);
             }
@@ -410,7 +410,7 @@ impl App {
     /// 显示方向按顶层构件根（`scope_roots`）发 `set_model_visible`，并登记只读门禁（ADR-0030：不触发自动生成）。
     fn pbs_show_targets(&mut self, scope_roots: Vec<RefU64>) {
         for target in &scope_roots {
-            if !self.model_scopes.contains_key(target) {
+            if !self.tree.eyes.scopes.contains_key(target) {
                 self.pbs.readonly_targets.insert(*target);
             }
         }
@@ -528,7 +528,7 @@ impl App {
         };
         if targets
             .iter()
-            .any(|target| self.model_scope_pending.contains(target))
+            .any(|target| self.tree.eyes.querying.contains(target))
         {
             return;
         }
@@ -912,17 +912,17 @@ impl App {
             PbsRootsStatus::Failed(reason) => PbsTreeVm::Failed(reason),
             PbsRootsStatus::Ready => {
                 let tree = &self.tree;
-                let scopes = &self.model_scopes;
-                let scope_pending = &self.model_scope_pending;
+                let scopes = &self.tree.eyes.scopes;
+                let scope_pending = &self.tree.eyes.querying;
                 let eye = |refno: RefU64| {
                     let visibility = tree.visibility_for(refno, scopes);
-                    let pending = tree.pending_direction.get(&refno).copied();
-                    let empty_geometry = tree.visibility_unavailable.contains(&refno)
+                    let pending = tree.eyes.pending_direction.get(&refno).copied();
+                    let empty_geometry = tree.eyes.unavailable.contains(&refno)
                         && !scopes.contains_key(&refno)
                         && !scope_pending.contains(&refno);
                     let has_hidden = scopes.get(&refno).is_some_and(|models| {
                         models.iter().any(|model| {
-                            tree.visibility
+                            tree.eyes.actual
                                 .get(model)
                                 .is_some_and(|state| !state.nothing_rendered() && !state.visible)
                         })
