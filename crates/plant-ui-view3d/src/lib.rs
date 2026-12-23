@@ -2877,9 +2877,6 @@ fn load_models(
             let tube_record = model.generic.eq_ignore_ascii_case("TUBI");
             let straight_component = room_clip::is_straight_component(&model.generic);
             let mut root = scene.spawn((model.world_trans, visibility, ModelRoot { refno, owner }));
-            if candidate {
-                root.insert(occlusion::Occluder);
-            }
             // 带身份的直段根挂上身份：房间树的逐段眼睛按它点名（ADR-0033 阶段四）。
             if let Some(segment) = tube {
                 root.insert(TubeSegmentRoot(segment));
@@ -2969,6 +2966,9 @@ fn load_models(
                             },
                             pick.clone(),
                         ));
+                        if candidate {
+                            mesh_entity.insert(occlusion::Occluder);
+                        }
                         if record_visibility {
                             candidates.push((mesh_entity.id(), original_id));
                         }

@@ -142,6 +142,10 @@ pub(super) struct Page {
 }
 
 impl Page {
+    pub(super) fn occlusion_rows(&self) -> (&[Entity], &[u8], usize) {
+        (&self.sources, &self.active, self.triangles)
+    }
+
     // 统计与着色器共用当前掩码。只展开本帧确实由该页绘制的来源。
     pub(super) fn visible_sources(&self) -> impl Iterator<Item = Entity> + '_ {
         self.sources

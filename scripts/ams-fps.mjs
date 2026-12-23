@@ -64,6 +64,8 @@ const options = {
   near: env.AMS_NEAR === "1",
   hover: env.AMS_HOVER === "1",
   multi: env.AMS_MULTI === "1",
+  orbitRadius: integer("AMS_ORBIT_RADIUS", 102, 1),
+  wheelAmount: integer("AMS_WHEEL_AMOUNT", 455, 1),
   waitMs: integer("AMS_WAIT_MS", 0, 0),
   hide: env.AMS_HIDE === "1",
   profile: env.AMS_PROFILE === "1",
@@ -241,7 +243,8 @@ function observe() {
     quiet: 0, draws: 0, record: false,
   };
   const tick = () => {
-    if (a.record) a.frames.push([performance.now(), a.n, a.main, a.pre, a.submits]);
+    if (a.record) a.frames.push([performance.now(), a.n, a.main, a.pre, a.submits,
+      window.__plantGpuProbe?.sequence ?? 0, window.__plantGpuMs ?? null, window.__plantAuto ?? null]);
     if (a.main) a.draws++;
     a.quiet = a.main ? 0 : a.quiet + 1;
     a.n = a.main = a.pre = a.submits = 0;
@@ -276,6 +279,8 @@ function observe() {
     if (watch.has(device)) return;
     watch.add(device);
     window.amsQueue = device.queue;
+    a.gpuFeatures = Array.from(device.features);
+    a.storageSlots = device.limits.maxStorageBuffersPerShaderStage;
     const info = device.adapterInfo;
     a.adapter = info && { vendor: info.vendor, architecture: info.architecture,
       device: info.device, fallback: info.isFallbackAdapter };
@@ -308,7 +313,7 @@ function observe() {
 function run(config) {
   const a = window.ams;
   const data = {
-    navigation: [], loads: [], quality: [], dt: [], frame: [], samples: [],
+    navigation: [], occlusion: [], loads: [], quality: [], dt: [], frame: [], samples: [],
     errors: a.errors, warnings: [], browser: navigator.userAgent, images: {}, cpu: [],
   };
   const send = value => fetch("/" + config.token, { method: "POST", body: JSON.stringify(value) });
@@ -362,9 +367,9 @@ function run(config) {
     prior = pixels;
     await send({ image: name, png: dest.toDataURL("image/png").split(",")[1] });
   }
-  const series = { navigation: "navigation", load: "loads", batch: "dt", quality: "quality", frame: "frame" };
+  const series = { occlusion: "occlusion", navigation: "navigation", load: "loads", batch: "dt", quality: "quality", frame: "frame" };
   function monitor(text) {
-    const match = text.match(/\[plant-(load|batch|frame|quality|navigation)\]\s*(\{.*\})/);
+    const match = text.match(/\[plant-(load|batch|frame|quality|navigation|occlusion)\]\s*(\{.*\})/);
     if (match) {
       try {
         data[series[match[1]]].push({ ...JSON.parse(match[2]), t: performance.now() });
@@ -423,8 +428,8 @@ function run(config) {
     for (let j = 1; j <= n; j++) {
       if (offset !== undefined) {
         const i = offset + j;
-        const x = 720 + Math.round(102 * Math.sin(i * Math.PI / 48));
-        const y = 495 + Math.round(30 * Math.sin(i * Math.PI / 24));
+        const x = 720 + Math.round(config.orbitRadius * Math.sin(i * Math.PI / 48));
+        const y = 495 + Math.round(Math.min(30, config.orbitRadius) * Math.sin(i * Math.PI / 24));
         input("move", x, y, buttons, -1);
         if (config.steps) wheel(Math.floor((i - 1) / 12) % 2 ? 22 : -22);
       }
@@ -450,6 +455,10 @@ function run(config) {
       gesture: config.pan ? "pan" : config.steps ? "orbit-wheel" : "orbit" };
     data.samples.push(seg);
     stage = "idle";
+    if (config.backend === "webgpu") {
+      await delay(700);
+      await until(() => a.quiet >= 24, config.timeout);
+    }
     seg.idle = await sample(52);
     stage = "begin";
     seg.start = performance.now();
@@ -549,7 +558,7 @@ function run(config) {
         const draws = a.draws;
         input("move", 720, 495, 0, -1);
         await frame();
-        wheel(-455);
+        wheel(-config.wheelAmount);
         await until(() => a.draws > draws);
         await settle(2800);
         input("move", 500, 112, 0, -1);
@@ -595,6 +604,12 @@ function summarize(frames, index, floor = 0) {
   };
 }
 
+function percentile(frames, floor, fraction) {
+  const seq = frames.filter(f => f[2] > floor);
+  const gaps = seq.slice(1).map((f, i) => f[0] - seq[i][0]).sort((a, b) => a - b);
+  return gaps[Math.ceil(gaps.length * fraction) - 1] ?? null;
+}
+
 function verify(data) {
   status.errors.push(...data.errors);
   status.warnings.push(...data.warnings);
@@ -610,6 +625,14 @@ function verify(data) {
     seg.idle.threeD = backend === "webgpu" ? seg.idle.frames.filter(f => f[2]).length : null;
     seg.motion = summarize(seg.motion, 2, floor);
     seg.motion.drawFloor = floor;
+    const gpu = new Map();
+    for (const frame of seg.motion.frames) {
+      if (frame[5] && frame[6] > 0) gpu.set(frame[5], frame[6]);
+    }
+    const times = [...gpu.values()].sort((a, b) => a - b);
+    seg.gpuSamples = times.length;
+    seg.gpuMedianMs = times.length ? times[Math.floor(times.length / 2)] : null;
+    seg.motion.p99 = percentile(seg.motion.frames, floor, 0.99);
     const first = seg.warm.find(f => f[2] > floor);
     seg.firstMotionMs = first ? first[0] - seg.pressed : null;
     seg.pointerToMotionMs = first ? first[0] - seg.start : null;
@@ -649,7 +672,7 @@ function verify(data) {
   for (const seg of status.samples) {
     assert.deepEqual(seg.viewport, status.viewport);
     assert.equal(seg.motion.ticks, options.count - 1);
-    assert.ok(seg.motion.drawn >= seg.motion.ticks * 0.95, "Missing active frames");
+    assert.equal(seg.motion.drawn, seg.motion.ticks, "Missing active frames");
     assert.ok(seg.idle.drawn > 3, "No UI frames");
     if (backend === "webgpu") {
       assert.equal(seg.idle.threeD, 0, "3D passes during idle");
@@ -667,7 +690,8 @@ function verify(data) {
       assert.equal(seg.lastQuality.event, "restored");
       assert.equal(seg.lastQuality.level, 0);
       assert.ok(seg.lastQuality.objects > 0 && seg.lastQuality.triangles > 0);
-      if (!options.multi && !options.near && !options.pan && !options.steps && options.count === 166 && options.warm === 24) {
+      if (!options.multi && !options.near && !options.pan && !options.steps
+          && options.count === 166 && options.warm === 24 && options.orbitRadius === 102) {
         assert.equal(seg.lastQuality.objects, summary.instances);
         assert.equal(seg.lastQuality.triangles, summary.triangles);
       }
@@ -731,7 +755,7 @@ async function benchmark() {
     checkedDirectory(scratch);
     assert.equal(dirname(scratch), temp);
     checkTree(scratch);
-    rmSync(scratch, { recursive: true, maxRetries: 12, retryDelay: 100 });
+    rmSync(scratch, { recursive: true, maxRetries: 20, retryDelay: 150 });
   }
 }
 
