@@ -253,6 +253,44 @@ fn inline_history_keeps_transport_inside_scene_and_filters_out_of_playback() {
 }
 
 #[test]
+fn history_panels_do_not_grow_to_match_long_text_and_can_be_collapsed() {
+    let ctx = egui::Context::default();
+    let mut s = Studio::default();
+    s.input = "24384_22402".into();
+    s.pos.root = s.input.clone();
+    s.tree_input = "A very long model reference ".repeat(20);
+    s.tab = Tab::Changes;
+    let draw = |s: &mut Studio| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600., 848.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show(ui, s);
+            },
+        );
+        output.textures_delta.clear();
+    };
+    for _ in 0..5 {
+        draw(&mut s);
+    }
+    let [left, _, width, _] = s.inline.bounds["viewport"];
+    assert!((left - 254.).abs() <= 3., "left {left}");
+    assert!((width - 974.).abs() <= 5., "width {width}");
+    let [x, _, w, h] = s.inline.bounds["transport"];
+    assert!((x - left - 20.).abs() <= 1. && (w - width + 40.).abs() <= 1.);
+    assert_eq!(h, 145.);
+    s.inline.panel_closed = true;
+    draw(&mut s);
+    assert!(s.inline.bounds["viewport"][2] > width + 360.);
+    assert!(s.inline.bounds.contains_key("track"));
+}
+
+#[test]
 fn scrub_release_wins_over_an_intermediate_frame_swap() {
     use egui::{Event, Modifiers, PointerButton, Pos2};
     let ctx = egui::Context::default();
@@ -372,4 +410,62 @@ fn geometry_reuse_does_not_reuse_the_attribute_session() {
     assert_eq!(scene.diff[&Id(7)], Difference::Same);
     assert_eq!(scene.frame(Side::A).pin_for(Id(7)).unwrap().sesno, 10);
     assert_eq!(scene.frame(Side::B).pin_for(Id(7)).unwrap().sesno, 15);
+}
+
+#[test]
+fn range_picker_has_two_endpoints_and_stays_inside_the_scene() {
+    for width in [390., 1000., 1600.] {
+        let ctx = egui::Context::default();
+        let mut s = Studio::default();
+        s.timeline = Some(Arc::new(Timeline {
+            root: Id(1),
+            noun: "SITE".into(),
+            db: 8000,
+            unit: None,
+            scope: Scope::Subtree,
+            warnings: vec![],
+            saves: [1, 3, 5, 6, 10]
+                .into_iter()
+                .map(|sesno| Save {
+                    sesno,
+                    ..Default::default()
+                })
+                .collect(),
+        }));
+        s.range_picker = Some(RangePicker::new(
+            s.timeline.as_deref().unwrap(),
+            Some((3, 6)),
+        ));
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 675.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show(ui, &mut s);
+                },
+            );
+            output.textures_delta.clear();
+        }
+        let rect = |key: &str| {
+            let [x, y, w, h] = s.inline.bounds[key];
+            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+        };
+        assert!(rect("viewport").contains_rect(rect("popover")));
+        assert!(rect("popover").contains_rect(rect("applyRange")));
+        assert!(!rect("firstSave").intersects(rect("lastSave")));
+        assert!(rect("rangeStart").width() > 200.);
+        assert_eq!(
+            s.range_picker
+                .as_ref()
+                .unwrap()
+                .resolve(s.timeline.as_deref().unwrap())
+                .unwrap(),
+            (3, 6)
+        );
+    }
 }

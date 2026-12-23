@@ -6,7 +6,7 @@ use egui::{Align2, Rect, TextStyle, pos2};
 use egui_phosphor::regular as ph;
 
 pub(super) fn color(ui: &Ui, kind: &str) -> Color32 {
-    let t = Tokens::of(ui.visuals().dark_mode).workbench();
+    let t = super::visual::theme(ui);
     match kind {
         "deleted" | "left" | "tombstone" => t.danger,
         "entered" | "added" | "created" => t.success,
@@ -48,7 +48,7 @@ fn button(
     enabled: bool,
 ) -> bool {
     let d = s.inline.density.unwrap_or(Density::Standard);
-    let t = Tokens::of(ui.visuals().dark_mode).workbench();
+    let t = super::visual::theme(ui);
     let primary = key == "play";
     let size = if primary { 30. } else { 25. };
     let icon = RichText::new(icon)
@@ -148,7 +148,7 @@ pub(super) fn shortcuts(ui: &mut Ui, s: &mut Studio, actions: &mut Vec<Action>) 
 }
 
 fn scrub(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
-    let t = Tokens::of(ui.visuals().dark_mode).workbench();
+    let t = super::visual::theme(ui);
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 35.));
     let resp = ui.interact(
         rect,
@@ -173,9 +173,9 @@ fn scrub(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
         .cursor
         .and_then(|v| saves.binary_search_by_key(&v, |row| row.sesno).ok());
     let painter = ui.painter();
-    painter.hline(r.x_range(), y, Stroke::new(2., t.border_strong));
+    painter.hline(r.x_range(), y, Stroke::new(3., t.border));
     if let Some(i) = current {
-        painter.hline(r.left()..=at(i), y, Stroke::new(2., t.accent));
+        painter.hline(r.left()..=at(i), y, Stroke::new(3., t.accent));
     }
     let stride = ((n as f32 * 8. / r.width().max(1.)).ceil() as usize).max(1);
     for i in (0..n).step_by(stride).chain([n - 1]) {
@@ -197,7 +197,8 @@ fn scrub(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
         );
     }
     if let Some(i) = current {
-        painter.circle(pos2(at(i), y), 6., t.accent, Stroke::new(2., t.bg_panel));
+        painter.circle_filled(pos2(at(i), y), 11., t.accent.linear_multiply(0.16));
+        painter.circle(pos2(at(i), y), 6.5, t.accent, Stroke::new(2., t.bg_panel));
     }
     if let Some(i) = s
         .target
@@ -206,13 +207,26 @@ fn scrub(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
     {
         painter.circle_stroke(pos2(at(i), y), 5., Stroke::new(1.5, t.warn));
     }
-    let divisions = ((r.width() / 145.) as usize)
+    let divisions = ((r.width() / 126.) as usize)
         .clamp(1, 6)
         .min(n.saturating_sub(1));
-    let mut last_x = f32::NEG_INFINITY;
+    let mut labels = vec![0, n - 1];
+    if let Some(i) = current
+        && at(i) - at(0) > 62.
+        && at(n - 1) - at(i) > 62.
+    {
+        labels.push(i);
+    }
+    for step in 1..divisions {
+        let i = step * (n - 1) / divisions;
+        if labels.iter().all(|j| (at(*j) - at(i)).abs() > 78.) {
+            labels.push(i);
+        }
+    }
+    labels.sort_unstable();
+    labels.dedup();
     let mut last_day = String::new();
-    for step in 0..=divisions {
-        let i = step * (n - 1) / divisions.max(1);
+    for i in labels {
         let align = if i == n - 1 {
             Align2::RIGHT_TOP
         } else if i == 0 {
@@ -221,29 +235,31 @@ fn scrub(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
             Align2::CENTER_TOP
         };
         let stamp = short_time(saves[i].session_time.as_deref());
-        if i != n - 1 && (at(i) - last_x < 116. || at(n - 1) - at(i) < 116.) {
-            continue;
-        }
-        let day = stamp.get(0..10).unwrap_or("");
+        let day = stamp.get(..10).unwrap_or("");
         let title = if day.is_empty() {
             format!("#{}", saves[i].sesno)
         } else if day == last_day {
-            stamp.get(11..19).unwrap_or(day).to_owned()
+            stamp.get(11..16).unwrap_or(day).to_owned()
         } else {
-            day.to_owned()
+            day.get(5..).unwrap_or(day).replace('-', "/")
         };
         last_day = day.to_owned();
-        last_x = at(i);
         painter.text(
-            pos2(at(i), y + 8.),
+            pos2(at(i), y + 12.),
             align,
             title,
-            TextStyle::Small.resolve(ui.style()),
-            t.text_secondary,
+            if current == Some(i) {
+                Font::meta_strong(super::visual::density(s))
+            } else {
+                TextStyle::Small.resolve(ui.style())
+            },
+            if current == Some(i) {
+                t.accent
+            } else {
+                t.text_secondary
+            },
         );
     }
-    // Keep capture through redraws. A fast drag may deliver a move and release in
-    // the same egui pass, before the next frame's Response has seen a drag.
     let (press, down, latest, origin) = ui.input(|i| {
         let ptr = &i.pointer;
         (
@@ -294,181 +310,396 @@ fn scrub(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
 }
 
 fn transport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool) {
+    use super::visual::*;
     use egui::Key::{ArrowLeft, ArrowRight, End, Home, Space};
+    let t = theme(ui);
+    let d = density(s);
     let width = ui.available_width();
+    let wide = width >= 690. && ui.available_height() >= 124.;
     let n = s.saves().len();
     let idx = s
         .pos
         .cursor
-        .and_then(|v| s.saves().binary_search_by_key(&v, |row| row.sesno).ok())
-        .map_or(0, |i| i + 1);
-    let info = s.pos.cursor.map_or_else(
-        || format!("{}  ·  等待首帧", badge(s)),
-        |v| {
-            let save = s.saves().get(idx.wrapping_sub(1));
-            let time = save
-                .map(|r| short_time(r.session_time.as_deref()))
-                .unwrap_or_default();
-            if width < 510. {
-                format!("{}   #{v}", badge(s))
-            } else {
-                format!(
-                    "{}   #{v}    {time} UTC    {}",
-                    badge(s),
-                    save.map_or("", |r| r.comment.as_str())
-                )
-            }
-        },
-    );
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.;
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if button(ui, s, "close", ph::X, "退出历史回放  Esc", false, true) {
-                out.push(Action::Close);
-            }
-            if button(
-                ui,
-                s,
-                "more",
-                ph::DOTS_THREE,
-                "回放选项与版本查询",
-                s.inline.more,
-                true,
-            ) {
-                s.inline.more = !s.inline.more;
-                s.range_picker = None;
-                out.push(Action::Stop);
-            }
-            range_picker::button(ui, s, out);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(&info).strong()).truncate())
-                    .on_hover_text(info);
-            });
-        });
-    });
-    scrub(ui, s, out);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().button_padding = vec2(3., 2.);
-        ui.spacing_mut().item_spacing.x = if width < 430. { 1. } else { 5. };
-        for (key, name, icon, hint) in [
-            (Home, "first", ph::SKIP_BACK, "首帧  Home"),
-            (ArrowLeft, "prev", ph::CARET_LEFT, "上一帧  ←"),
-            (
-                Space,
-                "play",
-                if s.playing { ph::PAUSE } else { ph::PLAY },
-                if s.playing {
-                    "暂停  空格"
-                } else {
-                    "播放  空格"
-                },
-            ),
-            (ArrowRight, "next", ph::CARET_RIGHT, "下一帧  →"),
-            (End, "last", ph::SKIP_FORWARD, "末帧  End"),
-        ] {
-            let act = go(s, key);
-            if button(
-                ui,
-                s,
-                name,
-                icon,
-                hint,
-                false,
-                act.is_some() && s.confirm.is_none(),
-            ) && let Some(a) = act
-            {
-                out.push(a);
-            }
+        .and_then(|at| s.saves().binary_search_by_key(&at, |v| v.sesno).ok());
+    ui.spacing_mut().item_spacing = vec2(4., 0.);
+    let header = row(ui, if wide { 34. } else { 30. });
+    let close = slot(header, width - 29., 1., 28., 28.);
+    if tool(ui, s, close, "close", ph::X, "退出回放  Esc", false) {
+        out.push(Action::Close);
+    }
+    let more = slot(header, width - 58., 1., 26., 28.);
+    if tool(
+        ui,
+        s,
+        more,
+        "more",
+        ph::DOTS_THREE,
+        "回放选项",
+        s.inline.more,
+    ) {
+        s.inline.more = !s.inline.more;
+        s.range_picker = None;
+        out.push(Action::Stop);
+    }
+    let span = if width >= 830. {
+        226.
+    } else if wide {
+        196.
+    } else {
+        91.
+    };
+    let picker = slot(header, width - span - 65., 1., span, 28.);
+    let dates = s.saves().first().zip(s.saves().last()).map(|(a, b)| {
+        let first = short_time(a.session_time.as_deref());
+        let last = short_time(b.session_time.as_deref());
+        if let (Some(a), Some(b)) = (first.get(5..10), last.get(5..10)) {
+            format!("{} – {}", a.replace('-', "/"), b.replace('-', "/"))
+        } else {
+            format!("#{} – #{}", a.sesno, b.sesno)
         }
-        ui.strong(format!("{idx}/{n}"));
-        let speed = egui::ComboBox::from_id_salt("clock-speed")
-            .width(48.)
-            .selected_text(SPEED_NAMES[s.pos.speed])
-            .show_ui(ui, |ui| {
-                for i in [3, 0, 1, 2, 4] {
-                    let r = ui.selectable_value(&mut s.pos.speed, i, SPEED_NAMES[i]);
-                    s.inline.mark(format!("speed-{i}"), r.rect);
-                }
-            });
-        s.inline.mark("speed", speed.response.rect);
-        if width > 365.
-            && button(
+    });
+    let range = hit(ui, picker, "timeline-range").on_hover_text("按日期或保存点选择范围，包含两端");
+    s.inline.mark("range", picker);
+    ui.painter().rect(
+        picker,
+        5.,
+        if range.hovered() || s.range_picker.is_some() {
+            t.accent_bg
+        } else {
+            t.bg_header
+        },
+        Stroke::new(1., t.border),
+        egui::StrokeKind::Inside,
+    );
+    icon(
+        ui,
+        slot(picker, 5., 0., 22., 28.),
+        ph::CALENDAR_BLANK,
+        d,
+        t.text_secondary,
+    );
+    text(
+        ui,
+        slot(picker, 28., 0., span - 32., 28.),
+        Align2::LEFT_CENTER,
+        "时间范围",
+        Font::strong(d),
+        t.text_secondary,
+    );
+    if wide {
+        text(
+            ui,
+            slot(picker, 86., 0., span - 109., 28.),
+            Align2::CENTER_CENTER,
+            dates.as_deref().unwrap_or("全部"),
+            Font::strong(d),
+            t.text_primary,
+        );
+        icon(
+            ui,
+            slot(picker, span - 23., 0., 20., 28.),
+            ph::CARET_DOWN,
+            d,
+            t.text_secondary,
+        );
+    }
+    if range.clicked() {
+        range_picker::toggle(s, out);
+    }
+    let status = slot(
+        header,
+        1.,
+        3.,
+        if s.presentation.intro { 96. } else { 76. },
+        24.,
+    );
+    ui.painter().rect_filled(status, 5., t.accent_bg);
+    icon(
+        ui,
+        slot(status, 3., 0., 18., 24.),
+        ph::CLOCK_COUNTER_CLOCKWISE,
+        d,
+        t.accent,
+    );
+    text(
+        ui,
+        slot(status, 22., 0., status.width() - 23., 24.),
+        Align2::LEFT_CENTER,
+        badge(s),
+        Font::strong(d),
+        t.accent,
+    );
+    let mut x = status.width() + 11.;
+    if let Some(at) = s.pos.cursor {
+        let save = idx.and_then(|i| s.saves().get(i));
+        if width >= 556. {
+            let stamp = save
+                .map(|v| short_time(v.session_time.as_deref()))
+                .unwrap_or_default();
+            text(
                 ui,
-                s,
-                "loop",
-                ph::REPEAT,
-                "循环播放",
-                s.presentation.looped,
-                true,
-            )
+                slot(header, x, 0., 144., 30.),
+                Align2::LEFT_CENTER,
+                stamp.get(..16).unwrap_or(&stamp),
+                Font::title(d),
+                t.text_primary,
+            );
+            x += 150.;
+            ui.painter().vline(
+                header.left() + x,
+                header.top() + 7.0..=header.top() + 23.,
+                Stroke::new(1., t.border),
+            );
+            x += 11.;
+        }
+        text(
+            ui,
+            slot(
+                header,
+                x,
+                0.,
+                (picker.left() - header.left() - x).min(66.),
+                30.,
+            ),
+            Align2::LEFT_CENTER,
+            format!("#{at}"),
+            Font::title(d),
+            t.accent,
+        );
+        x += 63.;
+        let comment = save.map_or("", |s| s.comment.trim());
+        text(
+            ui,
+            slot(header, x, 0., picker.left() - header.left() - x - 6., 30.),
+            Align2::LEFT_CENTER,
+            comment,
+            Font::strong(d),
+            t.text_secondary,
+        );
+    } else {
+        text(
+            ui,
+            slot(header, x, 0., picker.left() - header.left() - x - 6., 30.),
+            Align2::LEFT_CENTER,
+            "等待首帧",
+            Font::strong(d),
+            t.text_secondary,
+        );
+    }
+    if wide {
+        ui.add_space(5.);
+    }
+    scrub(ui, s, out);
+    if wide {
+        ui.add_space(13.);
+    } else {
+        ui.add_space(2.);
+    }
+    let controls = row(ui, if wide { 44. } else { 34. });
+    ui.painter().hline(
+        controls.x_range(),
+        controls.top(),
+        Stroke::new(1., t.border),
+    );
+    let height = controls.height();
+    let mut x = 0.;
+    for (key, name, glyph, hint) in [
+        (Home, "first", ph::SKIP_BACK, "首帧  Home"),
+        (ArrowLeft, "prev", ph::CARET_LEFT, "上一帧  ←"),
+        (
+            Space,
+            "play",
+            if s.playing { ph::PAUSE } else { ph::PLAY },
+            if s.playing {
+                "暂停  空格"
+            } else {
+                "播放  空格"
+            },
+        ),
+        (ArrowRight, "next", ph::CARET_RIGHT, "下一帧  →"),
+        (End, "last", ph::SKIP_FORWARD, "末帧  End"),
+    ] {
+        let primary = key == Space;
+        let size = match (wide, primary) {
+            (true, true) => 36.,
+            (true, false) => 29.,
+            (false, true) => 30.,
+            _ => 23.,
+        };
+        let r = slot(controls, x, (height - size) * 0.5, size, size);
+        let action = go(s, key).filter(|_| s.confirm.is_none());
+        let response = hit(ui, r, name).on_hover_text(hint);
+        s.inline.mark(name, r);
+        if primary {
+            ui.painter().circle_filled(
+                r.center(),
+                size * 0.5,
+                if action.is_none() {
+                    t.border_strong
+                } else if response.hovered() {
+                    t.accent_strong
+                } else {
+                    t.accent
+                },
+            );
+        } else if response.hovered() && action.is_some() {
+            ui.painter().rect_filled(r, 5., t.bg_hover);
+        }
+        let ink = if primary {
+            t.accent_ink
+        } else if action.is_some() {
+            t.text_primary
+        } else {
+            t.text_muted
+        };
+        ui.painter().text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            Font::icon(d, if primary { 20. } else { 17. }),
+            ink,
+        );
+        if response.clicked()
+            && let Some(action) = action
         {
+            out.push(action);
+        }
+        x += size + if wide { 8. } else { 1. };
+    }
+    let counter = if wide {
+        if n > 99 { 120. } else { 94. }
+    } else if n > 99 {
+        68.
+    } else {
+        48.
+    };
+    if wide {
+        ui.painter().vline(
+            controls.left() + x,
+            controls.top() + 11.0..=controls.bottom() - 11.,
+            Stroke::new(1., t.border),
+        );
+        x += 8.;
+    }
+    let ordinal = idx.map_or(0, |v| v + 1);
+    text(
+        ui,
+        slot(controls, x, 0., counter, height),
+        Align2::CENTER_CENTER,
+        if wide {
+            format!("{ordinal} / {n}  帧")
+        } else {
+            format!("{ordinal}/{n}")
+        },
+        if wide {
+            Font::title(d)
+        } else {
+            Font::strong(d)
+        },
+        t.text_primary,
+    );
+    x += counter + if wide { 14. } else { 2. };
+    let speed_w = if wide { 66. } else { 47. };
+    let mut speed_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(slot(controls, x, (height - 30.) * 0.5, speed_w, 30.))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    speed_ui.spacing_mut().button_padding = vec2(4., 5.);
+    speed_ui.visuals_mut().widgets.inactive.weak_bg_fill = t.bg_header;
+    let speed = egui::ComboBox::from_id_salt("clock-speed")
+        .width(speed_w)
+        .selected_text(SPEED_NAMES[s.pos.speed])
+        .show_ui(&mut speed_ui, |ui| {
+            for i in [3, 0, 1, 2, 4] {
+                let r = ui.selectable_value(&mut s.pos.speed, i, SPEED_NAMES[i]);
+                s.inline.mark(format!("speed-{i}"), r.rect);
+            }
+        });
+    s.inline.mark("speed", speed.response.rect);
+    x += speed_w + 5.;
+    if width - x > 90. {
+        if tool(
+            ui,
+            s,
+            slot(controls, x, (height - 28.) * 0.5, 28., 28.),
+            "loop",
+            ph::REPEAT,
+            "循环播放",
+            s.presentation.looped,
+        ) {
             s.presentation.looped = !s.presentation.looped;
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if button(
-                ui,
-                s,
-                "panel",
-                ph::SIDEBAR_SIMPLE,
-                "展开或收起版本历史",
-                !narrow && !s.inline.panel_closed,
-                true,
-            ) {
-                super::inline::toggle(s, narrow, Side::B);
-            }
-            if width > 350.
-                && button(
-                    ui,
-                    s,
-                    "records",
-                    ph::LIST,
-                    "全部保存记录",
-                    s.tab == Tab::Saves,
-                    true,
-                )
-            {
-                s.tab = Tab::Saves;
-                s.inline.scroll_save = true;
-                s.inline.panel_closed = false;
-                if narrow {
-                    s.inline.drawer = Some(Side::B);
+        x += 31.;
+    }
+    let mut end = width;
+    for (key, glyph, title, active) in [
+        (
+            "panel",
+            ph::SIDEBAR_SIMPLE,
+            if narrow || s.inline.panel_closed || s.presentation.full {
+                "展开面板"
+            } else {
+                "收起面板"
+            },
+            false,
+        ),
+        ("records", ph::LIST, "保存记录", s.tab == Tab::Saves),
+        (
+            "highlight",
+            ph::CROSSHAIR_SIMPLE,
+            "高亮变化",
+            !s.view.hide_changes,
+        ),
+        ("full", ph::CORNERS_OUT, "专注播放", s.presentation.full),
+    ] {
+        let span = if wide && key != "full" && width - x > 315. {
+            94.
+        } else {
+            28.
+        };
+        if end - span < x {
+            continue;
+        }
+        end -= span;
+        if tool(
+            ui,
+            s,
+            slot(controls, end, (height - 30.) * 0.5, span, 30.),
+            key,
+            glyph,
+            title,
+            active,
+        ) {
+            match key {
+                "panel" => super::inline::toggle(s, narrow, Side::B),
+                "records" => {
+                    s.tab = Tab::Saves;
+                    s.inline.scroll_save = true;
+                    s.presentation.full = false;
+                    s.inline.panel_closed = false;
+                    if narrow {
+                        s.inline.drawer = Some(Side::B);
+                    }
                 }
+                "highlight" => s.view.hide_changes = !s.view.hide_changes,
+                _ => out.push(Action::ToggleFull),
             }
-            if width > 425.
-                && button(
-                    ui,
-                    s,
-                    "highlight",
-                    ph::CROSSHAIR_SIMPLE,
-                    "高亮本次变化",
-                    !s.view.hide_changes,
-                    true,
-                )
-            {
-                s.view.hide_changes = !s.view.hide_changes;
-            }
-            if width > 520.
-                && button(
-                    ui,
-                    s,
-                    "full",
-                    ph::CORNERS_OUT,
-                    "专注播放",
-                    s.presentation.full,
-                    true,
-                )
-            {
-                out.push(Action::ToggleFull);
-            }
-            if s.presentation.intro && width > 615. && s.confirm.is_none() {
-                let skip = ui.small_button("跳过初始展示");
-                s.inline.mark("skip", skip.rect);
-                if skip.clicked() {
-                    out.push(Action::SkipIntro);
-                }
-            }
-        });
-    });
+        }
+        end -= 5.;
+    }
+    if s.presentation.intro && s.confirm.is_none() && end - x > 86. {
+        let skip = slot(
+            controls,
+            x + 3.,
+            (height - 28.) * 0.5,
+            (end - x - 3.).min(106.),
+            28.,
+        );
+        if tool(ui, s, skip, "skip", ph::SKIP_FORWARD, "跳过开场", false) {
+            out.push(Action::SkipIntro);
+        }
+    }
 }
 
 fn options(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
@@ -600,7 +831,7 @@ fn compare_bar(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool)
 }
 
 fn layer(ui: &mut Ui, rect: Rect, name: &str, draw: impl FnOnce(&mut Ui)) {
-    let t = Tokens::of(ui.visuals().dark_mode).workbench();
+    let t = super::visual::theme(ui);
     let mut sub = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(name)
@@ -608,16 +839,159 @@ fn layer(ui: &mut Ui, rect: Rect, name: &str, draw: impl FnOnce(&mut Ui)) {
             .layout(Layout::top_down(Align::Min)),
     );
     sub.set_clip_rect(rect.intersect(ui.clip_rect()));
-    sub.painter().rect(
-        rect,
-        8.,
-        t.bg_panel,
-        Stroke::new(1., t.border_strong),
-        egui::StrokeKind::Inside,
-    );
-    let mut inner = sub.new_child(egui::UiBuilder::new().max_rect(rect.shrink(8.)));
+    super::visual::card(&sub, rect, t, if name == "transport" { 10 } else { 6 });
+    let inset = match name {
+        "transport" if rect.width() >= 720. => vec2(16., 9.),
+        "history-title" => vec2(6., 3.),
+        "camera-tools" => vec2(8., 7.),
+        _ => vec2(8., 8.),
+    };
+    let mut inner = sub.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(inset)));
     inner.spacing_mut().item_spacing = vec2(5., 4.);
     draw(&mut inner);
+}
+
+fn backdrop(ui: &Ui, r: Rect, s: &Studio, t: Tokens, bar: Rect) {
+    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
+    p.rect_filled(r, 0., t.viewport_top);
+    let [right, up, _] = s.view.camera_rot;
+    let project = |v: [f32; 3]| {
+        let dot = |a: [f32; 3]| a[0] * v[0] + a[1] * v[1] + a[2] * v[2];
+        vec2(dot(right), -dot(up))
+    };
+    let a = project([1., 0., 0.]);
+    let b = project([0., 0., -1.]);
+    let z = project([0., 1., 0.]);
+    let (a, b, z) = if a.length_sq() + b.length_sq() < 0.001 {
+        (vec2(0.82, 0.35), vec2(0.58, -0.5), vec2(0., -0.8))
+    } else {
+        (a, b, z)
+    };
+    let (u, v) = if (a.x * b.y - a.y * b.x).abs() < 0.15 {
+        (if a.length_sq() > b.length_sq() { a } else { b }, z)
+    } else {
+        (a, b)
+    };
+    let center = r.center();
+    let extent = r.width() + r.height();
+    let pitch = 48.;
+    for (dir, shift) in [(u, v), (v, u)] {
+        let step =
+            (pitch * (dir.x * shift.y - dir.y * shift.x).abs() / dir.length().max(0.01)).max(7.);
+        let n = (extent / step * 0.55).ceil() as i32;
+        for i in -n..=n {
+            let origin = center + shift * (i as f32 * pitch);
+            let delta = dir.normalized() * extent;
+            p.line_segment(
+                [origin - delta, origin + delta],
+                Stroke::new(
+                    1.,
+                    t.viewport_grid
+                        .gamma_multiply(if i % 5 == 0 { 0.55 } else { 0.34 }),
+                ),
+            );
+        }
+    }
+    if r.width() > 490. && bar.top() - r.top() > 250. {
+        let axis = pos2(r.left() + 60., bar.top() - 36.);
+        for (dir, name, ink) in [(a, "X", t.danger), (b, "Y", t.success), (z, "Z", t.accent)] {
+            let end = axis + dir * 39.;
+            p.line_segment([axis, end], Stroke::new(1.8, ink));
+            p.text(
+                end + dir * 10.,
+                Align2::CENTER_CENTER,
+                name,
+                Font::meta_strong(super::visual::density(s)),
+                ink,
+            );
+        }
+    }
+}
+
+fn annotation(ui: &Ui, s: &Studio, r: Rect, bar: Rect, t: Tokens) {
+    use super::visual::*;
+    let Some(id) = s.view.selected else {
+        return;
+    };
+    let Some([x, y]) = s.view.selected_uv else {
+        return;
+    };
+    let Some(sc) = &s.scene else {
+        return;
+    };
+    let Some(change) = sc.b.tree.changes.iter().find(|c| c.refno == id) else {
+        return;
+    };
+    let point = r.min + vec2(x * r.width(), y * r.height());
+    if point.y < r.top() + 76. || point.y > bar.top() - 10. || r.width() < 450. {
+        return;
+    }
+    let ink = color(ui, &change.kind);
+    let d = density(s);
+    let p = ui.painter();
+    let left = if point.x + 242. < r.right() - 58. {
+        point.x + 42.
+    } else {
+        point.x - 225.
+    };
+    let top = if point.y - 122. > r.top() + 52. {
+        point.y - 121.
+    } else {
+        (point.y + 37.).min(bar.top() - 68.)
+    };
+    let label = Rect::from_min_size(pos2(left, top), vec2(184., 61.));
+    let corner = if point.x < left {
+        label.left_center()
+    } else {
+        label.right_center()
+    };
+    p.line_segment([point, corner], Stroke::new(1.3, ink));
+    p.circle_stroke(point, 10., Stroke::new(1.4, ink));
+    p.circle(point, 5., ink, Stroke::new(1.8, t.bg_panel));
+    card(ui, label, t, 6);
+    p.rect_filled(slot(label, 0., 4., 3., 53.), 2., ink);
+    let name = change
+        .name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .map_or_else(|| id.to_string(), str::to_string);
+    text(
+        ui,
+        slot(label, 11., 5., 115., 23.),
+        Align2::LEFT_CENTER,
+        name,
+        Font::strong(d),
+        t.text_primary,
+    );
+    text(
+        ui,
+        slot(label, 123., 5., 52., 23.),
+        Align2::RIGHT_CENTER,
+        change_label(&change.kind),
+        Font::meta_strong(d),
+        ink,
+    );
+    let desc = if s.view.ghost_count > 0 {
+        "变更前位置".to_owned()
+    } else if let Some((_, delta)) = s.delta.as_ref().filter(|(item, _)| *item == id)
+        && let Some(field) = delta.changes.first()
+    {
+        format!(
+            "{}  {}",
+            field.name,
+            field.after.as_deref().unwrap_or("未设置")
+        )
+    } else {
+        format!("{}  ·  #{}", change.noun, sc.b.sesno())
+    };
+    text(
+        ui,
+        slot(label, 11., 30., 162., 24.),
+        Align2::LEFT_CENTER,
+        desc,
+        Font::label(d),
+        t.text_secondary,
+    );
 }
 
 pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool) {
@@ -626,14 +1000,15 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
         return;
     }
     s.inline.mark("viewport", r);
-    let t = Tokens::of(ui.visuals().dark_mode).workbench();
+    let t = super::visual::theme(ui);
     let d = s.inline.density.unwrap_or(Density::Standard);
-    s.view.dark = t.dark;
     let compare = s.scene.as_ref().is_some_and(|sc| sc.a.is_some());
     let split = compare && s.view.split;
-    let pad = if r.width() < 590. { 5. } else { 16. };
+    let pad = if r.width() < 590. { 5. } else { 20. };
     let h = if compare {
         if r.width() < 550. { 118. } else { 84. }
+    } else if r.width() >= 768. && r.height() >= 450. {
+        145.
     } else {
         124.
     };
@@ -646,7 +1021,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
     let alert = s.confirm.is_some() || s.error.is_some();
     let blocking = pop || alert || s.inline.drawer.is_some() || egui::Popup::is_any_open(ui.ctx());
     let msg = !s.notice.is_empty() || s.loading;
-    let tools = Rect::from_min_size(r.right_top() + vec2(-52., 113.), vec2(42., 196.));
+    let tools = Rect::from_min_size(r.right_top() + vec2(-58., 119.), vec2(42., 190.));
     let large = tools.bottom() + 8. < bar.top() && r.width() > 396.;
     let cube = if large {
         Rect::from_min_size(r.right_top() + vec2(-120., 0.), vec2(120., 113.))
@@ -654,7 +1029,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
         Rect::NOTHING
     };
     let title = Rect::from_min_size(
-        r.left_top() + vec2(10., 10.),
+        r.left_top() + vec2(18., 16.),
         vec2(
             (r.width() - if large { 144. } else { 20. }).clamp(
                 1.,
@@ -664,12 +1039,12 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
                     280.
                 },
             ),
-            41.,
+            34.,
         ),
     );
     let ppp = ui.ctx().pixels_per_point();
     let mut pending_pick = None;
-    ui.painter().rect_filled(r, 0., t.viewport_top);
+    backdrop(ui, r, s, t, bar);
     let mut occupied = vec![bar, title, cube];
     if large {
         occupied.push(tools);
@@ -798,40 +1173,96 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
         ui.painter()
             .circle_stroke(point, 10., Stroke::new(1.5, ink));
     }
+    if !s.view.hide_changes && !compare && !s.loading && !pop && !alert {
+        annotation(ui, s, r, bar, t);
+    }
     layer(ui, title, "history-title", |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().button_padding = vec2(3., 1.);
-            if button(
+        use super::visual::*;
+        let r = ui.available_rect_before_wrap();
+        let tree = slot(r, 0., 0., 26., r.height());
+        if tool(ui, s, tree, "tree", ph::TREE_STRUCTURE, "模型树", false) {
+            super::inline::toggle(s, narrow, Side::A);
+        }
+        let mut x = 28.;
+        if s.can_back {
+            if tool(
                 ui,
                 s,
-                "tree",
-                ph::TREE_STRUCTURE,
-                "展开或收起历史模型树",
-                !narrow && !s.inline.tree_closed,
-                true,
+                slot(r, x, 0., 25., r.height()),
+                "back",
+                ph::CARET_LEFT,
+                "返回上级",
+                false,
             ) {
-                super::inline::toggle(s, narrow, Side::A);
-            }
-            if s.can_back && ui.small_button("上级").clicked() {
                 out.push(Action::Back);
             }
-            ui.colored_label(t.accent, "历史只读");
-            let label = if s.presentation.intro {
-                format!(
-                    "{}   {}/{} 图元",
-                    badge(s),
-                    s.view.status.visible,
-                    s.view.status.total
-                )
-            } else {
-                format!(
-                    "{}   {}",
-                    s.pos.root,
-                    s.pos.cursor.map(|v| format!("#{v}")).unwrap_or_default()
-                )
-            };
-            ui.add(egui::Label::new(label).truncate());
-        });
+            x += 25.;
+        }
+        text(
+            ui,
+            slot(r, x, 0., 65., r.height()),
+            Align2::LEFT_CENTER,
+            badge(s),
+            Font::strong(d),
+            t.accent,
+        );
+        x += 64.;
+        ui.painter().vline(
+            r.left() + x,
+            r.top() + 5.0..=r.bottom() - 5.,
+            Stroke::new(1., t.border),
+        );
+        if s.presentation.intro {
+            text(
+                ui,
+                slot(r, x + 10., 0., r.width() - x - 10., r.height()),
+                Align2::LEFT_CENTER,
+                format!("{}/{} 图元", s.view.status.visible, s.view.status.total),
+                Font::strong(d),
+                t.text_secondary,
+            );
+        } else {
+            let saved = s
+                .pos
+                .cursor
+                .map_or_else(|| "—".to_owned(), |at| format!("#{at}"));
+            let name = s
+                .scene
+                .as_ref()
+                .and_then(|sc| sc.b.tree.nodes.get(&sc.b.manifest.root))
+                .and_then(|n| n.name.as_deref())
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&s.pos.root);
+            let lock_x = r.width() - 91.;
+            text(
+                ui,
+                slot(r, x + 9., 0., lock_x - x - 14., r.height()),
+                Align2::LEFT_CENTER,
+                name,
+                Font::strong(d),
+                t.text_secondary,
+            );
+            ui.painter().vline(
+                r.left() + lock_x,
+                r.top() + 5.0..=r.bottom() - 5.,
+                Stroke::new(1., t.border),
+            );
+            icon(
+                ui,
+                slot(r, lock_x + 4., 0., 19., r.height()),
+                ph::LOCK_SIMPLE,
+                d,
+                t.text_muted,
+            );
+            text(
+                ui,
+                slot(r, lock_x + 25., 0., 65., r.height()),
+                Align2::LEFT_CENTER,
+                saved,
+                Font::strong(d),
+                t.text_secondary,
+            );
+        }
     });
     if large {
         let mut camera_cmds = Vec::new();
@@ -963,22 +1394,41 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
         }
     });
     if s.range_picker.is_some() || s.inline.more || alert {
-        let w = (r.width() - 2. * pad).clamp(1., if alert { 490. } else { 540. });
+        let w = (r.width() - 2. * pad).clamp(
+            1.,
+            if alert {
+                490.
+            } else if s.range_picker.is_some() {
+                476.
+            } else {
+                540.
+            },
+        );
         let end = if bar.top() - r.top() > 220. {
-            bar.top() - 6.
+            bar.top() - 12.
         } else {
             r.bottom() - pad
         };
         let height = if alert {
             114.
         } else if s.range_picker.is_some() {
-            if w < 440. { 224. } else { 186. }
+            258.
         } else {
             258.
         };
+        let right = r.right()
+            - pad
+            - if s.range_picker.is_some() && r.width() > 640. {
+                32.
+            } else {
+                0.
+            };
         let popup = Rect::from_min_max(
-            pos2(r.right() - pad - w, (end - height).max(r.top() + pad)),
-            pos2(r.right() - pad, end),
+            pos2(
+                (right - w).max(r.left() + pad),
+                (end - height).max(r.top() + pad),
+            ),
+            pos2(right, end),
         );
         s.inline.mark("popover", popup);
         layer(ui, popup, "history-options", |ui| {

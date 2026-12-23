@@ -16,6 +16,7 @@ pub use cinema::{
     speed, spots, timeline_position,
 };
 pub use panel::{entry, show, version_menu};
+pub(crate) use panel::{footer, ribbon};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(try_from = "String")]
@@ -532,13 +533,13 @@ pub struct View {
     pub side: Side,
     pub diff_only: bool,
     pub hide_changes: bool,
-    pub dark: bool,
     pub orthographic: bool,
     pub camera_rot: [[f32; 3]; 3],
     pub camera_seed: Option<crate::CameraPose>,
     /// A separate, non-pickable previous snapshot for the explicitly selected deletion.
     pub previous: Option<Arc<Frame>>,
     pub ghost_count: usize,
+    pub selected_uv: Option<[f32; 2]>,
     pub selected: Option<Id>,
     pub controls: Controls,
     pub preparing: bool,
