@@ -559,7 +559,7 @@ fn prepare(
             pending, q.revision
         ));
     }
-    q.catalog.dirty |= source_dirty || pending;
+    q.catalog.dirty |= source_dirty || pending || navigation.as_deref().is_some_and(|n| n.redraw());
     if q.catalog.dirty {
         if pending {
             q.stable = Load::default();
@@ -598,7 +598,7 @@ fn prepare(
         q.report_load = false;
         return;
     }
-    let rebuilt = q.catalog.dirty;
+    let rebuilt = q.catalog.dirty && !cached;
     if rebuilt {
         q.catalog.rebuild(&sources, &meshes);
         q.revision = q.revision.wrapping_add(1);

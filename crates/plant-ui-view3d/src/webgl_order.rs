@@ -23,10 +23,25 @@ use std::{cmp::Reverse, collections::HashMap, path::Path};
 pub(super) fn install(app: &mut SubApp) {
     app.add_systems(
         Render,
+        shrink_after_load
+            .after(RenderSystems::ExtractCommands)
+            .before(RenderSystems::Queue),
+    );
+    app.add_systems(
+        Render,
         order_opaque
             .after(RenderSystems::PhaseSort)
             .before(RenderSystems::PrepareResources),
     );
+}
+
+fn shrink_after_load(mut meshes: ResMut<RenderMeshInstances>) {
+    let RenderMeshInstances::CpuBuilding(instances) = meshes.bypass_change_detection() else {
+        return;
+    };
+    if instances.len() < 8192 && instances.capacity() > 131_072 {
+        instances.shrink_to(8192);
+    }
 }
 
 #[derive(Default)]

@@ -57,6 +57,8 @@ pub(super) struct Navigation {
     batch_sources: usize,
     drawn: (usize, u64),
     sources: HashSet<AssetId<Mesh>>,
+    appearances: HashSet<AssetId<SglLookMaterial>>,
+    live: bevy::ecs::entity::EntityHashMap<LiveSource>,
     quiet: u8,
     gpu_instances: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -155,12 +157,42 @@ fn ready(view: &View3d) -> bool {
         && view.load_tracker.discard.is_empty()
 }
 
+#[derive(PartialEq)]
+struct LiveSource {
+    transform: Transform,
+    visibility: Visibility,
+    mesh: Option<AssetId<Mesh>>,
+    model: Option<(RefU64, RefU64, [u8; 4], bool, bool)>,
+    target: Option<(RefU64, Arc<str>)>,
+}
+
+type LiveComponents<'a> = (
+    Entity,
+    &'a Transform,
+    &'a Visibility,
+    Option<&'a Mesh3d>,
+    Option<&'a ModelMesh>,
+    Option<&'a ModelPickTarget>,
+);
+
+impl LiveSource {
+    fn read((_, transform, visibility, mesh, model, target): LiveComponents<'_>) -> Self {
+        Self {
+            transform: *transform,
+            visibility: *visibility,
+            mesh: mesh.map(|m| m.0.id()),
+            model: model.map(|m| (m.refno, m.owner, m.colour, m.line, m.room_shell)),
+            target: target.map(|t| (t.refno, t.noun.clone())),
+        }
+    }
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 struct SourceChanges<'w, 's> {
     edited: Query<
         'w,
         's,
-        (),
+        LiveComponents<'static>,
         (
             Or<(With<ModelMesh>, With<ModelRoot>, With<SceneRoot>)>,
             Or<(
@@ -178,8 +210,12 @@ struct SourceChanges<'w, 's> {
 }
 
 impl SourceChanges<'_, '_> {
-    fn changed(&mut self) -> bool {
-        let changed = !self.edited.is_empty()
+    fn changed(&mut self, nav: &Navigation) -> bool {
+        let changed = (nav.active()
+            && self
+                .edited
+                .iter()
+                .any(|row| nav.live.get(&row.0) != Some(&LiveSource::read(row))))
             || !self.removed.is_empty()
             || !self.roots.is_empty()
             || !self.pages.is_empty();
@@ -210,16 +246,14 @@ fn resume(
     clip: Option<Res<room_clip::RoomClip>>,
     holes: Option<Res<virtual_hole::HolePreview>>,
 ) {
-    let source_changed = changes.changed();
+    let source_changed = changes.changed(&nav);
     let changed = events.read().any(|event| match event {
         AssetEvent::Modified { id } | AssetEvent::Removed { id } => nav.sources.contains(id),
         _ => false,
     });
-    let material_changed = materials.read().any(|evt| {
-        matches!(
-            evt,
-            AssetEvent::Modified { .. } | AssetEvent::Removed { .. }
-        )
+    let material_changed = materials.read().any(|evt| match evt {
+        AssetEvent::Modified { id } | AssetEvent::Removed { id } => nav.appearances.contains(id),
+        _ => false,
     });
     materials.clear();
     nav.force_redraw = false;
@@ -315,6 +349,19 @@ fn resume(
         }
         return;
     }
+    if view.load_tracker.timing {
+        emit(format!(
+            r#"[plant-navigation] {{"event":"invalidate","geometry":{},"appearance":{},"source":{},"command":{},"ready":{},"zoom":{},"moving":{},"full":{}}}"#,
+            changed,
+            material_changed,
+            source_changed,
+            refresh,
+            ready(&view),
+            zoomed,
+            moving,
+            nav.full.len()
+        ));
+    }
     for entity in nav.batches.drain(..) {
         commands.entity(entity).try_despawn();
     }
@@ -325,6 +372,8 @@ fn resume(
     nav.rendered_after = None;
     nav.hover = None;
     nav.sources.clear();
+    nav.appearances.clear();
+    nav.live.clear();
     nav.picks = default();
     nav.full.clear();
     nav.force_redraw = true;
@@ -381,6 +430,10 @@ fn park(
         Option<Res<scene_upload::Uploads>>,
     ),
     scene: Query<Entity, With<SceneRoot>>,
+    active_sources: Query<
+        LiveComponents<'static>,
+        Or<(With<ModelMesh>, With<ModelRoot>, With<SceneRoot>)>,
+    >,
     pages: Query<(Entity, &scene_dtx::Page)>,
     cache: Option<Res<scene_dtx::Cache>>,
     gate: Res<render_gate::ViewportRenderGate>,
@@ -493,6 +546,7 @@ fn park(
     );
     let mut hidden = EntityHashSet::with_capacity(parts.iter().len());
     nav.sources.clear();
+    nav.appearances.clear();
     let mut major = Vec::new();
     let mut picks = hits::PickIndex::default();
     for (id, pick, model, world, bounds, masked, mesh, material, visible) in &parts {
@@ -522,6 +576,12 @@ fn park(
         }
         nav.sources.insert(mesh.0.id());
         let Some(mat) = material else { continue };
+        if !view
+            .hovered
+            .is_some_and(|h| h == model.refno || h == model.owner)
+        {
+            nav.appearances.insert(mat.0.id());
+        }
         if model.line
             || model.colour[3] != 255
             || materials
@@ -558,7 +618,12 @@ fn park(
             ));
         }
     }
-    let band = required_band(&sizes);
+    let cpu_built = !nav.gpu_instances.load(Ordering::Acquire);
+    let band = if cpu_built && visible_count >= 100_000 {
+        density_band(&sizes, 350, 600)
+    } else {
+        density_band(&sizes, 1300, 2300)
+    };
     major.retain(|&(entity, _, _, _, _, importance, triangles)| {
         if importance >= band {
             return true;
@@ -655,6 +720,14 @@ fn park(
         );
         emit(msg);
     }
+    nav.live.clear();
+    let asleep: EntityHashSet = parked.iter().copied().collect();
+    nav.live.extend(
+        active_sources
+            .iter()
+            .filter(|row| !asleep.contains(&row.0))
+            .map(|row| (row.0, LiveSource::read(row))),
+    );
     nav.phase = Phase::Still;
     nav.parked = parked;
     nav.picks = picks;
@@ -679,10 +752,10 @@ fn size_band(diameter: f32, noun: &str) -> usize {
     [1.25, 1.5, 2., 2.5, 3., 4., 6., 8.].partition_point(|&threshold| ratio >= threshold)
 }
 
-fn required_band(counts: &[usize; 9]) -> usize {
+fn density_band(counts: &[usize; 9], floor: usize, target: usize) -> usize {
     let mut retained = 0;
     for (band, &count) in counts.iter().enumerate().rev() {
-        if retained >= 1300 && retained + count > 2300 {
+        if retained >= floor && retained + count > target {
             return band + 1;
         }
         retained += count;
@@ -1030,6 +1103,38 @@ mod tests {
     }
 
     #[test]
+    fn writing_the_same_mesh_does_not_interrupt_drag_but_a_new_transform_does() {
+        let mut app = app();
+        let (_, original, detail) = prepare(&mut app);
+        let transform = Transform::IDENTITY;
+        let visibility = Visibility::Visible;
+        app.world_mut()
+            .entity_mut(original)
+            .insert((transform, visibility));
+        let mut state = app.world_mut().query::<LiveComponents>();
+        let row = state.get(app.world(), original).unwrap();
+        let saved = LiveSource::read(row);
+        app.world_mut()
+            .resource_mut::<Navigation>()
+            .live
+            .insert(original, saved);
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .camera(CameraGesture::Drag([2., 1.]));
+        app.update();
+        app.world_mut()
+            .entity_mut(original)
+            .insert(Mesh3d::default());
+        app.update();
+        assert!(app.world().get::<Disabled>(detail).is_some());
+        app.world_mut()
+            .entity_mut(original)
+            .insert(Transform::from_xyz(1., 0., 0.));
+        app.update();
+        assert!(app.world().get::<Disabled>(detail).is_none());
+    }
+
+    #[test]
     fn model_retirement_invalidates_saved_draws_even_while_parked() {
         let mut app = app();
         let (_, original, detail) = prepare(&mut app);
@@ -1040,7 +1145,34 @@ mod tests {
     }
 
     #[test]
+    fn releasing_a_temporary_material_keeps_the_drag_cache() {
+        let mut app = app();
+        let (_, _, detail) = prepare(&mut app);
+        let id = Handle::<SglLookMaterial>::default().id();
+        app.world_mut()
+            .write_message(AssetEvent::<SglLookMaterial>::Removed { id });
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .camera(CameraGesture::Drag([2., 1.]));
+        app.update();
+        assert!(app.world().get::<Disabled>(detail).is_some());
+        app.world_mut()
+            .resource_mut::<Navigation>()
+            .appearances
+            .insert(id);
+        app.world_mut()
+            .write_message(AssetEvent::<SglLookMaterial>::Modified { id });
+        app.update();
+        assert!(app.world().get::<Disabled>(detail).is_none());
+    }
+
+    #[test]
     fn density_changes_only_the_lower_bands_and_keeps_whole_ties() {
+        let required_band = |sizes| density_band(sizes, 1300, 2300);
+        assert_eq!(
+            density_band(&[400, 300, 300, 200, 80, 20, 1, 2, 3], 450, 900),
+            2
+        );
         assert_eq!(required_band(&[100; 9]), 0);
         assert_eq!(required_band(&[3000, 500, 800, 200, 0, 0, 0, 0, 0]), 1);
         assert_eq!(required_band(&[3000, 0, 0, 0, 0, 0, 0, 0, 5000]), 8);
