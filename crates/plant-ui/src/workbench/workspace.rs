@@ -197,7 +197,7 @@ fn detached_layout(
     if surfaces.len() > expected.len()
         || main.window.is_some()
         || !surfaces.iter().all(|s| s.root.validate(&mut expected, 0))
-        || !expected.is_empty()
+        || (!expected.is_empty() && expected.as_slice() != [Pane::History])
     {
         return None;
     }
@@ -217,6 +217,20 @@ fn detached_layout(
         dock.get_window_state_mut(index)?
             .set_position(pos.to_pos2())
             .set_size(extent);
+    }
+    // Layouts saved before the history tab existed must retain their detached
+    // windows. Insert only that missing tab alongside the increment records.
+    if expected.as_slice() == [Pane::History] {
+        let mut restored = false;
+        for (_, node) in dock.iter_all_nodes_mut() {
+            if let Some(tabs) = node.tabs_mut()
+                && tabs.iter().any(|p| *p == Pane::IncrementRecords) {
+                node.append_tab(Pane::History);
+                restored = true;
+                break;
+            }
+        }
+        if !restored { return None; }
     }
     Some(dock)
 }
@@ -664,4 +678,25 @@ fn classic_and_modern_preferences_round_trip_without_mutating_unknown_versions()
     loaded.reset_layout();
     update(&mut loaded);
     assert_eq!(loaded.ribbon.prefs.layouts[&key], future);
+}
+
+#[test]
+fn older_detached_workspace_gains_history_next_to_increment_records() {
+    let mut state = WorkbenchState::default();
+    state.dock_size = egui::vec2(1400., 800.);
+    state.vis.bottom = true;
+    state.follow_queue = false;
+    state.dock = build_dock(state.vis, state.split_command, false, state.dock_size);
+    let history = state.dock.find_tab(&Pane::History).unwrap();
+    state.dock.remove_tab(history);
+    let room = state.dock.find_tab(&Pane::RoomTree).unwrap();
+    state.dock.remove_tab(room);
+    state.dock.add_window(vec![Pane::RoomTree]);
+    let layout=state.snapshot();
+    state.apply_layout(layout);
+    assert_eq!(state.dock.surfaces_count(),2);
+    assert!(state.dock.find_main_surface_tab(&Pane::RoomTree).is_none());
+    let (a,_)=state.dock.find_main_surface_tab(&Pane::History).unwrap();
+    let (b,_)=state.dock.find_main_surface_tab(&Pane::IncrementRecords).unwrap();
+    assert_eq!(a,b);
 }

@@ -115,6 +115,18 @@ pub fn show(
     viewport: Id,
     cmds: &mut Vec<Cmd>,
 ) -> Rect {
+    show_rotation(ui, t, d, vm.camera_rot, view, viewport, cmds)
+}
+
+pub(crate) fn show_rotation(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    rotation: [[f32; 3]; 3],
+    view: Rect,
+    viewport: Id,
+    cmds: &mut Vec<Cmd>,
+) -> Rect {
     let size = d.px(SIZE);
     let rect = Rect::from_min_size(
         pos2(view.right() - d.px(INSET) - size, view.top() + d.px(INSET)),
@@ -131,9 +143,7 @@ pub fn show(
     let scale = d.px(UNIT_TO_PX);
 
     // 相机姿态列向量。独立壳给的是恒等旋转，立方体静态正对「前」。
-    let right = vm.camera_rot[0];
-    let up = vm.camera_rot[1];
-    let back = vm.camera_rot[2];
+    let [right, up, back] = rotation;
     let project = |p_pdms: [f32; 3]| -> Pos2 {
         let w = pdms_to_world(p_pdms);
         let x = dot(right, w);

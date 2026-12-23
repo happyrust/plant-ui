@@ -85,7 +85,7 @@ fn dock_side_of(pane: Pane) -> Option<DockSide> {
         }
         // 虚拟孔洞与属性 / 房间同一格页签：都是「选中一条记录看详情」的右侧面板。
         Pane::Properties | Pane::Room | Pane::VirtualHoles => Some(DockSide::Right),
-        Pane::CommandLine | Pane::Logs | Pane::TaskQueue | Pane::Jobs | Pane::IncrementRecords => {
+        Pane::CommandLine | Pane::Logs | Pane::TaskQueue | Pane::Jobs | Pane::IncrementRecords | Pane::History => {
             Some(DockSide::Bottom)
         }
         Pane::View3d => None,
@@ -260,6 +260,7 @@ fn build_dock(
             Pane::Jobs,
             Pane::Logs,
             Pane::IncrementRecords,
+            Pane::History,
         ];
         if !split {
             tabs.push(Pane::CommandLine);
@@ -498,6 +499,7 @@ impl WorkbenchState {
                     Pane::Jobs,
                     Pane::Logs,
                     Pane::IncrementRecords,
+                    Pane::History,
                     Pane::CommandLine,
                 ] {
                     if let Some(path) = dock.find_tab(&pane) {
@@ -933,39 +935,7 @@ pub fn show(
         cmds.push(Cmd::FilterTree(String::new(), tree::TreeScope::All));
     }
     let vis = state.visible();
-    let chrome_vis = state.chrome_visibility();
-
-    // 外壳高度都 +1，给栏边的 1px hairline 留位。
-    egui::Panel::top("wb-title")
-        .exact_size(d.title_bar_h() + 1.0)
-        .frame(egui::Frame::NONE)
-        .show_separator_line(false)
-        .show(ui, |ui| {
-            chrome::title_bar(
-                ui,
-                t,
-                d,
-                vm,
-                chrome_vis,
-                state.ribbon.focused(),
-                &mut state.search,
-                queue,
-                &mut state.queue,
-                &mut cmds,
-            )
-        });
-    egui::Panel::top("wb-command")
-        .exact_size(state.ribbon.height(d) + 1.0)
-        .frame(egui::Frame::NONE)
-        .show_separator_line(false)
-        .show(ui, |ui| {
-            chrome::command_bar(ui, t, d, vm, &mut state.ribbon, &mut cmds)
-        });
-    egui::Panel::bottom("wb-status")
-        .exact_size(d.status_bar_h() + 1.0)
-        .frame(egui::Frame::NONE)
-        .show_separator_line(false)
-        .show(ui, |ui| chrome::status_bar(ui, t, d, vm, &mut cmds));
+    workbench_chrome(ui, t, d, vm, queue, state, &mut cmds, false);
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
@@ -1047,6 +1017,91 @@ pub fn show(
     pbs_tree::confirm_dialog(ui.ctx(), t, d, vm, &mut cmds);
 
     cmds
+}
+
+/// Both work areas share the shell. History never mutates or persists the user's dock.
+#[allow(clippy::too_many_arguments)]
+fn workbench_chrome(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    d: Density,
+    vm: &WorkbenchVm,
+    queue: &crate::task_queue::Vm,
+    state: &mut WorkbenchState,
+    cmds: &mut Vec<Cmd>,
+    history: bool,
+) {
+    let chrome_vis = state.chrome_visibility();
+    // 外壳高度都 +1，给栏边的 1px hairline 留位。
+    egui::Panel::top("wb-title")
+        .exact_size(d.title_bar_h() + 1.0)
+        .frame(egui::Frame::NONE)
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            if history {
+                ui.disable();
+                ui.set_opacity(1.);
+            }
+            chrome::title_bar(
+                ui,
+                t,
+                d,
+                vm,
+                chrome_vis,
+                state.ribbon.focused(),
+                &mut state.search,
+                queue,
+                &mut state.queue,
+                cmds,
+            )
+        });
+    egui::Panel::top("wb-command")
+        .exact_size(state.ribbon.height(d) + 1.0)
+        .frame(egui::Frame::NONE)
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            if history {
+                ui.disable();
+                ui.set_opacity(1.);
+            }
+            chrome::command_bar(ui, t, d, vm, &mut state.ribbon, cmds)
+        });
+    egui::Panel::bottom("wb-status")
+        .exact_size(d.status_bar_h() + 1.0)
+        .frame(egui::Frame::NONE)
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            if history {
+                ui.disable();
+                ui.set_opacity(1.);
+            }
+            chrome::status_bar(ui, t, d, vm, cmds)
+        });
+}
+
+/// The history pane, historical tree and viewport share one transient workspace.
+/// The shell is read-only here. Even non-pointer commands cannot reach the live dispatcher.
+pub fn show_history(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    d: Density,
+    vm: &WorkbenchVm,
+    queue: &crate::task_queue::Vm,
+    state: &mut WorkbenchState,
+    studio: &mut crate::history::Studio,
+) -> Vec<crate::history::Action> {
+    let palette = if state.classic {
+        *t
+    } else {
+        chrome::workbench_tokens(t)
+    };
+    studio.inline.density = Some(d);
+    studio.view.camera_seed = vm.camera_pose.filter(|_| !vm.scene_empty);
+    workbench_chrome(ui, &palette, d, vm, queue, state, &mut Vec::new(), true);
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| crate::history::show(ui, studio))
+        .inner
 }
 
 #[test]

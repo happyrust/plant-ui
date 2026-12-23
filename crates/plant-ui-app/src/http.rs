@@ -174,6 +174,12 @@ mod web {
 
     pub async fn fetch(request: &ehttp::Request) -> ehttp::Result<ehttp::Response> {
         let controller = AbortController::new().map_err(|error| describe(&error))?;
+        // Dropping an obsolete history request must release the browser connection too.
+        struct CancelOnDrop(AbortController);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) { self.0.abort(); }
+        }
+        let _cancel = CancelOnDrop(controller.clone());
         let overdue = Rc::new(Cell::new(false));
         // 到点：记一笔，把请求掐掉。应答先回来的话，定时器随这个函数返回一起取消。
         let _timer = request.timeout.map(|limit| {
