@@ -64,6 +64,12 @@ def audit(folder, pkg, expected):
     samples = []
     for i, row in enumerate(data["samples"]):
         check(row["viewport"] == [1440, 900] and row["round"] == i, "wrong frame sequence")
+        if data.get("pauseMs", 0) > 0:
+            check(row["pauseEnd"] - row["pauseStart"] >= data["pauseMs"] - 1,
+                  "pause was not exercised")
+            check(not any(e["event"] in ("invalidate", "resume") and
+                          row["pressed"] <= e["t"] < row["release"] for e in data["navigation"]),
+                  "navigation cache was dropped during the gesture")
         idle = row["idle"]["frames"]
         motion = row["motion"]["frames"]
         check(len(motion) == data["count"] - 1 and len(motion) >= 165, "short motion")

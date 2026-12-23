@@ -267,6 +267,24 @@ fn resume(
         return;
     }
     let now = Instant::now();
+    // A CPU-backed restore unpacks the entire scene. Allow a short gap
+    // between drag inputs, without renewing the deadline on stationary frames.
+    if nav.full.is_empty()
+        && let Some(until) = view.interacting_until
+    {
+        match view.commands.iter().rev().find_map(|cmd| match cmd {
+            ViewCommand::Camera(gesture) => Some(gesture),
+            _ => None,
+        }) {
+            Some(CameraGesture::Drag(_)) => {
+                view.interacting_until = Some(until + Duration::from_millis(500));
+            }
+            Some(CameraGesture::End) => {
+                view.interacting_until = Some(until.min(now + INTERACTION_QUALITY_HOLD));
+            }
+            _ => {}
+        }
+    }
     let moving = view.commands.iter().any(advances_camera)
         || (!windows.single().is_ok_and(|w| !w.focused)
             && (view.interacting_until.is_some_and(|end| end > now) || orbit.anim.is_some()));
@@ -1055,6 +1073,54 @@ mod tests {
         let nav = app.world().resource::<Navigation>();
         assert_eq!(nav.phase, Phase::Moving);
         assert_eq!(nav.rendered_after, None);
+    }
+
+    #[test]
+    fn cached_drag_can_resume_after_a_short_pause_and_still_restore() {
+        for lost_focus in [false, true] {
+            let mut app = app();
+            let (_, _, detail) = prepare(&mut app);
+            app.world_mut().resource_mut::<Navigation>().full.clear();
+            app.world_mut().resource_mut::<OrbitCamera>().motion = Some(CameraMotion::Orbit);
+            app.world_mut()
+                .resource_mut::<View3d>()
+                .camera(CameraGesture::Drag([2., 0.]));
+            app.update();
+            {
+                let mut view = app.world_mut().resource_mut::<View3d>();
+                view.commands.clear();
+                let until = view.interacting_until.unwrap();
+                view.interacting_until = Some(until - Duration::from_millis(380));
+            }
+            app.update();
+            assert!(app.world().get::<Disabled>(detail).is_some());
+            let deadline = app.world().resource::<View3d>().interacting_until;
+            app.update();
+            assert_eq!(app.world().resource::<View3d>().interacting_until, deadline);
+            if lost_focus {
+                app.world_mut().spawn((
+                    Window {
+                        focused: false,
+                        ..default()
+                    },
+                    bevy::window::PrimaryWindow,
+                ));
+            } else {
+                app.world_mut()
+                    .resource_mut::<View3d>()
+                    .camera(CameraGesture::End);
+                app.update();
+                let mut view = app.world_mut().resource_mut::<View3d>();
+                assert!(
+                    view.interacting_until.unwrap() <= Instant::now() + INTERACTION_QUALITY_HOLD
+                );
+                view.commands.clear();
+                view.interacting_until = Some(Instant::now() - Duration::from_millis(1));
+            }
+            app.update();
+            assert!(app.world().get::<Disabled>(detail).is_none());
+            assert!(!app.world().resource::<Navigation>().active());
+        }
     }
 
     #[test]

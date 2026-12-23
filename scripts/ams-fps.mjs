@@ -68,6 +68,7 @@ const options = {
   wheelAmount: integer("AMS_WHEEL_AMOUNT", 455, 1),
   waitMs: integer("AMS_WAIT_MS", 0, 0),
   hide: env.AMS_HIDE === "1",
+  pauseMs: integer("AMS_PAUSE_MS", 0, 0),
   profile: env.AMS_PROFILE === "1",
   cpuProbe: env.AMS_CPU === "1",
 };
@@ -477,6 +478,13 @@ function run(config) {
     seg.warm = await sample(config.warm, 0);
     if (config.profile) await capture("near-" + round);
     stage = config.pan ? "pan" : "rotate";
+    if (config.pauseMs) {
+      seg.pauseStart = performance.now();
+      await delay(config.pauseMs);
+      seg.pauseEnd = performance.now();
+      // Resume with the next points on the same path before recording the full window.
+      await sample(config.warm, 0);
+    }
     seg.active = performance.now();
     seg.motion = await sample(config.count, config.warm);
     stage = "end";
