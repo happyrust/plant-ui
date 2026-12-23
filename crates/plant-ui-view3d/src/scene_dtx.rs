@@ -185,7 +185,7 @@ struct StagedPage {
 }
 
 #[derive(Resource, Default)]
-struct Cache {
+pub(super) struct Cache {
     // 新到的实体只追加尚未覆盖的部分。已有页在等候网络时继续绘制。
     planned: bool,
     suspended: bool,
@@ -212,6 +212,13 @@ struct Cache {
 }
 
 impl Cache {
+    pub(super) fn settled(&self) -> bool {
+        self.planned
+            && !self.suspended
+            && self.queue.is_empty()
+            && self.pages.len() == self.ready_count
+    }
+
     // 等待管线时保留有限的活动帧。上传回执到达后重新唤醒，长期失败时保留原件并允许空闲停画。
     fn needs_warmup(&mut self, progress: bool) -> bool {
         if self.suspended || self.ready_count + self.staged.len() == self.pages.len() {
@@ -310,6 +317,7 @@ pub(super) fn install(app: &mut App) {
             filter_draws
                 .after(scene_batches::filter_draws)
                 .before(motion_quality::finish)
+                .before(navigation::draw_batches)
                 .before(stats::collect_view_stats)
                 .before(scene_load::observe_visible),
         );
@@ -871,6 +879,7 @@ struct MotionView<'w> {
 }
 
 fn filter_draws(
+    navigation: Option<Res<navigation::Navigation>>,
     cache: Res<Cache>,
     mut viewport: MotionView,
     mut last: Local<Option<DrawCounts>>,
@@ -890,6 +899,11 @@ fn filter_draws(
         .is_some_and(|v| v.load_tracker.timing);
     updates.generation = cache.generation;
     // 停画时仍须把上一次可见的待预热页交给渲染世界，直到数据上传完毕。
+    if navigation.as_deref().is_some_and(|n| n.active()) {
+        updates.pending.clear();
+        *last = None;
+        return;
+    }
     if cache.pages.is_empty() || cache.suspended {
         updates.pending.clear();
     }

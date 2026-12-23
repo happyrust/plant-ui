@@ -73,15 +73,34 @@ pub(super) fn protected(noun: &str) -> bool {
 }
 
 #[derive(Default)]
-struct Geometry {
+pub(super) struct Geometry {
     pos: Vec<[f32; 3]>,
     norm: Vec<[f32; 3]>,
     uv: Vec<[f32; 2]>,
     indices: Vec<u32>,
-    spans: Vec<(Entity, usize)>,
+    pub(super) spans: Vec<(Entity, usize)>,
 }
 impl Geometry {
+    pub(super) fn len(&self) -> usize {
+        self.pos.len()
+    }
+
     fn add(&mut self, entity: Entity, mesh: &Mesh, world: &GlobalTransform) -> bool {
+        self.add_bounded(entity, mesh, world, 1536, 16_384)
+    }
+
+    pub(super) fn add_major(&mut self, entity: Entity, mesh: &Mesh, world: &GlobalTransform) -> bool {
+        self.add_bounded(entity, mesh, world, 65_535, 196_605)
+    }
+
+    fn add_bounded(
+        &mut self,
+        entity: Entity,
+        mesh: &Mesh,
+        world: &GlobalTransform,
+        max_vertices: usize,
+        max_indices: usize,
+    ) -> bool {
         if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
             return false;
         }
@@ -97,8 +116,8 @@ impl Geometry {
         };
         if pos.len() != norm.len()
             || pos.is_empty()
-            || pos.len() > 1536
-            || self.pos.len() + pos.len() > 65535
+            || pos.len() > max_vertices
+            || self.pos.len() + pos.len() > 65_535
         {
             return false;
         }
@@ -119,7 +138,7 @@ impl Geometry {
         match mesh.try_indices_option() {
             Ok(Some(idx)) => {
                 if idx.is_empty()
-                    || idx.len() > 16_384
+                    || idx.len() > max_indices
                     || !idx.len().is_multiple_of(3)
                     || idx.iter().any(|v| v >= pos.len())
                 {
@@ -154,7 +173,7 @@ impl Geometry {
         self.spans.push((entity, self.indices.len() / 3));
         true
     }
-    fn finish(self) -> Mesh {
+    pub(super) fn finish(self) -> Mesh {
         Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::default(),

@@ -62,6 +62,7 @@ mod scene_dtx;
 pub use scene_dtx::configure_dtx_device;
 mod scene_blocks;
 mod motion_quality;
+mod navigation;
 pub use scene_load::Counters as SceneCounters;
 pub mod scene_hints;
 pub mod scene_decode;
@@ -232,6 +233,7 @@ impl Plugin for View3dPlugin {
         embedded_asset!(app, "e3d_look/sgl_look.wesl");
         scene_dtx::install(app);
         motion_quality::install(app);
+        navigation::install(app);
         if scene_hints::enabled("scene_scheduling", true) {
             app.insert_resource(bevy::render::render_asset::RenderAssetBytesPerFrame::new(
                 4 * 1024 * 1024,
@@ -3256,6 +3258,8 @@ fn apply_resize(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_commands(
+    navigation: Option<Res<navigation::Navigation>>,
+    originals: navigation::Originals,
     mut commands: Commands,
     mut view: ResMut<View3d>,
     mut orbit: ResMut<OrbitCamera>,
@@ -3280,6 +3284,13 @@ fn apply_commands(
     // 已经排队撤掉的旧层、又看不见刚 spawn 的新层。旧层只撤一遍，新层自己记着。
     let mut dimension_layers_cleared = false;
     let mut dimension_layer_spawned: Option<Entity> = None;
+    let anchor_hit = |uv, cast: &mut MeshRayCast| {
+        if let Some(nav) = navigation.as_deref().filter(|n| n.active()) {
+            originals.hit(&nav.picks, camera_component, camera_global, uv, &cast.meshes)
+        } else {
+            surface_hit(uv, camera_component, camera_global, &meshes, cast, false)
+        }
+    };
     while let Some(command) = view.commands.pop_front() {
         match command {
             ViewCommand::Dimensions(batch) => {
@@ -3657,14 +3668,7 @@ fn apply_commands(
                 match gesture {
                     CameraGesture::Begin { motion, anchor } => {
                         orbit.motion = Some(motion);
-                        if let Some((_, point)) = surface_hit(
-                            anchor,
-                            camera_component,
-                            camera_global,
-                            &meshes,
-                            &mut mesh_params.p0(),
-                            false,
-                        ) {
+                        if let Some((_, point)) = anchor_hit(anchor, &mut mesh_params.p0()) {
                             orbit.focus = point;
                         }
                     }
@@ -3689,14 +3693,7 @@ fn apply_commands(
                         None => {}
                     },
                     CameraGesture::Zoom { amount, anchor } => {
-                        if let Some((_, point)) = surface_hit(
-                            anchor,
-                            camera_component,
-                            camera_global,
-                            &meshes,
-                            &mut mesh_params.p0(),
-                            false,
-                        ) {
+                        if let Some((_, point)) = anchor_hit(anchor, &mut mesh_params.p0()) {
                             orbit.focus = point;
                         }
                         if let Projection::Orthographic(p) = &mut *projection {

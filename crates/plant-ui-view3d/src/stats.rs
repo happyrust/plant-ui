@@ -244,6 +244,7 @@ type BatchSources<'w, 's> = (
 pub(crate) fn collect_view_stats(
     mut view: ResMut<View3d>,
     mut scratch: Local<StatsScratch>,
+    navigation: Option<Res<crate::navigation::Navigation>>,
     cameras: Query<(&Camera, &VisibleEntities), With<ViewportRenderCamera>>,
     instances: Query<&Mesh3d, With<ModelMesh>>,
     (proxies, dtx_pages): BatchSources,
@@ -301,7 +302,7 @@ pub(crate) fn collect_view_stats(
                         .flat_map(|p| p.visible_sources()),
                 )
         });
-        let scene = count_scene(
+        let mut scene = count_scene(
             instances.iter().map(|mesh| mesh.0.id()),
             instances
                 .iter_many(in_view.iter().copied().chain(originals))
@@ -310,6 +311,9 @@ pub(crate) fn collect_view_stats(
             &meshes,
             &mut scratch.memo,
         );
+        if let Some(nav) = navigation.as_deref() {
+            nav.update_stats(&mut scene);
+        }
         view.stats.scene = Some(scene);
     }
     if first || scratch.windows.is_multiple_of(MEMORY_EVERY) {

@@ -15,7 +15,14 @@ pub(super) struct Settings {
 
 impl Settings {
     pub(super) fn configured() -> Option<Self> {
-        (scene_hints::value("scene_cull").as_deref() == Some("auto")).then(|| {
+        let cull = scene_hints::value("scene_cull");
+        let automatic = cull.as_deref() == Some("auto")
+            || (cull.is_none()
+                && cfg!(target_arch = "wasm32")
+                && scene_dtx::enabled()
+                && scene_hints::enabled("scene_navigation", true)
+                && scene_hints::value("lod").is_none());
+        automatic.then(|| {
             Self::parse(
                 scene_hints::value("scene_target_fps").as_deref(),
                 scene_hints::value("scene_quality_max").as_deref(),
@@ -27,7 +34,7 @@ impl Settings {
     fn parse(fps: Option<&str>, max: Option<&str>, effects: bool) -> Self {
         let fps = match fps {
             Some("45") => 45,
-            Some("60") => 60,
+            None | Some("60") => 60,
             _ => 30,
         };
         let max = max
@@ -506,6 +513,7 @@ struct SceneInputs<'w> {
 }
 
 fn prepare(
+    navigation: Option<Res<super::navigation::Navigation>>,
     mut q: ResMut<Quality>,
     mut view: ResMut<View3d>,
     mut spatial: ResMut<scene_batches::SpatialBatches>,
@@ -521,6 +529,7 @@ fn prepare(
         holes,
     } = inputs;
     let q = &mut *q;
+    let cached = navigation.as_deref().is_some_and(|nav| nav.active());
     let now = Instant::now();
     let timing = view.load_tracker.timing;
     let pending = view.has_pending_scene();
@@ -676,6 +685,9 @@ fn prepare(
         view.size,
         view.pixels_per_point,
     );
+    if cached {
+        return;
+    }
     if q.catalog.last != Some(pose) {
         if q.catalog.last.is_some_and(|current| current.1 != level) {
             spatial.redraw = true;
@@ -706,6 +718,7 @@ fn log(data: String) {
 }
 
 pub(super) fn finish(
+    navigation: Option<Res<super::navigation::Navigation>>,
     mut q: ResMut<Quality>,
     view: Res<View3d>,
     pending: Res<render_gate::PipelinesPending>,
@@ -716,11 +729,16 @@ pub(super) fn finish(
         q.meter = default();
         return;
     };
-    if !camera.is_active || view.has_pending_scene() {
+    let cached = navigation.as_deref().filter(|n| n.active());
+    let restored = cached.is_some_and(|n| n.still() && n.full().is_some()) && q.restore.is_some();
+    if (!camera.is_active && !restored) || view.has_pending_scene() {
         q.meter = default();
         return;
     }
-    if !q.counts.visited && q.visiting() {
+    if let Some((objects, triangles)) = cached.and_then(|nav| nav.moving_drawn()) {
+        q.counts.input = Load { objects, triangles };
+    }
+    if !q.counts.visited && q.visiting() && cached.is_none() {
         let start = view.load_tracker.timing.then(Instant::now);
         let list = visible.get_mut(TypeId::of::<Mesh3d>());
         list.retain(|id| !q.omit(*id));
@@ -734,7 +752,9 @@ pub(super) fn finish(
         && view.image_scale == view.render_scale
         && !pending.get();
     if q.control.is_none() {
-        q.stable = q.counts.input;
+        q.stable = cached
+            .and_then(|nav| nav.full())
+            .map_or(q.counts.input, |(objects, triangles)| Load { objects, triangles });
         q.report_load = false;
         if ready
             && let Some(since) = q.restore.take()

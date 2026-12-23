@@ -27,6 +27,7 @@ pub(super) struct LoadTracker {
     pub(super) pending_bytes: u64,
     pub(super) throttled: bool,
     pub(super) scheduling: bool,
+    large_scene: bool,
     pub(super) interaction_cull: bool,
     pub(super) block_cull: bool,
     pub(super) measuring: bool,
@@ -49,6 +50,7 @@ impl LoadTracker {
     pub(super) fn configured() -> Self {
         Self {
             scheduling: scene_hints::enabled("scene_scheduling", true),
+            large_scene: navigation::configured(),
             spatial: scene_hints::enabled("scene_stream", false),
             priority: scene_hints::enabled("scene_priority", false),
             upload_priority: scene_hints::enabled("scene_upload", false),
@@ -62,6 +64,11 @@ impl LoadTracker {
             ..default()
         }
     }
+    fn bulk_loading(&self) -> bool {
+        self.large_scene
+            && self.remaining_instances.saturating_add(self.counters.created) >= navigation::MIN_OBJECTS
+    }
+
     pub(super) fn allowance(&self, moving: bool) -> usize {
         if !self.scheduling {
             return usize::MAX;
@@ -75,9 +82,15 @@ impl LoadTracker {
             return;
         }
         let micros = elapsed.as_micros().max(1) as usize;
-        let target = if moving { 2000 } else { 4000 };
+        let (target, cap) = if moving {
+            (2_000, 250)
+        } else if self.bulk_loading() {
+            (10_000, 3_072)
+        } else {
+            (4_000, 500)
+        };
         let old = self.allowance(moving);
-        let next = (count.saturating_mul(target) / micros).clamp(1, 500);
+        let next = (count.saturating_mul(target) / micros).clamp(1, cap);
         self.slice = if next < old {
             next
         } else {
@@ -522,6 +535,24 @@ mod tests {
         assert_eq!(tracker.allowance(false), 100);
         tracker.note_slice(Duration::from_secs(5), 1, false);
         assert_eq!(tracker.allowance(false), 1);
+    }
+    #[test]
+    fn large_idle_load_expands_only_while_cpu_time_allows() {
+        let mut tracker = LoadTracker {
+            scheduling: true,
+            large_scene: true,
+            remaining_instances: navigation::MIN_OBJECTS,
+            ..default()
+        };
+        for _ in 0..12 {
+            tracker.note_slice(Duration::from_millis(1), tracker.allowance(false), false);
+        }
+        assert_eq!(tracker.allowance(false), 3072);
+        assert_eq!(tracker.allowance(true), 250);
+        tracker.note_slice(Duration::from_millis(20), 500, false);
+        assert_eq!(tracker.allowance(false), 250);
+        tracker.note_slice(Duration::from_millis(4), 250, true);
+        assert_eq!(tracker.allowance(true), 125);
     }
     #[test]
     fn material_index_preserves_multiple_instances_and_owner() {

@@ -176,13 +176,15 @@ fn view_busy(view: &View3d) -> bool {
 /// 重新激活，同一帧的可见性检查就会为它收集可见实体（不活跃的相机会被 `check_visibility` 跳过）。
 pub(crate) fn gate_viewport_render(
     mut gate: ResMut<ViewportRenderGate>,
+    navigation: Option<Res<crate::navigation::Navigation>>,
     mut changes: SceneChanges,
     view: Res<View3d>,
     orbit: Res<OrbitCamera>,
     pending: Res<PipelinesPending>,
     mut cameras: Query<&mut Camera, With<ViewportRenderCamera>>,
 ) {
-    let changed = changes.any() | view_busy(&view) | orbit.anim.is_some() | pending.get();
+    let changed = changes.any() | view_busy(&view) | orbit.anim.is_some() | pending.get()
+        | navigation.as_ref().is_some_and(|n| n.redraw());
     let active = if changed {
         gate.settle_frames_left = SETTLE_FRAMES;
         true
@@ -192,7 +194,11 @@ pub(crate) fn gate_viewport_render(
     } else {
         false
     };
-    let active = active || !gate.enabled;
+    let active = if let Some(nav) = navigation.as_ref().filter(|n| n.active()) {
+        !nav.still()
+    } else {
+        active || !gate.enabled
+    };
     for mut camera in &mut cameras {
         // 只在真要切换时写：写了就是 `Changed<Camera>`，渲染侧白白多一次重提取。
         if camera.is_active != active {

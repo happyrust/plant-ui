@@ -9,7 +9,7 @@ const RESTORE: f32 = 1.5;
 
 #[derive(Clone, Copy)]
 pub(super) struct Sphere {
-    center: Vec3,
+    pub(super) center: Vec3,
     radius: f32,
 }
 
