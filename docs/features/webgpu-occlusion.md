@@ -23,3 +23,68 @@ Bevy 0.20.1 需要 GPU culling、间接绘制、IMMEDIATES、每阶段至少 12 
 运行 `python -B scripts/ams-occlusion-report.py --output <结果目录>/report.html <关闭组目录> <强制组目录> <自动组目录>`。报告同时生成 JSON，逐轮复算绘制帧率和帧间隔并复查重绘截图。只有实际设备支持、发生过试跑且有净收益时才可判断是否应默认开启。测试机的 Chrome WebGPU 只暴露 8 个存储纹理槽，缺少 IMMEDIATES，故本次保留默认关闭。
 
 `AMS_ORBIT_RADIUS` 调节拖动像素幅度，默认 102。启用 `AMS_NEAR=1` 后 `AMS_WHEEL_AMOUNT` 调节预先缩放的滚轮量，默认 455。滚轮有时间平滑效果，跨运行比较需要核对机位。报告中“重绘差异”只比较同一运行内相同机位的两张图。
+
+### 原生 Vulkan 对照
+
+使用本地忽略测试复核 Bevy 双阶段剔除。测试仅编入桌面测试目标，不修改应用开关。需要硬件 Vulkan、间接绘制、IMMEDIATES、时间戳和流水线统计。原生测试使用 SglLookMaterial、法线预处理和 E3D 边线效果。开启时额外添加 DepthPrepass 与 OcclusionCulling。自动组直接调用项目的候选索引、视角预测器和 Tuner，使用 Bevy 计时段驱动测试相机。浏览器的设备检查、JavaScript 队列计时和完整应用的交互控制仍需另测。
+
+先按仓库测试规则准备非 C 盘的隔离目录，核实临时目录、缓存、构建目录和输出路径的物理位置。以下命令在同一个已设置好环境的 PowerShell 进程执行。$repo 指向仓库，$run 指向当次独占的新目录。每个场景独立启动进程，避免复用全局渲染插件或旧输出。结束后保留报告和必要证据，清理本轮临时产物。
+
+~~~powershell
+$env:PLANT_OCCLUSION_HARDWARE = '1'
+$env:PLANT_OCCLUSION_PAIRS = '6'
+$env:PLANT_OCCLUSION_SCENE = 'gap'
+$env:PLANT_OCCLUSION_OUTPUT = Join-Path $run 'gap-pixels'
+New-Item -ItemType Directory -Path $env:PLANT_OCCLUSION_OUTPUT -ErrorAction Stop
+$log = Join-Path $run 'gap.log'
+Push-Location -LiteralPath $run
+try {
+    forge.exe --llvm test --config 'profile.test.package.plant-ui-view3d.opt-level=3' --offline --locked --manifest-path "$repo\Cargo.toml" --target-dir "$run\target" -p plant-ui-view3d --lib occlusion::native_replay::hardware_replay -- --ignored --nocapture --test-threads=1 *> $log
+    if ($LASTEXITCODE) { throw "Vulkan test failed" }
+    python.exe -B "$repo\scripts\ams-native-occlusion.py" $log
+    if ($LASTEXITCODE) { throw "Invalid replay log" }
+} finally {
+    Pop-Location
+}
+~~~
+
+| 测试场景 | 输入及判据 |
+|---|---|
+| open、wall、gap、rear、transparent、wall-fast | 内置无遮挡、实墙、带开口墙、后方墙、透明墙及快速旋转。后方和透明遮挡物不能触发试跑。 |
+| batch-wide、batch-local | 同一组 240 个网格。复用运动合批几何构造器，比较按编号和按局部位置分组，限制在 64 MiB 内。 |
+| ams-pipe、large、wall-array、dense、panel | 额外提供 PLANT_OCCLUSION_SNAPSHOT 只读快照目录，含同名 JSON、清单和 assets/meshes。wall-array 读取 wall 文件。只有 ams-pipe 是真实管段，其余为合成阵列。 |
+
+外部样本必须先核对清单来源、recordHash 和每份 meshHash，再核对实例数与三角形数。测试读取完整的给定几何，不加载全厂、不执行生产 DTX 或动态 LOD。控制组不依赖外部样本。省略 PLANT_OCCLUSION_OUTPUT 可只做内存中的逐像素比较。若输出原始图，格式为 1440 × 900 的紧密排列 RGBA8，每张 5,184,000 字节。
+
+每个场景默认按六轮对照复测，覆盖关闭、强制开启与自动三种模式的全部运行顺序。每次先预热 36 帧，测量 192 帧的启动与试跑过程，再测 96 帧稳定运动。限制队列最多两帧在途。整段平均耗时包含队列排空，P95、P99 统计循环内间隔。实时 GPU 数据要求主通道、图元计数和晚期剔除通道的回执时间戳相同，异步邮箱允许缺帧并报告实际收到的数量。计时结束后冻结最终开关，另取 96 份独立诊断，核对深度金字塔和晚期剔除。每次核对四个稳定机位、四个跳转首帧和两个开关切换首帧。
+
+传入多个独立日志可同时复核多个场景。只运行一轮时需显式指定 --rounds 1。GPU 耗时使用已记录的顶层 GPU 计时段之和，不能当成完整队列耗时。试跑是否保留以真实计时为准。按轮配对计算节省率，正值表示耗时减少。离屏测试的帧耗时不能代替网页 50–60 FPS 验收。
+
+### 大阵列固定抽样实验
+
+在上述原生测试中另设 PLANT_OCCLUSION_SAMPLE=1，可对 wall-array、large、panel、dense 进行补充对照。复测常规基线时移除该变量。实验仅在非 WASM 的测试构建内可用，不改变发布包或桌面应用。
+
+可见项在 4097 到 32,768 之间时，从名单中找出直接绘制的候选，并将名单按顺序分为 128 段，每段采用固定种子偏移抽取一个绘制项，候选去重后加入预测。直接候选超过 12 个、查找超时或没有当前相机可见的候选时，仍由原有上限拦截。真实渲染始终使用未修改的绘制名单。预测值描述样本，不能用作全场实际剔除量。
+
+固定抽样位置避免每次重选后把样本负载差异误判成场景变化。名单顺序仍可能变化。此实验只覆盖直接绘制的合成压力样本，不能推断 DTX 页和移动合批后的实际收益。是否在网页采用该方法，需要在具备目标功能的浏览器上用真实大场景验证。
+
+
+### RX590 GME 原生验证记录
+
+2026 年 12 月 23 日使用 Bevy 0.20.1 和 Vulkan，在 1440 × 900 离屏目标上完成 13 个基线场景和 4 个抽样场景。每个场景运行六轮，每轮交替测试三种模式。下表取稳定运动段每帧平均耗时的六轮中位数，单位为毫秒。GPU 段节省先在同一轮与关闭组配对，再取中位数。
+
+| 场景 | 关闭 | 强制 | 自动 | 自动组结果 |
+|---|---:|---:|---:|---|
+| 正面实墙 | 8.74 | 5.34 | 5.34 | 六轮保留，GPU 段耗时降低 46.2% |
+| 带开口的墙 | 8.70 | 7.12 | 7.12 | 六轮保留，GPU 段耗时降低 22.9% |
+| 开阔视野 | 8.63 | 8.93 | 8.65 | 六轮保持关闭 |
+| 后方墙体 | 8.68 | 8.98 | 8.71 | 六轮保持关闭 |
+| 透明墙 | 8.80 | 9.06 | 8.77 | 六轮保持关闭 |
+| 真实 AMS 管段 | 1.42 | 1.79 | 1.42 | 22 个实例，六轮保持关闭 |
+| 带墙阵列，原预测器 | 26.04 | 9.25 | 26.05 | 25,346 个可见项，超过保护上限 |
+| 带墙阵列，固定抽样 | 25.52 | 7.65 | 7.71 | 六轮保留，GPU 段耗时降低 75.6% |
+| 无墙阵列，固定抽样 | 25.45 | 25.42 | 25.42 | 六轮保持关闭，仍超出 20 毫秒预算 |
+
+固定抽样组的带墙阵列约在 1.33 秒开始试跑，1.79 秒确认保留。计入启动过程后每帧耗时降低 55.7%，预测 P95 为 97 微秒。弧形构件的最大三角面覆盖估计偏低，未触发试跑。两种运动合批在试跑后都进入冷却。上述 306 次运行共做 2,956 次逐像素比较，均没有差异。
+
+固定抽样只作为原生测试实验保留。实际浏览器缺少目标能力，真实大场景经过 LOD、DTX 和运动合批后的增益仍未确认。网页继续保持默认关闭。

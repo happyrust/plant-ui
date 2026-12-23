@@ -408,6 +408,11 @@ pub(super) struct OcclusionPredictor {
     pub(super) observed: bool,
 }
 impl OcclusionPredictor {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn sampled_pose(&self) -> Option<CameraPose> {
+        self.pose
+    }
+
     fn consider(
         &mut self,
         index: &OccluderIndex,
@@ -474,6 +479,8 @@ fn jump(a: CameraPose, b: CameraPose) -> bool {
 
 #[derive(SystemParam)]
 pub(super) struct Inputs<'w, 's> {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pilot: super::native_replay::Pilot<'w, 's>,
     draws: Query<
         'w,
         's,
@@ -533,6 +540,10 @@ pub(super) fn capture(
 
     p.pose = Some(view.camera_pose);
     let list = visible.get(TypeId::of::<Mesh3d>());
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    let mut pilot = inputs.pilot;
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    let list = pilot.selection(list, now);
     p.grid.clear();
     p.surfaces.clear();
     p.draws.clear();

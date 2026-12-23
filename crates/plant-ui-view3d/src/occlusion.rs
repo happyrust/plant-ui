@@ -1,6 +1,8 @@
 //! Optional, WebGPU-only two-pass occlusion on the main 3D camera.
 use super::*;
 mod predictor;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod native_replay;
 use bevy::core_pipeline::prepass::{DeferredPrepass, DepthPrepass};
 use bevy::render::{
     RenderStartup, batching::gpu_preprocessing::GpuPreprocessingSupport,
