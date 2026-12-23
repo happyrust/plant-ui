@@ -4,16 +4,18 @@ use super::{SglLookPost, mesh_source};
 use bevy::asset::{AssetPath, UntypedAssetId};
 use bevy::core_pipeline::{core_3d::Opaque3d, prepass::Opaque3dPrepass};
 use bevy::math::Affine3Ext;
-use bevy::pbr::RenderMeshInstances;
+use bevy::pbr::{MeshUniform, RenderMeshInstances};
 use bevy::prelude::*;
 use bevy::render::{
-    Render, RenderSystems,
+    GpuResourceAppExt, Render, RenderSystems,
+    batching::no_gpu_preprocessing::BatchedInstanceBuffer,
     mesh::RenderMesh,
     render_asset::RenderAssets,
     render_phase::{
         BinnedPhaseItem, BinnedRenderPhase, BinnedRenderPhaseType, ViewBinnedRenderPhases,
     },
-    renderer::RenderAdapterInfo,
+    render_resource::BindingResource,
+    renderer::{RenderAdapterInfo, RenderDevice},
     settings::Backends,
     sync_world::MainEntity,
     view::ExtractedView,
@@ -21,6 +23,7 @@ use bevy::render::{
 use std::{cmp::Reverse, collections::HashMap, path::Path};
 
 pub(super) fn install(app: &mut SubApp) {
+    app.init_gpu_resource::<FullSceneUniforms>();
     app.add_systems(
         Render,
         shrink_after_load
@@ -35,12 +38,44 @@ pub(super) fn install(app: &mut SubApp) {
     );
 }
 
-fn shrink_after_load(mut meshes: ResMut<RenderMeshInstances>) {
+// Bevy clears the CPU scratch length after rendering, but keeps the GPU buffer at
+// the largest size ever written. Avoid streaming tiny motion updates into that
+// full-scene allocation. RenderStartup resets the spare on device recovery.
+#[derive(Resource, Default)]
+struct FullSceneUniforms(Option<BatchedInstanceBuffer<MeshUniform>>);
+
+fn shrink_after_load(
+    mut meshes: ResMut<RenderMeshInstances>,
+    info: Res<RenderAdapterInfo>,
+    device: Res<RenderDevice>,
+    uniforms: Option<ResMut<BatchedInstanceBuffer<MeshUniform>>>,
+    mut full: ResMut<FullSceneUniforms>,
+) {
     let RenderMeshInstances::CpuBuilding(instances) = meshes.bypass_change_detection() else {
         return;
     };
-    if instances.len() < 8192 && instances.capacity() > 131_072 {
+    let small = instances.len() < 8192;
+    if small && instances.capacity() > 131_072 {
         instances.shrink_to(8192);
+    }
+    if Backends::from(info.backend) != Backends::GL {
+        return;
+    }
+    let Some(mut uniforms) = uniforms else {
+        return;
+    };
+    // This runs after extraction and before any phase assigns dynamic offsets.
+    // Both slots have already been cleared by the previous frame's Cleanup.
+    if !small {
+        if let Some(saved) = full.0.take() {
+            *uniforms = saved;
+        }
+    } else if full.0.is_none()
+        && let Some(BindingResource::Buffer(binding)) = uniforms.instance_data_binding()
+        && binding.buffer.size() >= 16 * 1024 * 1024
+    {
+        let compact = BatchedInstanceBuffer::new(&device.limits());
+        full.0 = Some(std::mem::replace(&mut *uniforms, compact));
     }
 }
 
