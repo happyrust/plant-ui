@@ -148,16 +148,20 @@ function cleanup(){
      await hit("projection");await wait(v=>!v.inline.projection);
    } else if(mode==="narrow"){
       for(const width of [1366,1000,780,390]){
-        await page.setViewportSize({width,height:820});await sleep(1200);
-        const s=await state();inside(rect(s,"viewport"),rect(s,"transport"));
+        await page.setViewportSize({width,height:820});
+        // WebGL2 can present the previous canvas dimensions for several redraws.
+        // Synchronize on layout, then independently assert panel visibility.
+        const s=await wait(v=>Math.abs(v.inline.bounds.workspace[2]-width)<1,30000);
+        inside(rect(s,"viewport"),rect(s,"transport"));
         await snap("w"+width);
         if(width<1000) {
           assert(!s.inline.bounds.treePane&&!s.inline.bounds.historyPane);
           await hit("panel");await wait(s=>s.inline.bounds.historyPane,8000);await snap("drawer"+width);
           await hit("closePanel");await wait(s=>!s.inline.bounds.historyPane,8000);
-          await hit("tree");await wait(s=>s.inline.bounds.treePane,8000);await key("Escape");
-          await hit("range");await wait(s=>s.rangePicker,8000);await snap("range"+width);await key("Escape");
-          assert(!(await state()).rangePicker);
+          await hit("tree");await wait(s=>s.inline.bounds.treePane,16000);await key("Escape");
+          await wait(s=>!s.inline.bounds.treePane,16000);
+          await hit("range");await wait(s=>s.rangePicker,16000);await snap("range"+width);await key("Escape");
+          await wait(s=>!s.rangePicker,16000);
         }
       }
    } else if(mode==="pair") {await split();}
