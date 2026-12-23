@@ -8,6 +8,11 @@ pub(super) use hits::Originals;
 use scene_blocks::{ProjectionTest, Sphere};
 
 pub(super) const MIN_OBJECTS: usize = 32_768;
+const MIN_MOTION_OBJECTS: usize = 8192;
+
+fn warrants_motion_cache(objects: usize, triangles: u64) -> bool {
+    objects >= MIN_OBJECTS || (objects >= MIN_MOTION_OBJECTS && triangles >= 750_000)
+}
 const BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -491,7 +496,7 @@ fn park(
         || view.hover_dirty
         || !view.commands.is_empty()
         || view.image_scale != view.render_scale
-        || parts.iter().len() < MIN_OBJECTS
+        || parts.iter().len() < MIN_MOTION_OBJECTS
         || !cameras.single().is_ok_and(|(camera, _)| !camera.is_active)
         || mesh_lod::exact_required(&view, Some(&clip), Some(&holes))
         || mesh_lod::owns_display(Some(&lod), &view)
@@ -641,6 +646,7 @@ fn park(
         ));
     }
     if moving_count == 0
+        || !warrants_motion_cache(nav.totals.0, nav.totals.1)
         || drawn.0 == 0
         || hidden.len() < parts.iter().len() / 2
         || moving_count > 20_000
@@ -1178,6 +1184,15 @@ mod tests {
         assert_eq!(required_band(&[3000, 0, 0, 0, 0, 0, 0, 0, 5000]), 8);
         assert!(size_band(16., "EQUI") > size_band(16., "HNUT"));
         assert!(size_band(60., "PANE") > size_band(20., "PANE"));
+    }
+
+    #[test]
+    fn medium_scenes_require_a_real_triangle_load() {
+        assert!(!warrants_motion_cache(8_191, 3_000_000));
+        assert!(!warrants_motion_cache(14_470, 749_999));
+        assert!(warrants_motion_cache(10_910, 994_842));
+        assert!(warrants_motion_cache(14_470, 2_424_428));
+        assert!(warrants_motion_cache(32_768, 16_384));
     }
 
     #[test]
