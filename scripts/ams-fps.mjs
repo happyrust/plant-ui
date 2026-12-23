@@ -564,6 +564,8 @@ function run(config) {
       if (config.near) {
         stage = "zoom";
         const draws = a.draws;
+        const zoomQuality = data.quality.length;
+        const zoomNavigation = data.navigation.length;
         input("move", 720, 495, 0, -1);
         await frame();
         wheel(-config.wheelAmount);
@@ -571,6 +573,25 @@ function run(config) {
         await settle(2800);
         input("move", 500, 112, 0, -1);
         await settle(500);
+        // GL counts offscreen UI draws even when the camera sleeps. Wait for
+        // the zoom's full-quality redraw and any pending re-batch before
+        // measuring the idle ceiling. Never discard frames inside a sample.
+        if (config.backend === "webgl2" && config.diag) {
+          const zoomEvents = () => data.quality.slice(zoomQuality);
+          if (zoomEvents().some(e => e.event === "start")) {
+            await until(() => zoomEvents().some(e => e.event === "restored"), config.timeout);
+            data.zoomRestore = performance.now();
+          }
+          const nav = () => data.navigation.slice(zoomNavigation);
+          if (nav().some(e => e.event === "resume")) {
+            await until(() => {
+              const events = nav();
+              const last = events.at(-1);
+              return last?.event === "batched" ||
+                (last?.event === "coverage" && last.batches === 0);
+            }, Math.min(config.timeout, 60_000));
+          }
+        }
         await capture("zoomed");
       }
       for (let round = 0; round < config.repeats; round++) await measure(round);

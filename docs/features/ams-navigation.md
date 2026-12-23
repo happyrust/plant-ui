@@ -41,3 +41,68 @@ python.exe -B scripts/compare-ams-fps.py $before $after --strict
 脚本使用本机回环服务回放快照，树上用一个测试根承载原始记录。加载耗时包含本机回放和浏览器处理，不代表线上服务延迟。WebGPU 按真实主三维不透明通道和队列提交计数。WebGL2 只能估算超过空闲基线的离屏三角绘制。每轮单列按下至首个采样三维帧、CPU 恢复、松手至 GPU 队列完成的时间上界。这些指标不能代替显示器实际呈现时刻。
 
 比较脚本以画布中央的 790 × 520 像素为准，避开工具栏、侧栏和动态状态文字。严格检查要求初始和恢复图精确一致，每个有效动态采样帧都有绘制，每轮静止界面与运动均至少 50 FPS，运动帧间隔 P95 不超过 20 毫秒。首次画面与恢复画面分别报告。比较失败时应检查原图和事件记录。
+
+## 大项目运动帧率验收
+
+以 60 FPS 为调节目标。每轮稳定运动和静止界面均要求至少 50 FPS，稳定运动帧间隔的 P95 不超过 20 ms。更快的设备不锁帧。首次响应和停手到全精度恢复的时间单独计量。
+
+WebGL2 的 CPU 实例路径在渲染实例数降至 8,192 以下、原实例缓冲至少 16 MiB 时切换到小缓冲。再次绘制大场景时复用原缓冲。两套缓冲的切换发生在分配绘制偏移之前。此改动不缩减几何，不改变模型排序或材质。
+
+缓存缺少完整精绘名单时，实际拖动事件延长 500 ms 保持期，避免暂停片刻就展开所有原件。松开鼠标时等待时间收回到最多 200 ms。失焦或长时间停止操作仍会退出。只有滚轮输入时沿用原保持期。
+
+### 重跑检查
+
+先按本文的快照说明设置独立的非 C 盘临时目录和浏览器。每个结果目录必须是新目录。两个后端分别跑五轮旋转、五轮暂停恢复、六轮混合操作。将下列示例中的后端变量分别设为 webgpu 和 webgl2。$run 是本轮输出目录，$snapshot 是已核对的真实快照目录。
+
+~~~powershell
+$env:AMS_PROFILE = "1"
+$env:AMS_DIAG = "1"
+$env:AMS_HIDE = "1"
+$env:AMS_FRAMES = "166"
+$env:AMS_WARM = "24"
+$env:AMS_REPEATS = "5"
+$env:AMS_PAUSE_MS = "0"
+$env:AMS_MULTI = "0"
+$env:AMS_NEAR = $env:AMS_PAN = $env:AMS_ZOOM = $env:AMS_HOVER = "0"
+$backend = "webgpu"
+$orbit = Join-Path $run "$backend-orbit"
+$pause = Join-Path $run "$backend-pause"
+$mixed = Join-Path $run "$backend-mixed"
+node.exe scripts/ams-fps.mjs $snapshot ams-all $orbit $backend
+if ($LASTEXITCODE) { throw "Orbit failed" }
+$env:AMS_PAUSE_MS = "380"
+node.exe scripts/ams-fps.mjs $snapshot ams-all $pause $backend
+if ($LASTEXITCODE) { throw "Pause failed" }
+$env:AMS_PAUSE_MS = "0"
+$env:AMS_MULTI = "1"
+$env:AMS_REPEATS = "6"
+node.exe scripts/ams-fps.mjs $snapshot ams-all $mixed $backend
+if ($LASTEXITCODE) { throw "Mixed motions failed" }
+python.exe -B scripts/check-ams-frame-budget.py "$snapshot\ams-all.manifest.json" $orbit $pause $mixed
+if ($LASTEXITCODE) { throw "Frame budget failed" }
+~~~
+
+检查脚本比对快照、实际 WASM、模型记录、网格上传和 1440 × 900 画布。传入 --pkg 可检查其他构建。它要求每轮至少 165 个连续运动样本并核对实际绘制。暂停复测还检查拖动中是否意外退出缓存。每次运行最后核对同机位隐藏重显前后的中央 790 × 520 区域。跨版本首次画面和逐轮恢复图仍用 compare-ams-fps.py 检查。
+
+### RX590 GME 验证范围
+
+本次可读取的 AMS 快照覆盖 20 个已初始化的 DESI 库，包含 316,993 个实例、24,538 份网格和 48,016,594 个三角形。另有 9 个声明库未完成初始化。使用相同输入和正式网页包，每个后端 16 轮。下表列出每组逐轮平均 FPS 的中位数、最低值及最差一轮 P95。
+
+| 后端 | 操作 | 轮数 | 中位 FPS | 最低 FPS | 最差 P95 |
+|---|---|---:|---:|---:|---:|
+| WebGL2 | 旋转 | 5 | 106.50 | 99.21 | 10.9 ms |
+| WebGL2 | 暂停再拖动 | 5 | 105.45 | 104.25 | 11.1 ms |
+| WebGL2 | 旋转、平移、滚轮 | 6 | 100.73 | 96.94 | 11.7 ms |
+| WebGPU | 旋转 | 5 | 82.46 | 81.66 | 13.3 ms |
+| WebGPU | 暂停再拖动 | 5 | 81.35 | 79.03 | 13.6 ms |
+| WebGPU | 旋转、平移、滚轮 | 6 | 81.98 | 75.07 | 15.1 ms |
+
+此结果只描述本机稳定运动段。静止时 WebGPU 没有重复提交三维主通道。WebGL2 通过高于静止基线的离屏绘制判断运动帧。停手到报告全精度恢复的中位时间为 WebGPU 1.27 秒、WebGL2 3.15 秒。首次输入至首个运动帧最长 189.9 毫秒，WebGL2 运动段个别间隔达到 46.5 毫秒。首次画面跨运行存在少量差异，同机位旋转恢复图和最终隐藏重显图通过像素比较。未据此承诺所有设备、所有视角或完整 29 库都达标。
+
+### 近景与无诊断对照
+
+附加设置 AMS_NEAR=1 可复测滚轮放大后的旋转。近景 WebGL2 在开始静止计时前，等本次缩放提交完整画面，并在原件重新展开时等运动合批重新就绪。缩放后仍在绘制的全精度帧会抬高静止基线，让接下来的轻量运动帧全部被误判为没有绘制。等待发生在采样窗口外，运动段仍要求连续 165 帧都有绘制。
+
+本机两种后端各测五轮，WebGL2 最低轮均 144.21 FPS，最差 P95 为 7.2 ms。WebGPU 最低轮均 100.39 FPS，最差 P95 为 10.6 ms。近景可见几何随相机变化，按各自的同机位恢复图与隐藏重显图检查。
+
+设置 AMS_DIAG=0 并配置 AMS_WAIT_MS 可去掉诊断输出。无诊断对照缺少分页和全质量恢复回执，单独列示，不计入正式验收。
