@@ -1,29 +1,29 @@
 //! Playback transport, overview, and a second camera sharing the same historical scene.
 use super::*;
-use egui::{Align2, FontId, Pos2, Rect, StrokeKind};
-const INK: Color32 = Color32::from_rgb(210, 226, 243);
-const TEAL: Color32 = Color32::from_rgb(65, 222, 188);
-const MUTED: Color32 = Color32::from_rgb(157, 183, 209);
-const SURFACE: Color32 = Color32::from_rgb(17, 32, 50);
-const BG: Color32 = Color32::from_rgb(12, 24, 39);
-const RULE: Color32 = Color32::from_rgb(44, 66, 90);
-fn text(ui: &Ui, pos: Pos2, align: Align2, body: impl ToString, size: f32, color: Color32) {
+use egui::{Align2, Pos2, Rect, StrokeKind, TextStyle};
+/// Changes use the same semantic colors in the detail card and on the overview.
+fn marker_color(kind: &str) -> Color32 {
+    match kind {
+        "deleted" | "left" => VIEW.danger,
+        "entered" | "added" => VIEW.success,
+        "metadata" => VIEW.accent,
+        _ => VIEW.warn,
+    }
+}
+
+fn text(ui: &Ui, pos: Pos2, align: Align2, body: impl ToString, style: TextStyle, color: Color32) {
     ui.painter()
-        .text(pos, align, body, FontId::proportional(size), color);
+        .text(pos, align, body, style.resolve(ui.style()), color);
 }
 fn btn(ui: &mut Ui, label: &str, on: bool) -> bool {
     let b = egui::Button::new(
         RichText::new(label)
-            .size(13.)
-            .color(if on { BG } else { INK }),
+            .font(TextStyle::Body.resolve(ui.style()))
+            .color(if on { VIEW.bg_app } else { VIEW.text_primary }),
     )
     .min_size(vec2(0., 28.))
-    .fill(if on {
-        TEAL
-    } else {
-        Color32::from_rgb(33, 54, 77)
-    })
-    .stroke(Stroke::new(1., if on { TEAL } else { RULE }));
+    .fill(if on { VIEW.success } else { VIEW.bg_elevated })
+    .stroke(Stroke::new(1., if on { VIEW.success } else { VIEW.border }));
     ui.add(b).clicked()
 }
 fn current(s: &Studio) -> Option<&Save> {
@@ -96,7 +96,11 @@ fn seed_path(ui: &mut Ui, s: &Studio) {
         ui.horizontal(|ui| {
             ui.add_space(i.min(7) as f32 * 10.);
             ui.colored_label(
-                if i + 1 == chain.len() { TEAL } else { MUTED },
+                if i + 1 == chain.len() {
+                    VIEW.success
+                } else {
+                    VIEW.text_secondary
+                },
                 format!(
                     "{}  {}",
                     n.noun,
@@ -114,7 +118,7 @@ fn seed_path(ui: &mut Ui, s: &Studio) {
     ui.weak("完成开场后显示完整历史树");
 }
 fn thumbnail(ui: &mut Ui, s: &Studio, r: Rect) {
-    ui.painter().rect_filled(r, 6., BG);
+    ui.painter().rect_filled(r, 6., VIEW.bg_app);
     if s.view.status.detail
         && let Some(tex) = s.view.textures[0]
     {
@@ -126,12 +130,7 @@ fn thumbnail(ui: &mut Ui, s: &Studio, r: Rect) {
         };
         let k = (r.width() / aspect).min(r.height());
         let image = Rect::from_center_size(r.center(), vec2(k * aspect, k));
-        ui.painter().image(
-            tex,
-            image,
-            Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
-            Color32::WHITE,
-        );
+        egui::Image::new((tex, image.size())).paint_at(ui, image);
     } else {
         text(
             ui,
@@ -144,12 +143,12 @@ fn thumbnail(ui: &mut Ui, s: &Studio, r: Rect) {
             } else {
                 "本次变化无独立几何"
             },
-            13.,
-            MUTED,
+            TextStyle::Body,
+            VIEW.text_secondary,
         );
     }
     ui.painter()
-        .rect_stroke(r, 6., Stroke::new(1., RULE), StrokeKind::Inside);
+        .rect_stroke(r, 6., Stroke::new(1., VIEW.border), StrokeKind::Inside);
 }
 fn details(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
     ui.horizontal(|ui| {
@@ -170,12 +169,7 @@ fn details(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     thumbnail(ui, s, r);
     if let Some(g) = s.view.status.groups.get(s.presentation.group) {
-        let color = match g.kind.as_str() {
-            "deleted" | "left" => Color32::from_rgb(255, 125, 142),
-            "entered" | "added" => TEAL,
-            "metadata" => Color32::from_rgb(130, 201, 255),
-            _ => Color32::from_rgb(255, 198, 101),
-        };
+        let color = marker_color(&g.kind);
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(color, change_label(&g.kind));
             ui.strong(&g.title);
@@ -260,24 +254,20 @@ fn details(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
 fn overview(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, small: bool) {
     let avail = ui.available_size().max(vec2(1., 1.));
     let (r, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-    ui.painter()
-        .rect_filled(r, 6., Color32::from_rgb(28, 40, 56));
+    ui.painter().rect_filled(r, 6., VIEW.viewport_top);
     let ppp = ui.ctx().pixels_per_point();
     s.view.controls.size = [(r.width() * ppp) as u32, (r.height() * ppp) as u32];
     let phase = s.phase();
     let empty = matches!(phase, Phase::Empty | Phase::Preparing)
         || s.pos.cursor.is_none() && phase == Phase::Failed;
     if !empty && let Some(texture) = s.view.textures[1] {
-        ui.painter().image(
-            texture,
-            r,
-            Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
-            Color32::WHITE,
-        );
+        egui::Image::new((texture, r.size())).paint_at(ui, r);
     }
     if empty || phase == Phase::Reveal {
         let floor = r.top() + r.height() * 0.73;
-        let color = Color32::from_white_alpha(if phase == Phase::Reveal { 16 } else { 32 });
+        let color = VIEW
+            .viewport_grid
+            .gamma_multiply(if phase == Phase::Reveal { 0.25 } else { 0.55 });
         let paint = ui.painter().with_clip_rect(r);
         for k in -16..=16 {
             let x = r.center().x + k as f32 * r.width() / 13.;
@@ -296,20 +286,27 @@ fn overview(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, small: bool) {
         if empty {
             let zero = egui::pos2(r.left() + 36., r.bottom() - 38.);
             for (v, axis, color) in [
-                (vec2(26., 4.), "X", Color32::from_rgb(251, 137, 128)),
-                (vec2(-16., 11.), "Y", TEAL),
-                (vec2(0., -26.), "Z", Color32::from_rgb(129, 187, 255)),
+                (vec2(26., 4.), "X", VIEW.danger),
+                (vec2(-16., 11.), "Y", VIEW.success),
+                (vec2(0., -26.), "Z", VIEW.accent),
             ] {
                 paint.arrow(zero, v, Stroke::new(1.5, color));
-                text(ui, zero + v * 1.4, Align2::CENTER_CENTER, axis, 11., color);
+                text(
+                    ui,
+                    zero + v * 1.4,
+                    Align2::CENTER_CENTER,
+                    axis,
+                    TextStyle::Small,
+                    color,
+                );
             }
             text(
                 ui,
                 r.center() - vec2(0., 25.),
                 Align2::CENTER_CENTER,
                 &s.pos.root,
-                19.,
-                INK,
+                TextStyle::Heading,
+                VIEW.text_primary,
             );
             text(
                 ui,
@@ -324,8 +321,8 @@ fn overview(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, small: bool) {
                 } else {
                     "正在准备首个历史快照…"
                 },
-                14.,
-                MUTED,
+                TextStyle::Body,
+                VIEW.text_secondary,
             );
         }
     }
@@ -340,8 +337,8 @@ fn overview(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, small: bool) {
             r.center(),
             Align2::CENTER_CENTER,
             "此时没有可显示的几何",
-            14.,
-            INK,
+            TextStyle::Body,
+            VIEW.text_primary,
         );
     }
     let place = r.left_top() + vec2(12., 12.);
@@ -370,15 +367,14 @@ fn overview(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, small: bool) {
         label_phase(s).to_string()
     };
     let rect = Rect::from_min_size(place, vec2((r.width() - 24.).clamp(1., 326.), 30.));
-    ui.painter()
-        .rect_filled(rect, 5., Color32::from_black_alpha(160));
+    ui.painter().rect_filled(rect, 5., VIEW.bg_chrome);
     text(
         ui,
         place + vec2(10., 15.),
         Align2::LEFT_CENTER,
         caption,
-        13.,
-        INK,
+        TextStyle::Body,
+        VIEW.text_primary,
     );
     if phase == Phase::Reveal || phase == Phase::Empty {
         let msg = "初始模型分步展示 · 演示顺序不代表实际施工顺序";
@@ -387,8 +383,8 @@ fn overview(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, small: bool) {
             r.center_bottom() - vec2(0., 26.),
             Align2::CENTER_CENTER,
             msg,
-            12.,
-            TEAL,
+            TextStyle::Small,
+            VIEW.success,
         );
     } else if let Some(save) = current(s) {
         let [a, m, d] = s.frame_changes;
@@ -415,32 +411,30 @@ fn overview(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, small: bool) {
             format!("保存 {}  ·  {} 项变化", save.sesno, save.changed_nodes)
         };
         let p = r.left_bottom() + vec2(12., -42.);
-        ui.painter().rect_filled(
-            Rect::from_min_size(p, vec2(240., 29.)),
-            4.,
-            Color32::from_black_alpha(155),
+        ui.painter()
+            .rect_filled(Rect::from_min_size(p, vec2(240., 29.)), 4., VIEW.bg_chrome);
+        text(
+            ui,
+            p + vec2(8., 14.),
+            Align2::LEFT_CENTER,
+            info,
+            TextStyle::Body,
+            VIEW.text_primary,
         );
-        text(ui, p + vec2(8., 14.), Align2::LEFT_CENTER, info, 13., INK);
     }
     if let Some([x, y]) = s.view.status.center
         && s.view.status.detail
         && !s.presentation.intro
     {
         let pt = r.min + vec2(x * r.width(), y * r.height());
-        let mark = match s
+        let mark = s
             .view
             .status
             .groups
             .get(s.presentation.group)
-            .map(|g| g.kind.as_str())
-        {
-            Some("deleted" | "left") => Color32::from_rgb(255, 106, 125),
-            Some("entered" | "added") => TEAL,
-            Some("metadata") => Color32::from_rgb(123, 199, 255),
-            _ => Color32::from_rgb(255, 183, 76),
-        };
+            .map_or(VIEW.warn, |g| marker_color(&g.kind));
         let overlay = ui.painter().with_clip_rect(r);
-        overlay.circle_stroke(pt, 13., Stroke::new(3.5, Color32::from_black_alpha(125)));
+        overlay.circle_stroke(pt, 13., Stroke::new(3.5, VIEW.bg_chrome));
         overlay.circle_stroke(pt, 13., Stroke::new(1.5, mark));
         for delta in [vec2(1., 0.), vec2(-1., 0.), vec2(0., 1.), vec2(0., -1.)] {
             overlay.line_segment([pt + delta * 10., pt + delta * 17.], Stroke::new(1.5, mark));
@@ -459,8 +453,8 @@ fn overview(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, small: bool) {
                 card.center_bottom() + vec2(0., 10.),
                 Align2::CENTER_TOP,
                 format!("{} · {}", change_label(&g.kind), g.focus),
-                12.,
-                TEAL,
+                TextStyle::Small,
+                VIEW.success,
             );
         }
     }
@@ -493,16 +487,21 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
     let mut out = Vec::new();
     let mut style = ui.style().as_ref().clone();
     style.visuals = egui::Visuals::dark();
-    style.visuals.override_text_color = Some(INK);
-    style.visuals.selection.bg_fill = Color32::from_rgb(27, 106, 109);
+    style.visuals.override_text_color = Some(VIEW.text_primary);
+    style.visuals.selection.bg_fill = VIEW.accent_bg;
     style.spacing.item_spacing = vec2(7., 6.);
     ui.set_style(style);
-    ui.painter().rect_filled(ui.max_rect().expand(8.), 0., BG);
+    ui.painter()
+        .rect_filled(ui.max_rect().expand(8.), 0., VIEW.bg_app);
     let compact = ui.available_width() < 880.;
     let phone = ui.available_width() < 580.;
     let phase = s.phase();
     ui.horizontal_wrapped(|ui| {
-        ui.heading(RichText::new("模型生长动画").color(INK).size(19.));
+        ui.heading(
+            RichText::new("模型生长动画")
+                .color(VIEW.text_primary)
+                .font(TextStyle::Heading.resolve(ui.style())),
+        );
         if !phone {
             ui.label(format!(
                 "{}  {}",
@@ -510,7 +509,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
                 s.pos.root
             ));
         }
-        ui.colored_label(TEAL, label_phase(s));
+        ui.colored_label(VIEW.success, label_phase(s));
         ui.strong(stamp(s));
         if !compact {
             ui.add_space(8.);
@@ -560,7 +559,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
             if btn(ui, "重新查询", false) {
                 out.push(Action::Open(s.pos.root.clone(), s.pos.scope, true))
             }
-            ui.colored_label(Color32::LIGHT_RED, err);
+            ui.colored_label(VIEW.danger, err);
         });
     } else if !s.notice.is_empty() {
         ui.label(&s.notice);
@@ -583,7 +582,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
         })
     .max(70.);
     let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    ui.painter().rect_filled(r, 6., SURFACE);
+    ui.painter().rect_filled(r, 6., VIEW.bg_panel);
     let single = compact || s.presentation.full;
     let left = (width * 0.19).clamp(185., 306.);
     let right = (width * 0.26).clamp(280., 395.);
@@ -628,10 +627,13 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
     if s.presentation.intro {
         let base = r.shrink2(vec2(9., 0.));
         let end = base.left() + base.width() * s.view.status.progress;
-        ui.painter()
-            .hline(base.left()..=end, r.top() + 1., Stroke::new(2., MUTED));
+        ui.painter().hline(
+            base.left()..=end,
+            r.top() + 1.,
+            Stroke::new(2., VIEW.text_secondary),
+        );
     }
-    ui.painter().rect_filled(line, 2., RULE);
+    ui.painter().rect_filled(line, 2., VIEW.border);
     if let Some(t) = &s.timeline {
         let saves = t.window(s.pos.range);
         let stride = saves.len().div_ceil(line.width().max(1.) as usize).max(1);
@@ -645,9 +647,9 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
                 Stroke::new(
                     1.,
                     if save.attribute_only {
-                        Color32::from_rgb(118, 181, 246)
+                        VIEW.accent
                     } else {
-                        MUTED
+                        VIEW.text_secondary
                     },
                 ),
             );
@@ -657,10 +659,10 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
     ui.painter().rect_filled(
         Rect::from_min_max(line.min, egui::pos2(x, line.bottom())),
         2.,
-        TEAL,
+        VIEW.success,
     );
     ui.painter()
-        .circle_filled(egui::pos2(x, line.center().y), 5.5, TEAL);
+        .circle_filled(egui::pos2(x, line.center().y), 5.5, VIEW.success);
     if let Some(p) = response
         .hover_pos()
         .or_else(|| response.interact_pointer_pos())
@@ -771,7 +773,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
             }
         } else if let Some(row) = current(s) {
             ui.colored_label(
-                MUTED,
+                VIEW.text_secondary,
                 format!(
                     "保存 {}  ·  {}  ·  {}  ·  {} 项变化",
                     row.sesno,
@@ -784,7 +786,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
                 ui.add(egui::Label::new(&row.comment).truncate());
             }
         } else {
-            ui.colored_label(MUTED, "空场和开场动画不计入历史帧数。");
+            ui.colored_label(VIEW.text_secondary, "空场和开场动画不计入历史帧数。");
         }
     });
     if !ui.ctx().text_edit_focused() && !egui::Popup::is_any_open(ui.ctx()) {
