@@ -60,10 +60,9 @@ export async function openHistoryBrowser({ url, chrome, out, args, renderer }) {
     await page.addInitScript(() => {
       const install = () => {
         const canvas = document.getElementById("rs-plant");
-        if (canvas) {
-          canvas.setAttribute("data-history-probe", "1");
-          observer.disconnect();
-        }
+        if (!canvas) return;
+        canvas.setAttribute("data-history-probe", "1");
+        observer.disconnect();
       };
       const observer = new MutationObserver(install);
       observer.observe(document, {childList:true, subtree:true});
@@ -98,15 +97,7 @@ export async function openHistoryBrowser({ url, chrome, out, args, renderer }) {
       return [left + w*x, top + h*y];
     }
     async function painted() {
-      // A requestAnimationFrame can precede the egui draw on WebGL2.
-      await page.evaluate(() => new Promise(resolve => {
-        let frames = 0;
-        function frame() {
-          if (++frames >= 2) resolve();
-          else requestAnimationFrame(frame);
-        }
-        requestAnimationFrame(frame);
-      }));
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
     }
     async function liveControl(name, timeout = 30000) {
       const pending = await page.waitForFunction(key => {
@@ -122,38 +113,20 @@ export async function openHistoryBrowser({ url, chrome, out, args, renderer }) {
     }
     const exitHistory = () => page.waitForFunction(() => !document.querySelector("canvas")?.dataset.history, null, {timeout:30000});
     async function liveClick(name, button = "left") {
-      const [x,y] = await liveControl(name);
-      await page.mouse.move(x,y);
-      await painted();
-      await page.mouse.click(x,y,{button});
-      await painted();
+      await click(...await liveControl(name), 0, button);
     }
-    async function click(x, y, delay = 0) {
+    async function click(x, y, delay = 0, button = "left") {
       await page.mouse.move(x, y);
       await painted();
-      await page.mouse.down();
-      await painted();
-      await page.mouse.up();
+      // egui rejects long presses. Never wait for a slow renderer while holding the button.
+      await page.mouse.click(x, y, {button});
       await painted();
       if (delay) await page.waitForTimeout(delay);
     }
     async function hit(name, x, y) {
-      const tab = name === "savesTab" ? true : name === "changesTab" ? false : undefined;
-      if (tab !== undefined) {
-        for (let attempt = 0; attempt < 3; attempt++) {
-          if ((await state())?.records === tab) return;
-          await click(...await control(name, x, y));
-          const acknowledged = await page.waitForFunction(value => {
-            const data = JSON.parse(document.querySelector("canvas")?.dataset.history || "null");
-            return data?.records === value;
-          }, tab, {timeout: 2600}).catch(e => {
-            if (e.name !== "TimeoutError") throw e;
-          });
-          if (acknowledged) { await acknowledged.dispose(); return; }
-        }
-        throw Error("Tab did not change: " + name);
-      }
       await click(...await control(name, x, y));
+      if (name === "savesTab" || name === "changesTab")
+        await wait(s => s.records === (name === "savesTab"), 15000);
     }
     async function key(name, delay = 0) {
       await page.keyboard.press(name);
