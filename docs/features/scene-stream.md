@@ -25,7 +25,10 @@
 | `scene_worker` | 0 | 0 主线程，1 固定 Worker，auto 自适应混合。启用时默认打开主线程时间片 |
 | `scene_share` | 1 | 网页批量网格共享原始响应缓冲，0 供独立分配对照 |
 | `scene_upload` | 0 | 对模型文件在 Bevy 网格缓冲分配前分帧准入 |
-| `scene_cull` | 0 | 交互期间暂缓小于 1 个逻辑像素的普通零件，回升到 1.5 时恢复 |
+| `scene_cull` | 网页 E3D 默认自动 | 0 关闭交互筛选，1 使用原有 1 / 1.5 逻辑像素阈值，auto 自动调整 |
+| `scene_navigation` | 1 | 大场景静止复用和移动分级。设为 0 可关闭，详见[大场景导航](./ams-navigation.md) |
+| `scene_target_fps` | 60 | 自动模式目标，可设 30、45、60。不会给快设备限帧 |
+| `scene_quality_max` | 4 | 自动调整上限。设为 0 至 2 时禁用大场景移动缓存 |
 | `scene_blocks` | 1 | 在 `scene_cull=1` 时使用空间块，设为 0 可对照逐件裁剪 |
 | `scene_batch` | 0 | 交互期间按空间与材质合批 |
 | `scene_dtx` | 网页大场景自动，桌面端 0 | E3D 数据纹理合批，1 显式开启，0 关闭 |
