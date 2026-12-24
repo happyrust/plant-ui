@@ -1984,6 +1984,7 @@ fn query_fixture(tool: &str, arguments: &serde_json::Value) -> crate::model_upda
 pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mpsc::Sender<Evt>) {
     use crate::data::Req;
     let evt = match req {
+        Req::History(job) => Evt::History(job.token, Err(anyhow::anyhow!("模拟模式没有工程保存历史"))),
         // 剧本引擎不分供数模式：换面与重连一样，回一份同样的假身份。
         Req::Reconnect | Req::SwitchReadFace(_) => Evt::Ready(Ok(engine.ready_info())),
         Req::Children(refno) => Evt::Children(refno, Ok(engine.children(refno).into())),

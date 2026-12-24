@@ -133,26 +133,6 @@ function monitorFrames() {
   const undo = [], encoders = new WeakSet(), passes = new WeakMap();
   let device, queue, canvas, memory, timer, frame = counters(), frames = [], byPass = new Map();
   let on = false, stopped = false, last = 0, next = 0, lastInput = null;
-  // 仅在诊断开启时观察主线程长任务。浏览器不支持此 API 时保留 null。
-  let taskObserver = null;
-  let longTaskCount = 0, longTaskMaxMs = 0, blockingMs = 0;
-  function collectTasks(entries) {
-    if (!on || stopped || document.hidden) return;
-    for (const entry of entries) {
-      longTaskCount++;
-      longTaskMaxMs = Math.max(longTaskMaxMs, entry.duration);
-      blockingMs += Math.max(0, entry.duration - 50);
-    }
-  }
-  if (globalThis.PerformanceObserver?.supportedEntryTypes?.includes("longtask")) {
-    try {
-      taskObserver = new PerformanceObserver(list => collectTasks(list.getEntries()));
-      taskObserver.observe({ type: "longtask" });
-    } catch {
-      taskObserver?.disconnect();
-      taskObserver = null;
-    }
-  }
   const stats = { latest: null, dispose, setMemory: value => { memory = value; }, setCanvas: value => { canvas = value; } };
   const ours = value => value && (value === canvas || value.id === (typeof canvas === "string" ? canvas.replace(/^#/, "") : "rs-plant"));
   function wrap(proto, name, handler) {
@@ -214,8 +194,6 @@ function monitorFrames() {
     if (on && lastInput == null && ours(e.target)) lastInput = performance.now();
   }
   function reset() {
-    taskObserver?.takeRecords();
-    longTaskCount = longTaskMaxMs = blockingMs = 0;
     last = 0;
     lastInput = null;
     frames = [];
@@ -236,12 +214,7 @@ function monitorFrames() {
       if (frames.length) {
         const p95 = values => values.length ? values.sort((a, b) => a - b)[Math.ceil(values.length * .95) - 1] : null;
         const average = name => frames.reduce((sum, v) => sum + v[name], 0) / frames.length;
-        if (taskObserver) collectTasks(taskObserver.takeRecords());
         const report = {
-          longTaskCount: taskObserver ? longTaskCount : null,
-          longTaskMaxMs: taskObserver ? longTaskMaxMs : null,
-          blockingMs: taskObserver ? blockingMs : null,
-          meshWorker: globalThis.__plantMeshStats ? { ...globalThis.__plantMeshStats } : null,
           frames: frames.length, intervalP95Ms: p95(frames.map(v => v.intervalMs)),
           inputToDrawCallbackP95Ms: p95(frames.map(v => v.inputMs).filter(v => v != null)),
           meanDraws: average("draws"), meanInstancesDirect: average("instances"),
@@ -254,7 +227,6 @@ function monitorFrames() {
         stats.latest = report;
         console.info("[plant-frame]", JSON.stringify(report));
       }
-      longTaskCount = longTaskMaxMs = blockingMs = 0;
       next = now + 1000;
       frames = [];
       byPass = new Map();
@@ -268,8 +240,6 @@ function monitorFrames() {
   }
   function dispose() {
     stopped = true;
-    taskObserver?.disconnect();
-    taskObserver = null;
     if (timer != null) cancelAnimationFrame(timer);
     for (const restore of undo) restore();
     window.removeEventListener("rs-plant-first-frame", start);

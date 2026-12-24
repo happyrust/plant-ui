@@ -404,17 +404,17 @@ impl App {
         if roots == state.roots {
             return;
         }
-        let (show, hide, cancel) = state.changes(roots, &self.model_scopes, |id| {
-            self.tree.pending_direction.get(&id).copied().unwrap_or_else(|| {
-                self.tree.visibility.get(&id).map_or_else(
+        let (show, hide, cancel) = state.changes(roots, &self.tree.eyes.scopes, |id| {
+            self.tree.eyes.pending_direction.get(&id).copied().unwrap_or_else(|| {
+                self.tree.eyes.actual.get(&id).map_or_else(
                     || self.loaded_models.contains(&id),
                     |v| v.visible && !v.nothing_rendered(),
                 )
             })
         });
         for id in cancel {
-            if self.model_scope_pending.contains(&id) && self.spatial.readonly.contains(&id) {
-                self.tree.pending_direction.insert(id, false);
+            if self.tree.eyes.querying.contains(&id) && self.spatial.readonly.contains(&id) {
+                self.tree.eyes.pending_direction.insert(id, false);
                 if let Some(batch) = &mut self.scope_batch {
                     batch.directions.insert(id, false);
                 }
@@ -422,7 +422,7 @@ impl App {
         }
         if !hide.is_empty() {
             for &id in &hide {
-                if let Some(direction) = self.tree.pending_direction.get_mut(&id) {
+                if let Some(direction) = self.tree.eyes.pending_direction.get_mut(&id) {
                     *direction = false;
                 }
             }
@@ -433,10 +433,10 @@ impl App {
         }
         if !show.is_empty() {
             self.spatial.readonly.extend(show.iter().copied().filter(|id| {
-                !self.model_scopes.contains_key(id) && !self.model_scope_pending.contains(id)
+                !self.tree.eyes.scopes.contains_key(id) && !self.tree.eyes.querying.contains(id)
             }));
             self.set_model_visibility(show, true);
-            self.spatial.readonly.retain(|id| self.model_scope_pending.contains(id));
+            self.spatial.readonly.retain(|id| self.tree.eyes.querying.contains(id));
         }
     }
 
@@ -535,7 +535,7 @@ impl App {
         let scene = &mut self.vm.room_range.scene;
         scene.models = self
             .tree
-            .visibility
+            .eyes.actual
             .iter()
             .filter(|(_, m)| !m.nothing_rendered())
             .map(|(r, m)| (*r, m.visible))
@@ -556,15 +556,15 @@ impl App {
             scene
                 .models
                 .entry(*r)
-                .or_insert_with(|| self.tree.pending_direction.get(r).copied().unwrap_or(true));
+                .or_insert_with(|| self.tree.eyes.pending_direction.get(r).copied().unwrap_or(true));
         }
         let pending = self
-            .model_scope_pending
+            .tree.eyes.querying
             .iter()
             .map(|r| {
                 (
                     *r,
-                    self.tree.pending_direction.get(r).copied().unwrap_or(true),
+                    self.tree.eyes.pending_direction.get(r).copied().unwrap_or(true),
                 )
             })
             .collect();
@@ -627,10 +627,10 @@ impl App {
         for id in self
             .spatial
             .readonly
-            .intersection(&self.model_scope_pending)
+            .intersection(&self.tree.eyes.querying)
         {
             let visible = old.pending.get(id).copied().unwrap_or(false);
-            self.tree.pending_direction.insert(*id, visible);
+            self.tree.eyes.pending_direction.insert(*id, visible);
             if let Some(batch) = &mut self.scope_batch {
                 batch.directions.insert(*id, visible);
             }
@@ -674,7 +674,7 @@ impl App {
                 let refnos = outside_mask(
                     mask,
                     &self.loaded_models,
-                    &self.model_scopes,
+                    &self.tree.eyes.scopes,
                     &self.model_owner,
                     &self.spatial.branches,
                 );
@@ -692,10 +692,10 @@ impl App {
         if !self.spatial.late.is_empty() {
             let mut show = HashSet::new();
             self.spatial.late.retain(|id| {
-                if self.model_scope_pending.contains(id) {
+                if self.tree.eyes.querying.contains(id) {
                     return true;
                 }
-                if let Some(scope) = self.model_scopes.get(id) {
+                if let Some(scope) = self.tree.eyes.scopes.get(id) {
                     show.extend(
                         scope
                             .iter()
@@ -721,7 +721,7 @@ impl App {
         };
         if t.ids
             .iter()
-            .any(|id| self.model_scope_pending.contains(id) || self.model_show_waiting.contains(id))
+            .any(|id| self.tree.eyes.querying.contains(id) || self.tree.eyes.waiting.contains(id))
         {
             return;
         }
@@ -730,8 +730,8 @@ impl App {
         for id in &t.ids {
             let mut rendered = false;
             let mut failed = false;
-            for r in self.model_scopes.get(id).into_iter().flatten() {
-                let Some(v) = self.tree.visibility.get(r) else {
+            for r in self.tree.eyes.scopes.get(id).into_iter().flatten() {
+                let Some(v) = self.tree.eyes.actual.get(r) else {
                     return;
                 };
                 rendered |= v.mesh_loaded > 0;
@@ -824,8 +824,8 @@ impl App {
         if t.op == Op::Hide {
             t.ids.retain(|r| {
                 self.loaded_models.contains(r)
-                    || self.model_scopes.contains_key(r)
-                    || self.model_scope_pending.contains(r)
+                    || self.tree.eyes.scopes.contains_key(r)
+                    || self.tree.eyes.querying.contains(r)
             });
             if !t.ids.is_empty() {
                 self.set_model_visible(t.ids, false)
@@ -833,7 +833,7 @@ impl App {
         } else {
             for r in &t.ids {
                 self.spatial.late.remove(r);
-                if !self.model_scopes.contains_key(r) {
+                if !self.tree.eyes.scopes.contains_key(r) {
                     self.spatial.readonly.insert(*r);
                 }
             }
@@ -841,7 +841,7 @@ impl App {
             self.set_model_visible(t.ids, true);
             self.spatial
                 .readonly
-                .retain(|r| self.model_scope_pending.contains(r));
+                .retain(|r| self.tree.eyes.querying.contains(r));
             self.settle_room_tree_frame();
         }
     }

@@ -202,7 +202,7 @@ pub(super) fn command_bar(
             .layout(Layout::left_to_right(Align::Center)),
     );
     top.spacing_mut().item_spacing.x = d.px(3.);
-    let menu_width = if narrow { d.px(48.) } else { d.px(228.) };
+    let menu_width = if narrow { d.px(48.) } else { d.px(318.) };
     let mut menu = top.new_child(
         egui::UiBuilder::new()
             .id_salt("wb-menu")
@@ -230,6 +230,7 @@ pub(super) fn command_bar(
             if narrow { ph::DOTS_THREE } else { "项目" },
             !narrow,
         ));
+        crate::history::targets::mark(ui.ctx(),||"project-menu".into(),project.rect);
         let project_popup = egui::Popup::menu(&project);
         open_menu_marker(ui, t, d, &project, project_popup.is_open());
         project_popup.show(|ui| {
@@ -382,6 +383,10 @@ pub(super) fn command_bar(
             }
             if narrow {
                 ui.separator();
+                let versions=ui.menu_button("版本管理", |ui| {
+                    crate::history::version_menu(ui, vm, vm.selection.primary(), cmds);
+                });
+                crate::history::targets::mark(ui.ctx(),||"versions-menu".into(),versions.response.rect);
                 if ui.button("设置").clicked() {
                     cmds.push(Cmd::OpenSettings);
                     ui.close();
@@ -446,6 +451,14 @@ pub(super) fn command_bar(
                 }
             });
 
+            let versions = ui.add(command_menu_button(d, "版本管理", true));
+            crate::history::targets::mark(ui.ctx(),||"versions-menu".into(),versions.rect);
+            let popup = egui::Popup::menu(&versions)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            open_menu_marker(ui, t, d, &versions, popup.is_open());
+            popup.show(|ui| {
+                crate::history::version_menu(ui, vm, vm.selection.primary(), cmds);
+            });
             if ui.add(command_menu_button(d, "设置", false)).clicked() {
                 cmds.push(Cmd::OpenSettings);
             }

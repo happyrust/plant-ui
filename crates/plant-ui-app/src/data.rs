@@ -170,6 +170,7 @@ async fn require_mirror_feature_uncached(feature: &str) -> anyhow::Result<()> {
 }
 
 pub enum Req {
+    History(Box<crate::history_api::Job>),
     WritePreview(u64, crate::write_preview::Targets),
     Pair(u64, String, crate::site_access::PairAction),
     /// 树范围聚焦（`Cmd::FocusTreeScope`）要的子树包围盒。只查：范围内没有已生成的模型
@@ -588,6 +589,7 @@ impl From<&ReadyInfo> for Scope {
 }
 
 pub enum Evt {
+    History(u64, anyhow::Result<Box<crate::history_api::Reply>>),
     WritePreview(u64, anyhow::Result<()>),
     Pair(u64, anyhow::Result<crate::site_access::PairReply>),
     SubtreeBounds {
@@ -1352,6 +1354,12 @@ async fn handle_read(
     mut task_ctx: bevy_wasm_tasks::TaskContext,
 ) {
     match req {
+        Req::History(job) => {
+            let crate::history_api::Job {token,client,query,cancel}=*job;
+            if let Ok(reply)=futures::future::Abortable::new(face.history(&client,query),cancel).await {
+                let _=evt_tx.send(Evt::History(token,reply.map(Box::new)));
+            }
+        }
         Req::SubtreeBounds { epoch, target } => {
             let r = face.subtree_bounds(target, &scope).await;
             let _ = evt_tx.send(Evt::SubtreeBounds {
