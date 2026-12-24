@@ -158,7 +158,15 @@ try{
   await key('Escape');await browser.exitHistory();assert.equal(await state(),null);
   if(mode==='compact'){
     await page.setViewportSize({width:510,height:870});
-    await page.waitForFunction(()=>document.querySelector("canvas")?.getBoundingClientRect().width===510);
+    // The canvas resizes before egui publishes hit targets for the compact toolbar.
+    await page.waitForFunction(() => {
+      const canvas = document.querySelector("canvas");
+      if (canvas?.getBoundingClientRect().width !== 510) return false;
+      const targets = JSON.parse(canvas.dataset.historyTargets || "{}");
+      const menu = targets["project-menu"];
+      return menu && menu[0] >= 0 && menu[2] > 0 && menu[0] + menu[2] <= 510
+        && !targets["versions-menu"];
+    });
     await liveClick("project-menu");
     await page.mouse.move(...await liveControl("versions-menu"));
     await liveControl("versions-records");
