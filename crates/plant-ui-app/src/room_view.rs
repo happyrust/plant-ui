@@ -183,7 +183,7 @@ impl App {
             camera: self.camera_pose,
             vm: &mut self.vm,
             commands: &mut self.view3d_commands,
-            scopes: &self.model_scopes,
+            scopes: &self.tree.eyes.scopes,
             tx: &self.bridge.req,
             logs: &mut self.logs,
         }

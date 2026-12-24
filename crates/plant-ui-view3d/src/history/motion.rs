@@ -190,12 +190,7 @@ pub(super) fn begin(
     // visible tick for the physical predecessor. Both sides are already loaded.
     let predecessor = saved_orbit
         .and_then(|_| r.live.as_ref()?.a.clone())
-        .filter(|a| {
-            scene.b.tree.previous == Some(a.sesno())
-                && scene.b.manifest.root == a.manifest.root
-                && scene.b.manifest.pin.dbnum == a.manifest.pin.dbnum
-                && scene.b.manifest.pin.revision == a.manifest.pin.revision
-        });
+        .filter(|a| a.immediately_precedes(&scene.b));
     let incremental = r.anim.done
         && r.anim.id == old_scene.as_ref().map(|v| v.id)
         && r.anim.id.is_some()
@@ -1025,12 +1020,13 @@ mod tests {
     }
     #[test]
     fn hold_time_does_not_run_while_paused() {
-        use plant_ui::history::Presentation;
-        let mut p = Presentation::default();
+        let mut p = plant_ui::history::PlaybackState::default();
         let t = Instant::now();
-        p.committed(t);
+        p.start(false);
+        p.hold(t);
+        p.pause();
         assert!(!p.tick(t + Duration::from_secs(60), 0, false));
-        assert_eq!(p.hold_left, 1.);
+        p.resume(t + Duration::from_secs(60));
         assert!(!p.tick(t + Duration::from_millis(60100), 4, true));
         assert!(p.tick(t + Duration::from_millis(60130), 4, true));
     }

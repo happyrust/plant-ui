@@ -1,15 +1,13 @@
 //! Reproduce the PlantUI version menu, inclusive time range and bounded growth playback.
 // Run against an isolated AMS service. The output folder must be new.
-import { createRequire } from "node:module";
+import { openHistoryBrowser, recordHistory } from "./web-history-browser.mjs";
 import { parseArgs } from "node:util";
-import { tmpdir } from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 
-const {chromium}=createRequire(import.meta.url)("playwright-core");
 const {values}=parseArgs({options:{
- url:{type:"string"},chrome:{type:"string"},out:{type:"string"},mode:{type:"string",default:"flow"},
+ url:{type:"string"},chrome:{type:"string"},out:{type:"string"},mode:{type:"string",default:"flow"},layout:{type:"string",default:"floating"},
  renderer:{type:"string",default:"webgpu"},args:{type:"string",multiple:true}
 }});
 const {url,chrome,out,mode,renderer:backend}=values;
@@ -18,64 +16,35 @@ assert(["webgpu","webgl2"].includes(backend));
 assert(["site","bounds","single","loop","flow","start","compare","date","points","tree","tree-direct","compact","full-link"].includes(mode));
 const origin=new URL(url);
 assert(["127.0.0.1","localhost"].includes(origin.hostname));
-assert(!fs.existsSync(out),"Use a fresh evidence folder");
-if(process.platform==="win32"){
- for(const dir of [process.env.TEMP,process.env.TMP,process.env.TMPDIR,tmpdir(),process.env.USERPROFILE,process.env.LOCALAPPDATA,process.env.APPDATA,path.dirname(out)]){
-  assert(dir&&path.isAbsolute(dir)&&/^[DE]:\\/i.test(fs.realpathSync.native(dir)));
-  for(let item=path.resolve(dir);path.dirname(item)!==item;item=path.dirname(item)){
-   assert(!fs.lstatSync(item).isSymbolicLink(),"No junctions in scratch paths");
-  }
- }
-}
 const tag=mode+"-"+backend;
-const tmp=fs.realpathSync.native(tmpdir());
-const root=fs.mkdtempSync(path.join(tmp,'version-browser-'));
+assert(["floating","hybrid","docked"].includes(values.layout));
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-let browser, page, gpu=false;
-const errors=[],shots=[],reads=[];
-const state=async()=>page.evaluate(()=>JSON.parse(document.querySelector('canvas')?.dataset.history||'null'));
-const snap=async(name,delay=450)=>{await sleep(delay);let s=await state();shots.push([name,s]);await page.screenshot({path:path.join(out,name+'.png')});console.log(name,s?.displayed,s?.phase,s?.range,s?.windowCount,s?.rangePicker,s?.playing,s?.confirm)};
-const wait=async(fn,ms=105000)=>{const stop=Date.now()+ms;let s;while(Date.now()<stop){s=await state();if(errors.length||s?.error)throw Error('failure '+JSON.stringify([errors,s]));if(s&&fn(s))return s;await sleep(85)}throw Error('timeout '+JSON.stringify(s))};
-const click=async(x,y,d=360)=>{
- await page.mouse.move(x,y);
- await sleep(backend==='webgl2'?250:70);
- await page.mouse.down();await sleep(backend==='webgl2'?145:55);await page.mouse.up();
- await sleep(backend==='webgl2'?Math.max(d,730):d);
+const browser=await openHistoryBrowser(values);
+const {page, state, wait, click, key, hit, control, errors, liveClick, liveControl, painted}=browser;
+const shots=[],reads=[];
+const snap=async(name,delay=0)=>{
+ if(delay)await sleep(delay);
+ await painted();
+ const s=await state();
+ shots.push([name,s]);
+ await browser.shot(name);
+ console.log(name,s?.displayed,s?.phase,s?.range,s?.windowCount,s?.rangePicker,s?.playing,s?.confirm);
 };
-const key=async(k,d=290)=>{await page.keyboard.press(k);await sleep(d)};
-const type=async(x,y,v)=>{await click(x,y,backend==='webgl2'?690:360);await key('Control+a',backend==='webgl2'?420:150);await page.keyboard.type(v,{delay:backend==="webgl2"?95:39});await sleep(backend==="webgl2"?750:310)};
-async function control(name,x=.5,y=.5){
- const b=(await state())?.inline.bounds[name];
- assert(b, "missing inline control "+name);
- return [b[0]+b[2]*x,b[1]+b[3]*y];
-}
-const hit=async(name,x,y)=>click(...await control(name,x,y));
+const type=async(x,y,v)=>{
+ await click(x,y);
+ await key('Control+a');
+ await page.keyboard.type(v,{delay:backend==="webgl2"?95:39});
+ await painted();
+};
 const fill=async(name,value)=>type(...await control(name),value);
 const nav=async query=>{
  origin.search='renderer='+backend+'&'+query;
  await page.goto(origin.toString(),{waitUntil:'domcontentloaded',timeout:90000});
 };
-function cleanup(){
- const real=fs.realpathSync.native(root);assert(path.dirname(real)===tmp&&real===root);
- const verify=p=>{const s=fs.lstatSync(p);assert(!s.isSymbolicLink());if(s.isDirectory())for(let name of fs.readdirSync(p))verify(path.join(p,name))};
- verify(real);fs.rmSync(real,{recursive:true,maxRetries:5,retryDelay:300});
-}
-(async()=>{
- let pass=false;
- try{
- fs.mkdirSync(out);
- browser=await chromium.launchPersistentContext(path.join(root,'profile'),{executablePath:chrome,headless:true,viewport:{width:1440,height:900},downloadsPath:path.join(root,'downloads'),args:['--disable-breakpad','--disable-crash-reporter','--disable-background-networking','--no-first-run','--disk-cache-dir='+path.join(root,'cache'),'--crash-dumps-dir='+path.join(root,'dumps'),...(values.args||[])]});
- page=browser.pages()[0]??await browser.newPage();
- page.on('pageerror',e=>errors.push(String(e)));
- page.on('console',m=>{const text=m.text(); if(text.includes('BrowserWebGpu'))gpu=true;if(/panicked at|quitting the application|validation error|caught rendering error/i.test(text))errors.push(text.slice(0,250))});
+let pass=false;
+try{
  page.on('response',r=>{let u=new URL(r.url()); if(/history-manifest|history-tree|history\/geometry|node\/versions|attribute-diff/.test(u.pathname))reads.push([u.pathname,u.searchParams.get('sesno'),r.status()])});
- await page.addInitScript(()=>{
-  window.records=[];let last="";
-  new MutationObserver(()=>{let s=JSON.parse(document.querySelector('canvas')?.dataset.history||'null');if(!s)return;
-   let k=[s.displayed,s.phase,s.frames,s.playing,s.confirm,s.rangePicker,s.target,s.loop].join("/");
-   if(last!==k){window.records.push(s);last=k}
-  }).observe(document,{attributes:true,attributeFilter:['data-history'],subtree:true})
- });
+ await recordHistory(page);
  const branch='unit_refno=24384_22402&scope=subtree',site='unit_refno=24384_22399&scope=subtree';
  if(mode==='site'){
   await nav(site+'&growth=1&from_save=626&to_save=630&speed=2');
@@ -109,30 +78,32 @@ function cleanup(){
   await nav(branch+'&growth=1&from_save=221&to_save=224&speed=4');
   await wait(s=>s.phase==='ended');
 
-   await hit('loop');await key('Space');await sleep(7100);await snap('loop');
+   await hit('loop');await wait(s=>s.loop);await key('Space');
+   await page.waitForFunction(()=>window.records.filter((v,i,a)=>v.frames&&v.frames!==a[i-1]?.frames).length>=7,null,{timeout:45000});
+   await snap('loop');
    let trace=await page.evaluate(()=>window.records);let commits=trace.filter((v,i)=>v.frames&&v.frames!==trace[i-1]?.frames).map(x=>x.displayed);
    console.log('loop commits',commits);assert(commits.length>=6);assert(commits.every((s,i)=>s===[221,222,223,224][i%4]));
    assert(reads.filter(v=>v[1]).every(v=>[221,222,223,224].includes(+v[1])));
  }else if(mode==='flow'||mode==='start'||mode==='compare'){
   await nav(branch+'&playback=1&cursor=222&compare_a=221&compare_b=222');
   await wait(s=>s.displayed===222&&!s.loading);
-  await key('Escape',backend==='webgl2'?3200:1850);
+  await key('Escape');await browser.exitHistory();
   assert.equal(await state(),null);
-  await click(1275,52,backend==='webgl2'?1100:520);
-  await type(1170,82,'24384_22402');await snap('menu',backend==='webgl2'?1250:500);
+  await liveClick("versions-menu");
+  await type(...await liveControl("versions-input"),'24384_22402');await snap('menu',backend==='webgl2'?1250:500);
   if(mode==='start'){
-   await click(1164,159);
+   await liveClick("versions-play");
    await wait(s=>s.growth&&s.saves===10);
    await wait(s=>s.phase==='reveal'||s.frames===1);
    await snap('opening');
    await wait(s=>s.frames>=1);await key('Space');
    assert((await state()).growth);
   }else if(mode==='compare'){
-   await click(1164,193);
+   await liveClick("versions-compare");
    const s=await wait(s=>!s.growth&&s.saves===10&&!s.loading);
    assert.equal(s.root,'24384_22402');await snap('compare');
   }else{
-   await click(1160,127);
+   await liveClick("versions-records");
    const list=await wait(s=>!s.growth&&s.displayed===5&&!s.loading);
    assert.equal(list.windowCount,10);assert.equal(list.root,'24384_22402');await snap('list',1300);
    await hit('range');await wait(s=>s.rangePicker,16000);await snap('range');
@@ -181,36 +152,41 @@ function cleanup(){
  }else if(mode==='tree'||mode==='tree-direct'||mode==='compact'){
   await nav(branch+'&playback=1&cursor=222');
   await wait(s=>s.displayed===222&&!s.loading);
-  await key('Escape',2400);assert.equal(await state(),null);
+  await key('Escape');await browser.exitHistory();assert.equal(await state(),null);
   if(mode==='compact'){
-    await page.setViewportSize({width:510,height:870});await sleep(1350);
-    await click(494,52,730);await page.mouse.move(390,411);await snap('compact-menu',900);
+    await page.setViewportSize({width:510,height:870});
+    await page.waitForFunction(()=>document.querySelector("canvas")?.getBoundingClientRect().width===510);
+    await liveClick("project-menu");
+    await page.mouse.move(...await liveControl("versions-menu"));
+    await liveControl("versions-records");
+    await snap('compact-menu');
   }else{
-    // These menu hit coordinates are for the docked workspace. The user's
-    // default may be floating, so select the preset in this disposable profile.
-    await click(1267,98,backend==='webgl2'?2000:1100);
-    await snap('docked',500);
-    // Select a different row first. The command must target the right-clicked SITE.
-    await click(99,296,750);
-    await page.mouse.click(114,266,{button:'right'});
-    await sleep(800);
+    await liveClick("layout-"+values.layout);
+    await liveControl("active-layout-"+values.layout);
+    await liveControl("row-9304_2");
+    await liveClick("other-site");
+    await liveControl("selected-other");
+    await liveClick("row-9304_2","right");
     if(mode==='tree-direct'){
-      await page.mouse.move(191,514);
-      await snap('direct-menu',500);
-      await click(191,514);
+      await liveControl("tree-history");
+      await snap("direct-menu");
+      await liveClick("tree-history");
     }else{
-      // The version submenu follows the direct shortcut by one row.
-      await page.mouse.move(212,544);
-      await snap('context-menu',900);
-      await page.mouse.move(288,584,{steps:12});
-      await click(315,584);
+      const [x,y]=await liveControl("tree-versions");
+      await page.mouse.move(x,y);
+      await liveControl("versions-records");
+      await snap("context-menu");
+      const [cx,cy]=await liveControl("versions-records");
+      await page.mouse.move(cx,cy,{steps:12});
+      await liveClick("versions-records");
     }
     const s=await wait(s=>!s.growth&&s.root==='9304_2'&&s.saves>0,65000);
     assert.equal(s.windowCount,s.saves);
+    assert.equal(s.saves,47);
     assert.equal(s.playing,false);
     assert.equal(s.range,null);
     await snap('context-records',850);
-    await key('Escape',1250);
+    await key("Escape");await browser.exitHistory();
     assert.equal(await state(),null);
   }
  }else if(mode==='full-link'){
@@ -223,11 +199,10 @@ function cleanup(){
   assert(rows.some(v=>v.phase==='reveal'&&v.frames===0));
   await snap('end');
  }else{throw Error('unknown scenario '+mode)}
- assert.equal(gpu,backend==='webgpu');assert.deepEqual(errors,[]);
+ assert.equal(browser.gpu,backend==='webgpu');assert.deepEqual(errors,[]);
  pass=true;console.log("PASS",tag)
  }catch(e){console.error(e);if(page)await snap("error").catch(()=>{});process.exitCode=1}
  finally{
- try{const frames=await page?.evaluate(()=>window.records).catch(()=>[]);if(fs.existsSync(out))fs.writeFileSync(path.join(out,"results.json"),JSON.stringify({mode,backend,pass,gpu,frames,shots,reads,errors}));}
- finally{try{await browser?.close()}finally{cleanup()}}
- }
-})().catch(e=>{console.error(e);process.exitCode=1});
+ try{const frames=await page?.evaluate(()=>window.records).catch(()=>[]);if(fs.existsSync(out))fs.writeFileSync(path.join(out,"results.json"),JSON.stringify({mode,backend,pass,gpu:browser.gpu,frames,shots,reads,errors}));}
+ finally{await browser.close()}
+}

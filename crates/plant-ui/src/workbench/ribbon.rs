@@ -1481,6 +1481,17 @@ impl State {
                     let icon = tool.label(vm).0;
                     let name = tool.action_label(vm, ui.ctx());
                     let active = hot == Some(tool) || tool.pressed(vm, ui.ctx());
+                    if let Some(name) = match tool {
+                        Tool::Floating => Some("layout-floating"),
+                        Tool::Hybrid => Some("layout-hybrid"),
+                        Tool::Docked => Some("layout-docked"),
+                        _ => None,
+                    } {
+                        crate::history::targets::mark(ui.ctx(), || name.into(), rect);
+                        if tool.pressed(vm, ui.ctx()) {
+                            crate::history::targets::mark(ui.ctx(), || format!("active-{name}"), rect);
+                        }
+                    }
                     resp.widget_info(|| {
                         egui::WidgetInfo::selected(
                             egui::Role::Button,

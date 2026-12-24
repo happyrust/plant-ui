@@ -624,6 +624,16 @@ fn rows_ui(ui: &mut Ui, t: &Tokens, d: Density, vm: &WorkbenchVm, cmds: &mut Vec
                                 }
                                 out.response.clone().on_hover_text(tip);
                             }
+                            if row.noun.eq_ignore_ascii_case("SITE") {
+                                let area = out.response.rect.intersect(ui.clip_rect());
+                                crate::history::targets::mark(ui.ctx(), || format!("row-{}", crate::history::Id(row.refno.0)), area);
+                                if vm.selection.primary() == Some(row.refno) {
+                                    crate::history::targets::mark(ui.ctx(), || format!("selected-{}", crate::history::Id(row.refno.0)), area);
+                                }
+                                if let Some(eye) = out.eye_rect {
+                                    crate::history::targets::mark(ui.ctx(), || format!("eye-{}", crate::history::Id(row.refno.0)), eye.intersect(ui.clip_rect()));
+                                }
+                            }
                             let accessible_label =
                                 tree_item_accessible_label(row.refno, row.name.as_str());
                             ui.ctx().accesskit_node_builder(out.response.id, |node| {
@@ -1082,21 +1092,22 @@ pub(super) fn element_menu(
         ui.close();
     }
     if refno.is_valid() {
-        if ui
+        let history = ui
             .add_enabled(
                 vm.access_point.read_face == crate::settings::ReadFaceKind::Service,
                 egui::Button::new(format!("{}  查看历史版本", ph::CLOCK)),
             )
             .on_hover_text("打开此节点及其子节点的全部历史记录")
-            .on_disabled_hover_text("请在设置中切换到服务供数")
-            .clicked()
-        {
+            .on_disabled_hover_text("请在设置中切换到服务供数");
+        crate::history::targets::mark(ui.ctx(),||"tree-history".into(),history.rect);
+        if history.clicked() {
             cmds.push(Cmd::OpenHistory(refno, true));
             ui.close();
         }
-        ui.menu_button(format!("{}  版本管理", ph::CLOCK), |ui| {
+        let versions=ui.menu_button(format!("{}  版本管理", ph::CLOCK), |ui| {
             crate::history::version_menu(ui, vm, Some(refno), cmds);
         });
+        crate::history::targets::mark(ui.ctx(),||"tree-versions".into(),versions.response.rect);
     }
     room_menu_section(ui, t, d, refno, rooms, live, cmds);
     // 尺寸标注（计划 B2）：与房间归属同组——都是「看这个元素的一份数据」。只对管道

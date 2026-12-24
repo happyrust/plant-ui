@@ -1,12 +1,10 @@
 //! Read-only browser checks for the history player. Requires playwright-core and an isolated service.
 import {strict as assert} from "node:assert";
-import {createRequire} from "node:module";
-import {mkdirSync, mkdtempSync, readFileSync, writeFileSync, realpathSync, lstatSync, readdirSync, rmSync} from "node:fs";
-import {resolve, join, isAbsolute, sep, dirname} from "node:path";
-import {tmpdir} from "node:os";
+import { openHistoryBrowser } from "./web-history-browser.mjs";
+import {readFileSync, writeFileSync} from "node:fs";
+import {join, isAbsolute} from "node:path";
 import {parseArgs} from "node:util";
 
-const {chromium} = createRequire(import.meta.url)("playwright-core");
 const {values} = parseArgs({options: {
   url: {type: "string"}, out: {type: "string"}, chrome: {type: "string"},
   mode: {type: "string", default: "full"}, renderer: {type: "string", default: "webgpu"},
@@ -23,67 +21,19 @@ assert(Number.isFinite(+values.seconds) && +values.seconds > 0);
 const root = mode === "tty" ? "24384_26731" : ["full","intro","cancel","changes"].includes(mode) ? "24384_22399" : "24384_22402";
 const rate = mode === "full" || mode === "soak" ? "8" : mode === "intro" ? "1" : "0.5";
 boot.search = new URLSearchParams({unit_refno: root, scope:"subtree", growth:"1", speed:rate, renderer});
-function checked(p) {
-  assert(p && isAbsolute(p));
-  if(process.platform === "win32") {
-    assert(/^[DE]:\\/i.test(resolve(p)) && /^[DE]:\\/i.test(realpathSync.native(p)));
-    for(let item = resolve(p); dirname(item) !== item; item = dirname(item)) {
-      assert(!lstatSync(item).isSymbolicLink(), "No junctions or symlinks in output paths");
-    }
-  }
-  return p;
-}
-if(process.platform === "win32") {
-  for(const dir of [process.env.TEMP, process.env.TMP, process.env.TMPDIR, tmpdir(), process.env.USERPROFILE,
-      process.env.LOCALAPPDATA, process.env.APPDATA, dirname(out)]) checked(dir);
-}
-mkdirSync(out, {recursive:true});
-checked(out);
-assert.equal(readdirSync(out).length, 0, "Require an unused evidence directory");
 const json = file => JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
 const baseline = ["full","changes"].includes(mode) ? json(expected).versions.map(v => v.sesno) : undefined;
-const scratch = mkdtempSync(join(checked(tmpdir()), "growth-browser-"));
-const clean = () => {
-  const base = checked(scratch);
-  assert(dirname(resolve(base)) === resolve(tmpdir()));
-  function verify(p) {
-    const st = lstatSync(p);
-    assert(!st.isSymbolicLink() && realpathSync.native(p).startsWith(realpathSync.native(base)+sep));
-    if(st.isDirectory()) for(const item of readdirSync(p)) verify(join(p,item));
-  }
-  for(const item of readdirSync(base)) verify(join(base,item));
-  rmSync(base,{recursive:true, maxRetries:5, retryDelay:300});
-};
-const errors = [], requests = [], pictures = [], samples = [], timeline = [];
-let context, page, gpu = false, pass = false, trace = {}, started = Date.now();
-const state = () => page.evaluate(() => JSON.parse(document.getElementById("rs-plant")?.dataset.history || "null"));
-async function wait(fn, ms=90000, allowError=false) {
-  const until = Date.now()+ms;
-  let v;
-  while(Date.now()<until) {
-    v=await state();
-    if(errors.length || (v?.error && !allowError)) throw Error(JSON.stringify({v,errors:errors.slice(-2)}));
-    if(v && fn(v)) return v;
-    await page.waitForTimeout(60);
-  }
-  throw Error("Timeout "+JSON.stringify(v));
-}
+const browser=await openHistoryBrowser(values);
+const {context,page,state,errors,wait,key,hit}=browser;
+const requests=[],pictures=[],samples=[],timeline=[];
+let pass=false,trace={},started=Date.now();
 async function shot(name) {
   const before = await state();
   await page.screenshot({path:join(out,name+".png"),timeout:60000});
   const after = await state();
   pictures.push({name,before,after});
 }
-const key = async k => {await page.keyboard.press(k);await page.waitForTimeout(160)};
 const vTrack=s=>s.inline.bounds.track;
-async function hit(key, fraction=.5){
-  const r=(await state())?.inline?.bounds[key];
-  assert(r, "Missing control "+key);
-  await page.mouse.move(r[0]+r[2]*fraction, r[1]+r[3]/2);
-  await page.waitForTimeout(renderer==="webgl2"?210:80);
-  await page.mouse.down();await page.waitForTimeout(renderer==="webgl2"?180:50);
-  await page.mouse.up();await page.waitForTimeout(renderer==="webgl2"?600:270);
-}
 const seek=(i,n=10)=>hit("track",i/(n-1));
 async function skip(){
   if(!(await state()).frames) {
@@ -133,18 +83,6 @@ async function ttyRoutes() {
   });
 }
 try {
-  context = await chromium.launchPersistentContext(join(scratch,"profile"), {
-    executablePath:chrome, headless:true, viewport:{width:1440,height:900}, downloadsPath:join(scratch,"downloads"),
-    args:["--disable-background-networking","--no-first-run","--disable-breakpad","--disable-crash-reporter",
-      "--disk-cache-dir="+join(scratch,"cache"), "--crash-dumps-dir="+join(scratch,"crashes"), ...(values.args||[])],
-  });
-  page=context.pages()[0]??await context.newPage();
-  page.on("pageerror",e=>errors.push(String(e)));
-  page.on("console",m=>{
-    const msg=m.text();
-    if(msg.includes("BrowserWebGpu"))gpu=true;
-    if(/panicked at|validation error|quitting the application|caught rendering error/i.test(msg))errors.push(msg.slice(0,260));
-  });
   page.on("response",r=>{
     const u=new URL(r.url());
     if(/\/(history-tree|history-manifest|attributes-at|attribute-diff|history\/geometry)$/.test(u.pathname))
@@ -178,7 +116,7 @@ try {
   await page.goto(boot.toString(),{waitUntil:"domcontentloaded", timeout:100000});
   const first=await wait(s=>s.confirm||s.phase==="empty"||s.phase==="reveal"||s.frames,260000);
   assert(first.growth && first.speed===Number(rate));
-  assert.equal(gpu,renderer==="webgpu","backend fallback");
+  assert.equal(browser.gpu,renderer==="webgpu","backend fallback");
   if(first.confirm){
     assert.equal(first.confirm,521);
     await shot("confirm");await hit("confirm");
@@ -400,7 +338,7 @@ try {
   }
   if((await state())?.full)await key("Escape");
   if(await state())await key("Escape");
-  await page.waitForTimeout(1500);assert.equal(await state(),null);assert.deepEqual(errors,[]);
+  await browser.exitHistory();assert.equal(await state(),null);assert.deepEqual(errors,[]);
   pass=true;console.log("PASS",mode,renderer,Date.now()-started);
 } catch(e) {
   if(page)await shot("error").catch(()=>{});
@@ -408,9 +346,9 @@ try {
 } finally {
   try {
     if(page)trace=await page.evaluate(()=>window.growthTrace).catch(()=>trace);
-    writeFileSync(join(out,"growth.json"),JSON.stringify({mode,renderer,gpu,pass,captured:!!capture,
+    writeFileSync(join(out,"growth.json"),JSON.stringify({mode,renderer,gpu:browser.gpu,pass,captured:!!capture,
       elapsed:Date.now()-started,root,pictures,trace,errors,requests,timeline,samples}));
   } finally {
-    try {await context?.close()} finally {clean()}
+    await browser.close()
   }
 }

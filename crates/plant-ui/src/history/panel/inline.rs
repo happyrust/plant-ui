@@ -484,7 +484,7 @@ fn changes(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
         .selected
         .or_else(|| s.delta.as_ref().map(|(id, _)| *id))
         .or_else(|| {
-            (!s.loading)
+            (!s.playback.loading())
                 .then(|| {
                     s.view
                         .status
@@ -612,7 +612,7 @@ fn detail(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, frame: &Frame) {
     });
     ui.horizontal_wrapped(|ui| {
         let prev = ui.add_enabled(
-            frame.tree.previous.is_some() && !s.loading,
+            frame.tree.previous.is_some() && !s.playback.loading(),
             egui::Button::new("查看变更前"),
         );
         s.inline.mark("previous", prev.rect);
@@ -649,11 +649,9 @@ fn detail(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, frame: &Frame) {
                     id_text(c.after_owner)
                 ));
             }
-            if s.inline.loading_previous {
-                ui.weak("正在读取删除前的几何…");
-            } else if let Some(err) = &s.inline.ghost_error {
-                ui.weak(err);
-            } else if s.view.ghost_count > 0 {
+            if let Some(message) = s.view.outline.message() {
+                ui.weak(message);
+            } else if s.view.outline.ready().is_some() && s.view.ghost_count > 0 {
                 ui.colored_label(
                     Tokens::of(ui.visuals().dark_mode).danger,
                     "红色半透明轮廓为变更前位置",

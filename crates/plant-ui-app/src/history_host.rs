@@ -29,6 +29,30 @@ struct Pair {
     second: u32,
     units: Option<Vec<Id>>,
 }
+struct ReplayReturn {
+    scene: Arc<Scene>,
+    position: Position,
+    selection: Option<Id>,
+    movie: bool,
+    tab: Tab,
+}
+
+impl ReplayReturn {
+    fn capture(s: &Studio) -> Option<Self> {
+        let scene = s.scene.as_ref()?.clone();
+        if scene.a.is_some() {
+            return None;
+        }
+        Some(Self {
+            scene,
+            position: s.pos.clone(),
+            selection: s.view.selected,
+            movie: s.presentation.enabled,
+            tab: s.tab,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct History {
     pub studio: Option<Studio>,
@@ -40,13 +64,10 @@ pub struct History {
     approval: Option<Load>,
     approved: bool,
     pair: Option<Pair>,
-    returning: Option<Arc<Scene>>,
-    return_selection: Option<Id>,
-    return_pins: Option<(Option<u32>, Option<u32>)>,
+    returning: Option<ReplayReturn>,
     stack: Vec<Position>,
     prefetched: Option<Arc<Frame>>,
     adjacent: Option<Arc<Frame>>,
-    resume_presentation: bool,
     restoring_movie: bool,
     deferred: Option<Load>,
     pending_selection: Option<Id>,
@@ -212,7 +233,6 @@ impl History {
         self.deferred = None;
         self.prefetched = None;
         self.adjacent = None;
-        self.resume_presentation = false;
         self.restoring_movie = false;
         self.approval = None;
         self.pair = None;
@@ -228,8 +248,6 @@ impl History {
         self.cancel_all();
         self.studio = None;
         self.stack.clear();
-        self.return_selection = None;
-        self.return_pins = None;
         self.returning = None;
         self.initial_cursor = None;
         self.approved = false;
@@ -268,18 +286,15 @@ impl History {
         if let Some(s) = self.studio.as_mut()
             && s.pos.growth
         {
-            s.presentation.begin();
+            s.presentation.enabled = true;
+            s.playback.start(true);
             s.tab = Tab::Changes;
-            s.playing = true;
         }
         self.send(Lane::Main, Query::Timeline(root, db, scope), bridge)
     }
     fn fail(&mut self, msg: String) {
         if let Some(s) = &mut self.studio {
-            s.playing = false;
-            s.loading = false;
-            s.target = None;
-            s.view.preparing = false;
+            s.playback.interrupt();
             s.error = Some(msg);
         }
     }
@@ -293,14 +308,17 @@ impl History {
         let (abort, cancel) = AbortHandle::new_pair();
         if let Some(s) = &mut self.studio {
             if lane == Lane::Main {
-                s.loading = true;
+                let target = match &query {
+                    Query::Frame(load) => Some(load.sesno),
+                    _ => None,
+                };
+                s.playback.read(target);
                 s.error = None;
                 s.confirm = None;
                 s.submitted_at = Some(Instant::now());
                 self.retry = Some(query.clone());
             } else if lane == Lane::Previous {
-                s.inline.loading_previous = true;
-                s.inline.ghost_error = None;
+                s.view.outline = OutlineState::Loading;
             } else if lane != Lane::Prefetch {
                 s.busy_detail = true;
                 s.detail_error = None;
@@ -358,8 +376,6 @@ impl History {
         self.cancel(Lane::Branch);
         self.cancel(Lane::Previous);
         self.pending_selection = None;
-        self.return_selection = None;
-        self.return_pins = None;
         self.pair = None;
         self.restoring_movie = false;
         self.stage = None;
@@ -367,30 +383,16 @@ impl History {
         self.returning = None;
         self.approval = None;
         let s = self.studio.as_mut().unwrap();
-        s.inline.loading_previous = false;
-        s.inline.ghost_error = None;
-        s.view.previous = None;
-        if auto {
-            s.presentation.pause_after_seek = false;
-        } else {
-            s.playing = false;
-            if s.presentation.enabled {
-                s.presentation.intro = false;
-                s.presentation.automatic = false;
-                s.presentation.ended = false;
-                s.presentation.skip = false;
-                s.preview = None;
-                s.presentation.pause_after_seek = true;
-                s.presentation.group = 0;
-            }
+        s.view.outline = OutlineState::None;
+        s.playback.seek(at, auto);
+        if !auto {
+            s.preview = None;
+            s.presentation.group = 0;
         }
         if let Some(current) = s.pos.cursor {
             self.direction = if current > at { -1 } else { 1 }
         }
-        s.target = Some(at);
-        s.view.preparing = false;
         s.read_progress = (0, 0);
-        s.loading = true;
         s.submitted_at = Some(Instant::now());
         s.error = None;
         s.confirm = None;
@@ -445,11 +447,10 @@ impl History {
         self.staged_retry = None;
         self.stage = Some((scene.clone(), Instant::now()));
         if let Some(s) = self.studio.as_mut() {
-            if s.presentation.enabled && s.presentation.intro {
+            if s.presentation.enabled && s.playback.intro() {
                 s.preview = Some(scene.b.clone());
             }
-            s.view.preparing = true;
-            s.loading = true;
+            s.playback.stage(scene.id, scene.b.sesno());
             s.view.progress = (0, 0);
         }
     }
@@ -460,9 +461,11 @@ impl History {
         let Some(mut load) = self.load(a) else { return };
         self.cancel_all();
         let s = self.studio.as_mut().unwrap();
-        s.playing = false;
+        s.playback.pause();
+        if from_replay && self.returning.is_none() {
+            self.returning = ReplayReturn::capture(s);
+        }
         if s.presentation.enabled {
-            self.resume_presentation = from_replay;
             s.presentation.enabled = false;
             s.pos.growth = false;
             s.view.motion = MovieInput::default();
@@ -470,10 +473,6 @@ impl History {
         }
         s.confirm = None;
         s.busy_detail = false;
-        if from_replay && self.returning.is_none() {
-            self.return_selection = s.view.selected;
-            self.returning = s.scene.clone();
-        }
         load.selected = units.clone();
         load.approved = units.is_some() || self.approved;
         self.pair = Some(Pair {
@@ -481,12 +480,11 @@ impl History {
             units,
             ..Default::default()
         });
-        s.target = Some(a);
         self.send(Lane::Main, Query::Frame(load), bridge);
     }
     fn prefetch(&mut self, bridge: &Bridge) {
         let Some(s) = &self.studio else { return };
-        if s.scene.as_ref().is_none_or(|s| s.a.is_some()) || s.loading || !s.pos.replay {
+        if s.scene.as_ref().is_none_or(|s| s.a.is_some()) || s.playback.loading() || !s.pos.replay {
             return;
         }
         let Some(at) = s.pos.cursor else { return };
@@ -603,33 +601,14 @@ impl History {
         let job = self.pending.remove(&lane).unwrap();
         let Some(s) = &mut self.studio else { return };
         if lane == Lane::Previous {
-            s.inline.loading_previous = false;
-            let (Some(sc), Some(id)) = (&s.scene, s.view.selected) else {
+            let (Some(scene), Some(id)) = (&s.scene, s.view.selected) else {
                 return;
             };
-            match result.map(|r| *r) {
-                Ok(Reply::Frame(f))
-                    if sc.a.is_none()
-                        && sc.b.tree.previous == Some(f.sesno())
-                        && f.manifest.root == sc.b.manifest.root
-                        && f.manifest.pin.dbnum == sc.b.manifest.pin.dbnum
-                        && f.manifest.pin.revision == sc.b.manifest.pin.revision
-                        && f.scope == sc.b.scope =>
-                {
-                    if f.objects()
-                        .any(|p| p.id == id || p.unit == id || p.ancestors.contains(&id))
-                    {
-                        s.view.previous = Some(Arc::new(f));
-                    } else {
-                        s.inline.ghost_error = Some("前次保存没有该构件的可显示几何。".into());
-                    }
-                }
-                Ok(Reply::Confirm(..)) => {
-                    s.inline.ghost_error =
-                        Some("前次保存范围较大，请用「查看变更前」确认加载。".into())
-                }
-                _ => s.inline.ghost_error = Some("变更前几何暂不可用，可打开前后对比重试。".into()),
-            }
+            s.view.outline = match result.map(|r| *r) {
+                Ok(Reply::Frame(f)) => OutlineState::resolve(scene, id, Arc::new(f)),
+                Ok(Reply::Confirm(..)) => OutlineState::NeedsConfirmation,
+                _ => OutlineState::Unavailable,
+            };
             return;
         }
         if lane == Lane::Prefetch {
@@ -646,7 +625,7 @@ impl History {
             return;
         }
         if lane == Lane::Main {
-            s.loading = false;
+            s.playback.received();
         } else {
             s.busy_detail = self.pending.contains_key(&Lane::Details)
                 || self.pending.contains_key(&Lane::Branch);
@@ -671,9 +650,11 @@ impl History {
                     .initial_cursor
                     .take()
                     .filter(|at| s.pos.range.is_none_or(|(a, b)| *at >= a && *at <= b));
-                if s.presentation.enabled && s.presentation.intro {
-                    s.presentation.intro =
-                        saves.first().map(|v| v.sesno) == t.saves.first().map(|v| v.sesno);
+                if s.presentation.enabled
+                    && s.playback.intro()
+                    && saves.first().map(|v| v.sesno) != t.saves.first().map(|v| v.sesno)
+                {
+                    s.playback.omit_intro();
                 }
                 let autoplay_compare = !s.pos.replay && s.pos.a.is_some() && s.pos.b.is_some();
                 s.pos.scope = Some(t.scope);
@@ -695,9 +676,7 @@ impl History {
                 });
                 s.timeline = Some(Arc::new(t));
                 if empty && (requested.is_none() || s.pos.range.is_some()) {
-                    s.playing = false;
-                    s.presentation.intro = false;
-                    s.presentation.ended = true;
+                    s.playback.finish();
                     s.notice = if s.pos.range.is_some() {
                         "此时间范围没有保存记录，请选择全部时间。".into()
                     } else {
@@ -709,7 +688,7 @@ impl History {
                     self.action(Action::Compare, bridge)
                 } else if let Some(at) = start {
                     if s.pos.replay {
-                        let auto = s.presentation.enabled && !s.presentation.pause_after_seek;
+                        let auto = s.presentation.enabled && !s.playback.exact();
                         self.seek(at, auto, bridge)
                     } else {
                         s.notice = "选择保存浏览历史，或选定 A、B 查看差异摘要。".into();
@@ -728,15 +707,14 @@ impl History {
                 // The first paint with real values must receive a full dwell interval.
                 // On slow WebGL frames the I/O wait can exceed the entire 8x hold.
                 if s.presentation.enabled
-                    && !s.loading
+                    && !s.playback.loading()
                     && s.view
                         .status
                         .groups
                         .get(s.presentation.group)
                         .is_some_and(|spot| spot.focus == id)
                 {
-                    s.presentation.hold_left = 1.;
-                    s.presentation.last_tick = None;
+                    s.playback.values_arrived();
                 }
                 s.delta = Some((id, d));
             }
@@ -767,7 +745,7 @@ impl History {
                         load.approved = true;
                         self.send(Lane::Main, Query::Frame(load), bridge);
                     } else {
-                        s.playing = false;
+                        s.playback.interrupt();
                         s.confirm = Some(count);
                         s.confirm_pair = false;
                         self.approval = Some(load);
@@ -784,7 +762,6 @@ impl History {
                         let second = pair.second;
                         let units = pair.units.clone();
                         pair.first = Some(frame.clone());
-                        s.target = Some(second);
                         let mut load = self.load(second).unwrap();
                         load.base = Some(frame.clone());
                         load.revision = Some(frame.manifest.pin.revision.clone());
@@ -847,17 +824,15 @@ impl History {
                     .map(|scene| scene.b.clone());
                 s.pos.growth = false;
                 s.pos.replay = true;
-                s.playing = false;
+                s.playback = PlaybackState::default();
                 s.presentation = Presentation::default();
                 s.range_picker = None;
                 s.preview = None;
-                s.target = None;
                 s.view = View::default();
                 s.tab = Tab::Saves;
                 s.side_tab = if s.timeline.is_some() { 2 } else { 0 };
                 s.props = None;
                 s.delta = None;
-                s.loading = false;
                 s.busy_detail = false;
                 s.error = None;
                 s.detail_error = None;
@@ -895,15 +870,12 @@ impl History {
                 s.pos.a = (first != last).then_some(first);
                 s.pos.b = Some(last);
                 sync_pins(s);
-                s.playing = false;
+                s.playback.cancel();
                 s.notice.clear();
                 s.error = None;
                 s.confirm = None;
                 s.confirm_pair = false;
                 s.busy_detail = false;
-                s.loading = false;
-                s.view.preparing = false;
-                s.target = None;
                 s.summary = None;
                 s.can_return = false;
                 s.tab = Tab::Saves;
@@ -919,7 +891,7 @@ impl History {
             }
             Action::FromStart => self.restart_movie(bridge),
             Action::SkipIntro => {
-                s.presentation.skip = true;
+                s.playback.skip_intro();
             }
             Action::Spot(n) => self.select_spot(n, bridge),
             Action::ToggleFull => s.presentation.full = !s.presentation.full,
@@ -953,43 +925,36 @@ impl History {
                 }
                 s.pos.replay = true;
                 s.summary = None;
-                if s.presentation.enabled
-                    && s.target == Some(at)
-                    && s.loading
-                    && !s.presentation.intro
+                if s.playback.loading()
+                    && s.playback.target() == Some(at)
+                    && !s.playback.intro()
                     && s.confirm.is_none()
+                    && self.pair.is_none()
+                    && self.returning.is_none()
                 {
-                    // Promote the live request to an exact paused seek, without
-                    // restarting a potentially large mesh or history transfer.
-                    s.playing = false;
-                    s.presentation.automatic = false;
-                    s.presentation.pause_after_seek = true;
+                    s.playback.stop_at_target();
                     s.presentation.group = 0;
-                    s.presentation.ended = false;
                 } else {
                     self.seek(at, false, bridge)
                 }
             }
-            Action::Stop => {
-                s.playing = false;
-                s.presentation.automatic = false;
-                s.presentation.last_tick = None;
-            }
+            Action::Stop => s.playback.pause(),
             Action::Play if s.presentation.enabled => {
-                if s.presentation.ended
-                    || (!s.loading && s.pos.cursor.is_some() && next_save(s, false).is_none())
+                if s.playback.ended()
+                    || (!s.playback.loading()
+                        && s.pos.cursor.is_some()
+                        && next_save(s, false).is_none())
                 {
                     self.restart_movie(bridge)
                 } else if s.confirm.is_none() && s.error.is_none() {
-                    s.playing = true;
-                    s.presentation.last_tick = Some(Instant::now())
+                    s.playback.resume(Instant::now())
                 }
             }
             Action::Play
                 if s.timeline
                     .as_ref()
                     .is_some_and(|t| t.scope == Scope::Subtree)
-                    && !s.loading
+                    && !s.playback.loading()
                     && s.confirm.is_none()
                     && s.scene.as_ref().is_none_or(|sc| sc.a.is_none()) =>
             {
@@ -1000,14 +965,10 @@ impl History {
                 } else {
                     s.pos.replay = true;
                     s.pos.growth = true;
-                    s.presentation.begin();
-                    s.presentation.intro = false;
-                    s.presentation.pause_after_seek = true;
-                    s.playing = true;
-                    // Transfer the already displayed snapshot into the motion renderer
-                    // without reading it again or counting an extra save.
-                    s.presentation.committed(Instant::now());
-                    s.presentation.pause_after_seek = true;
+                    s.presentation.enabled = true;
+                    s.presentation.reset_focus();
+                    s.playback.start(false);
+                    s.playback.hold(Instant::now());
                     s.view.selected = None;
                     s.props = None;
                     s.delta = None;
@@ -1016,19 +977,19 @@ impl History {
                 }
             }
             Action::Play => {
-                if s.loading
+                if s.playback.loading()
                     || s.confirm.is_some()
                     || s.scene.as_ref().is_some_and(|sc| sc.a.is_some())
                 {
                     return;
                 }
-                s.playing = true;
+                s.playback.resume(Instant::now());
                 s.pos.replay = true;
                 let next = next_save(s, true);
                 if let Some(at) = next {
                     self.seek(at, true, bridge)
                 } else {
-                    s.playing = false
+                    s.playback.pause()
                 }
             }
             Action::Pin(side, at) => {
@@ -1041,7 +1002,7 @@ impl History {
                 self.action(Action::ResetPair, bridge);
             }
             Action::ResetPair => {
-                s.playing = false;
+                s.playback.pause();
                 s.summary = None;
                 s.delta = None;
                 s.confirm = None;
@@ -1061,16 +1022,14 @@ impl History {
                 }
                 self.cancel_all();
                 if let Some(s) = self.studio.as_mut() {
-                    s.loading = false;
-                    s.target = None;
-                    s.view.preparing = false;
+                    s.playback.cancel();
                 }
                 if let Some(sc) = restore {
-                    self.stage(None, sc.b.clone());
+                    self.stage(None, sc.scene.b.clone());
                 }
             }
             Action::Compare => {
-                s.playing = false;
+                s.playback.pause();
                 let Some((a, b)) = s.pair() else { return };
                 s.pos.a = Some(a);
                 s.pos.b = Some(b);
@@ -1093,7 +1052,7 @@ impl History {
                 if units.len() > 20 || confirm {
                     s.confirm = Some(units.len());
                     s.confirm_pair = true;
-                    s.playing = false;
+                    s.playback.pause();
                 } else {
                     let units = if units.is_empty() {
                         s.timeline.as_ref().and_then(|t| t.unit).map(|u| vec![u])
@@ -1132,40 +1091,30 @@ impl History {
                 } else if let Some(mut load) = self.approval.take() {
                     self.approved = true;
                     if s.presentation.enabled {
-                        s.playing = s.presentation.automatic || s.presentation.intro;
+                        s.playback.retry();
                     }
                     load.approved = true;
                     self.send(Lane::Main, Query::Frame(load), bridge);
                 }
             }
             Action::Cancel => {
-                s.playing = false;
-                s.presentation.intro = false;
-                s.presentation.automatic = false;
-                s.preview = None;
+                s.playback.cancel();
                 if s.presentation.enabled && s.scene.is_none() {
-                    s.presentation.ended = true;
+                    s.playback.finish();
                 }
-                s.loading = false;
-                s.target = None;
+                s.preview = None;
                 s.confirm = None;
                 s.confirm_pair = false;
-                s.view.preparing = false;
                 s.busy_detail = false;
-                s.inline.loading_previous = false;
-                s.view.previous = None;
-                if s.presentation.enabled && s.scene.is_some() {
-                    s.presentation.pause_after_seek = true;
-                }
+                s.view.outline = OutlineState::None;
                 self.cancel_all();
             }
             Action::Retry => {
                 if let Some(Query::Frame(load)) = &mut self.retry {
                     load.progress = Default::default();
-                    s.target = Some(load.sesno);
                 }
                 if s.presentation.enabled {
-                    s.playing = s.presentation.automatic || s.presentation.intro;
+                    s.playback.retry();
                 }
                 if let Some(sc) = self.staged_retry.take() {
                     s.error = None;
@@ -1175,7 +1124,7 @@ impl History {
                 }
             }
             Action::Resolve(at) => {
-                s.playing = false;
+                s.playback.pause();
                 if let Some(t) = &s.timeline {
                     let target = Target::from(t.as_ref());
                     self.send(Lane::Main, Query::Time(target, at), bridge);
@@ -1185,18 +1134,15 @@ impl History {
                 let Some(sc) = s.scene.clone() else {
                     return;
                 };
-                if s.loading {
+                if s.playback.loading() {
                     // Rows refer to the last committed frame, even while a new one is loading.
                     self.action(Action::Cancel, bridge);
                 }
                 self.cancel(Lane::Previous);
                 self.cancel(Lane::Details);
                 let s = self.studio.as_mut().unwrap();
-                s.playing = false;
-                s.presentation.automatic = false;
-                s.inline.loading_previous = false;
-                s.inline.ghost_error = None;
-                s.view.previous = None;
+                s.playback.pause();
+                s.view.outline = OutlineState::None;
                 s.view.selected = Some(id);
                 s.detail_error = None;
                 s.inline.scroll_change = Some(id);
@@ -1225,7 +1171,7 @@ impl History {
                 {
                     s.presentation.group = i;
                 }
-                let removed = matches!(change.kind.as_str(), "deleted" | "tombstone" | "left");
+                let removed = change.removed();
                 let focus = if removed {
                     change.before_owner.unwrap_or(id)
                 } else {
@@ -1237,14 +1183,13 @@ impl History {
                     && let Some(at) = frame.tree.previous
                     && let Some(load) = self.load(at)
                 {
-                    if let Some(prior) = self.adjacent.as_ref().filter(|f| {
-                        f.sesno() == at
-                            && f.manifest.root == frame.manifest.root
-                            && f.scope == frame.scope
-                            && f.manifest.pin.dbnum == frame.manifest.pin.dbnum
-                            && f.manifest.pin.revision == frame.manifest.pin.revision
-                    }) {
-                        self.studio.as_mut().unwrap().view.previous = Some(prior.clone());
+                    if let Some(prior) = self
+                        .adjacent
+                        .as_ref()
+                        .filter(|f| f.immediately_precedes(frame))
+                    {
+                        self.studio.as_mut().unwrap().view.outline =
+                            OutlineState::resolve(&sc, id, prior.clone());
                     } else {
                         self.send(Lane::Previous, Query::Frame(load), bridge);
                     }
@@ -1252,9 +1197,7 @@ impl History {
             }
             Action::Deselect => {
                 s.view.selected = None;
-                s.view.previous = None;
-                s.inline.loading_previous = false;
-                s.inline.ghost_error = None;
+                s.view.outline = OutlineState::None;
                 s.props = None;
                 s.delta = None;
                 s.detail_error = None;
@@ -1263,14 +1206,16 @@ impl History {
                 self.cancel(Lane::Previous);
             }
             Action::Inspect(id) => {
-                s.playing = false;
+                s.playback.pause();
                 self.inspect(id, bridge)
             }
             Action::Previous(id) => {
                 if let Some(sc) = &s.scene
                     && let Some(at) = sc.frame(s.view.side).tree.previous
                 {
-                    self.return_pins = Some((s.pos.a, s.pos.b));
+                    if self.returning.is_none() {
+                        self.returning = ReplayReturn::capture(s);
+                    }
                     s.pos.a = Some(at);
                     s.pos.b = Some(sc.frame(s.view.side).sesno());
                     sync_pins(s);
@@ -1302,28 +1247,19 @@ impl History {
                 );
             }
             Action::Return => {
-                if let Some(scene) = self.returning.take() {
-                    let movie = self.resume_presentation;
-                    if let Some((a, b)) = self.return_pins.take() {
-                        s.pos.a = a;
-                        s.pos.b = b;
-                        sync_pins(s);
-                    }
-                    s.view.selected = self.return_selection.take();
+                if let Some(restore) = self.returning.take() {
+                    let mut pos = restore.position;
+                    // Only a displayed scene may advance the timeline cursor.
+                    pos.cursor = s.pos.cursor;
+                    s.pos = pos;
+                    sync_pins(s);
+                    s.view.selected = restore.selection;
                     s.view.diff_only = false;
-                    s.tab = Tab::Changes;
+                    s.tab = restore.tab;
+                    s.playback.cancel();
                     self.cancel_all();
-                    if movie && let Some(s) = &mut self.studio {
-                        // Keep A/B active until the single-view scene is committed.
-                        self.restoring_movie = true;
-                        s.pos.replay = true;
-                        s.presentation.pause_after_seek = true;
-                        s.presentation.ended = false;
-                        s.presentation.intro = false;
-                        s.playing = false;
-                        s.tab = Tab::Changes;
-                    }
-                    self.stage(None, scene.b.clone())
+                    self.restoring_movie = restore.movie;
+                    self.stage(None, restore.scene.b.clone());
                 }
             }
             Action::Back => {
@@ -1331,10 +1267,7 @@ impl History {
                     let restore = pos.growth && pos.cursor.is_some();
                     self.open(pos, None, bridge);
                     if restore && let Some(s) = self.studio.as_mut() {
-                        s.presentation.intro = false;
-                        s.presentation.automatic = false;
-                        s.presentation.pause_after_seek = true;
-                        s.playing = false;
+                        s.playback.stop_at_target();
                     }
                 }
             }
@@ -1393,18 +1326,18 @@ impl History {
                 _ => (0, 0),
             };
             self.tick_movie(ui, bridge)
-        } else if s.playing && !s.loading {
+        } else if s.playback.playing() && !s.playback.loading() {
             let now = Instant::now();
             if let Some(next) = s.next.filter(|n| *n > now) {
                 ui.ctx().request_repaint_after(next - now);
             } else if let Some(at) = next_save(s, false) {
                 self.seek(at, true, bridge)
             } else {
-                s.playing = false
+                s.playback.pause()
             }
         }
         let s = self.studio.as_mut().unwrap();
-        if s.loading || s.view.preparing || s.busy_detail {
+        if s.playback.loading() || s.busy_detail {
             ui.ctx().request_repaint_after(Duration::from_millis(32));
         }
     }
@@ -1449,31 +1382,29 @@ impl History {
         }
         if let Some((id, side, hit)) = render.picked.take()
             && s.scene.as_ref().is_some_and(|v| v.id == id)
+            && !s.playback.loading()
         {
-            if s.presentation.enabled {
-                s.playing = false;
-            }
             self.action(Action::Select(side, hit), bridge);
         }
-        if self
-            .stage
-            .as_ref()
-            .is_some_and(|(scene, _)| Some(scene.id) == render.displayed)
+        if let Some((pending, _)) = &self.stage
+            && let Some(s) = &mut self.studio
+            && s.playback.commit(
+                pending.id,
+                pending.b.sesno(),
+                render.displayed,
+                Instant::now(),
+            )
+            && let Some((scene, start)) = self.stage.take()
         {
-            let (scene, start) = self.stage.take().unwrap();
-            let s = self.studio.as_mut().unwrap();
-            s.loading = false;
-            s.view.preparing = false;
             s.view.status = render.movie_status().clone();
             s.view.progress = (0, 0);
-            s.target = None;
             s.error = None;
             s.notice.clear();
             s.view.split = scene.a.is_some();
             if s.view.split {
                 s.tab = Tab::Model;
             }
-            if !s.view.split && s.playing {
+            if !s.view.split && s.playback.playing() {
                 s.view.selected = None;
             }
             s.can_return = self.returning.is_some();
@@ -1487,8 +1418,7 @@ impl History {
                 s.presentation.enabled = true;
                 s.pos.growth = true;
                 if let Some(a) = s.scene.as_ref().and_then(|p| p.a.clone())
-                    && Some(a.sesno()) == scene.b.tree.previous
-                    && a.manifest.root == scene.b.manifest.root
+                    && a.immediately_precedes(&scene.b)
                 {
                     s.scene = Some(Arc::new(Scene::new(0, None, a)));
                 }
@@ -1522,8 +1452,8 @@ impl History {
             let search = !s.pos.search.is_empty();
             s.set_scene(scene);
             if s.presentation.enabled {
-                s.presentation.committed(Instant::now());
-            } else if s.playing {
+                s.presentation.reset_focus();
+            } else if s.playback.playing() {
                 s.next = Some(Instant::now() + Duration::from_secs_f32(0.75 / speed(s.pos.speed)));
             }
             let selection = s.view.selected;
@@ -1556,16 +1486,12 @@ impl History {
             .map(|p| p.0.clone())
             .or_else(|| s.scene.clone());
         let cine = &s.presentation;
-        s.view.motion = MovieInput {
-            enabled: cine.enabled || self.restoring_movie,
-            intro: cine.intro,
-            playing: s.playing,
-            speed: s.pos.speed,
-            skip: cine.skip,
-            group: cine.group,
-            paused_seek: cine.pause_after_seek,
-        };
-        if cine.enabled && (s.playing || s.loading) {
+        s.view.motion = s.playback.motion(
+            cine.enabled || self.restoring_movie,
+            s.pos.speed,
+            cine.group,
+        );
+        if cine.enabled && (s.playback.playing() || s.playback.loading()) {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         render.submit(
@@ -1596,13 +1522,16 @@ fn publish_status(s: &Studio) {
     let Some(canvas) = status_canvas() else {
         return;
     };
+    if canvas.has_attribute("data-history-targets") {
+        let _ = canvas.remove_attribute("data-history-targets");
+    }
     let sc = s.scene.as_deref();
     let mut state = serde_json::json!({
-        "displayed":s.pos.cursor,"target":s.target,"frames":s.displayed,"saves":s.timeline.as_ref().map(|v|v.saves.len()),
+        "displayed":s.pos.cursor,"target":s.playback.target(),"frames":s.displayed,"saves":s.timeline.as_ref().map(|v|v.saves.len()),
         "a":sc.and_then(|v|v.a.as_ref().map(|f|f.sesno())),"b":sc.map(|v|v.b.sesno()),
         "tree":sc.map(|v|v.frame(s.view.side).sesno()),"side":s.view.side.label(),
         "selection":s.view.selected.map(|v|v.to_string()),"properties":s.props.as_ref().map(|p|p.sesno),
-        "confirm":s.confirm,"summary":s.summary.is_some(),"loading":s.loading,"playing":s.playing,
+        "confirm":s.confirm,"summary":s.summary.is_some(),"loading":s.playback.loading(),"playing":s.playback.playing(),
         "error":s.error.is_some(),"cancelled":s.canceled,"reads":s.queries,"reused":s.reuse,
         "split":s.view.split,"layerCount":sc.map_or(0,|v|if v.a.is_some(){2}else{1}),
     });
@@ -1610,7 +1539,7 @@ fn publish_status(s: &Studio) {
         "units":sc.map(|v|v.b.units.len()),"nodes":sc.map(|v|v.b.tree.total),
         "readProgress":s.read_progress,"previous":sc.and_then(|v|v.b.tree.previous),
         "focusPosition":s.view.status.position,"focusStart":s.view.status.start,
-        "meshCount":s.view.progress.1,"staged":s.view.preparing,
+        "meshCount":s.view.progress.1,"staged":s.playback.preparing(),
         "owner":s.view.status.groups.get(s.presentation.group).and_then(|g|g.owner).map(|(a,b)|[a.to_string(),b.to_string()]),
         "range":s.pos.range,"windowCount":s.saves().len(),"rangePicker":s.range_picker.is_some(),
         "root":s.pos.root,"records":s.tab == Tab::Saves,
@@ -1627,8 +1556,8 @@ fn publish_status(s: &Studio) {
     state["inline"] = serde_json::json!({
         "active":true,"bounds":s.inline.bounds,"matched":s.inline.matched,"changes":sc.map(|v|v.frame(s.view.side).tree.changes.len()),
         "save":sc.map(|v|v.frame(s.view.side).sesno()),"follow":!s.inline.detached,
-        "ghost":s.view.ghost_count,"previousGeometry":s.view.previous.as_ref().map(|f|f.sesno()),
-        "ghostFailed":s.inline.ghost_error.is_some(),"projection":s.view.orthographic,"camera":s.view.camera_rot,
+        "ghost":s.view.ghost_count,"previousGeometry":s.view.outline.ready().map(|o|o.key().2),
+        "ghostFailed":matches!(s.view.outline,OutlineState::MissingGeometry|OutlineState::NeedsConfirmation|OutlineState::Unavailable),"projection":s.view.orthographic,"camera":s.view.camera_rot,
         "highlight":!s.view.hide_changes,"detail":s.delta.as_ref().map(|(id,_)|id.to_string()),
         "buttons":s.tab==Tab::Changes,"detailFailed":s.detail_error.is_some()
     });
@@ -1730,7 +1659,7 @@ mod tests {
         h.seek(222, false, &b);
         let new = request(&rx);
         h.receive(seek.token, Err(anyhow::anyhow!("obsolete")), &b);
-        assert_eq!(h.studio.as_ref().unwrap().target, Some(222));
+        assert_eq!(h.studio.as_ref().unwrap().playback.target(), Some(222));
         assert!(h.studio.as_ref().unwrap().error.is_none());
         h.close();
         h.receive(new.token, Err(anyhow::anyhow!("obsolete")), &b);
@@ -1773,7 +1702,7 @@ mod tests {
         assert_eq!(s.pos.cursor, Some(10));
         assert_eq!(s.scene.as_ref().unwrap().id, 91);
         assert!(s.error.as_ref().unwrap().contains("断网"));
-        assert!(!s.playing);
+        assert!(!s.playback.playing());
         h.action(Action::Retry, &b);
         assert!(matches!(
             request(&rx).query,
@@ -1905,7 +1834,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(12));
             }
         };
-        step(&mut host, |s| s.pos.cursor == Some(222) && !s.loading);
+        step(&mut host, |s| {
+            s.pos.cursor == Some(222) && !s.playback.loading()
+        });
         assert!(
             host.studio
                 .as_ref()
@@ -1916,7 +1847,7 @@ mod tests {
                 .all(Option::is_some)
         );
         host.action(Action::Compare, &b);
-        step(&mut host, |s| s.view.split && !s.loading);
+        step(&mut host, |s| s.view.split && !s.playback.loading());
         for (side, id, at) in [
             (Side::A, root, 221),
             (Side::B, Id::parse("24384_22403").unwrap(), 222),
@@ -1932,7 +1863,7 @@ mod tests {
         }
         host.action(Action::Return, &b);
         step(&mut host, |s| {
-            s.pos.cursor == Some(222) && !s.loading && !s.view.split
+            s.pos.cursor == Some(222) && !s.playback.loading() && !s.view.split
         });
         host.close();
         host.sync(&mut native.world_mut().resource_mut::<Renderer>(), &b, &ctx);
@@ -2070,6 +2001,74 @@ mod tests {
         assert!(parse_position("unit_refno=24384_22402&scope=oops&cursor=12").is_none());
     }
     #[test]
+    fn missing_removal_geometry_has_identical_feedback_on_cache_hit_and_read() {
+        let root = Id::parse("24384_22399").unwrap();
+        let id = Id::parse("24384_26496").unwrap();
+        let make = |at: u32| {
+            let mut tree = Tree::default();
+            if at == 645 {
+                tree.previous = Some(644);
+                tree.changes.push(Change {
+                    refno: id,
+                    name: None,
+                    noun: "BRAN".into(),
+                    kind: "deleted".into(),
+                    before_owner: Some(root),
+                    after_owner: None,
+                    source_dbnum: None,
+                    attributes: vec![],
+                });
+            }
+            Frame {
+                scope: Scope::Subtree,
+                units: Default::default(),
+                tree: Arc::new(tree),
+                metrics: Default::default(),
+                manifest: Arc::new(Manifest {
+                    root,
+                    pin: Pin {
+                        dbnum: 8000,
+                        sesno: at,
+                        revision: "sample".into(),
+                    },
+                    exists: true,
+                    units: vec![],
+                    sources: Default::default(),
+                    threshold: 20,
+                }),
+            }
+        };
+        for cached in [false, true] {
+            let (mut host, bridge, rx) = setup();
+            let mut studio = Studio::default();
+            studio.pos.cursor = Some(645);
+            studio.timeline = Some(Arc::new(timeline(root)));
+            studio.set_scene(Arc::new(Scene::new(42, None, Arc::new(make(645)))));
+            host.studio = Some(studio);
+            if cached {
+                host.adjacent = Some(Arc::new(make(644)));
+            }
+            host.action(Action::Select(Side::B, id), &bridge);
+            let mut previous_reads = 0;
+            while let Ok(Req::History(job)) = rx.try_recv() {
+                if let Query::Frame(load) = job.query {
+                    previous_reads += 1;
+                    assert_eq!(load.sesno, 644);
+                    host.receive(job.token, Ok(Box::new(Reply::Frame(make(644)))), &bridge);
+                }
+            }
+            let s = host.studio.as_ref().unwrap();
+            assert_eq!(previous_reads, usize::from(!cached));
+            assert!(
+                matches!(s.view.outline, OutlineState::MissingGeometry),
+                "missing no-geometry feedback, cached={cached}"
+            );
+            assert!(s.view.outline.ready().is_none());
+            assert_eq!(s.pos.cursor, Some(645));
+        }
+    }
+
+    #[test]
     fn stepping_does_not_replace_the_database_previous_save_with_a_visible_tick() {
         let mut s = Studio::default();
         s.timeline = Some(Arc::new(Timeline {
@@ -2099,8 +2098,7 @@ mod tests {
         let id = Id::parse("24384_24776").unwrap();
         let mut s = Studio::default();
         s.presentation.enabled = true;
-        s.presentation.hold_left = 0.01;
-        s.presentation.last_tick = Some(Instant::now() - Duration::from_secs(2));
+        s.playback.hold(Instant::now() - Duration::from_secs(2));
         s.view.status.groups = vec![Spot {
             unit: id,
             focus: id,
@@ -2111,7 +2109,7 @@ mod tests {
             owner: None,
         }]
         .into();
-        s.playing = true;
+        s.playback.resume(Instant::now());
         s.pos.cursor = Some(15);
         s.pos.speed = 4;
         h.studio = Some(s);
@@ -2137,13 +2135,13 @@ mod tests {
         let s = h.studio.as_mut().unwrap();
         assert!(s.delta.is_some() && !s.busy_detail);
         let now = Instant::now() + Duration::from_secs(2);
-        assert!(!s.presentation.tick(now, s.pos.speed, true));
+        assert!(!s.playback.tick(now, s.pos.speed, true));
         assert!(
-            !s.presentation
+            !s.playback
                 .tick(now + Duration::from_millis(120), s.pos.speed, true)
         );
         assert!(
-            s.presentation
+            s.playback
                 .tick(now + Duration::from_millis(126), s.pos.speed, true)
         );
     }
@@ -2160,7 +2158,7 @@ mod tests {
             &bridge,
         );
         let _initial = request(&rx);
-        h.studio.as_mut().unwrap().presentation.intro = false;
+        h.studio.as_mut().unwrap().playback.omit_intro();
         h.seek(15, true, &bridge);
         let pending = request(&rx);
         h.action(Action::Stop, &bridge);
@@ -2168,8 +2166,8 @@ mod tests {
         assert_eq!(h.pending[&Lane::Main].token, pending.token);
         assert!(rx.try_recv().is_err());
         let s = h.studio.as_ref().unwrap();
-        assert!(!s.playing && s.loading && s.presentation.pause_after_seek);
-        assert_eq!(s.target, Some(15));
+        assert!(!s.playback.playing() && s.playback.loading() && s.playback.exact());
+        assert_eq!(s.playback.target(), Some(15));
     }
 
     #[test]
@@ -2194,7 +2192,12 @@ mod tests {
         h.action(Action::Records, &b);
         h.receive(abandoned.token, Err(anyhow::anyhow!("old read")), &b);
         let s = h.studio.as_ref().unwrap();
-        assert!(!s.loading && !s.playing && s.error.is_none() && !s.presentation.enabled);
+        assert!(
+            !s.playback.loading()
+                && !s.playback.playing()
+                && s.error.is_none()
+                && !s.presentation.enabled
+        );
         assert_eq!(s.tab, Tab::Saves);
         assert_eq!(s.matched().len(), 2);
         assert_eq!(s.pos.range, Some((15, 221)));
@@ -2218,7 +2221,7 @@ mod tests {
             [15, 221]
         );
         assert_eq!(s.timeline.as_ref().unwrap().saves.len(), 4);
-        assert!(!s.presentation.intro && s.playing);
+        assert!(!s.playback.intro() && s.playback.playing());
         assert_eq!(s.pair(), Some((15, 221)));
         s.pos.cursor = Some(15);
         assert_eq!(next_save(s, false), Some(221));
@@ -2233,7 +2236,7 @@ mod tests {
             Query::Frame(Load { sesno: 10, .. })
         ));
         let s = h.studio.as_ref().unwrap();
-        assert!(s.presentation.intro && s.pos.range.is_none());
+        assert!(s.playback.intro() && s.pos.range.is_none());
         assert_eq!(s.saves().len(), 4);
     }
 
@@ -2265,7 +2268,7 @@ mod tests {
         ));
         let s = h.studio.as_ref().unwrap();
         assert_eq!(s.saves().len(), 1);
-        assert!(!s.presentation.intro);
+        assert!(!s.playback.intro());
         assert_eq!(s.pair(), None);
         assert!(rx.try_recv().is_err());
     }
@@ -2289,7 +2292,7 @@ mod tests {
         let t = request(&rx);
         h.receive(t.token, Ok(Box::new(Reply::Timeline(timeline(id)))), &b);
         let s = h.studio.as_ref().unwrap();
-        assert!(s.saves().is_empty() && !s.playing && !s.loading);
+        assert!(s.saves().is_empty() && !s.playback.playing() && !s.playback.loading());
         assert!(rx.try_recv().is_err());
         h.action(Action::ApplyRange(None), &b);
         assert!(matches!(
@@ -2320,19 +2323,19 @@ mod tests {
         let s = h.studio.as_mut().unwrap();
         s.pos.filter = "unknown".into();
         s.pos.kind = "deleted".into();
-        assert!(s.playing && s.presentation.intro);
+        assert!(s.playback.playing() && s.playback.intro());
         assert_eq!(next_save(s, false), Some(10));
         assert_eq!(s.displayed, 0);
         assert_eq!(s.pos.cursor, None);
         h.action(Action::Stop, &b);
-        assert!(!h.studio.as_ref().unwrap().playing);
+        assert!(!h.studio.as_ref().unwrap().playback.playing());
         h.action(Action::Play, &b);
-        assert!(h.studio.as_ref().unwrap().playing);
+        assert!(h.studio.as_ref().unwrap().playback.playing());
         h.action(Action::Seek(221), &b);
         let next = request(&rx);
         assert!(matches!(next.query, Query::Frame(Load { sesno: 221, .. })));
         let s = h.studio.as_ref().unwrap();
-        assert!(!s.presentation.intro && !s.playing);
+        assert!(!s.playback.intro() && !s.playback.playing());
         h.receive(req.token, Err(anyhow::anyhow!("stale")), &b);
         assert!(h.studio.as_ref().unwrap().error.is_none());
         h.close();
@@ -2472,7 +2475,7 @@ mod tests {
                 if paused && !resumed {
                     n += 1;
                     if n == 2 {
-                        transport = !s.playing;
+                        transport = !s.playback.playing();
                     }
                     if n > 5 {
                         host.action(Action::Play, &bridge);
@@ -2528,7 +2531,7 @@ mod tests {
                 "playback stalled at {:?}",
                 s.pos.cursor
             );
-            if s.presentation.ended {
+            if s.playback.ended() {
                 assert_eq!(actual.len(), s.saves().len());
                 if ranged {
                     assert_eq!(actual, [626, 628, 630]);
