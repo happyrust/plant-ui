@@ -148,7 +148,10 @@ try{
   const v=await state();assert.deepEqual(v.range,[222,224]);assert.equal(v.displayed,224);assert.equal(v.frames,3);
   await snap('applied');
   await hit('range');await wait(v=>v.rangePicker);await key('Escape');
-  assert(!(await state()).rangePicker);assert.deepEqual((await state()).range,[222,224]);
+  // The canvas may still expose the last painted WebGL2 frame after Escape.
+  const closed=await wait(s=>!s.rangePicker&&!s.inline.bounds.popover,16000);
+  assert.equal(closed.rangePicker,false);assert.deepEqual(closed.range,[222,224]);
+  assert.equal(closed.displayed,224);assert.equal(closed.windowCount,3);
  }else if(mode==='tree'||mode==='tree-direct'||mode==='compact'){
   await nav(branch+'&playback=1&cursor=222');
   await wait(s=>s.displayed===222&&!s.loading);

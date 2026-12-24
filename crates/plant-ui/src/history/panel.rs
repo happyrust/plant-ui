@@ -12,6 +12,8 @@ fn difference_color(ui: &Ui, difference: Difference) -> Color32 {
 }
 
 mod inline;
+mod visual;
+pub(crate) use visual::{footer, ribbon};
 mod presentation;
 mod range_picker;
 use crate::{Cmd, settings::ReadFaceKind, vm::WorkbenchVm};
@@ -166,121 +168,232 @@ fn short_time(stamp: Option<&str>) -> String {
     super::range::clock_text(stamp)
 }
 fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
+    use crate::style::theme_tokens::Font;
+    use egui::Align2;
+    use egui_phosphor::regular as ph;
+    use visual::*;
+    let t = theme(ui);
+    let d = density(s);
+    let tabs = row(ui, 36.);
+    rule(ui, tabs, t);
+    let title = if s.view.split {
+        format!("模型   {}", s.view.side.label())
+    } else {
+        "模型".to_owned()
+    };
+    section(ui, slot(tabs, 0., 0., 58., 36.), true, title, d);
     if let Some(sc) = &s.scene {
-        let frame = sc.frame(s.view.side);
-        let side = if sc.a.is_some() {
-            s.view.side.label()
-        } else {
-            ""
-        };
-        ui.weak(format!(
-            "{side} 保存 #{}  ·  {} 项",
-            frame.sesno(),
-            frame.tree.total
-        ));
-    }
-    ui.horizontal(|ui| {
-        if field(
+        let f = sc.frame(s.view.side);
+        text(
             ui,
-            &mut s.tree_input,
-            "名称、类型、参考号",
-            (ui.available_width() - 62.).max(60.),
-        ) || ui.button("搜索").clicked()
+            slot(tabs, 66., 0., tabs.width() - 66., 36.),
+            Align2::RIGHT_CENTER,
+            format!("#{}  ·  {} 项", f.sesno(), f.tree.total),
+            Font::meta(d),
+            t.text_secondary,
+        );
+    }
+    ui.add_space(10.);
+    ui.horizontal(|ui| {
+        let w = (ui.available_width() - 42.).max(58.);
+        let edit = ui.add_sized(
+            vec2(w, 30.),
+            egui::TextEdit::singleline(&mut s.tree_input).hint_text("名称、类型或参考号"),
+        );
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if enter
+            || ui
+                .button(ph::MAGNIFYING_GLASS)
+                .on_hover_text("搜索历史树")
+                .clicked()
         {
-            out.push(Action::SearchTree(s.tree_input.clone()))
+            out.push(Action::SearchTree(s.tree_input.clone()));
         }
     });
+    ui.add_space(10.);
     let Some(sc) = s.scene.as_ref() else {
-        ui.weak("选择时间轴上的保存，查看当时的层级。");
+        ui.weak("选择一次保存，查看当时的模型层级。");
         return;
     };
     let frame = sc.frame(s.view.side);
-    if frame.tree.partial {
+    let tree = &frame.tree;
+    if tree.partial {
         ui.weak("按需展开 · 搜索时读取完整层级");
     }
     if !frame.manifest.exists {
         ui.label("此时节点不存在");
         return;
     }
-    let tree = &frame.tree;
-    let mut area = ScrollArea::both()
+    let mut area = ScrollArea::vertical()
         .id_salt(("history-tree", s.view.side))
         .auto_shrink([false, false]);
+    let height = d.px(32.).max(28.);
     if let Some(id) = s.presentation.scroll_to.take()
         && let Some(i) = s.tree_rows.iter().position(|v| v.0 == id)
     {
-        let y = (24. + ui.spacing().item_spacing.y) * i as f32;
-        area = area.vertical_scroll_offset((y - ui.available_height() * 0.45).max(0.));
+        area =
+            area.vertical_scroll_offset((height * i as f32 - ui.available_height() * 0.45).max(0.));
     }
-    area.show_rows(ui, 24., s.tree_rows.len(), |ui, range| {
-        for i in range {
-            let (id, depth) = s.tree_rows[i];
-            let Some(n) = tree.nodes.get(&id) else {
-                continue;
-            };
-            ui.push_id(id, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space((depth.min(18) * 12) as f32);
-                    if n.has_children || tree.children.contains_key(&id) {
-                        if ui
-                            .small_button(
-                                if s.pos.expanded.contains(&id)
-                                    || s.presentation.revealed.contains(&id)
-                                {
-                                    "−"
-                                } else {
-                                    "+"
-                                },
-                            )
-                            .clicked()
-                        {
-                            out.push(Action::Expand(id))
-                        }
-                    } else {
-                        ui.add_space(18.)
-                    }
-                    let name = n.name.as_deref().unwrap_or("");
-                    let mut title = RichText::new(format!(
-                        "{} {}",
-                        n.noun,
-                        if name.is_empty() {
-                            id.to_string()
+    let body = (ui.available_height() - 34.).max(32.);
+    ui.spacing_mut().item_spacing.y = 0.;
+    area.max_height(body)
+        .show_rows(ui, height, s.tree_rows.len(), |ui, range| {
+            for i in range {
+                let (id, depth) = s.tree_rows[i];
+                let Some(node) = tree.nodes.get(&id) else {
+                    continue;
+                };
+                let mut r = row(ui, height);
+                r.max.x = (r.right() - 6.).max(r.left());
+                let indent = (depth as f32 * 16.).min((r.width() - 112.).max(0.));
+                let is_root = id == frame.manifest.root;
+                let selected = s.view.selected == Some(id);
+                let expand = slot(r, indent, 0., 17., height);
+                let label = slot(r, indent + 18., 0., r.width() - indent - 18., height);
+                let response = hit(ui, label, ("node", id));
+                s.inline.mark(format!("node-{id}"), label);
+                if selected || is_root || response.hovered() {
+                    ui.painter().rect_filled(
+                        r.shrink2(vec2(0., 1.)),
+                        4.,
+                        if selected || is_root {
+                            t.accent_bg
                         } else {
-                            name.to_owned()
-                        }
-                    ));
-                    if !s.view.hide_changes
-                        && let Some(c) = s.inline.change_index.get(&id)
-                    {
-                        title = title.color(presentation::color(ui, c));
+                            t.bg_hover
+                        },
+                    );
+                    if selected || is_root {
+                        ui.painter().rect_filled(
+                            slot(r, 0., 4., 3., height - 8.),
+                            2.,
+                            if selected { t.accent } else { t.border_strong },
+                        );
                     }
-                    if let Some(d) = sc.diff.get(&id)
-                        && *d != Difference::Same
-                    {
-                        title = title.color(difference_color(ui, *d));
+                }
+                let ink = if selected || is_root {
+                    t.accent
+                } else {
+                    t.text_primary
+                };
+                if node.has_children || tree.children.contains_key(&id) {
+                    let open =
+                        s.pos.expanded.contains(&id) || s.presentation.revealed.contains(&id);
+                    icon(
+                        ui,
+                        expand,
+                        if open {
+                            ph::CARET_DOWN
+                        } else {
+                            ph::CARET_RIGHT
+                        },
+                        d,
+                        t.text_secondary,
+                    );
+                    if hit(ui, expand, ("expand", id)).clicked() {
+                        out.push(Action::Expand(id));
                     }
-                    let r = ui
-                        .selectable_label(s.view.selected == Some(id), title)
-                        .on_hover_text(format!("{id} · 双击定位 · 右键查看子树历史"));
-                    s.inline.mark(format!("node-{id}"), r.rect);
-                    if r.clicked() {
-                        out.push(Action::Select(s.view.side, id))
-                    }
-                    if r.double_clicked() {
-                        s.view.controls.focus = Some(id);
-                    }
-                    if id != frame.manifest.root {
-                        r.context_menu(|ui| {
-                            if ui.button("查看该节点历史").clicked() {
-                                out.push(Action::Drill(id));
-                                ui.close();
-                            }
+                }
+                icon(
+                    ui,
+                    slot(label, 1., 0., 19., height),
+                    crate::workbench::noun_icon(&node.noun),
+                    d,
+                    ink,
+                );
+                let name = node
+                    .name
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .map_or_else(|| id.to_string(), str::to_owned);
+                let title = format!("{}  {}", node.noun, name);
+                text(
+                    ui,
+                    slot(
+                        label,
+                        24.,
+                        0.,
+                        label.width() - if is_root { 60. } else { 39. },
+                        height,
+                    ),
+                    Align2::LEFT_CENTER,
+                    &title,
+                    if selected || is_root {
+                        Font::strong(d)
+                    } else {
+                        Font::label(d)
+                    },
+                    ink,
+                );
+                if is_root {
+                    text(
+                        ui,
+                        slot(label, label.width() - 36., 0., 35., height),
+                        Align2::RIGHT_CENTER,
+                        "回放",
+                        Font::meta_strong(d),
+                        t.accent,
+                    );
+                } else if !s.view.hide_changes {
+                    let color = sc
+                        .diff
+                        .get(&id)
+                        .filter(|diff| **diff != Difference::Same)
+                        .map(|diff| difference_color(ui, *diff))
+                        .or_else(|| {
+                            s.inline
+                                .change_index
+                                .get(&id)
+                                .map(|k| presentation::color(ui, k))
                         });
+                    if let Some(color) = color {
+                        ui.painter()
+                            .circle_filled(r.right_center() - vec2(7., 0.), 3.5, color);
                     }
-                })
-            });
-        }
-    });
+                }
+                let response =
+                    response.on_hover_text(format!("{title}  ·  {id}\n双击定位，右键查看子树历史"));
+                if response.clicked() || response.double_clicked() {
+                    out.push(Action::Select(s.view.side, id));
+                }
+                if response.double_clicked() {
+                    s.view.controls.focus = Some(id);
+                }
+                if !is_root {
+                    response.context_menu(|ui| {
+                        if ui.button("查看该节点历史").clicked() {
+                            out.push(Action::Drill(id));
+                            ui.close();
+                        }
+                    });
+                }
+            }
+        });
+    let foot = row(ui, 33.);
+    ui.painter()
+        .hline(foot.x_range(), foot.top(), Stroke::new(1., t.border));
+    icon(
+        ui,
+        slot(foot, 0., 0., 21., 33.),
+        ph::GIT_BRANCH,
+        d,
+        t.text_secondary,
+    );
+    text(
+        ui,
+        slot(foot, 24., 0., foot.width() - 24., 33.),
+        Align2::LEFT_CENTER,
+        format!(
+            "范围  /  {}  {}",
+            s.pos.root,
+            if frame.scope == Scope::Own {
+                "仅自身"
+            } else {
+                "及子节点"
+            }
+        ),
+        Font::meta(d),
+        t.text_secondary,
+    );
 }
 
 fn compare_details(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {

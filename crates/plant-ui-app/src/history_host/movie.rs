@@ -73,7 +73,6 @@ impl History {
         s.view = View {
             hide_changes: s.view.hide_changes,
             camera_seed: s.view.camera_seed,
-            dark: s.view.dark,
             ..View::default()
         };
         s.displayed = 0;
