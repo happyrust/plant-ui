@@ -186,6 +186,10 @@ function cleanup(){
     await page.setViewportSize({width:510,height:870});await sleep(1350);
     await click(494,52,730);await page.mouse.move(390,411);await snap('compact-menu',900);
   }else{
+    // These menu hit coordinates are for the docked workspace. The user's
+    // default may be floating, so select the preset in this disposable profile.
+    await click(1267,98,backend==='webgl2'?2000:1100);
+    await snap('docked',500);
     // Select a different row first. The command must target the right-clicked SITE.
     await click(99,296,750);
     await page.mouse.click(114,266,{button:'right'});

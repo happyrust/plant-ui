@@ -743,14 +743,14 @@ function __wbg_get_imports() {
         __wbg_clearRect_428f96a6ba73b2f4: function(arg0, arg1, arg2, arg3, arg4) {
             arg0.clearRect(arg1, arg2, arg3, arg4);
         },
-        __wbg_clearTimeout_41c19917f25b579d: function(arg0) {
-            clearTimeout(arg0);
-        },
-        __wbg_clearTimeout_dc55ec84074f3181: function(arg0) {
+        __wbg_clearTimeout_be589f2133c28777: function(arg0) {
             clearTimeout(arg0);
         },
         __wbg_clearTimeout_fd2c5dfcf4c67f84: function(arg0, arg1) {
             arg0.clearTimeout(arg1);
+        },
+        __wbg_clearTimeout_fec27503bdfccfa2: function(arg0) {
+            clearTimeout(arg0);
         },
         __wbg_click_c6eff13daacf9806: function(arg0) {
             arg0.click();
@@ -1000,7 +1000,11 @@ function __wbg_get_imports() {
             const ret = arg0.features;
             return ret;
         },
-        __wbg_fetch_7c1c2113f07129f0: function() { return handleError(function (arg0, arg1, arg2) {
+        __wbg_fetch_724773bcaeacb665: function() { return handleError(function (arg0) {
+            const ret = fetch(arg0);
+            return ret;
+        }, arguments); },
+        __wbg_fetch_9fd0724aa03b0805: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = fetch(getStringFromWasm0(arg0, arg1), arg2);
             return ret;
         }, arguments); },
@@ -1012,10 +1016,6 @@ function __wbg_get_imports() {
             const ret = arg0.fetch(getStringFromWasm0(arg1, arg2));
             return ret;
         },
-        __wbg_fetch_d077104e8730ceb0: function() { return handleError(function (arg0) {
-            const ret = fetch(arg0);
-            return ret;
-        }, arguments); },
         __wbg_files_d7e65f35a3acc89f: function(arg0) {
             const ret = arg0.files;
             return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
@@ -1252,7 +1252,7 @@ function __wbg_get_imports() {
             const ret = arg0.inlineSize;
             return ret;
         },
-        __wbg_installPlantGpuProbe_0d5271bba92a9c74: function(arg0) {
+        __wbg_installPlantGpuProbe_50044c17ce609723: function(arg0) {
             installPlantGpuProbe(arg0 !== 0);
         },
         __wbg_instanceof_ArrayBuffer_12cdaa4161423e6b: function(arg0) {
@@ -2010,24 +2010,24 @@ function __wbg_get_imports() {
             const ret = arg0.persisted;
             return ret;
         },
-        __wbg_plantAccessIntent_9892807cf2c3e229: function(arg0) {
+        __wbg_plantAccessIntent_4bddb55560456d6d: function(arg0) {
             const ret = plantAccessIntent();
             const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc_command_export, wasm.__wbindgen_realloc_command_export);
             const len1 = WASM_VECTOR_LEN;
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
         },
-        __wbg_plantAccessPublish_ac2dedb0f49b1d83: function(arg0, arg1) {
+        __wbg_plantAccessPublish_c0302a46efa01a46: function(arg0, arg1) {
             plantAccessPublish(getStringFromWasm0(arg0, arg1));
         },
-        __wbg_plantAutoStatus_9d0b5fedfa211160: function(arg0, arg1) {
+        __wbg_plantAutoStatus_a69b8aeef5839432: function(arg0, arg1) {
             plantAutoStatus(getStringFromWasm0(arg0, arg1));
         },
-        __wbg_plantDecodeMesh_7b49409081c068d9: function() { return handleError(function (arg0) {
+        __wbg_plantDecodeMesh_6e91a5ba278afe97: function() { return handleError(function (arg0) {
             const ret = plantDecodeMesh(arg0);
             return ret;
         }, arguments); },
-        __wbg_plantMeshAvailable_ff92ac894899e96b: function() { return handleError(function (arg0, arg1) {
+        __wbg_plantMeshAvailable_b126598b0d9ae886: function() { return handleError(function (arg0, arg1) {
             const ret = plantMeshAvailable(arg0 >>> 0, arg1 !== 0);
             return ret;
         }, arguments); },
@@ -2045,7 +2045,7 @@ function __wbg_get_imports() {
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
         },
-        __wbg_pollPlantGpuProbe_fdf9e6dd861db670: function(arg0) {
+        __wbg_pollPlantGpuProbe_ec980eca65ed6b93: function(arg0) {
             const ret = pollPlantGpuProbe(arg0 !== 0);
             return ret;
         },
@@ -2101,7 +2101,7 @@ function __wbg_get_imports() {
         __wbg_prototypesetcall_4aea6470234c8414: function(arg0, arg1, arg2) {
             Uint32Array.prototype.set.call(getArrayU32FromWasm0(arg0, arg1), arg2);
         },
-        __wbg_publishPlantPreview_f89a7615721bb279: function(arg0, arg1, arg2, arg3, arg4, arg5) {
+        __wbg_publishPlantPreview_374cd7c7f2298f19: function(arg0, arg1, arg2, arg3, arg4, arg5) {
             publishPlantPreview(getStringFromWasm0(arg0, arg1), getStringFromWasm0(arg2, arg3), arg4 >>> 0, arg5 >>> 0);
         },
         __wbg_pushDebugGroup_8ae6e54f51ceaaaf: function(arg0, arg1, arg2) {
@@ -2300,11 +2300,11 @@ function __wbg_get_imports() {
             const ret = arg0.setTimeout(arg1);
             return ret;
         }, arguments); },
-        __wbg_setTimeout_1f2cfafb12f7828c: function(arg0, arg1) {
+        __wbg_setTimeout_24046a21a36c0f7d: function(arg0, arg1) {
             const ret = setTimeout(arg0, arg1);
             return ret;
         },
-        __wbg_setTimeout_5a989dec2c632fbe: function(arg0, arg1) {
+        __wbg_setTimeout_640f9221b18cf51c: function(arg0, arg1) {
             const ret = setTimeout(arg0, arg1);
             return ret;
         },
@@ -3158,7 +3158,7 @@ function __wbg_get_imports() {
         __wbg_warn_228ff2257384d295: function(arg0) {
             console.warn(arg0);
         },
-        __wbg_warn_8d8fe2a53a4efeff: function(arg0, arg1) {
+        __wbg_warn_f0811bb15ad143d8: function(arg0, arg1) {
             console.warn(getStringFromWasm0(arg0, arg1));
         },
         __wbg_wasClean_5318a54e8ede66d8: function(arg0) {
