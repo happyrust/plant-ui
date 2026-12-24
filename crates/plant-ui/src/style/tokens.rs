@@ -149,6 +149,34 @@ impl Tokens {
         }
     }
 
+    pub const fn history(self) -> Self {
+        if self.dark {
+            return self.workbench();
+        }
+        Self {
+            bg_panel: rgb(255, 255, 255),
+            bg_header: rgb(244, 247, 250),
+            bg_hover: rgb(245, 249, 253),
+            bg_input: rgb(245, 247, 250),
+            accent_bg: rgb(239, 246, 255),
+            accent: rgb(18, 105, 191),
+            text_primary: rgb(27, 48, 73),
+            text_secondary: rgb(71, 95, 121),
+            text_muted: rgb(94, 117, 144),
+            border: rgb(218, 228, 238),
+            border_strong: rgb(190, 208, 226),
+            viewport_top: rgb(229, 237, 246),
+            viewport_grid: rgb(193, 215, 235),
+            success: rgb(0, 128, 99),
+            success_bg: rgb(218, 247, 238),
+            warn: rgb(172, 84, 4),
+            warn_bg: rgb(255, 239, 215),
+            danger: rgb(200, 45, 67),
+            danger_bg: rgb(255, 230, 234),
+            ..self.workbench()
+        }
+    }
+
     pub fn room_shadow(self) -> egui::epaint::Shadow {
         egui::epaint::Shadow {
             offset: [0, 5],

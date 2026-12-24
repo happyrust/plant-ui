@@ -91,17 +91,17 @@ impl PipeModel {
 
 impl App {
     pub(super) fn load_pipe_model(&mut self, branch: RefU64) {
-        self.pipe_model.retry = self.model_scopes.get(&branch).is_some_and(|ids| {
+        self.pipe_model.retry = self.tree.eyes.scopes.get(&branch).is_some_and(|ids| {
             ids.iter().any(|id| {
                 self.tree
-                    .visibility
+                    .eyes.actual
                     .get(id)
                     .is_some_and(|state| state.mesh_failed > 0)
             })
         });
-        if !self.model_scope_pending.contains(&branch)
+        if !self.tree.eyes.querying.contains(&branch)
             && (!self.scope_targets.contains(&branch)
-                || self.model_scopes.get(&branch).is_none_or(Vec::is_empty))
+                || self.tree.eyes.scopes.get(&branch).is_none_or(Vec::is_empty))
         {
             self.pipe_model.queries.insert(branch);
         }
@@ -128,10 +128,10 @@ impl App {
             _ => return,
         };
         let branch = data.refno;
-        if self.model_scope_pending.contains(&branch) {
+        if self.tree.eyes.querying.contains(&branch) {
             return;
         }
-        let Some(models) = self.model_scopes.get(&branch) else {
+        let Some(models) = self.tree.eyes.scopes.get(&branch) else {
             self.fail_pipe_model(branch, "管道模型不可用，请检查连接后重试。");
             return;
         };
@@ -143,7 +143,7 @@ impl App {
             .get(&branch)
             .into_iter()
             .flat_map(|states| states.values().copied());
-        match model_state(models, &self.tree.visibility, segments) {
+        match model_state(models, &self.tree.eyes.actual, segments) {
             State::Waiting => return,
             State::Hidden => self.clear_pipe_dimensions(),
             State::Failed if view.retrying_model_meshes(models) => return,

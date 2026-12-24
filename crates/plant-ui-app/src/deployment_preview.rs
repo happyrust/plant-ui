@@ -235,13 +235,13 @@ impl App {
             }
             return;
         }
-        let pending = !self.model_scope_pending.is_empty()
-            || !self.model_show_waiting.is_empty()
+        let pending = !self.tree.eyes.querying.is_empty()
+            || !self.tree.eyes.waiting.is_empty()
             || self.pending_models.is_some()
             || !self.pending_incremental_models.is_empty()
             || !self.pending_refreshes.is_empty()
             || self.latest_mesh_progress.is_some();
-        let loaded = visible_members(&preview.members, &self.model_scopes, &self.tree.visibility);
+        let loaded = visible_members(&preview.members, &self.tree.eyes.scopes, &self.tree.eyes.actual);
         let total = preview.members.len();
         if pending && preview.progress == Some((loaded, total)) {
             return;
@@ -346,8 +346,8 @@ impl App {
         self.deployment_preview
             .readonly
             .extend(refs.iter().copied().filter(|target| {
-                !self.model_scopes.contains_key(target)
-                    && !self.model_scope_pending.contains(target)
+                !self.tree.eyes.scopes.contains_key(target)
+                    && !self.tree.eyes.querying.contains(target)
             }));
         self.set_model_visible(refs, true);
         self.settle_room_tree_frame();

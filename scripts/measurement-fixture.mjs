@@ -1,0 +1,106 @@
+// 回环测试的网格与服务应答，全部尺寸使用毫米。
+export function cuboid(half) {
+  const vertices = [],
+    normals = [],
+    indices = [];
+  for (let axis = 0; axis < 3; axis++) {
+    for (const sign of [-1, 1]) {
+      const start = vertices.length / 3;
+      for (const [x, y] of [
+        [-1, -1],
+        [1, -1],
+        [1, 1],
+        [-1, 1],
+      ]) {
+        const pos = [0, 0, 0],
+          normal = [0, 0, 0];
+        pos[axis] = sign * half;
+        pos[(axis + 1) % 3] = sign * x * half;
+        pos[(axis + 2) % 3] = y * half;
+        normal[axis] = sign;
+        vertices.push(...pos);
+        normals.push(...normal);
+      }
+      indices.push(...[0, 1, 2, 0, 2, 3].map((i) => start + i));
+    }
+  }
+  const root = 4 * (indices.length + vertices.length + normals.length);
+  const bytes = Buffer.alloc(root + 60);
+  let cursor = 0;
+  for (const [values, offset, stride] of [
+    [indices, 28, 1],
+    [vertices, 36, 3],
+    [normals, 44, 3],
+    [[], 52, 1],
+  ]) {
+    bytes.writeInt32LE(cursor - root - offset, root + offset);
+    bytes.writeUInt32LE(values.length / stride, root + offset + 4);
+    for (const v of values) {
+      if (stride === 1) bytes.writeUInt32LE(v, cursor);
+      else bytes.writeFloatLE(v, cursor);
+      cursor += 4;
+    }
+  }
+  return bytes;
+}
+
+const ids = ["7/1", "7/2", "7/3"];
+const locations = [[-500,0,0], [0,0,0], [500,0,0]];
+const node = (refno, noun, name, owner, children_count) => ({
+  refno, noun, name, owner, children_count, dbnum:7, order:1, op:1,
+  mod_cnt:null, children_updated:null, status_code:null,
+});
+const root = node("7_10","SITE","/MEASURE-SCENE","7_0",3);
+const items=locations.map((pos,i)=>({
+  refno:ids[i].replace("/","_"),owner:"7_10",generic:"BRAN",old_refno:null,
+  world_aabb:{mins:pos.map(x=>x-180),maxs:pos.map(x=>x+180)},
+  world_trans:{translation:pos,rotation:[0,0,0,1],scale:[1,1,1]},
+  insts:[{geo_hash:"part"+i,is_tubi:false,is_invalid_tubi:false}],
+  has_neg:false,pts:null,date:null,
+}));
+const xyz=([x,y,z])=>({x,y,z});
+const health={version:"test",build_id:"measure",project:"DEMO",namespace:"plant",mdb:"/ALL",
+  started_at:"2026-12-22T00:00:00Z",status:"ok",data_face:"read-through",capabilities:{model_lines:false}};
+export function fixture(path,params,body){
+  const id=(params.get("refno")||body?.refno||"").replace("_","/");
+  const idx=ids.indexOf(id);
+  const source=params.get("source")||"direct";
+  const a=params.get("source_refno"),b=params.get("target_refno");
+  const p=locations[idx]||[0,0,0];
+  switch(path){
+    case "/api/v1/health":return health;
+    case "/api/v1/tree/roots":return {source,nodes:params.get("nouns")==="GPWL"?[]:[root]};
+    case "/api/v1/tree/ancestors":return {source,refnos:[id,"7_10"]};
+    case "/api/v1/tree/children":return {source,nodes:id==="7/10"?ids.map((id,i)=>node(id.replace("/","_"),"BRAN","/B"+i,"7_10",0)):[]};
+    case "/api/v1/dbnums":return {dbnums:[{dbnum:7,db_type:"DESI",file_name:"fixture",initialized:true,ref0s:[7],not_in_project:false}]};
+    case "/api/v1/tasks":return {tasks:[],has_more:false};
+    case "/api/v1/queue":return {paused:false,rows:[]};
+    case "/api/v1/model/records":return {source:"model-database",dbnum:7,items,generation_root:body?.generation_root,total:3,next_cursor:null,truncated:false,complete:true};
+    case "/api/v1/element/attributes":return {source:"e3d-io",complete:true,attributes:[]};
+    case "/api/v1/element/ptset":return {source:"e3d-model",refno:id,noun:idx<0?"SITE":"BRAN",unit:"mm",
+      world_transform:[1,0,0,0,0,1,0,0,0,0,1,0,...p,1],points:[{number:1,pt:[0,0,0],dir:[0,0,1]}]};
+    case "/api/v1/spatial/centerline":return {refno:id,segment_count:1,
+      segments:[{refno:"Head~Tail",order:0,noun:"TUBI",implicit:true,start:xyz([p[0],-500,0]),
+        end:xyz([p[0],500,0]),length_mm:1000,outside_diameter_mm:360,diameter_evidence:{source:"catalogue"}}]};
+    case "/api/v1/spatial/nearby/branches":return {total_count:2,has_more:false,results:ids.filter(x=>x!==id).map(refno=>({refno}))};
+    case "/api/v1/spatial/surface-clearance":{
+      const x=locations[ids.indexOf(a)]?.[0],y=locations[ids.indexOf(b)]?.[0];
+      if(x==null||y==null||x===y)return;
+      const d=Math.abs(x-y)-360;
+      return {success:true,unit:"mm",method:"surface_to_surface",accuracy_class:"exact-surface",
+        source:{refno:a},target:{refno:b},target_kind:params.get("target_kind"),result:{
+          source_point:xyz([x+Math.sign(y-x)*180,0,0]),target_point:xyz([y-Math.sign(y-x)*180,0,0]),
+          distance_mm:d,intersects:false,witness:"closest-points"}};
+    }
+    case "/api/v1/spatial/nearest-clearance": {
+      const other=ids[ids.indexOf(a)===0?1:0];
+      const x=locations[ids.indexOf(a)]?.[0],y=locations[ids.indexOf(other)]?.[0];
+      if(x==null)return;
+      return {success:true,unit:"mm",source:{refno:a},nearest_by_group:[{group:"wall",candidates:[{
+        refno:other,noun:"WALL",distance_mm:Math.abs(x-y)-360,
+        annotation:{start_point:xyz([x+Math.sign(y-x)*180,0,0]),end_point:xyz([y-Math.sign(y-x)*180,0,0])}
+      }]}]};
+    }
+    case "/api/v1/spatial/rooms":return {rooms:[]};
+  }
+}

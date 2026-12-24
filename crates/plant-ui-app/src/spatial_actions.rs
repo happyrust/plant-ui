@@ -90,6 +90,10 @@ impl AlongScene {
 }
 
 impl State {
+    pub(super) fn invalidate_annotations(&mut self) {
+        self.dirty = true;
+    }
+
     pub(super) fn mask_active(&self) -> bool {
         self.mask.is_some()
     }
@@ -178,13 +182,13 @@ fn save_measurement(records: &mut Vec<Record>, a: RefU64, b: RefU64, value: Meas
         hidden,
     });
 }
-fn key_for(parts: &[&str]) -> String {
+pub(super) fn key_for(parts: &[&str]) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     parts.hash(&mut h);
     format!("plant-ui-clearance-v1-{:016x}", h.finish())
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn store(key: &str, write: Option<&str>) -> Result<Option<String>, String> {
+pub(super) fn store(key: &str, write: Option<&str>) -> Result<Option<String>, String> {
     use std::{fs, io::ErrorKind};
     let file = settings_store::path()
         .map_err(|e| e.to_string())?
@@ -207,7 +211,7 @@ fn store(key: &str, write: Option<&str>) -> Result<Option<String>, String> {
     }
 }
 #[cfg(target_arch = "wasm32")]
-fn store(key: &str, write: Option<&str>) -> Result<Option<String>, String> {
+pub(super) fn store(key: &str, write: Option<&str>) -> Result<Option<String>, String> {
     let storage = web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
         .ok_or("浏览器未允许本机存储")?;
@@ -400,17 +404,17 @@ impl App {
         if roots == state.roots {
             return;
         }
-        let (show, hide, cancel) = state.changes(roots, &self.model_scopes, |id| {
-            self.tree.pending_direction.get(&id).copied().unwrap_or_else(|| {
-                self.tree.visibility.get(&id).map_or_else(
+        let (show, hide, cancel) = state.changes(roots, &self.tree.eyes.scopes, |id| {
+            self.tree.eyes.pending_direction.get(&id).copied().unwrap_or_else(|| {
+                self.tree.eyes.actual.get(&id).map_or_else(
                     || self.loaded_models.contains(&id),
                     |v| v.visible && !v.nothing_rendered(),
                 )
             })
         });
         for id in cancel {
-            if self.model_scope_pending.contains(&id) && self.spatial.readonly.contains(&id) {
-                self.tree.pending_direction.insert(id, false);
+            if self.tree.eyes.querying.contains(&id) && self.spatial.readonly.contains(&id) {
+                self.tree.eyes.pending_direction.insert(id, false);
                 if let Some(batch) = &mut self.scope_batch {
                     batch.directions.insert(id, false);
                 }
@@ -418,7 +422,7 @@ impl App {
         }
         if !hide.is_empty() {
             for &id in &hide {
-                if let Some(direction) = self.tree.pending_direction.get_mut(&id) {
+                if let Some(direction) = self.tree.eyes.pending_direction.get_mut(&id) {
                     *direction = false;
                 }
             }
@@ -429,15 +433,16 @@ impl App {
         }
         if !show.is_empty() {
             self.spatial.readonly.extend(show.iter().copied().filter(|id| {
-                !self.model_scopes.contains_key(id) && !self.model_scope_pending.contains(id)
+                !self.tree.eyes.scopes.contains_key(id) && !self.tree.eyes.querying.contains(id)
             }));
             self.set_model_visibility(show, true);
-            self.spatial.readonly.retain(|id| self.model_scope_pending.contains(id));
+            self.spatial.readonly.retain(|id| self.tree.eyes.querying.contains(id));
         }
     }
 
     pub(super) fn sync_spatial_dimensions(&mut self, view: &mut View3d) {
         if !self.state.is_pane_active(Pane::SpatialQuery)
+            && !(self.vm.measurement.tool==Some(plant_ui::measurement::Tool::Structure) && self.vm.measurement.query.mode==plant_ui::measurement::Mode::Along)
             && (self.vm.room_range.along.job.is_some() || self.vm.room_range.along.report.is_some())
         {
             self.vm.room_range.along.clear();
@@ -465,7 +470,7 @@ impl App {
         // 管道 MBD 单独投影，更新净距或代理盒时只替换空间查询自己的图层。
         let mut batch = DimensionBatch::default();
         let along = &self.vm.room_range.along;
-        for (i, j, r) in along.marks() {
+        for (i, j, r) in along.visible_marks(&self.vm.room_range.scene) {
             let from = r.from;
             let to = r.to;
             let selected = along.hover == Some((i, j));
@@ -489,12 +494,11 @@ impl App {
         if let Some(a) = self.spatial.proxy {
             box_lines(a, &mut batch);
         }
-        for record in self
-            .vm
-            .room_range
+        let results = &self.vm.room_range;
+        for record in results
             .records
             .iter()
-            .filter(|v| !v.hidden && v.value.valid())
+            .filter(|v| v.drawable(&results.scene))
         {
             let m = &record.value;
             let from = m.source_point.mm().map(|v| v as f32);
@@ -531,12 +535,16 @@ impl App {
         let scene = &mut self.vm.room_range.scene;
         scene.models = self
             .tree
-            .visibility
+            .eyes.actual
             .iter()
             .filter(|(_, m)| !m.nothing_rendered())
             .map(|(r, m)| (*r, m.visible))
             .collect();
         scene.tubes.clone_from(&self.tube_visibility);
+        scene.sync_hidden_scopes(&self.model_scopes);
+        if !self.vm.room_range.records.is_empty() || self.vm.room_range.along.report.is_some() {
+            self.spatial.dirty = true;
+        }
     }
     fn remember_spatial(&mut self) {
         if self.spatial.original.is_some() {
@@ -548,15 +556,15 @@ impl App {
             scene
                 .models
                 .entry(*r)
-                .or_insert_with(|| self.tree.pending_direction.get(r).copied().unwrap_or(true));
+                .or_insert_with(|| self.tree.eyes.pending_direction.get(r).copied().unwrap_or(true));
         }
         let pending = self
-            .model_scope_pending
+            .tree.eyes.querying
             .iter()
             .map(|r| {
                 (
                     *r,
-                    self.tree.pending_direction.get(r).copied().unwrap_or(true),
+                    self.tree.eyes.pending_direction.get(r).copied().unwrap_or(true),
                 )
             })
             .collect();
@@ -619,10 +627,10 @@ impl App {
         for id in self
             .spatial
             .readonly
-            .intersection(&self.model_scope_pending)
+            .intersection(&self.tree.eyes.querying)
         {
             let visible = old.pending.get(id).copied().unwrap_or(false);
-            self.tree.pending_direction.insert(*id, visible);
+            self.tree.eyes.pending_direction.insert(*id, visible);
             if let Some(batch) = &mut self.scope_batch {
                 batch.directions.insert(*id, visible);
             }
@@ -666,7 +674,7 @@ impl App {
                 let refnos = outside_mask(
                     mask,
                     &self.loaded_models,
-                    &self.model_scopes,
+                    &self.tree.eyes.scopes,
                     &self.model_owner,
                     &self.spatial.branches,
                 );
@@ -684,10 +692,10 @@ impl App {
         if !self.spatial.late.is_empty() {
             let mut show = HashSet::new();
             self.spatial.late.retain(|id| {
-                if self.model_scope_pending.contains(id) {
+                if self.tree.eyes.querying.contains(id) {
                     return true;
                 }
-                if let Some(scope) = self.model_scopes.get(id) {
+                if let Some(scope) = self.tree.eyes.scopes.get(id) {
                     show.extend(
                         scope
                             .iter()
@@ -713,7 +721,7 @@ impl App {
         };
         if t.ids
             .iter()
-            .any(|id| self.model_scope_pending.contains(id) || self.model_show_waiting.contains(id))
+            .any(|id| self.tree.eyes.querying.contains(id) || self.tree.eyes.waiting.contains(id))
         {
             return;
         }
@@ -722,8 +730,8 @@ impl App {
         for id in &t.ids {
             let mut rendered = false;
             let mut failed = false;
-            for r in self.model_scopes.get(id).into_iter().flatten() {
-                let Some(v) = self.tree.visibility.get(r) else {
+            for r in self.tree.eyes.scopes.get(id).into_iter().flatten() {
+                let Some(v) = self.tree.eyes.actual.get(r) else {
                     return;
                 };
                 rendered |= v.mesh_loaded > 0;
@@ -816,8 +824,8 @@ impl App {
         if t.op == Op::Hide {
             t.ids.retain(|r| {
                 self.loaded_models.contains(r)
-                    || self.model_scopes.contains_key(r)
-                    || self.model_scope_pending.contains(r)
+                    || self.tree.eyes.scopes.contains_key(r)
+                    || self.tree.eyes.querying.contains(r)
             });
             if !t.ids.is_empty() {
                 self.set_model_visible(t.ids, false)
@@ -825,7 +833,7 @@ impl App {
         } else {
             for r in &t.ids {
                 self.spatial.late.remove(r);
-                if !self.model_scopes.contains_key(r) {
+                if !self.tree.eyes.scopes.contains_key(r) {
                     self.spatial.readonly.insert(*r);
                 }
             }
@@ -833,7 +841,7 @@ impl App {
             self.set_model_visible(t.ids, true);
             self.spatial
                 .readonly
-                .retain(|r| self.model_scope_pending.contains(r));
+                .retain(|r| self.tree.eyes.querying.contains(r));
             self.settle_room_tree_frame();
         }
     }
@@ -966,7 +974,7 @@ impl App {
                 self.supersede_camera_intents();
             }
             Action::Pick(mode) => {
-                self.vm.measuring = false;
+                self.measure_action(plant_ui::measurement::Action::Exit);
                 self.vm.room_range.picking = mode;
             }
             Action::Picked(id, point) => {
@@ -1117,6 +1125,45 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    fn surface_clearances_follow_the_hit_leaf_and_preserve_manual_visibility_and_history() {
+        let mut scene = Scene::default();
+        let id = |n| RefU64::from_two_nums(24381, n);
+        let mut records = decode(
+            r#"[{
+            "source":"24381_146830","target":"24381_146810","hidden":false,
+            "value":{"source_leaf_refno":"24381/146830","target_leaf_refno":"24381/146816",
+            "distance_mm":184.49452,"intersects":false,"source_point":{"x":1,"y":2,"z":3},
+            "target_point":{"x":1,"y":2,"z":187.49452}}
+        }]"#,
+        )
+        .unwrap();
+        let row = &mut records[0];
+        let snapshot = serde_json::to_string(row).unwrap();
+        assert!(!row.current && row.drawable(&scene));
+        scene.models.insert(id(146817), false);
+        assert!(row.drawable(&scene));
+        scene.models.insert(id(146816), false);
+        assert!(!row.drawable(&scene));
+        scene.models.insert(id(146830), false);
+        scene.models.insert(id(146816), true);
+        assert!(!row.drawable(&scene));
+        scene.models.insert(id(146830), true);
+        assert!(row.drawable(&scene));
+        assert_eq!(serde_json::to_string(row).unwrap(), snapshot);
+        row.hidden = true;
+        for visible in [false, true] {
+            scene.models.insert(id(146816), visible);
+            assert!(!row.drawable(&scene));
+        }
+        row.hidden = false;
+        row.value.target_leaf_refno = None;
+        scene.models.insert(id(146810), false);
+        assert!(!row.drawable(&scene));
+        scene.models.clear();
+        assert!(row.drawable(&scene));
+    }
+
+    #[test]
     fn remeasurement_is_latest_and_keeps_visibility() {
         let (a, b, c) = (
             RefU64::from_two_nums(1, 10),
@@ -1124,6 +1171,8 @@ mod tests {
             RefU64::from_two_nums(1, 12),
         );
         let value = Measurement {
+            source_leaf_refno: None,
+            target_leaf_refno: None,
             source_point: Point {
                 x: 1.,
                 y: 2.,
@@ -1248,6 +1297,8 @@ mod tests {
             hidden: true,
             current: true,
             value: Measurement {
+                source_leaf_refno: None,
+                target_leaf_refno: None,
                 source_point: Point {
                     x: 1.,
                     y: 2.,

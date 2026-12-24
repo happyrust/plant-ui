@@ -8,7 +8,7 @@ use crate::{
 use egui::{RichText, Ui};
 use std::collections::{BTreeMap, HashSet};
 
-mod along;
+pub(super) mod along;
 pub(super) struct Form {
     along: along::Panel,
     draft: Query,
@@ -1220,6 +1220,9 @@ fn records(ui: &mut Ui, t: &Tokens, r: &Results, cmds: &mut Vec<Cmd>) {
         };
         ui.push_id(i, |ui| {
             ui.label(format!("{a} → {b} · {:.2} mm", item.value.distance_mm));
+            if !item.hidden && item.follows_hidden_model(&r.scene) {
+                ui.weak("标注随构件隐藏，显示构件后恢复");
+            }
             if !item.current {
                 ui.colored_label(t.warn, "历史值，请重算");
             }

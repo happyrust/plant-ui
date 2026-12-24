@@ -49,7 +49,7 @@ pub struct Identity {
 }
 
 impl Identity {
-    fn query(&self) -> Vec<(&'static str, String)> {
+    pub(super) fn query(&self) -> Vec<(&'static str, String)> {
         [
             ("project", &self.project),
             ("mdb", &self.mdb),
@@ -62,7 +62,7 @@ impl Identity {
     }
 }
 
-fn query_string(pairs: &[(&str, String)]) -> String {
+pub(super) fn query_string(pairs: &[(&str, String)]) -> String {
     let body = pairs
         .iter()
         .map(|(key, value)| format!("{key}={value}"))

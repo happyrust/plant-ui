@@ -11,6 +11,7 @@ pub mod logs;
 pub mod panes;
 pub mod pbs_tree;
 mod picking;
+mod measure_ui;
 mod placement;
 pub mod props;
 pub mod ribbon;
@@ -935,7 +936,7 @@ pub fn show(
         cmds.push(Cmd::FilterTree(String::new(), tree::TreeScope::All));
     }
     let vis = state.visible();
-    workbench_chrome(ui, t, d, vm, queue, state, &mut cmds, false);
+    workbench_chrome(ui, t, d, vm, queue, state, &mut cmds, None);
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
@@ -1029,8 +1030,9 @@ fn workbench_chrome(
     queue: &crate::task_queue::Vm,
     state: &mut WorkbenchState,
     cmds: &mut Vec<Cmd>,
-    history: bool,
-) {
+    mut history: Option<&mut crate::history::Studio>,
+) -> Vec<crate::history::Action> {
+    let mut actions = Vec::new();
     let chrome_vis = state.chrome_visibility();
     // 外壳高度都 +1，给栏边的 1px hairline 留位。
     egui::Panel::top("wb-title")
@@ -1038,7 +1040,7 @@ fn workbench_chrome(
         .frame(egui::Frame::NONE)
         .show_separator_line(false)
         .show(ui, |ui| {
-            if history {
+            if history.is_some() {
                 ui.disable();
                 ui.set_opacity(1.);
             }
@@ -1056,31 +1058,49 @@ fn workbench_chrome(
             )
         });
     egui::Panel::top("wb-command")
-        .exact_size(state.ribbon.height(d) + 1.0)
+        .exact_size(if history.is_some() {
+            d.px(90.)
+        } else {
+            state.ribbon.height(d) + 1.0
+        })
         .frame(egui::Frame::NONE)
         .show_separator_line(false)
         .show(ui, |ui| {
-            if history {
-                ui.disable();
-                ui.set_opacity(1.);
+            if let Some(studio) = history.as_deref_mut() {
+                let r = ui.available_rect_before_wrap();
+                let mut top = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                top.set_clip_rect(r.intersect(ui.clip_rect()));
+                top.disable();
+                top.set_opacity(1.);
+                chrome::command_bar(&mut top, t, d, vm, &mut state.ribbon, cmds);
+                let row =
+                    egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - d.px(59.)), r.max);
+                actions.extend(crate::history::ribbon(ui, row, studio));
+            } else {
+                chrome::command_bar(ui, t, d, vm, &mut state.ribbon, cmds)
             }
-            chrome::command_bar(ui, t, d, vm, &mut state.ribbon, cmds)
         });
     egui::Panel::bottom("wb-status")
         .exact_size(d.status_bar_h() + 1.0)
         .frame(egui::Frame::NONE)
         .show_separator_line(false)
         .show(ui, |ui| {
-            if history {
-                ui.disable();
-                ui.set_opacity(1.);
+            if let Some(studio) = history.as_deref() {
+                crate::history::footer(
+                    ui,
+                    ui.available_rect_before_wrap(),
+                    studio,
+                    vm.data_source_ok,
+                );
+            } else {
+                chrome::status_bar(ui, t, d, vm, cmds);
             }
-            chrome::status_bar(ui, t, d, vm, cmds)
         });
+    actions
 }
 
 /// The history pane, historical tree and viewport share one transient workspace.
-/// The shell is read-only here. Even non-pointer commands cannot reach the live dispatcher.
+/// History commands never reach the live workspace dispatcher.
 pub fn show_history(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -1097,11 +1117,20 @@ pub fn show_history(
     };
     studio.inline.density = Some(d);
     studio.view.camera_seed = vm.camera_pose.filter(|_| !vm.scene_empty);
-    workbench_chrome(ui, &palette, d, vm, queue, state, &mut Vec::new(), true);
+    let mut actions = workbench_chrome(
+        ui,
+        &palette,
+        d,
+        vm,
+        queue,
+        state,
+        &mut Vec::new(),
+        Some(studio),
+    );
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
-        .show(ui, |ui| crate::history::show(ui, studio))
-        .inner
+        .show(ui, |ui| actions.extend(crate::history::show(ui, studio)));
+    actions
 }
 
 #[test]

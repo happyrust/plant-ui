@@ -254,7 +254,9 @@ fn show_with_panels(
     let fixed = [bar, cube, hud[0], hud[1], stats, nav];
     let panel = crate::mbd::panel(ui, &response, control_area, vm, fixed, d);
     occupied.push(panel.as_ref().map_or(Rect::NOTHING, |p| p.bounds));
-    let card = if vm.measuring {
+    let measurement_ui = super::measure_ui::panel(ui, rect, vm, t, d, cmds, &occupied);
+    occupied.push(measurement_ui);
+    let card = if vm.measuring && !vm.measurement.interactive() {
         let points = pick.paint_measure(ui, rect, uv, vm, t, d, &occupied);
         pick.measure_card(ui, rect, t, d, &occupied, points)
     } else {
@@ -292,13 +294,15 @@ fn show_with_panels(
     }
     let free = |p: egui::Pos2| rect.contains(p) && !occupied.iter().any(|r| r.contains(p));
     dimension_labels(ui,t,d,rect,view,&view.hole_labels,&mut label_bounds);
-    route_labels(ui,t,d,rect,view,&vm.room_range.along,&occupied,&mut label_bounds);
+    route_labels(ui,t,d,rect,view,&vm.room_range,&occupied,&mut label_bounds);
+    let over_measurement=super::measure_ui::overlay(ui,&response,rect,uv,vm,t,d,&occupied,&mut label_bounds,cmds);
     let over_annotation = panel.is_some_and(|panel| {
         label_bounds.extend_from_slice(&occupied);
         crate::mbd::overlay(
             ui,
             &response,
             vm.measuring
+                || over_measurement
                 || selection_bar.captured
                 || pick.choosing()
                 || dragging
@@ -317,7 +321,7 @@ fn show_with_panels(
             cmds,
         )
     });
-    let pickable = |pos| !over_annotation && free(pos);
+    let pickable = |pos| !over_annotation && !over_measurement && free(pos);
     let to_uv = |pos: egui::Pos2| pointer_texture_uv(rect.size(), view.size, pos - rect.min);
     // Press ownership outlives the surface that was pressed, even if the panel
     // moves, folds, or disappears before the release.
@@ -385,7 +389,7 @@ fn show_with_panels(
         .then(|| response.interact_pointer_pos().filter(|p| free(*p)))
         .flatten()
         .map(|p| (p, to_uv(p)));
-    pick.context_menu(ui, &response, context_click, vm, t, d, cmds);
+    if !over_measurement && !vm.measurement.interactive(){pick.context_menu(ui, &response, context_click, vm, t, d, cmds);}
     let navigation_active = pick.mode != Mode::Select;
     ui.data_mut(|memory| {
         memory.insert_temp(egui::Id::unique("wb-navigation-active"), navigation_active)
@@ -926,7 +930,7 @@ fn hover_pick(
     camera_busy: bool,
     cmds: &mut Vec<Cmd>,
 ) {
-    let id = response.id.with("hover_pick");
+    let id = response.id.with(("hover_pick",view.measurement_active));
     let last: Option<[f32; 2]> = ui.data(|d| d.get_temp(id)).flatten();
     // 拖拽中不悬停：旋转 / 平移时指针底下的东西一直在换，闪成一片。
     // 判「有按键按着」而不是「指针被 egui 占用」——后者在正常悬停时就为真。
@@ -982,7 +986,7 @@ fn cover_scale(view: egui::Vec2, texture: egui::Vec2) -> Option<f32> {
 
 /// 等比裁切铺满（CSS 的 `object-fit: cover`）：算出该取纹理中间多大一块。
 /// 两个方向上取到的比例都 ≤ 1，其中一个正好等于 1。
-fn cover_uv(view: egui::Vec2, texture: egui::Vec2) -> Rect {
+pub(super) fn cover_uv(view: egui::Vec2, texture: egui::Vec2) -> Rect {
     let Some(scale) = cover_scale(view, texture) else {
         return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     };

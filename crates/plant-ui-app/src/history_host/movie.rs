@@ -60,8 +60,9 @@ impl History {
         s.pos.search.clear();
         s.tree_input.clear();
         s.pos.zoom = 1.;
-        s.presentation.begin();
-        s.presentation.intro = from_origin;
+        s.presentation.enabled = true;
+        s.presentation.reset_focus();
+        s.playback.start(from_origin);
         s.range_picker = None;
         s.detail_error = None;
         s.confirm_pair = false;
@@ -72,14 +73,12 @@ impl History {
         s.view = View {
             hide_changes: s.view.hide_changes,
             camera_seed: s.view.camera_seed,
-            dark: s.view.dark,
             ..View::default()
         };
         s.displayed = 0;
         s.reuse = 0;
         s.queries = 0;
-        s.target = Some(at);
-        s.loading = true;
+        s.playback.read(Some(at));
         s.busy_detail = false;
         s.error = None;
         s.notice.clear();
@@ -90,7 +89,6 @@ impl History {
         s.tree_rows.clear();
         s.tab = Tab::Changes;
         s.side_tab = 0;
-        s.playing = true;
         if let Some(f) = ready {
             self.stage(None, f)
         } else {
@@ -113,29 +111,26 @@ impl History {
                         .as_ref()
                         .is_some_and(|t| t.saves.iter().any(|v| v.sesno == at && v.attribute_only))
                 }));
-        let running =
-            s.playing && !s.loading && !waiting_fields && s.confirm.is_none() && s.error.is_none();
-        if s.playing || s.loading {
+        let running = !waiting_fields && s.confirm.is_none() && s.error.is_none();
+        if s.playback.playing() || s.playback.loading() {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
-        if !s.presentation.tick(now, s.pos.speed, running) {
+        if !s.playback.tick(now, s.pos.speed, running) {
             return;
         }
         let Some(at) = s.pos.cursor else { return };
         let next = s.saves().iter().find(|v| v.sesno > at).map(|v| v.sesno);
         if let Some(next) = next {
-            s.presentation.automatic = true;
             self.seek(next, true, bridge);
         } else if s.presentation.looped {
             self.restart_movie(bridge)
         } else {
-            s.playing = false;
-            s.presentation.ended = true;
+            s.playback.finish();
         }
     }
     pub(super) fn select_spot(&mut self, index: usize, bridge: &Bridge) {
         let Some(s) = &mut self.studio else { return };
-        if s.loading || s.scene.is_none() {
+        if s.playback.loading() || s.scene.is_none() {
             return;
         }
         let Some(g) = s.view.status.groups.get(index) else {
@@ -144,7 +139,7 @@ impl History {
         s.presentation.group = index;
         let id = g.focus;
         s.follow_change(id);
-        s.playing = false;
+        s.playback.pause();
         s.tab = Tab::Changes;
         self.inspect(id, bridge);
     }

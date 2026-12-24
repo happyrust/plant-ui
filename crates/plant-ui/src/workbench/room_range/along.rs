@@ -4,8 +4,9 @@ use crate::branch_structure::{Mark, Mode, folded_key};
 use crate::route_settings::LabelRange;
 use crate::route_settings::{GROUPS, Library, PRESETS, Settings};
 
-pub(super) struct Panel {
-    active: bool,
+#[derive(Clone)]
+pub(in crate::workbench) struct Panel {
+    pub(in crate::workbench) active: bool,
     editing: bool,
     name: String,
     message: String,
@@ -162,7 +163,7 @@ impl Panel {
         }
     }
 
-    pub(super) fn show(
+    pub(in crate::workbench) fn show(
         &mut self,
         ui: &mut Ui,
         vm: &WorkbenchVm,

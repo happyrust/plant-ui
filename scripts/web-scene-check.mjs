@@ -6,6 +6,7 @@ import { createReadStream, readFileSync, statSync } from "node:fs";
 import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { cuboid } from "./measurement-fixture.mjs";
 
 const root = fileURLToPath(new URL("../web/public/", import.meta.url));
 const pkg = resolve(process.env.PLANT_UI_PKG || root + "pkg");
@@ -98,51 +99,6 @@ const frame1 = Buffer.from(original.subarray(0, 16));
 frame1.writeUInt32LE(1, 8);
 const secondPacket = Buffer.concat([frame1, part1, Buffer.from("PSCE")]);
 let loadedBeforeLast = false;
-// 与 PlantMesh 现有二进制布局一致。六个面独立法线，全部顶点由测试生成。
-function cuboid(half) {
-  const vertices = [],
-    normals = [],
-    indices = [];
-  for (let axis = 0; axis < 3; axis++) {
-    for (const sign of [-1, 1]) {
-      const start = vertices.length / 3;
-      for (const [x, y] of [
-        [-1, -1],
-        [1, -1],
-        [1, 1],
-        [-1, 1],
-      ]) {
-        const pos = [0, 0, 0],
-          normal = [0, 0, 0];
-        pos[axis] = sign * half;
-        pos[(axis + 1) % 3] = sign * x * half;
-        pos[(axis + 2) % 3] = y * half;
-        normal[axis] = sign;
-        vertices.push(...pos);
-        normals.push(...normal);
-      }
-      indices.push(...[0, 1, 2, 0, 2, 3].map((i) => start + i));
-    }
-  }
-  const root = 4 * (indices.length + vertices.length + normals.length);
-  const bytes = Buffer.alloc(root + 60);
-  let cursor = 0;
-  for (const [values, offset, stride] of [
-    [indices, 28, 1],
-    [vertices, 36, 3],
-    [normals, 44, 3],
-    [[], 52, 1],
-  ]) {
-    bytes.writeInt32LE(cursor - root - offset, root + offset);
-    bytes.writeUInt32LE(values.length / stride, root + offset + 4);
-    for (const v of values) {
-      if (stride === 1) bytes.writeUInt32LE(v, cursor);
-      else bytes.writeFloatLE(v, cursor);
-      cursor += 4;
-    }
-  }
-  return bytes;
-}
 // 6 个细分面构成一个立方体。96 份独立网格覆盖 Worker 并发、主线程分片与受限环境回退。
 if (process.argv.includes("--mixed-mesh") && process.argv.includes("--large-mesh")) {
   throw new Error("混合样例和大文件样例应分开采样");

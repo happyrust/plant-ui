@@ -42,6 +42,8 @@ mod room_assignment;
 mod room_catalog;
 mod room_contents;
 mod write_preview;
+mod visibility;
+use visibility::{ModelVisibility, VisibilityState, scope_has_failed_mesh, next_click_visible};
 mod site_access;
 mod room_export;
 mod room_view;
@@ -51,6 +53,7 @@ mod sim;
 mod source_versions;
 mod update_notice;
 mod spatial_api;
+mod measurement;
 mod spatial_actions;
 mod startup;
 #[cfg(not(target_arch = "wasm32"))]
@@ -877,6 +880,7 @@ fn show_app(
     }
     app.vm.pick_revision = view3d.pick_revision;
     app.vm.pick_result = view3d.take_pick_result();
+    app.sync_measurement(&mut view3d);
     if let Some(result) = &mut app.vm.pick_result {
         // One pass over the local cache, even when many components overlap.
         let mut wanted: HashMap<_, _> =
@@ -932,6 +936,9 @@ fn show_app(
     if tube_changed {
         app.sync_tube_render_states(tube_states);
     }
+    if render_changed || tube_changed {
+        app.sync_spatial_scene();
+    }
     app.sync_pipe_dimensions(&mut view3d, render_changed || tube_changed);
     // 房间视图的截断回执（直段截断计划 M4）：视口上一拍的进度抄给 HUD。
     app.room_scene().sync_room_clip(view3d.room_clip_status());
@@ -952,7 +959,7 @@ fn show_app(
             .chain(app.vm.selection.iter().filter(|r| *r != primary).take(32))
             .find_map(|r| view3d.model_bounds_mm(r).map(|bounds| (r, bounds)))
     });
-    app.vm.measurement_projection = (app.vm.measuring || !app.vm.selection.is_empty()).then(|| {
+    app.vm.measurement_projection = (app.vm.measuring || app.vm.measurement.render() || !app.vm.selection.is_empty()).then(|| {
         (view3d.clip_from_world
             * bevy::prelude::Mat4::from_scale(bevy::prelude::Vec3::splat(
                 plant_ui_view3d::MODEL_SCALE,
@@ -1020,7 +1027,8 @@ fn show_app(
     }));
     view3d.set_selection_appearance(appearance.selection_appearance);
     view3d.set_selection(app.vm.selection.to_vec(), app.vm.selection.primary());
-    view3d.set_measuring(app.vm.measuring);
+    view3d.set_measuring(app.vm.measurement.precise() || (app.vm.measuring && !app.vm.measurement.active()));
+    view3d.measurement_mode(app.vm.measurement.tool.filter(|_|app.vm.measurement.interactive()),app.vm.measurement.snaps().filter==plant_ui::measurement::Filter::Graphics);
     // 屏幕缩放一并下发：选中描边的宽度按逻辑点定，高分屏上要乘它。
     view3d.set_pixels_per_point(ctx.pixels_per_point());
     if app.history.studio.is_none() {
@@ -1043,14 +1051,14 @@ fn show_app(
     }
     if app.stop_scene_requested {
         app.stop_scene_requested = false;
-        if !app.model_scope_pending.is_empty() || !app.model_show_waiting.is_empty() {
+        if !app.tree.eyes.querying.is_empty() || !app.tree.eyes.waiting.is_empty() {
             let interrupted = view3d.stop_scene_load();
             app.stop_loading(interrupted);
         }
     }
     if app.early_scene.is_some_and(|target| {
-        !app.model_scope_pending.contains(&target)
-            || app.tree.pending_direction.get(&target) == Some(&false)
+        !app.tree.eyes.querying.contains(&target)
+            || app.tree.eyes.pending_direction.get(&target) == Some(&false)
             || !app.loaded_models.is_empty()
     }) {
         app.early_scene = None;
@@ -1058,16 +1066,38 @@ fn show_app(
     }
     view3d.preview_tiles(app.early_scene, std::mem::take(&mut app.early_tiles));
     if let Some(models) = app.pending_models.take() {
+        app.survey.models(&mut app.vm.measurement, &models, None, true);
+        app.vm.room_range.scene = Default::default();
+        app.vm.room_range.scene.remember_tubes(&models);
+        app.spatial.invalidate_annotations();
         view3d.load(models);
     }
     for (models, frame_if_empty) in app.pending_incremental_models.drain(..) {
+        app.survey.models(&mut app.vm.measurement, &models, None, false);
+        app.vm.room_range.scene.remember_tubes(&models);
         view3d.append_with_initial_frame(models, frame_if_empty);
     }
     for (stale, models) in app.pending_refreshes.drain(..) {
+        app.survey.models(&mut app.vm.measurement, &models, Some(&stale), false);
+        app.vm.room_range.scene.forget_models(&stale);
+        app.vm.room_range.scene.remember_tubes(&models);
+        app.spatial.invalidate_annotations();
         view3d.refresh(stale, models);
+    }
+    for cmd in &app.view3d_commands {
+        if let Cmd::Model(plant_ui::ModelAction::Unload { refnos }) = cmd {
+            app.survey.models(&mut app.vm.measurement, &[], Some(refnos), false);
+            app.vm.room_range.scene.forget_models(refnos);
+            app.vm
+                .room_range
+                .scene
+                .sync_hidden_scopes(&app.model_scopes);
+            app.spatial.invalidate_annotations();
+        }
     }
     app.sync_spatial_loads();
     app.sync_spatial_dimensions(&mut view3d);
+    app.flush_survey(&mut view3d);
     // 房间体图层按序交：换房间是「先撤旧的、再挂新的」两条，顺序不能乱。
     for update in app.room_view.drain() {
         match update {
@@ -1191,134 +1221,13 @@ struct TreeModel {
     /// 子层查询在途的节点。
     loading: HashSet<RefU64>,
     failed_children: HashSet<RefU64>,
-    /// 三维回执上来的**实际渲染结果**，按模型参考号记（ADR-0016）。
-    /// 树上任何一行的 eye 都由它聚合出来，容器行也不例外。
-    visibility: HashMap<RefU64, ModelVisibility>,
-    /// **待执行方向**：点过眼睛、指令还没落到画面上的那些目标（可以是容器行）。
-    /// 它只决定「下一次点击往哪边翻」和「查询回来之后照哪个方向操作模型」，
-    /// 不参与画 eye——画 eye 的是 `visibility`。
-    pending_direction: HashMap<RefU64, bool>,
-    /// 一次操作开始前的 eye。多模型范围分批回执时先保持这个状态，整组落地后再切换。
-    pending_visibility: HashMap<RefU64, RowVisibility>,
-    /// 该行已经明确查空或查询失败，不能再从已显示的祖先继承 eye。
-    visibility_unavailable: HashSet<RefU64>,
+    eyes: VisibilityState,
     /// 行节点的库号：`EleTreeNode.dbnum`（服务供数 `/tree/*` 注的那一格）落表。
     /// 库供数没有这一格，显示路径的库级预检查只认这张表里的库号。
     dbnum: HashMap<RefU64, u32>,
     /// 无名元素显示全称（`ZONE 4 of SITE 2`）还是短名（`ZONE 4`）。跟设置窗那一格
     /// （`Settings::tree_full_names`），改了就重新展平；有名字的元素两种都是 NAME。
     full_names: bool,
-}
-
-/// 一个模型的实际渲染结果，来自 View3d 的回执。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ModelVisibility {
-    visible: bool,
-    mesh_loaded: usize,
-    mesh_failed: usize,
-}
-
-impl ModelVisibility {
-    /// 一个网格都没画出来——三维里等于没有它，eye 该退回「未加载」。
-    fn nothing_rendered(self) -> bool {
-        self.mesh_loaded == 0
-    }
-
-    /// 画出来了，但有网格没成：看到的只是这个模型的一部分。
-    fn partly_rendered(self) -> bool {
-        self.mesh_loaded > 0 && self.mesh_failed > 0
-    }
-}
-
-fn scope_has_failed_mesh(
-    target: RefU64,
-    scopes: &HashMap<RefU64, Vec<RefU64>>,
-    actual: &HashMap<RefU64, ModelVisibility>,
-) -> bool {
-    scopes.get(&target).is_some_and(|members| {
-        members.iter().any(|id| actual.get(id).is_some_and(|state| state.mesh_failed > 0))
-    })
-}
-
-/// 一行的 eye：把它那次显示解析出来的模型的实际状态聚合起来。
-///
-/// 几何行的范围就是它自己（`cache_model_scope` 给每个模型都记了一条自指），
-/// 所以容器行与几何行走同一段代码，不用分两套。
-fn row_visibility(
-    models: Option<&Vec<RefU64>>,
-    actual: &HashMap<RefU64, ModelVisibility>,
-) -> RowVisibility {
-    let Some(models) = models else {
-        return RowVisibility::Unloaded;
-    };
-    let mut shown = 0usize;
-    let mut hidden = 0usize;
-    let mut unavailable = 0usize;
-    let mut partial = false;
-    for refno in models {
-        match actual.get(refno) {
-            Some(state) if !state.nothing_rendered() => {
-                if state.visible {
-                    shown += 1;
-                    partial |= state.partly_rendered();
-                } else {
-                    hidden += 1;
-                }
-            }
-            _ => unavailable += 1,
-        }
-    }
-    if shown + hidden == 0 {
-        RowVisibility::Unloaded
-    } else if partial || unavailable > 0 || (shown > 0 && hidden > 0) {
-        RowVisibility::Partial
-    } else if shown > 0 {
-        RowVisibility::Shown
-    } else {
-        RowVisibility::Hidden
-    }
-}
-
-/// 点这一行眼睛该下什么方向。
-///
-/// 有待执行方向就反转**上一次指令**：图标这时候还停在旧样子，拿它反推会把
-/// 「显示到一半再点一下」变成又一次显示。没有在途指令时才照实际状态推。
-fn next_click_visible(pending: Option<bool>, visibility: RowVisibility) -> bool {
-    match pending {
-        Some(direction) => !direction,
-        None => visibility.on_click(),
-    }
-}
-
-/// 待执行方向什么时候算落地：范围里每个模型的实际状态都到齐，且方向对上了。
-///
-/// 「一个网格都没画出来」也算到齐——那种模型永远对不上方向，再等就是死等。
-fn direction_settled(
-    models: &[RefU64],
-    want: bool,
-    actual: &HashMap<RefU64, ModelVisibility>,
-) -> bool {
-    !models.is_empty()
-        && models.iter().all(|refno| {
-            actual
-                .get(refno)
-                .is_some_and(|state| state.visible == want || state.nothing_rendered())
-        })
-}
-
-fn settle_pending_directions(
-    pending: &mut HashMap<RefU64, bool>,
-    previous: &mut HashMap<RefU64, RowVisibility>,
-    scopes: &HashMap<RefU64, Vec<RefU64>>,
-    actual: &HashMap<RefU64, ModelVisibility>,
-) {
-    pending.retain(|target, want| {
-        // 范围还没查回来的继续挂着：这一次点击连往哪些模型下手都还不知道。
-        scopes
-            .get(target)
-            .is_none_or(|models| !direction_settled(models, *want, actual))
-    });
-    previous.retain(|target, _| pending.contains_key(target));
 }
 
 /// 尺寸标注的靶子只认 BRAN（计划 B2 / D3：PIPE 级批量首版不做）。HVAC 的 BRAN 同名
@@ -1344,30 +1253,8 @@ fn tree_label(node: &EleTreeNode, full_names: bool) -> String {
 }
 
 impl TreeModel {
-    /// 当前行的 eye。没有独立模型范围的树行继承最近祖先的实际状态；
-    /// 一旦自己查过范围（含明确查空 / 失败），就以自己的结果为准。
-    fn visibility_for(
-        &self,
-        refno: RefU64,
-        scopes: &HashMap<RefU64, Vec<RefU64>>,
-    ) -> RowVisibility {
-        let mut current = Some(refno);
-        for _ in 0..=self.parent.len() {
-            let Some(row) = current else {
-                break;
-            };
-            if let Some(visibility) = self.pending_visibility.get(&row) {
-                return *visibility;
-            }
-            if self.visibility_unavailable.contains(&row) {
-                return RowVisibility::Unloaded;
-            }
-            if let Some(models) = scopes.get(&row) {
-                return row_visibility(Some(models), &self.visibility);
-            }
-            current = self.parent.get(&row).copied();
-        }
-        RowVisibility::Unloaded
+    fn visibility_for(&self, refno: RefU64, scopes: &HashMap<RefU64, Vec<RefU64>>) -> RowVisibility {
+        self.eyes.row(refno, &self.parent, scopes)
     }
 
     /// 按展开状态 DFS 展平可见行。只在结构变化时调用，绘制层逐帧只读。
@@ -1417,10 +1304,10 @@ impl TreeModel {
                     path_id,
                     load_failed: model.failed_children.contains(&refno)
                         || model
-                            .visibility
+                            .eyes.actual
                             .get(&refno)
                             .is_some_and(|state| state.mesh_failed > 0 && state.mesh_loaded == 0),
-                    visibility_unknown: model.visibility_unavailable.contains(&refno),
+                    visibility_unknown: model.eyes.unavailable.contains(&refno),
                     refno,
                     depth,
                     name: tree_label(n, model.full_names),
@@ -1430,7 +1317,7 @@ impl TreeModel {
                     loading: model.loading.contains(&refno),
                     visibility,
                     next_visible: next_click_visible(
-                        model.pending_direction.get(&refno).copied(),
+                        model.eyes.pending_direction.get(&refno).copied(),
                         visibility,
                     ),
                     dimension_branch,
@@ -1667,13 +1554,7 @@ impl TreeModel {
         self.stored_views.retain(|refno| alive.contains(refno));
         self.expanded.retain(|refno| alive.contains(refno));
         self.loading.retain(|refno| alive.contains(refno));
-        self.visibility.retain(|refno, _| alive.contains(refno));
-        self.pending_direction
-            .retain(|refno, _| alive.contains(refno));
-        self.pending_visibility
-            .retain(|refno, _| alive.contains(refno));
-        self.visibility_unavailable
-            .retain(|refno| alive.contains(refno));
+        self.eyes.retain_rows(&alive);
         self.dbnum.retain(|refno, _| alive.contains(refno));
         let mut removed: Vec<_> = known.difference(&alive).copied().collect();
         removed.sort_by_key(|refno| refno.0);
@@ -1825,8 +1706,9 @@ struct App {
     write_preview: write_preview::Preview,
     /// 「房间树」面板（plant3d-web「房间」页签移植）的状态机：根清单、各房取回的树、展开 / 在途 /
     /// 失败、树内选中。不做 IO：取数走 `data::Req::Spatial*`，回包喂进来；行的 eye 读模型树那份
-    /// 实际可见性账（`tree.visibility` / `model_scopes`），不另记勾选表（计划 D4）。
+    /// 实际可见性账（`tree.eyes.actual` / `model_scopes`），不另记勾选表（计划 D4）。
     spatial: spatial_actions::State,
+    survey: measurement::Runtime,
     room_tree: RoomTreeModel,
     room_tree_actions: room_tree_actions::Actions,
     /// 「加载模型」超过阈值时开着的确认框。
@@ -2022,9 +1904,6 @@ struct App {
     /// 重新生成之后的换装：（场景里要卸掉的旧 refno，重算过的记录），交给 `View3d::refresh`
     /// 同一批先卸后装（ADR-0030 D2 第 3 步）。
     pending_refreshes: Vec<(Vec<RefU64>, Vec<plant_ui::ModelRecord>)>,
-    /// tree/container refno -> 实际可见 ModelRoot refno。
-    model_scopes: HashMap<RefU64, Vec<RefU64>>,
-    model_scope_pending: HashSet<RefU64>,
     model_scope_epoch: u64,
     stop_scene_requested: bool,
     early_scene: Option<RefU64>,
@@ -2055,7 +1934,6 @@ struct App {
     loaded_models: HashSet<RefU64>,
     /// 几何行的 owner。清理范围沿它补树上没展开的那一跳（P1-1）。
     model_owner: HashMap<RefU64, RefU64>,
-    model_show_waiting: HashSet<RefU64>,
     // 显式重试永远只读，不能将房间预览或空间查询提升为自动生成。
     readonly_retries: HashSet<RefU64>,
     retrying_scopes: HashSet<RefU64>,
@@ -2903,18 +2781,6 @@ fn scope_not_generated(error: &anyhow::Error) -> bool {
     failure.code == "conflict" && failure.message.contains("not_generated")
 }
 
-/// 查空、查失败：这次点击什么都没落到三维上，待执行方向撤掉，eye 留在未加载。
-fn mark_model_scope_unavailable(
-    pending_direction: &mut HashMap<RefU64, bool>,
-    visibility_unavailable: &mut HashSet<RefU64>,
-    failures: &mut usize,
-    target: RefU64,
-) {
-    pending_direction.remove(&target);
-    visibility_unavailable.insert(target);
-    *failures += 1;
-}
-
 /// 把受阻的一批记进队列，返回这一次新排上的目标。已经排着的（在哪一批里都算）不重复排：
 /// 同一个目标点一次显示会先后来两次——点下去那一次、查空回执那一次。没有新目标就不进队。
 fn enqueue_auto_generate(
@@ -3180,6 +3046,7 @@ impl App {
             pairing: Default::default(),
             write_preview: Default::default(),
             spatial: spatial_actions::State::default(),
+            survey: measurement::Runtime::default(),
             room_tree: RoomTreeModel::default(),
             room_tree_actions: room_tree_actions::Actions::default(),
             room_tree_confirm: None,
@@ -3270,8 +3137,6 @@ impl App {
             pending_models: None,
             pending_incremental_models: Vec::new(),
             pending_refreshes: Vec::new(),
-            model_scopes: HashMap::new(),
-            model_scope_pending: HashSet::new(),
             model_scope_epoch: 0,
             stop_scene_requested: false,
             early_scene: None,
@@ -3287,7 +3152,6 @@ impl App {
             command_epoch: 0,
             loaded_models: HashSet::new(),
             model_owner: HashMap::new(),
-            model_show_waiting: HashSet::new(),
             readonly_retries: HashSet::new(),
             retrying_scopes: HashSet::new(),
             empty_scopes: 0,
@@ -3374,7 +3238,7 @@ impl App {
                 data::Evt::History(token, result) => self.history.receive(token, result, &self.bridge),
                 data::Evt::SceneTile(epoch, target, tile) => {
                     if epoch == self.model_scope_epoch
-                        && self.model_scope_pending.contains(&target)
+                        && self.tree.eyes.querying.contains(&target)
                         && self.loaded_models.is_empty()
                         && !self.regenerate_refresh.contains(&target)
                     {
@@ -3822,6 +3686,7 @@ impl App {
                     }
                 }
                 data::Evt::SpatialAlong { epoch, result } => self.accept_along(epoch,result),
+                data::Evt::Survey(reply) => self.survey_reply(reply),
                 data::Evt::SpatialMeasure { epoch, result } => self.accept_measurement(epoch, result),
                 data::Evt::SpatialRange { serial, result } => {
                     self.vm.room_range.receive(serial, result);
@@ -4066,14 +3931,14 @@ impl App {
                             self.refresh_generation_pending |= debt_reload;
                             self.pending_incremental_models.clear();
                             self.pending_refreshes.clear();
-                            self.model_show_waiting.clear();
+                            self.tree.eyes.waiting.clear();
                             self.scope_batch = None;
                             self.latest_mesh_progress = None;
                             self.model_scope_failures = 0;
-                            self.model_scopes.clear();
+                            self.tree.eyes.scopes.clear();
                             self.regenerate_refresh.clear();
                             self.regenerate_previous_scopes.clear();
-                            self.tree.visibility_unavailable.clear();
+                            self.tree.eyes.unavailable.clear();
                             self.vm.display_issues.clear();
                             self.vm.display = SelectionDisplay::default();
                             self.retrying_scopes.clear();
@@ -4086,7 +3951,7 @@ impl App {
                             for model in &models {
                                 let refno = model.refno.refno();
                                 self.loaded_models.insert(refno);
-                                cache_model_scope(&mut self.model_scopes, refno, refno);
+                                cache_model_scope(&mut self.tree.eyes.scopes, refno, refno);
                                 remember_model_owner(&mut self.model_owner, model);
                                 if model.generic.eq_ignore_ascii_case("TUBI") || is_bran_noun(&model.generic) {
                                     self.spatial.branches.insert(refno);
@@ -4095,8 +3960,8 @@ impl App {
                             // 清场重装：旧的实际状态全作废，新的等 View3d 装完
                             // 网格再回执上来。这中间 eye 停在未加载而不是抢先
                             // 说「已显示」。
-                            self.tree.visibility.clear();
-                            self.tree.pending_direction.clear();
+                            self.tree.eyes.actual.clear();
+                            self.tree.eyes.pending_direction.clear();
                             self.tube_visibility.clear();
                             self.tube_pending.clear();
                             // 范围目标名单随快照放回来：重装后它们仍是「点过眼睛的
@@ -4181,7 +4046,7 @@ impl App {
                     done,
                     total,
                 } if epoch == self.model_scope_epoch => {
-                    if self.model_scope_pending.contains(&target) {
+                    if self.tree.eyes.querying.contains(&target) {
                         // 装载计时（T0）：拆成员时第一个成员收完 = 记录首页到。
                         if done >= 1
                             && let Some(timing) = self.load_timing.as_mut()
@@ -4201,7 +4066,7 @@ impl App {
                     }
                 }
                 data::Evt::ModelScope(epoch, target, result) if epoch == self.model_scope_epoch => {
-                    self.model_scope_pending.remove(&target);
+                    self.tree.eyes.querying.remove(&target);
                     self.vm.display_issues.remove(&target);
                     let retry = self.readonly_retries.remove(&target);
                     let pipe_read = self.pipe_model.queries.remove(&target);
@@ -4213,8 +4078,7 @@ impl App {
                     let pipe_only = pipe_read && !spatial_read && !preview && !retry
                         && !self.pbs.readonly_targets.contains(&target);
                     if pipe_only && !waiting_for_pipe {
-                        self.tree.pending_direction.remove(&target);
-                        self.tree.pending_visibility.remove(&target);
+                        self.tree.eyes.clear_intent(&target);
                         self.finish_model_progress("管道标注已取消");
                         dirty = true;
                         continue;
@@ -4230,7 +4094,7 @@ impl App {
                             requests,
                             bytes,
                             records,
-                            self.model_scope_pending.len(),
+                            self.tree.eyes.querying.len(),
                         );
                     }
                     // 老服务端（ADR-086 之前）对没生成过的范围回 409 `not_generated`：与新服务端的
@@ -4249,7 +4113,7 @@ impl App {
                         }
                     }
                     if let (Some(batch), Ok(loaded)) = (&mut self.scope_batch, &result) {
-                        let visible = self.tree.pending_direction.get(&target).copied().unwrap_or(true);
+                        let visible = self.tree.eyes.pending_direction.get(&target).copied().unwrap_or(true);
                         batch.record(target, visible, loaded);
                     }
                     match result {
@@ -4261,11 +4125,11 @@ impl App {
                                 let line_segments: u32 =
                                     loaded.lines.iter().map(|b| b.segment_count).sum();
                                 self.pbs.readonly_targets.remove(&target);
-                                self.tree.visibility_unavailable.remove(&target);
+                                self.tree.eyes.unavailable.remove(&target);
                                 self.scope_targets.insert(target);
                                 let visible = self
                                     .tree
-                                    .pending_direction
+                                    .eyes.pending_direction
                                     .get(&target)
                                     .copied()
                                     .unwrap_or(true);
@@ -4297,9 +4161,9 @@ impl App {
                                 continue;
                             }
                             // 查空 → 默认重新生成（只限显示方向、每 refno 每会话一发；
-                            // 发不出去 / 已经试过的照旧收「未加载」，见 `mark_model_scope_unavailable`）。
+                            // 发不出去 / 已经试过的照旧收「未加载」，见 `VisibilityState::failed`）。
                             let wants_show =
-                                self.tree.pending_direction.get(&target).copied() == Some(true);
+                                self.tree.eyes.pending_direction.get(&target).copied() == Some(true);
                             let readonly_show =
                                 self.pbs.readonly_targets.remove(&target) || spatial_read || preview || retry || pipe_read;
                             let auto = wants_show
@@ -4333,12 +4197,8 @@ impl App {
                                 self.finish_model_progress("模型加载完成");
                                 self.pending_room_frame.take_if(|room| *room == target);
                             } else {
-                                mark_model_scope_unavailable(
-                                    &mut self.tree.pending_direction,
-                                    &mut self.tree.visibility_unavailable,
-                                    &mut self.model_scope_failures,
-                                    target,
-                                );
+                                self.tree.eyes.failed(target);
+                                self.model_scope_failures += 1;
                                 self.vm.display_issues.insert(target, DisplayIssue::Empty);
                                 self.empty_scopes += 1;
                                 // 重新生成之后查空（范围内已无可画几何）：这个目标上一次显示的旧产物
@@ -4347,7 +4207,7 @@ impl App {
                                     let prev = self
                                         .regenerate_previous_scopes
                                         .remove(&target)
-                                        .or_else(|| self.model_scopes.remove(&target));
+                                        .or_else(|| self.tree.eyes.scopes.remove(&target));
                                     let stale = collect_regenerated_stale_models(
                                         &mut self.loaded_models,
                                         prev,
@@ -4384,7 +4244,7 @@ impl App {
                                 },
                             );
                             self.pbs.readonly_targets.remove(&target);
-                            self.tree.visibility_unavailable.remove(&target);
+                            self.tree.eyes.unavailable.remove(&target);
                             // 真有记录就不必再生成：排着队等默认重新生成的这一个摘掉（留着的话轮到时
                             // 会把刚显示出来的范围再生成、再重载一遍）。
                             forget_queued_generate(&mut self.auto_generate_queue, target);
@@ -4401,7 +4261,7 @@ impl App {
                                 if seen.insert(refno) {
                                     refs.push(refno);
                                 }
-                                cache_model_scope(&mut self.model_scopes, refno, refno);
+                                cache_model_scope(&mut self.tree.eyes.scopes, refno, refno);
                                 remember_model_owner(&mut self.model_owner, model);
                                 if model.generic.eq_ignore_ascii_case("TUBI") || is_bran_noun(&model.generic) {
                                     self.spatial.branches.insert(refno);
@@ -4427,7 +4287,7 @@ impl App {
                             } else {
                                 Vec::new()
                             };
-                            self.model_scopes.insert(target, refs.clone());
+                            self.tree.eyes.scopes.insert(target, refs.clone());
                             // 登记成范围目标：取回工作重装时服务供数以它为祖先重查（ADR-0030 D3）。
                             self.scope_targets.insert(target);
                             if self.scope_batch.is_none() {
@@ -4445,7 +4305,7 @@ impl App {
                             // 查询期间可能反向点过或执行过 HideAll，按最新显隐方向结算。
                             let visible = self
                                 .tree
-                                .pending_direction
+                                .eyes.pending_direction
                                 .get(&target)
                                 .copied()
                                 .unwrap_or(true);
@@ -4469,7 +4329,7 @@ impl App {
                                     self.pending_refreshes.push((stale, new_models));
                                 }
                                 if new_meshes > 0 {
-                                    self.model_show_waiting.insert(target);
+                                    self.tree.eyes.waiting.insert(target);
                                     self.model_progress_until = None;
                                     self.vm.model_load = Some(ModelLoadVm::Loading {
                                         label: "加载模型网格".into(),
@@ -4507,7 +4367,7 @@ impl App {
                                         .map_or((0, mesh_count), |progress| {
                                             (progress.done, progress.total)
                                         });
-                                    self.model_show_waiting.insert(target);
+                                    self.tree.eyes.waiting.insert(target);
                                     self.model_progress_until = None;
                                     self.vm.model_load = Some(ModelLoadVm::Loading {
                                         label: "加载模型网格".into(),
@@ -4552,12 +4412,8 @@ impl App {
                         }
                         Err(error) => {
                             self.pbs.readonly_targets.remove(&target);
-                            mark_model_scope_unavailable(
-                                &mut self.tree.pending_direction,
-                                &mut self.tree.visibility_unavailable,
-                                &mut self.model_scope_failures,
-                                target,
-                            );
+                            self.tree.eyes.failed(target);
+                            self.model_scope_failures += 1;
                             let issue = match model_update_api::failure_of(&error).code.as_str() {
                                 "timeout" => DisplayIssue::Timeout,
                                 "forbidden" | "unauthorized" | "permission_denied" => DisplayIssue::Denied,
@@ -4651,14 +4507,14 @@ impl App {
                         if !has_model {
                             // 只替「显示」方向的待决目标发起：隐藏方向的查空不生成。
                             let pending: Vec<RefU64> = self
-                                .model_scope_pending
+                                .tree.eyes.querying
                                 .iter()
                                 .copied()
                                 .filter(|target| {
                                     !self.spatial.readonly.contains(target)
                                         && !self.pipe_model.queries.contains(target)
                                         && self.tree.dbnum_of(*target) == Some(dbnum)
-                                        && self.tree.pending_direction.get(target).copied()
+                                        && self.tree.eyes.pending_direction.get(target).copied()
                                             == Some(true)
                                 })
                                 .collect();
@@ -5469,25 +5325,25 @@ impl App {
 
     fn update_scope_batch_progress(&mut self) {
         if let Some(batch) = &self.scope_batch
-            && !self.model_scope_pending.is_empty()
+            && !self.tree.eyes.querying.is_empty()
         {
             self.model_progress_until = None;
             self.vm.model_load = Some(ModelLoadVm::Loading {
                 label: "批量查询已有模型".into(),
-                done: batch.total.saturating_sub(self.model_scope_pending.len()),
+                done: batch.total.saturating_sub(self.tree.eyes.querying.len()),
                 total: batch.total,
             });
         }
     }
 
     fn finish_model_progress(&mut self, success: impl Into<String>) {
-        if !self.model_scope_pending.is_empty() {
+        if !self.tree.eyes.querying.is_empty() {
             self.model_progress_until = None;
             self.vm.model_load = Some(ModelLoadVm::Resolving("解析模型范围…".into()));
             return;
         }
         let Some(succeeded) =
-            model_progress_terminal(self.model_show_waiting.len(), self.model_scope_failures)
+            model_progress_terminal(self.tree.eyes.waiting.len(), self.model_scope_failures)
         else {
             return;
         };
@@ -5559,11 +5415,8 @@ impl App {
             removed.extend(stale);
             removed.extend(rows.iter().map(|r| r.refno.refno()));
         }
-        let mut cancelled = std::mem::take(&mut self.model_scope_pending);
-        cancelled.extend(self.model_show_waiting.drain());
+        let cancelled = self.tree.eyes.cancel_pending();
         for target in &cancelled {
-            self.tree.pending_visibility.remove(target);
-            self.tree.pending_direction.remove(target);
             self.readonly_retries.remove(target);
             self.pipe_model.queries.remove(target);
             self.spatial.readonly.remove(target);
@@ -5572,7 +5425,7 @@ impl App {
             self.regenerate_refresh.remove(target);
             self.regenerate_previous_scopes.remove(target);
             self.scope_targets.remove(target);
-            self.model_scopes.remove(target);
+            self.tree.eyes.scopes.remove(target);
         }
         if !cancelled.is_empty() {
             self.pending_model_lines
@@ -5580,16 +5433,16 @@ impl App {
                     cancelled.into_iter().collect(),
                 ));
         }
-        self.model_scopes.retain(|id, members| {
+        self.tree.eyes.scopes.retain(|id, members| {
             !removed.contains(id) && !members.iter().any(|m| removed.contains(m))
         });
         self.loaded_models.retain(|id| !removed.contains(id));
         self.model_owner.retain(|id, _| !removed.contains(id));
-        self.tree.visibility.retain(|id, _| !removed.contains(id));
+        self.tree.eyes.actual.retain(|id, _| !removed.contains(id));
         self.tube_visibility.retain(|id, _| !removed.contains(id));
         self.tube_pending.retain(|id, _| !removed.contains(id));
         self.scope_targets
-            .retain(|id| self.model_scopes.contains_key(id));
+            .retain(|id| self.tree.eyes.scopes.contains_key(id));
         self.dbnum_model_probing.clear();
         self.pending_room_frame = None;
         self.model_scope_failures = 0;
@@ -5639,26 +5492,26 @@ impl App {
     }
 
     fn settle_ready_targets(&mut self, scene: &plant_ui_view3d::View3d) {
-        if self.model_show_waiting.len() < 2 {
+        if self.tree.eyes.waiting.len() < 2 {
             return;
         }
         let done: Vec<_> = self
-            .model_show_waiting
+            .tree.eyes.waiting
             .iter()
             .copied()
             .filter(|id| {
-                !self.model_scope_pending.contains(id)
+                !self.tree.eyes.querying.contains(id)
                     && self
-                        .model_scopes
+                        .tree.eyes.scopes
                         .get(id)
                         .is_some_and(|members| scene.precise_ready(members))
             })
             .collect();
         for id in done {
-            if self.model_show_waiting.len() == 1 {
+            if self.tree.eyes.waiting.len() == 1 {
                 break;
             }
-            self.model_show_waiting.remove(&id);
+            self.tree.eyes.waiting.remove(&id);
         }
         self.sync_selection_branch();
     }
@@ -5684,7 +5537,7 @@ impl App {
             }
             debug_assert!(self.vm.refresh_generation >= before);
         }
-        if self.model_show_waiting.is_empty() {
+        if self.tree.eyes.waiting.is_empty() {
             if progress.finished() && !progress.errors.is_empty() {
                 let error = anyhow::anyhow!(progress.errors.join("\n"));
                 self.logs.error(
@@ -5707,10 +5560,10 @@ impl App {
             return;
         }
 
-        let targets = self.model_show_waiting.iter().copied().collect::<Vec<_>>();
-        self.model_show_waiting.clear();
+        let targets = self.tree.eyes.waiting.iter().copied().collect::<Vec<_>>();
+        self.tree.eyes.waiting.clear();
         for id in &targets {
-            if !progress.errors.is_empty() && scope_has_failed_mesh(*id, &self.model_scopes, &self.tree.visibility) {
+            if !progress.errors.is_empty() && scope_has_failed_mesh(*id, &self.tree.eyes.scopes, &self.tree.eyes.actual) {
                 self.vm.display_issues.insert(*id, DisplayIssue::Mesh);
             }
         }
@@ -5720,7 +5573,7 @@ impl App {
                 .iter()
                 .filter(|target| {
                     self.tree
-                        .pending_direction
+                        .eyes.pending_direction
                         .get(target)
                         .copied()
                         .unwrap_or(true)
@@ -5807,23 +5660,15 @@ impl App {
     /// 所以这里只管把状态记下、再让落地的待执行方向退场。
     fn sync_render_states(&mut self, states: Vec<plant_ui_view3d::ModelRenderState>) {
         for state in states {
-            if state.mesh_failed > 0 && self.model_scopes.contains_key(&state.refno) {
+            if state.mesh_failed > 0 && self.tree.eyes.scopes.contains_key(&state.refno) {
                 self.vm.display_issues.entry(state.refno).or_insert(DisplayIssue::Mesh);
             }
-            self.tree.visibility.insert(
-                state.refno,
-                ModelVisibility {
-                    visible: state.visible,
-                    mesh_loaded: state.mesh_loaded,
-                    mesh_failed: state.mesh_failed,
-                },
-            );
+            self.tree.eyes.receipt(state.refno, state.visible, state.mesh_loaded, state.mesh_failed);
         }
         self.vm.display_issues.retain(|target, issue| {
             *issue != DisplayIssue::Mesh
-                || scope_has_failed_mesh(*target, &self.model_scopes, &self.tree.visibility)
+                || scope_has_failed_mesh(*target, &self.tree.eyes.scopes, &self.tree.eyes.actual)
         });
-        self.sync_spatial_scene();
         self.rebuild_tree();
     }
 
@@ -5844,7 +5689,6 @@ impl App {
             }
             self.tube_visibility.insert(state.bran, segments);
         }
-        self.sync_spatial_scene();
         self.rebuild_room_tree();
     }
 
@@ -6093,10 +5937,10 @@ impl App {
                         // 目标装过但被眼睛藏着时它是 `Loaded`——只发 `Focus` 会让相机飞向一个看不见的东西。
                         self.set_model_visible(vec![target], true);
                         let loaded = hole_target_verdict(
-                            self.model_scope_pending.contains(&target),
-                            self.tree.visibility_unavailable.contains(&target),
-                            self.model_scopes.get(&target),
-                            &self.tree.visibility,
+                            self.tree.eyes.querying.contains(&target),
+                            self.tree.eyes.unavailable.contains(&target),
+                            self.tree.eyes.scopes.get(&target),
+                            &self.tree.eyes.actual,
                         ) == HoleTargetVerdict::Loaded;
                         if loaded {
                             self.view3d_commands
@@ -6658,6 +6502,7 @@ impl App {
                         self.room_catalog.begin(&mut self.rooms_overview, &self.bridge.req);
                     }
                 }
+                Cmd::Measure(action) => self.measure_action(action),
                 Cmd::Spatial(action) => self.spatial_action(action),
                 Cmd::RoomTree(action) => self.room_tree_action(action),
                 Cmd::PbsTree(action) => self.pbs_tree_action(action),
@@ -6695,7 +6540,7 @@ impl App {
                 }
                 Cmd::RetrySelection(targets) => self.retry_selection(targets),
                 Cmd::Model(plant_ui::ModelAction::ToggleMeasure) => {
-                    self.vm.measuring = !self.vm.measuring;
+                    self.measure_action(plant_ui::measurement::Action::Quick);
                 }
                 Cmd::Model(action) => {
                     match action {
@@ -6724,7 +6569,7 @@ impl App {
                         plant_ui::ModelAction::HideAll => {
                             self.clear_pipe_dimensions();
                             self.tree
-                                .pending_direction
+                                .eyes.pending_direction
                                 .values_mut()
                                 .for_each(|visible| *visible = false);
                             self.view3d_commands
@@ -6734,7 +6579,7 @@ impl App {
                         }
                         plant_ui::ModelAction::ShowAll => {
                             self.tree
-                                .pending_direction
+                                .eyes.pending_direction
                                 .values_mut()
                                 .for_each(|visible| *visible = true);
                             self.view3d_commands
@@ -7237,7 +7082,7 @@ impl App {
         let mut changed = false;
         loop {
             let (batch, skipped) =
-                next_queued_generate(&mut self.auto_generate_queue, &self.tree.pending_direction);
+                next_queued_generate(&mut self.auto_generate_queue, &self.tree.eyes.pending_direction);
             for target in skipped {
                 changed = true;
                 let element = self.tree.element(target);
@@ -7280,15 +7125,11 @@ impl App {
     fn close_unsent_queued_generate(&mut self, targets: &[RefU64]) {
         let mut closed = false;
         for target in targets {
-            if self.model_scope_pending.contains(target) {
+            if self.tree.eyes.querying.contains(target) {
                 continue;
             }
-            mark_model_scope_unavailable(
-                &mut self.tree.pending_direction,
-                &mut self.tree.visibility_unavailable,
-                &mut self.model_scope_failures,
-                *target,
-            );
+            self.tree.eyes.failed(*target);
+            self.model_scope_failures += 1;
             self.vm.display_issues.insert(*target, DisplayIssue::Empty);
             self.empty_scopes += 1;
             let element = self.tree.element(*target);
@@ -7571,14 +7412,14 @@ impl App {
         // 自动趟（显示路径的默认重新生成）尊重期间翻成隐藏的方向：生成最长两分钟，
         // 用户中途点掉眼睛 / HideAll 不该被回执掰回显示。显式右键趟照旧一律显示。
         for target in &display {
-            if let Some(prev) = self.model_scopes.remove(target) {
+            if let Some(prev) = self.tree.eyes.scopes.remove(target) {
                 self.regenerate_previous_scopes.insert(*target, prev);
             }
             self.regenerate_refresh.insert(*target);
         }
         if run.auto {
             display
-                .retain(|target| self.tree.pending_direction.get(target).copied() != Some(false));
+                .retain(|target| self.tree.eyes.pending_direction.get(target).copied() != Some(false));
         }
         if display.is_empty() {
             return;
@@ -7634,7 +7475,7 @@ impl App {
                     // 范围缓存并标成待重查，人点眼睛就会重查一次 records——空了就把残留卸掉，
                     // 还在就照常显示。不动 eye：超时并不知道删没删成，eye 只读渲染回执
                     // （ADR-0016），标成「未加载」会和还画着的三维对不上。
-                    if let Some(prev) = self.model_scopes.remove(refno) {
+                    if let Some(prev) = self.tree.eyes.scopes.remove(refno) {
                         self.regenerate_previous_scopes.insert(*refno, prev);
                     }
                     self.regenerate_refresh.insert(*refno);
@@ -7758,30 +7599,26 @@ impl App {
         let gone = dbnum_unload_set(&self.loaded_models, ref0s);
         let gone_set: HashSet<RefU64> = gone.iter().copied().collect();
         let drop_keys: Vec<RefU64> = self
-            .model_scopes
+            .tree.eyes.scopes
             .iter()
             .filter(|(_, members)| members.iter().any(|member| gone_set.contains(member)))
             .map(|(key, _)| *key)
             .collect();
         for key in drop_keys {
-            self.model_scopes.remove(&key);
+            self.tree.eyes.scopes.remove(&key);
             self.vm.display_issues.remove(&key);
             self.scope_targets.remove(&key);
             self.regenerate_refresh.remove(&key);
             self.regenerate_previous_scopes.remove(&key);
-            self.tree.pending_direction.remove(&key);
-            self.tree.pending_visibility.remove(&key);
+            self.tree.eyes.clear_intent(&key);
         }
         for refno in &gone_set {
             self.loaded_models.remove(refno);
             self.vm.display_issues.remove(refno);
-            self.tree.visibility.remove(refno);
+            self.tree.eyes.forget(refno);
             self.tube_visibility.remove(refno);
             self.tube_pending.remove(refno);
-            self.model_show_waiting.remove(refno);
-            self.tree.pending_direction.remove(refno);
-            self.tree.pending_visibility.remove(refno);
-            self.tree.visibility_unavailable.insert(*refno);
+            self.tree.eyes.unavailable.insert(*refno);
             self.model_owner.remove(refno);
         }
         gone
@@ -7798,41 +7635,35 @@ impl App {
         let parents = &self.tree.parent;
         let plan = cleanup_unload_plan(
             target,
-            &self.model_scopes,
+            &self.tree.eyes.scopes,
             &self.loaded_models,
             |refno| parents.get(&refno).copied(),
             &self.model_owner,
         );
         for key in &plan.dropped_scopes {
-            self.model_scopes.remove(key);
+            self.tree.eyes.scopes.remove(key);
             self.vm.display_issues.remove(key);
             self.scope_targets.remove(key);
             self.regenerate_refresh.remove(key);
             self.regenerate_previous_scopes.remove(key);
-            self.tree.pending_direction.remove(key);
-            self.tree.pending_visibility.remove(key);
+            self.tree.eyes.clear_intent(key);
         }
         let gone: HashSet<RefU64> = plan.refnos.iter().copied().collect();
         for refno in &gone {
             self.loaded_models.remove(refno);
             self.vm.display_issues.remove(refno);
-            self.tree.visibility.remove(refno);
+            self.tree.eyes.forget(refno);
             self.tube_visibility.remove(refno);
             self.tube_pending.remove(refno);
-            self.model_show_waiting.remove(refno);
-            self.tree.pending_direction.remove(refno);
-            self.tree.pending_visibility.remove(refno);
             self.model_owner.remove(refno);
         }
         // 别的范围键（比如目标所在的 ZONE）成员表里还记着这些叶子：摘掉，空了的键一起退场，
         // 下次点那一行眼睛就重查而不是对着一张空名单下指令。
-        self.model_scopes.retain(|_, members| {
+        self.tree.eyes.scopes.retain(|_, members| {
             members.retain(|member| !gone.contains(member));
             !members.is_empty()
         });
-        self.tree.pending_direction.remove(&target);
-        self.tree.pending_visibility.remove(&target);
-        self.tree.visibility_unavailable.insert(target);
+        self.tree.eyes.failed(target);
         plan.refnos
     }
 
@@ -8257,14 +8088,14 @@ impl App {
         let primary = self.vm.selection.primary();
         let mut display = SelectionDisplay::default();
         for id in self.vm.selection.iter() {
-            match self.tree.visibility_for(id, &self.model_scopes) {
+            match self.tree.visibility_for(id, &self.tree.eyes.scopes) {
                 RowVisibility::Shown => display.shown += 1,
                 RowVisibility::Hidden => display.hidden += 1,
                 RowVisibility::Partial => display.partial += 1,
                 RowVisibility::Unloaded => {}
             }
-            if self.model_scope_pending.contains(&id)
-                || self.model_show_waiting.contains(&id)
+            if self.tree.eyes.querying.contains(&id)
+                || self.tree.eyes.waiting.contains(&id)
                 || self.retrying_scopes.contains(&id)
             {
                 display.pending += 1;
@@ -8285,8 +8116,8 @@ impl App {
         self.vm.selection_next_visible = primary
             .map(|refno| {
                 next_click_visible(
-                    self.tree.pending_direction.get(&refno).copied(),
-                    self.tree.visibility_for(refno, &self.model_scopes),
+                    self.tree.eyes.pending_direction.get(&refno).copied(),
+                    self.tree.visibility_for(refno, &self.tree.eyes.scopes),
                 )
             })
             .unwrap_or(true);
@@ -8471,10 +8302,10 @@ impl App {
         targets.dedup();
         for target in targets {
             let verdict = hole_target_verdict(
-                self.model_scope_pending.contains(&target),
-                self.tree.visibility_unavailable.contains(&target),
-                self.model_scopes.get(&target),
-                &self.tree.visibility,
+                self.tree.eyes.querying.contains(&target),
+                self.tree.eyes.unavailable.contains(&target),
+                self.tree.eyes.scopes.get(&target),
+                &self.tree.eyes.actual,
             );
             match verdict {
                 HoleTargetVerdict::Waiting => {}
@@ -8826,7 +8657,7 @@ impl App {
     fn show_and_frame_scope(&mut self, target: RefU64) {
         self.supersede_camera_intents();
         self.set_model_visible(vec![target], true);
-        match self.model_scopes.get(&target) {
+        match self.tree.eyes.scopes.get(&target) {
             Some(refnos) => {
                 let refnos = refnos.clone();
                 self.pending_room_frame = None;
@@ -8861,12 +8692,12 @@ impl App {
             }
             match self.vm.display_issues.get(&target) {
                 Some(DisplayIssue::Mesh) => {
-                    if let Some(models) = self.model_scopes.get(&target) {
+                    if let Some(models) = self.tree.eyes.scopes.get(&target) {
                         meshes.extend_from_slice(models);
                         self.retrying_scopes.insert(target);
                     }
                 }
-                Some(_) if !self.model_scope_pending.contains(&target) => {
+                Some(_) if !self.tree.eyes.querying.contains(&target) => {
                     self.readonly_retries.insert(target);
                     query.push(target);
                 }
@@ -8894,7 +8725,7 @@ impl App {
         if !visible && pipe_dimensions::hide_affects_pipe(
             &self.vm.dimensions,
             &refnos,
-            &self.model_scopes,
+            &self.tree.eyes.scopes,
             &self.tree.parent,
             &self.model_owner,
         ) {
@@ -8916,16 +8747,11 @@ impl App {
     fn set_model_visibility(&mut self, refnos: Vec<RefU64>, visible: bool) {
         // 只记方向，不动 eye：图标要等三维真的画成这样再变。
         for refno in &refnos {
-            let previous = self.tree.visibility_for(*refno, &self.model_scopes);
-            self.tree
-                .pending_visibility
-                .entry(*refno)
-                .or_insert(previous);
-            self.tree.visibility_unavailable.remove(refno);
+            let previous = self.tree.visibility_for(*refno, &self.tree.eyes.scopes);
+            self.tree.eyes.begin(*refno, visible, previous);
             if self.vm.display_issues.get(refno) != Some(&DisplayIssue::Mesh) {
                 self.vm.display_issues.remove(refno);
             }
-            self.tree.pending_direction.insert(*refno, visible);
             if let Some(batch) = &mut self.scope_batch
                 && let Some(direction) = batch.directions.get_mut(refno)
             {
@@ -8940,11 +8766,11 @@ impl App {
                 },
             );
         }
-        let mut plan = model_visibility_plan(&refnos, &self.model_scopes, &self.model_scope_pending);
+        let mut plan = model_visibility_plan(&refnos, &self.tree.eyes.scopes, &self.tree.eyes.querying);
         // 其他范围加载直段时可能只登记了 BRAN 自身。此时必须补查整条分支。
         for id in &refnos {
-            if self.pipe_model.queries.contains(id) && !self.model_scope_pending.contains(id)
-                && self.model_scopes.contains_key(id)
+            if self.pipe_model.queries.contains(id) && !self.tree.eyes.querying.contains(id)
+                && self.tree.eyes.scopes.contains_key(id)
             {
                 plan.query.push(*id);
             }
@@ -8965,7 +8791,7 @@ impl App {
                     .latest_mesh_progress
                     .as_ref()
                     .map_or((0, 0), |progress| (progress.done, progress.total));
-                self.model_show_waiting.extend(refnos.iter().copied());
+                self.tree.eyes.waiting.extend(refnos.iter().copied());
                 self.model_progress_until = None;
                 self.vm.model_load = Some(ModelLoadVm::Loading {
                     label: "加载模型网格".into(),
@@ -8975,7 +8801,7 @@ impl App {
             }
             let still_loading = refnos
                 .iter()
-                .any(|refno| self.model_show_waiting.contains(refno));
+                .any(|refno| self.tree.eyes.waiting.contains(refno));
             if !still_loading && plan.query.is_empty() && self.scope_batch.is_none() {
                 let verb = if visible { "显示" } else { "隐藏" };
                 self.logs.info(
@@ -9041,12 +8867,12 @@ impl App {
                 query.extend(all.into_iter().filter(|target| !fired.contains(target)));
             }
             if !query.is_empty() {
-                if self.model_scope_pending.is_empty() && self.model_show_waiting.is_empty() {
+                if self.tree.eyes.querying.is_empty() && self.tree.eyes.waiting.is_empty() {
                     self.model_scope_failures = 0;
                     self.empty_scopes = 0;
                 }
                 if query.len() > 1 || self.scope_batch.is_some() {
-                    let pending = self.model_scope_pending.len();
+                    let pending = self.tree.eyes.querying.len();
                     self.scope_batch
                         .get_or_insert_with(|| ScopeBatch {
                             started_at: Some(Instant::now()),
@@ -9055,7 +8881,7 @@ impl App {
                         })
                         .total += query.len();
                 }
-                self.model_scope_pending.extend(query.iter().copied());
+                self.tree.eyes.querying.extend(query.iter().copied());
                 let verb = if visible { "显示" } else { "隐藏" };
                 self.logs.info(
                     &mut self.vm.logs,
@@ -9087,12 +8913,11 @@ impl App {
                 }
                 if !sent {
                     for target in targets {
-                        self.model_scope_pending.remove(&target);
+                        self.tree.eyes.querying.remove(&target);
                         self.deployment_preview.readonly.remove(&target);
                         self.readonly_retries.remove(&target);
                         self.pipe_model.queries.remove(&target);
-                        self.tree.pending_direction.remove(&target);
-                        self.tree.visibility_unavailable.insert(target);
+                        self.tree.eyes.failed(target);
                         self.vm.display_issues.insert(target, DisplayIssue::Offline);
                     }
                     self.model_scope_failures += 1;
@@ -9216,12 +9041,7 @@ impl App {
     /// 把用户真正的显示 / 隐藏冲掉。
     fn clear_scene_for_reload(&mut self) {
         if self.model_reload_restore.is_none() {
-            self.model_reload_restore = Some(reload_snapshot(
-                &self.loaded_models,
-                &self.tree.pending_direction,
-                &self.tree.visibility,
-                &self.scope_targets,
-            ));
+            self.model_reload_restore = Some(self.tree.eyes.snapshot(&self.loaded_models, &self.scope_targets));
         }
         let snapshot = self.model_reload_restore.clone().unwrap_or_default();
         let total = snapshot.models.len();
@@ -9236,14 +9056,14 @@ impl App {
         self.pending_models = Some(Vec::new());
         self.pending_incremental_models.clear();
         self.pending_refreshes.clear();
-        self.model_show_waiting.clear();
+        self.tree.eyes.waiting.clear();
         self.scope_batch = None;
         self.latest_mesh_progress = None;
         self.model_scope_failures = 0;
-        self.model_scopes.clear();
+        self.tree.eyes.scopes.clear();
         self.regenerate_refresh.clear();
         self.regenerate_previous_scopes.clear();
-        self.model_scope_pending.clear();
+        self.tree.eyes.querying.clear();
         self.pipe_model = Default::default();
         self.deployment_preview.readonly.clear();
         // 在途的范围查询说的是清场前那个世界，回包一律作废。库级探针同帧换代，
@@ -9269,10 +9089,7 @@ impl App {
         }
         self.loaded_models.clear();
         self.model_owner.clear();
-        self.tree.visibility.clear();
-        self.tree.pending_direction.clear();
-        self.tree.pending_visibility.clear();
-        self.tree.visibility_unavailable.clear();
+        self.tree.eyes = VisibilityState::default();
         self.vm.display_issues.clear();
         self.vm.display = SelectionDisplay::default();
         self.retrying_scopes.clear();
@@ -9399,12 +9216,7 @@ impl App {
         // 只记第一次：换面失败后再换回来时场景早就空了，再拍只会拍到空白，把用户
         // 真正的显示 / 隐藏冲掉（与 `clear_scene_for_reload` 同一条规矩）。
         if self.read_face_switch_restore.is_none() {
-            self.read_face_switch_restore = Some(reload_snapshot(
-                &self.loaded_models,
-                &self.tree.pending_direction,
-                &self.tree.visibility,
-                &self.scope_targets,
-            ));
+            self.read_face_switch_restore = Some(self.tree.eyes.snapshot(&self.loaded_models, &self.scope_targets));
         }
         let snapshot = self.read_face_switch_restore.clone().unwrap_or_default();
         self.reset_for_reconnect();
@@ -9468,7 +9280,7 @@ impl App {
         self.early_scene = None;
         self.early_tiles.clear();
         plant_ui_view3d::scene_hints::clear();
-        self.model_scopes.clear();
+        self.tree.eyes.scopes.clear();
         self.regenerate_refresh.clear();
         self.regenerate_previous_scopes.clear();
         // 库级结论与「每会话一发」的账都记上一段连接的：换接入点后重新问。
@@ -9478,17 +9290,17 @@ impl App {
         self.discard_auto_generate_queue("连接已重置");
         // 上一段连接的库号：换接入点后同一个号未必还是同一个库。
         self.search_hit_dbs.clear();
-        self.tree.visibility_unavailable.clear();
+        self.tree.eyes.unavailable.clear();
         self.vm.display_issues.clear();
         self.vm.display = SelectionDisplay::default();
         self.retrying_scopes.clear();
         self.readonly_retries.clear();
         self.empty_scopes = 0;
-        self.model_scope_pending.clear();
+        self.tree.eyes.querying.clear();
         self.pipe_model = Default::default();
         self.loaded_models.clear();
         self.model_owner.clear();
-        self.model_show_waiting.clear();
+        self.tree.eyes.waiting.clear();
         self.scope_batch = None;
         self.pending_incremental_models.clear();
         self.pending_refreshes.clear();
@@ -9498,6 +9310,8 @@ impl App {
         self.pending_room_frame = None;
         self.vm.model_load = None;
         self.vm.measuring = false;
+        self.vm.measurement=Default::default();
+        self.survey=Default::default();
         self.vm.pick_result = None;
         self.vm.selection_summary.clear();
         self.state.end_tree_filter();
@@ -9695,20 +9509,15 @@ impl App {
         }
         // 方向落地与展平放在一处：eye 与「下一次点击往哪边翻」是同一份数据算出来的
         // 两个字段，分开更新迟早会出现图标已经变了、方向还停在上一次的那一帧。
-        settle_pending_directions(
-            &mut self.tree.pending_direction,
-            &mut self.tree.pending_visibility,
-            &self.model_scopes,
-            &self.tree.visibility,
-        );
+        self.tree.eyes.settle();
         self.vm.tree_matches.clear();
         self.vm.tree = if self.vm.tree_filter.trim().is_empty()
             && self.vm.tree_scope == workbench::tree::TreeScope::All
         {
-            TreeVm::Ready(self.tree.flatten(&self.model_scopes))
+            TreeVm::Ready(self.tree.flatten(&self.tree.eyes.scopes))
         } else {
             let (rows, matches) = workbench::tree::scoped_rows(
-                self.tree.flatten_cached(&self.model_scopes, true),
+                self.tree.flatten_cached(&self.tree.eyes.scopes, true),
                 &self.vm.tree_filter,
                 self.vm.tree_scope,
                 &self.vm.selection,
@@ -9747,10 +9556,10 @@ impl App {
             RootsStatus::Ready { note } => {
                 let note = self.deployment_preview.note(note);
                 let tree = &self.tree;
-                let scopes = &self.model_scopes;
+                let scopes = &self.tree.eyes.scopes;
                 let eye = |refno: RefU64| EyeState {
                     visibility: tree.visibility_for(refno, scopes),
-                    pending: tree.pending_direction.get(&refno).copied(),
+                    pending: tree.eyes.pending_direction.get(&refno).copied(),
                 };
                 // 直段行（阶段四）：按逐段账画；账上没这一段 = 没带身份进场景，所属 BRAN 整根都没画出来时也算未加载。
                 let tube_visibility = &self.tube_visibility;
@@ -10193,7 +10002,7 @@ impl App {
         };
         if targets
             .iter()
-            .any(|target| self.model_scope_pending.contains(target))
+            .any(|target| self.tree.eyes.querying.contains(target))
         {
             return;
         }
@@ -10201,7 +10010,7 @@ impl App {
         let mut refnos: Vec<RefU64> = Vec::new();
         let mut seen: HashSet<RefU64> = HashSet::new();
         for target in targets {
-            for model in self.model_scopes.get(&target).into_iter().flatten() {
+            for model in self.tree.eyes.scopes.get(&target).into_iter().flatten() {
                 if seen.insert(*model) {
                     refnos.push(*model);
                 }
@@ -10462,8 +10271,7 @@ impl App {
                 if pending.auto {
                     for target in &pending.targets {
                         self.auto_generate_attempted.remove(target);
-                        self.tree.pending_direction.remove(target);
-                        self.tree.pending_visibility.remove(target);
+                        self.tree.eyes.clear_intent(target);
                     }
                 }
                 self.logs.info(
@@ -10618,10 +10426,10 @@ mod tests {
         claim_unloaded_model_refnos, cleanup_outcome, cleanup_unload_plan,
         command_reply_is_current, complete_refresh_generation, dbnum_unload_set,
         empty_props_verdict, expand_room_model_targets, generate_outcome, generate_summary,
-        group_skip_note, in_mdb_path, is_panel_noun, mark_model_scope_unavailable,
+        group_skip_note, in_mdb_path, is_panel_noun,
         model_progress_terminal, model_source_changed_line, model_visibility_plan,
         needs_children_query, panel_room_query, read_face_switch, refresh_anchor, regenerate_label,
-        reload_snapshot, resolve_panel_room_reply, scope_not_generated, settle_pending_directions,
+        reload_snapshot, resolve_panel_room_reply, scope_not_generated,
         settle_refresh_generation, sync_ime_window, take_hidden_for_replay, task_queue, tree_label,
         viewport_fits_window, without_group_targets,
     };
@@ -11537,7 +11345,7 @@ mod tests {
         );
         let generate = empty.find("begin_auto_generate").expect("查空默认生成");
         let unavailable = empty
-            .find("mark_model_scope_unavailable(")
+            .find("DisplayIssue::Empty")
             .expect("兜底收口");
         assert!(generate < unavailable, "先试着生成，发不出去才收未加载");
         assert!(
@@ -11610,7 +11418,7 @@ mod tests {
             .split_once("fn settle_models_cleaned(")
             .expect("下一个方法")
             .0;
-        let retain = settle.find("retain(|target| self.tree.pending_direction.get(target)");
+        let retain = settle.find("retain(|target| self.tree.eyes.pending_direction.get(target)");
         let show = settle.find("self.set_model_visible(display, true);");
         assert!(
             settle.contains("run.auto")
@@ -11817,7 +11625,7 @@ mod tests {
         );
         assert!(
             drain.contains(
-                "next_queued_generate(&mut self.auto_generate_queue, &self.tree.pending_direction)"
+                "next_queued_generate(&mut self.auto_generate_queue, &self.tree.eyes.pending_direction)"
             ),
             "轮到时按此刻的方向过滤：{drain}"
         );
@@ -11868,7 +11676,7 @@ mod tests {
         let pump = frame.find("self.pump_events(ui.ctx());");
         let first = frame.find("self.drain_auto_generate_queue();");
         let count = frame
-            .find("queued_show_targets(&self.auto_generate_queue, &self.tree.pending_direction);");
+            .find("queued_show_targets(&self.auto_generate_queue, &self.tree.eyes.pending_direction);");
         let draw = frame.find("cmds.extend(model_mutation::show(");
         let handle = frame.find("self.handle_cmds(ui.ctx(), cmds);");
         let second = frame.find("if self.drain_auto_generate_queue() {");
@@ -12304,7 +12112,7 @@ mod tests {
         tree.parent
             .extend([(zone, site), (equipment, zone), (primitive, equipment)]);
         tree.expanded.extend([site, zone, equipment]);
-        tree.visibility.insert(
+        tree.eyes.actual.insert(
             primitive,
             ModelVisibility {
                 visible: true,
@@ -12312,10 +12120,10 @@ mod tests {
                 mesh_failed: 0,
             },
         );
-        tree.pending_direction.insert(equipment, true);
-        tree.pending_visibility
+        tree.eyes.pending_direction.insert(equipment, true);
+        tree.eyes.pending_visibility
             .insert(equipment, RowVisibility::Shown);
-        tree.visibility_unavailable.insert(primitive);
+        tree.eyes.unavailable.insert(primitive);
 
         // GET WORK says the equipment is no longer a child of the zone; its cached BOX layer is
         // still present until prune_unreachable walks reachability from SITE.
@@ -12327,10 +12135,10 @@ mod tests {
         assert!(!tree.parent.contains_key(&equipment));
         assert!(!tree.parent.contains_key(&primitive));
         assert!(!tree.expanded.contains(&equipment));
-        assert!(!tree.visibility.contains_key(&primitive));
-        assert!(!tree.pending_direction.contains_key(&equipment));
-        assert!(!tree.pending_visibility.contains_key(&equipment));
-        assert!(!tree.visibility_unavailable.contains(&primitive));
+        assert!(!tree.eyes.actual.contains_key(&primitive));
+        assert!(!tree.eyes.pending_direction.contains_key(&equipment));
+        assert!(!tree.eyes.pending_visibility.contains_key(&equipment));
+        assert!(!tree.eyes.unavailable.contains(&primitive));
     }
 
     #[test]
@@ -12585,8 +12393,7 @@ mod tests {
     /// 里的同一批函数，这里只把它们按真实顺序串起来，再补上三维那一侧的回执。
     struct Eyes {
         tree: TreeModel,
-        scopes: HashMap<RefU64, Vec<RefU64>>,
-        querying: HashSet<RefU64>,
+
         failures: usize,
     }
 
@@ -12612,22 +12419,15 @@ mod tests {
             tree.expanded.extend([SITE, ZONE]);
             Self {
                 tree,
-                scopes: HashMap::new(),
-                querying: HashSet::new(),
                 failures: 0,
             }
         }
 
         /// 同 `rebuild_tree`：先让落地的方向退场，再展平。
         fn row(&mut self, refno: RefU64) -> TreeRowVm {
-            settle_pending_directions(
-                &mut self.tree.pending_direction,
-                &mut self.tree.pending_visibility,
-                &self.scopes,
-                &self.tree.visibility,
-            );
+            self.tree.eyes.settle();
             self.tree
-                .flatten(&self.scopes)
+                .flatten(&self.tree.eyes.scopes)
                 .into_iter()
                 .find(|row| row.refno == refno)
                 .expect("行不在展平结果里")
@@ -12644,38 +12444,29 @@ mod tests {
         }
 
         fn dispatch(&mut self, target: RefU64, visible: bool) -> ModelVisibilityPlan {
-            let previous = self.tree.visibility_for(target, &self.scopes);
-            self.tree
-                .pending_visibility
-                .entry(target)
-                .or_insert(previous);
-            self.tree.visibility_unavailable.remove(&target);
-            self.tree.pending_direction.insert(target, visible);
-            let plan = model_visibility_plan(&[target], &self.scopes, &self.querying);
-            self.querying.extend(plan.query.iter().copied());
+            let previous = self.tree.visibility_for(target, &self.tree.eyes.scopes);
+            self.tree.eyes.begin(target, visible, previous);
+            let plan = model_visibility_plan(&[target], &self.tree.eyes.scopes, &self.tree.eyes.querying);
+            self.tree.eyes.querying.extend(plan.query.iter().copied());
             plan
         }
 
         /// 范围查询回来。返回这一刻该拿去操作模型的方向。
         fn resolve(&mut self, target: RefU64, models: &[RefU64]) -> Option<bool> {
-            self.querying.remove(&target);
+            self.tree.eyes.querying.remove(&target);
             if models.is_empty() {
-                mark_model_scope_unavailable(
-                    &mut self.tree.pending_direction,
-                    &mut self.tree.visibility_unavailable,
-                    &mut self.failures,
-                    target,
-                );
+                self.tree.eyes.failed(target);
+                self.failures += 1;
                 return None;
             }
-            self.tree.visibility_unavailable.remove(&target);
+            self.tree.eyes.unavailable.remove(&target);
             for model in models {
-                cache_model_scope(&mut self.scopes, *model, *model);
+                cache_model_scope(&mut self.tree.eyes.scopes, *model, *model);
             }
-            self.scopes.insert(target, models.to_vec());
+            self.tree.eyes.scopes.insert(target, models.to_vec());
             Some(
                 self.tree
-                    .pending_direction
+                    .eyes.pending_direction
                     .get(&target)
                     .copied()
                     .unwrap_or(true),
@@ -12683,37 +12474,26 @@ mod tests {
         }
 
         fn fail_query(&mut self, target: RefU64) {
-            self.querying.remove(&target);
-            mark_model_scope_unavailable(
-                &mut self.tree.pending_direction,
-                &mut self.tree.visibility_unavailable,
-                &mut self.failures,
-                target,
-            );
+            self.tree.eyes.querying.remove(&target);
+            self.tree.eyes.failed(target);
+            self.failures += 1;
         }
 
         /// View3d 的一条回执。
         fn report(&mut self, refno: RefU64, visible: bool, loaded: usize, failed: usize) {
-            self.tree.visibility.insert(
-                refno,
-                ModelVisibility {
-                    visible,
-                    mesh_loaded: loaded,
-                    mesh_failed: failed,
-                },
-            );
+            self.tree.eyes.receipt(refno, visible, loaded, failed);
         }
 
         fn hide_all(&mut self) {
             self.tree
-                .pending_direction
+                .eyes.pending_direction
                 .values_mut()
                 .for_each(|visible| *visible = false);
         }
 
         fn show_all(&mut self) {
             self.tree
-                .pending_direction
+                .eyes.pending_direction
                 .values_mut()
                 .for_each(|visible| *visible = true);
         }
@@ -12866,7 +12646,7 @@ mod tests {
         for expected in [false, true, false] {
             let plan = eyes.click(ZONE);
             assert!(plan.query.is_empty(), "查询在途时不该再发一次");
-            assert_eq!(eyes.tree.pending_direction[&ZONE], expected);
+            assert_eq!(eyes.tree.eyes.pending_direction[&ZONE], expected);
             assert_eq!(eyes.eye(ZONE), RowVisibility::Unloaded);
         }
         assert_eq!(eyes.resolve(ZONE, &[PANE_A]), Some(false));
@@ -12883,9 +12663,9 @@ mod tests {
         eyes.report(PANE_A, true, 1, 0);
 
         eyes.click(PANE_A);
-        assert!(!eyes.tree.pending_direction[&PANE_A]);
+        assert!(!eyes.tree.eyes.pending_direction[&PANE_A]);
         let plan = eyes.click(PANE_A);
-        assert!(eyes.tree.pending_direction[&PANE_A]);
+        assert!(eyes.tree.eyes.pending_direction[&PANE_A]);
         assert_eq!(plan.resolved, vec![PANE_A]);
         eyes.report(PANE_A, true, 1, 0);
         assert_eq!(eyes.eye(PANE_A), RowVisibility::Shown);
@@ -12918,7 +12698,7 @@ mod tests {
         eyes.report(PANE_A, true, 0, 3);
         assert_eq!(eyes.eye(PANE_A), RowVisibility::Unloaded);
         // 死等一个永远对不上的方向没有意义：这次点击到此为止。
-        assert!(!eyes.tree.pending_direction.contains_key(&PANE_A));
+        assert!(!eyes.tree.eyes.pending_direction.contains_key(&PANE_A));
     }
 
     #[test]
@@ -12955,12 +12735,12 @@ mod tests {
         eyes.click(PANE_A);
         assert_eq!(eyes.resolve(PANE_A, &[]), None);
         assert_eq!(eyes.eye(PANE_A), RowVisibility::Unloaded);
-        assert!(!eyes.tree.pending_direction.contains_key(&PANE_A));
+        assert!(!eyes.tree.eyes.pending_direction.contains_key(&PANE_A));
 
         eyes.click(PANE_B);
         eyes.fail_query(PANE_B);
         assert_eq!(eyes.eye(PANE_B), RowVisibility::Unloaded);
-        assert!(!eyes.tree.pending_direction.contains_key(&PANE_B));
+        assert!(!eyes.tree.eyes.pending_direction.contains_key(&PANE_B));
         assert_eq!(eyes.failures, 2);
     }
 
@@ -13239,7 +13019,7 @@ mod tests {
             .next()
             .unwrap();
         let snapshot = switch
-            .find("self.read_face_switch_restore = Some(reload_snapshot(")
+            .find("self.read_face_switch_restore = Some(")
             .expect("清场前先拍快照");
         let reset = switch
             .find("self.reset_for_reconnect()")
@@ -14190,13 +13970,19 @@ impl App {
             );
             self.history.handle_actions(ui, &self.bridge, actions);
         } else {
+            #[cfg(target_arch = "wasm32")]
+            let probe = web_accessibility::begin_history_controls(ui.ctx());
             self.live_workbench(ui);
+            #[cfg(target_arch = "wasm32")]
+            if let Some(canvas) = probe {
+                web_accessibility::publish_history_controls(ui.ctx(), &canvas);
+            }
         }
     }
 
     fn live_workbench(&mut self, ui: &mut egui::Ui) {
         self.vm.scene_loading =
-            !self.model_scope_pending.is_empty() || !self.model_show_waiting.is_empty();
+            !self.tree.eyes.querying.is_empty() || !self.tree.eyes.waiting.is_empty();
         if !self.settings_state.saved.follow_selection {
             self.follow_target = None;
         }
@@ -14371,7 +14157,7 @@ impl App {
         ));
         // 排着队等默认重新生成、此刻仍要显示的目标数：那一框占着的时候在框底说一句。
         let queued_generates =
-            queued_show_targets(&self.auto_generate_queue, &self.tree.pending_direction);
+            queued_show_targets(&self.auto_generate_queue, &self.tree.eyes.pending_direction);
         cmds.extend(model_mutation::show(
             ui.ctx(),
             &t,

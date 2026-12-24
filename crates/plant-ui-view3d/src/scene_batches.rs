@@ -549,6 +549,7 @@ mod tests {
                             room_shell: false,
                         },
                         ModelPickTarget {
+                            segment: None,
                             refno: id,
                             noun: Arc::from("BOX"),
                         },
@@ -688,6 +689,7 @@ mod tests {
                             room_shell: false,
                         },
                         ModelPickTarget {
+                            segment: None,
                             refno: id,
                             noun: Arc::from(noun),
                         },

@@ -31,6 +31,11 @@ impl Tool {
             Fit | Projection | SpatialQuery | Isolate => "视口",
             All | HideAll => "全局显示",
             Stats => "性能",
+            Measure(m) if m.panel() => "专项工具",
+            Measure(m) if m.service() => "管道测量",
+            Measure(crate::measurement::Tool::Shortest | crate::measurement::Tool::Surface | crate::measurement::Tool::Objects) => "最近距离",
+            Measure(_) => "基础测量",
+            MeasureHistory => "管理",
             Distance | Dimensions | ClearDimensions => "测量与标注",
             Rooms => "房间",
             Refresh | Update => "同步",
@@ -46,6 +51,10 @@ impl Tool {
 
     pub(super) fn short_label(self, label: &'static str) -> &'static str {
         match self {
+            Self::Measure(crate::measurement::Tool::PipeWall) => "管至墙柱",
+            Self::Measure(crate::measurement::Tool::Centers) => "管间距",
+            Self::Measure(crate::measurement::Tool::Wall) => "构件至墙",
+            Self::Measure(crate::measurement::Tool::Objects) => "构件最近",
             Self::Reveal => "树定位",
             Self::Show => "显示",
             Self::Hide => "隐藏",
@@ -116,6 +125,9 @@ impl<'a> Plan<'a> {
             Mode::Compact => (if large { 46. } else { 40. }, 34.),
             Mode::Tabs => (0., 0.),
         };
+        // Measurement has more commands than the original tabs. Keep its
+        // compact, icon-only presentation available before folding groups.
+        let min=if tools.iter().any(|v|matches!(v,Tool::Measure(_))) { 38_f32.min(min) }else{min};
         let mut plan = Self {
             shown: panels.len(),
             panels,

@@ -121,6 +121,8 @@ impl ServiceVersionsVm {
 /// 两仓库的数据边界后再补。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickHit {
+    /// 隐式直段共享 BRAN 编号，测点还需记住实际命中的段。
+    pub segment: Option<crate::TubeSegment>,
     pub noun: String,
     pub refno: RefU64,
     pub point_mm: [f32; 3],
@@ -217,6 +219,7 @@ pub struct WorkbenchVm {
     /// Changes when the camera, geometry or visibility invalidates a ray's ordered hits.
     pub pick_revision: u64,
     pub measuring: bool,
+    pub measurement: crate::measurement::Session,
     /// Column-major world-to-clip transform of the current 3D texture.
     pub camera_pose: Option<crate::CameraPose>,
     pub hide_selection_toolbar: bool,

@@ -130,12 +130,14 @@ pub struct Renderer {
     palette: Vec<Handle<StandardMaterial>>,
     orbit: Orbit,
     seed: Option<Orbit>,
-    dark: bool,
     hide_changes: bool,
     highlights: HashMap<Id, usize>,
-    previous: Option<Arc<plant_ui::history::Frame>>,
+    previous: Option<plant_ui::history::PreviousOutline>,
     ghost_key: Option<(u64, Id, u32)>,
     ghost_count: usize,
+    label_center: Option<Vec3>,
+    label_key: Option<(u64, Side, Id)>,
+    selected_uv: Option<[f32; 2]>,
     ghost_bounds: Option<(Vec3, Vec3)>,
     ghost_meshes: HashMap<String, Handle<Mesh>>,
     // Preserve the user's overview while inspecting the save before a removal.
@@ -161,11 +163,18 @@ impl Renderer {
             Quat::from_rotation_y(self.orbit.yaw) * Quat::from_rotation_x(-self.orbit.pitch),
         )
         .to_cols_array_2d();
-        self.dark = view.dark;
         self.dirty |= self.hide_changes != view.hide_changes;
         self.hide_changes = view.hide_changes;
-        self.previous = view.previous.clone();
+        self.previous = view.outline.ready().cloned();
         view.ghost_count = self.ghost_count;
+        view.selected_uv = self
+            .label_key
+            .filter(|(id, side, selected)| {
+                scene.as_ref().is_some_and(|sc| sc.id == *id)
+                    && *side == view.side
+                    && Some(*selected) == view.selected
+            })
+            .and(self.selected_uv);
         view.status = self.anim.output.clone();
         self.desired = scene;
         self.refresh |= refresh;
@@ -364,11 +373,11 @@ fn prepare(
     }
     if r.palette.is_empty() {
         for [a, b, c] in [
-            [151, 187, 215],
+            [135, 173, 201],
             [16, 185, 129],
             [244, 63, 94],
             [245, 158, 11],
-            [255, 235, 59],
+            [255, 170, 46],
             [87, 111, 133],
         ] {
             r.palette.push(materials.add(StandardMaterial {
@@ -606,24 +615,15 @@ fn previous_geometry(
     let request = r
         .previous
         .as_ref()
-        .zip(r.live.as_ref())
-        .zip(r.selection)
-        .filter(|((a, b), (side, id))| {
-            *side == Side::B
-                && b.a.is_none()
-                && r.displayed == Some(b.id)
-                && r.desired.as_ref().is_some_and(|v| v.id == b.id)
-                && b.b.tree.previous == Some(a.sesno())
-                && a.manifest.root == b.b.manifest.root
-                && a.manifest.pin.revision == b.b.manifest.pin.revision
-                && a.manifest.pin.dbnum == b.b.manifest.pin.dbnum
-                && a.scope == b.b.scope
-                && b.b.tree.changes.iter().any(|c| {
-                    c.refno == *id && matches!(c.kind.as_str(), "deleted" | "left" | "tombstone")
-                })
+        .filter(|o| {
+            let (scene, selected, _) = o.key();
+            r.selection == Some((Side::B, selected))
+                && r.displayed == Some(scene)
+                && r.live.as_ref().is_some_and(|s| s.id == scene)
+                && r.desired.as_ref().is_some_and(|s| s.id == scene)
         })
-        .map(|((a, b), (_, id))| ((b.id, id, a.sesno()), a.clone()));
-    let key = request.as_ref().map(|(k, _)| *k);
+        .cloned();
+    let key = request.as_ref().map(|o| o.key());
     if r.ghost_key == key {
         return;
     }
@@ -634,15 +634,12 @@ fn previous_geometry(
     r.ghost_meshes.clear();
     r.ghost_count = 0;
     r.ghost_bounds = None;
-    let Some(((_, id, _), frame)) = request else {
+    let Some(outline) = request else {
         return;
     };
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    for p in frame
-        .objects()
-        .filter(|p| p.id == id || p.unit == id || p.ancestors.contains(&id))
-    {
+    for p in outline.objects() {
         let mat = Mat4::from_cols_array(&p.world) * Mat4::from_cols_array(&p.local);
         let mesh = if p.invalid_tube {
             meshes.add(invalid_tubi_fallback_line_mesh(
@@ -698,13 +695,30 @@ fn interact(
     }
     let pose = r.orbit.apply(c, r.size.y as f32);
     // The two cameras share the same field of view. Project the focus centre into the overview.
-    r.anim.output.center = r.anim.center.and_then(|center| {
+    let key = r.selection.map(|(side, id)| (scene.id, side, id));
+    if key != r.label_key {
+        r.label_key = key;
+        r.label_center = r.selection.and_then(|(side, id)| {
+            let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+            for p in scene
+                .frame(side)
+                .objects()
+                .filter(|p| p.id == id || p.unit == id || p.ancestors.contains(&id))
+            {
+                lo = lo.min(p.bounds[0].into());
+                hi = hi.max(p.bounds[1].into());
+            }
+            (lo.is_finite() && hi.is_finite())
+                .then(|| scene_transform().transform_point((lo + hi) * 0.5))
+        });
+    }
+    let project = |center: Vec3| {
         let offset = pose.rotation.inverse() * (center - pose.translation);
         let h = r.orbit.ortho.map_or_else(
             || -offset.z * std::f32::consts::FRAC_PI_8.tan(),
             |span| span * 0.5,
         );
-        if h <= 0.0001 {
+        if h <= 0.0001 || offset.z >= 0. {
             return None;
         }
         let aspect = r.size.x.max(1) as f32 / r.size.y.max(1) as f32;
@@ -713,13 +727,17 @@ fn interact(
             0.5 - offset.y / (2. * h),
         ];
         uv.iter().all(|v| (0.0..=1.).contains(v)).then_some(uv)
-    });
+    };
+    r.anim.output.center = r.anim.center.and_then(project);
+    r.selected_uv = r
+        .label_center
+        .or_else(|| {
+            r.ghost_bounds
+                .map(|(lo, hi)| scene_transform().transform_point((lo + hi) * 0.5))
+        })
+        .and_then(project);
     for (lens, mut camera, mut tr, global, mut projection) in &mut lenses {
-        camera.clear_color = ClearColorConfig::Custom(if r.dark {
-            Color::srgb(0.108, 0.157, 0.22)
-        } else {
-            Color::srgb(0.89, 0.923, 0.96)
-        });
+        camera.clear_color = ClearColorConfig::Custom(Color::srgba(0., 0., 0., 0.));
         if let (Projection::Orthographic(p), Some(span)) = (&mut *projection, r.orbit.ortho) {
             p.scale = span;
         } else {
@@ -863,7 +881,7 @@ mod tests {
             ..default()
         };
         for (at, count) in [(643, 0), (644, 1), (643, 0)] {
-            v.previous = Some(frame(at, 200.));
+            v.outline = plant_ui::history::OutlineState::resolve(&scene, Id(42), frame(at, 200.));
             app.world_mut()
                 .resource_mut::<Renderer>()
                 .submit(Some(scene.clone()), &mut v, false);

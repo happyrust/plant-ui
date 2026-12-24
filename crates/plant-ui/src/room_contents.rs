@@ -546,7 +546,7 @@ pub(super) fn details(
             state.open = false;
         }
     }
-    bar.menu_button("视图 ▾", |ui| {
+    bar.menu_button("视图 ▼", |ui| {
         if ui.button("展开全部").clicked() {
             s.folded.clear();
             s.expanded.extend(0..data.units.len());
@@ -840,7 +840,7 @@ pub(super) fn details(
                     ui,
                     span(inner, x, d.px(17.)),
                     Align2::LEFT_CENTER,
-                    if s.open(node) { "▾" } else { "▸" },
+                    if s.open(node) { "▼" } else { "▶" },
                     Font::label(d),
                     ink,
                 );

@@ -54,7 +54,9 @@ fn axis_text(a: [f32; 3], b: [f32; 3]) -> String {
 pub(super) struct Measurement {
     pub(super) points: Vec<Endpoint>,
     pub(super) missed: bool,
+    obscured: bool,
     previous: Option<Arc<str>>,
+    editing:bool,
     expanded: bool,
     folded: bool,
     inline_available: bool,
@@ -64,6 +66,16 @@ pub(super) struct Measurement {
 }
 
 impl Measurement {
+    pub(super) fn sync_visibility(&mut self, scene: &crate::room_range::Scene) {
+        self.obscured = self
+            .points
+            .iter()
+            .any(|p| scene.hit_hidden(p.hit.refno, p.hit.segment.as_ref()));
+        if self.obscured {
+            self.popover = None;
+        }
+    }
+
     pub(super) fn invalidate_layers(&mut self) {
         for point in &mut self.points {
             point.layers = None;
@@ -72,6 +84,17 @@ impl Measurement {
 
     pub(super) fn accept(&mut self, hits: Arc<[PickHit]>, index: usize, replace: Option<usize>) {
         let Some(hit) = hits.get(index) else { return };
+        // 隐藏期间重新点取应从 A 开始，不能与已看不见的半组测点拼接。
+        if self.obscured {
+            if replace.is_some() {
+                return;
+            }
+            self.obscured = false;
+            self.editing=false;
+            if self.points.len() == 1 {
+                self.points.clear();
+            }
+        }
         let point = Endpoint {
             hit: hit.clone(),
             index,
@@ -94,7 +117,20 @@ impl Measurement {
         self.copied_until = 0.;
     }
 
+    pub(super) fn save(&mut self,cmds:&mut Vec<crate::Cmd>,update:bool){
+        use crate::measurement::{self as m,Anchor,Action,Tool};
+        if self.points.len()!=2{return}
+        let inputs=self.points.iter().map(|pt|{
+            let mut a=Anchor::named(pt.hit.refno,m::design(pt.hit.point_mm),pt.description());
+            a.segment=pt.hit.segment.clone();a
+        }).collect::<Vec<_>>();
+        if let Ok(row)=m::calculate(Tool::Distance,&Default::default(),&inputs){
+            let replacing=std::mem::take(&mut self.editing)||update;
+            cmds.push(crate::Cmd::Measure(Action::Legacy(Box::new(row),replacing)))
+        }
+    }
     fn reselect_b(&mut self) {
+        self.editing=self.points.len()==2;
         self.points.truncate(1);
         self.missed = false;
         self.copied_until = 0.;
@@ -118,6 +154,14 @@ impl Measurement {
         ))
     }
     pub(super) fn prompt(&self, compact: bool) -> String {
+        if self.obscured {
+            return if compact {
+                "测点已隐藏"
+            } else {
+                "关联构件已隐藏，点选可开始新测量"
+            }
+            .into();
+        }
         match self.points.len() {
             0 if self.missed => "重选第一点".into(),
             0 if compact => "选第一点".into(),
@@ -223,6 +267,9 @@ impl State {
         d: Density,
         avoid: &[Rect],
     ) -> [Option<Pos2>; 2] {
+        if self.measure.obscured {
+            return [None; 2];
+        }
         let Some(matrix) = vm.measurement_projection.as_ref() else {
             return [None; 2];
         };
@@ -271,7 +318,7 @@ impl State {
         avoid: &[Rect],
         points: [Option<Pos2>; 2],
     ) -> Rect {
-        if self.measure.points.is_empty() {
+        if self.measure.obscured || self.measure.points.is_empty() {
             return Rect::NOTHING;
         }
         let width = d.px(286.).min(rect.width() - d.px(74.));
@@ -352,7 +399,8 @@ impl State {
     }
 
     pub(super) fn detail_button(&mut self, ui: &mut Ui, d: Density, compact: bool) {
-        if self.measure.points.is_empty()
+        if self.measure.obscured
+            || self.measure.points.is_empty()
             || (self.measure.inline_available
                 && !self.measure.folded
                 && self.measure.popover.is_none())
@@ -544,6 +592,7 @@ mod tests {
         [([0., 0., 0.], 11), ([3., 0., -4.], 22)]
             .into_iter()
             .map(|(point_mm, id)| PickHit {
+                segment: None,
                 refno: RefU64(id),
                 point_mm,
                 distance_mm: id as f32,
@@ -586,6 +635,75 @@ mod tests {
         s.sync_view(&vm, rect, &mut cmds);
         assert!(s.measure.points.is_empty() && s.measure.previous.is_none());
         assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn hiding_either_endpoint_suspends_the_entire_measurement_without_losing_the_readout() {
+        let mut s = State::default();
+        let mut vm = WorkbenchVm {
+            measuring: true,
+            ..Default::default()
+        };
+        let mut cmds = vec![];
+        s.sync_view(&vm, Rect::EVERYTHING, &mut cmds);
+        s.measure.accept(stack(), 0, None);
+        s.measure.accept(stack(), 1, None);
+        s.measure.expanded = true;
+        s.measure.folded = true;
+        s.measure.popover = Some(Rect::EVERYTHING);
+        let saved = s.measure.report().unwrap();
+        for (id, visible, hidden) in [
+            (33, false, false),
+            (22, false, true),
+            (11, false, true),
+            (22, true, true),
+            (11, true, false),
+        ] {
+            vm.room_range.scene.models.insert(RefU64(id), visible);
+            s.sync_view(&vm, Rect::EVERYTHING, &mut cmds);
+            assert_eq!(s.measure.obscured, hidden);
+            assert_eq!(s.measure.prompt(true).contains("mm"), !hidden);
+            assert_eq!(s.measure.report().as_ref(), Some(&saved));
+            assert!(s.measure.expanded && s.measure.folded);
+        }
+        assert!(s.measure.popover.is_none());
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn hidden_first_point_is_never_paired_with_a_new_pick() {
+        let mut m = Measurement::default();
+        let mut scene = crate::room_range::Scene::default();
+        let segment = crate::TubeSegment {
+            from: "1_1".into(),
+            to: "1_2".into(),
+            ordinal: 0,
+        };
+        let mut hits = stack();
+        Arc::make_mut(&mut hits)[0].segment = Some(segment.clone());
+        m.accept(hits, 0, None);
+        scene.models.insert(RefU64(11), true);
+        scene.tubes.entry(RefU64(11)).or_default().insert(
+            crate::TubeSegment {
+                ordinal: 1,
+                ..segment.clone()
+            },
+            false,
+        );
+        m.sync_visibility(&scene);
+        assert!(!m.obscured);
+        scene
+            .tubes
+            .get_mut(&RefU64(11))
+            .unwrap()
+            .insert(segment, false);
+        m.sync_visibility(&scene);
+        assert!(m.obscured);
+        m.accept(stack(), 1, None);
+        assert_eq!(m.points.len(), 1);
+        assert_eq!(m.points[0].hit.refno, RefU64(22));
+        assert!(!m.obscured);
+        assert_eq!(m.total(), None);
     }
 
     #[test]

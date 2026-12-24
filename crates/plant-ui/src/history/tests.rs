@@ -207,8 +207,7 @@ fn inline_history_keeps_transport_inside_scene_and_filters_out_of_playback() {
     s.pos.range = Some((10, 221));
     s.pos.filter = "no-saves-match".into();
     s.set_scene(Arc::new(Scene::new(8, None, Arc::new(frame))));
-    s.target = Some(221);
-    s.loading = true;
+    s.playback.read(Some(221));
     let ctx = egui::Context::default();
     for width in [1600., 1366., 1000., 780., 390.] {
         for collapsed in [false, true] {
@@ -250,6 +249,44 @@ fn inline_history_keeps_transport_inside_scene_and_filters_out_of_playback() {
             assert_eq!(s.scene.as_ref().unwrap().b.sesno(), 15);
         }
     }
+}
+
+#[test]
+fn history_panels_do_not_grow_to_match_long_text_and_can_be_collapsed() {
+    let ctx = egui::Context::default();
+    let mut s = Studio::default();
+    s.input = "24384_22402".into();
+    s.pos.root = s.input.clone();
+    s.tree_input = "A very long model reference ".repeat(20);
+    s.tab = Tab::Changes;
+    let draw = |s: &mut Studio| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600., 848.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show(ui, s);
+            },
+        );
+        output.textures_delta.clear();
+    };
+    for _ in 0..5 {
+        draw(&mut s);
+    }
+    let [left, _, width, _] = s.inline.bounds["viewport"];
+    assert!((left - 254.).abs() <= 3., "left {left}");
+    assert!((width - 974.).abs() <= 5., "width {width}");
+    let [x, _, w, h] = s.inline.bounds["transport"];
+    assert!((x - left - 20.).abs() <= 1. && (w - width + 40.).abs() <= 1.);
+    assert_eq!(h, 145.);
+    s.inline.panel_closed = true;
+    draw(&mut s);
+    assert!(s.inline.bounds["viewport"][2] > width + 360.);
+    assert!(s.inline.bounds.contains_key("track"));
 }
 
 #[test]
@@ -305,11 +342,9 @@ fn scrub_release_wins_over_an_intermediate_frame_swap() {
         vec![Event::PointerMoved(at(0.)), button(at(0.), true)],
     );
     assert!(s.inline.scrubbing);
-    s.loading = true;
-    s.target = Some(229);
+    s.playback.read(Some(229));
     draw(&mut s, vec![Event::PointerMoved(at(0.67))]);
-    s.loading = false;
-    s.target = None;
+    s.playback.received();
     s.pos.cursor = Some(229);
     let actions = draw(
         &mut s,
@@ -372,4 +407,146 @@ fn geometry_reuse_does_not_reuse_the_attribute_session() {
     assert_eq!(scene.diff[&Id(7)], Difference::Same);
     assert_eq!(scene.frame(Side::A).pin_for(Id(7)).unwrap().sesno, 10);
     assert_eq!(scene.frame(Side::B).pin_for(Id(7)).unwrap().sesno, 15);
+}
+#[test]
+fn previous_geometry_requires_matching_scope_revision_membership_and_source() {
+    let mut prior = fixture(&[(2, 7, 0.)]);
+    Arc::make_mut(&mut prior.manifest).pin.sesno = 644;
+    let mut current = fixture(&[]);
+    Arc::make_mut(&mut current.manifest).pin.sesno = 645;
+    let tree = Arc::make_mut(&mut current.tree);
+    tree.previous = Some(644);
+    tree.changes.push(Change {
+        refno: Id(7),
+        name: None,
+        noun: "FTUB".to_owned(),
+        kind: "left".to_owned(),
+        before_owner: Some(Id(2)),
+        after_owner: None,
+        source_dbnum: None,
+        attributes: vec![],
+    });
+    let resolve = |f: &Frame, prev: &Frame, id: Id| {
+        OutlineState::resolve(
+            &Scene::new(12, None, Arc::new(f.clone())),
+            id,
+            Arc::new(prev.clone()),
+        )
+    };
+    assert_eq!(
+        resolve(&current, &prior, Id(7))
+            .ready()
+            .unwrap()
+            .objects()
+            .count(),
+        1
+    );
+    assert!(matches!(
+        resolve(&current, &prior, Id(9)),
+        OutlineState::None
+    ));
+    for kind in ["deleted", "tombstone", "left"] {
+        Arc::make_mut(&mut current.tree).changes[0].kind = kind.into();
+        assert!(resolve(&current, &prior, Id(7)).ready().is_some());
+    }
+    let mut wrong = prior.clone();
+    Arc::make_mut(&mut wrong.manifest)
+        .pin
+        .revision
+        .push_str("-other");
+    assert!(matches!(
+        resolve(&current, &wrong, Id(7)),
+        OutlineState::Unavailable
+    ));
+    let mut wrong = prior.clone();
+    wrong.scope = if prior.scope == Scope::Own {
+        Scope::Subtree
+    } else {
+        Scope::Own
+    };
+    assert!(matches!(
+        resolve(&current, &wrong, Id(7)),
+        OutlineState::Unavailable
+    ));
+    let pin = Pin {
+        dbnum: 7998,
+        sesno: 647,
+        revision: "foreign".into(),
+    };
+    let tree = Arc::make_mut(&mut current.tree);
+    tree.changes[0].source_dbnum = Some(7998);
+    tree.previous_sources.insert(7998, pin.clone());
+    assert!(matches!(
+        resolve(&current, &prior, Id(7)),
+        OutlineState::Unavailable
+    ));
+    Arc::make_mut(&mut prior.manifest).sources.insert(7998, pin);
+    assert!(resolve(&current, &prior, Id(7)).ready().is_some());
+    Arc::make_mut(&mut prior.manifest)
+        .sources
+        .get_mut(&7998)
+        .unwrap()
+        .sesno += 1;
+    assert!(matches!(
+        resolve(&current, &prior, Id(7)),
+        OutlineState::Unavailable
+    ));
+}
+
+#[test]
+fn range_picker_has_two_endpoints_and_stays_inside_the_scene() {
+    for width in [390., 1000., 1600.] {
+        let ctx = egui::Context::default();
+        let mut s = Studio::default();
+        s.timeline = Some(Arc::new(Timeline {
+            root: Id(1),
+            noun: "SITE".into(),
+            db: 8000,
+            unit: None,
+            scope: Scope::Subtree,
+            warnings: vec![],
+            saves: [1, 3, 5, 6, 10]
+                .into_iter()
+                .map(|sesno| Save {
+                    sesno,
+                    ..Default::default()
+                })
+                .collect(),
+        }));
+        s.range_picker = Some(RangePicker::new(
+            s.timeline.as_deref().unwrap(),
+            Some((3, 6)),
+        ));
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 675.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show(ui, &mut s);
+                },
+            );
+            output.textures_delta.clear();
+        }
+        let rect = |key: &str| {
+            let [x, y, w, h] = s.inline.bounds[key];
+            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+        };
+        assert!(rect("viewport").contains_rect(rect("popover")));
+        assert!(rect("popover").contains_rect(rect("applyRange")));
+        assert!(!rect("firstSave").intersects(rect("lastSave")));
+        assert!(rect("rangeStart").width() > 200.);
+        assert_eq!(
+            s.range_picker
+                .as_ref()
+                .unwrap()
+                .resolve(s.timeline.as_deref().unwrap())
+                .unwrap(),
+            (3, 6)
+        );
+    }
 }

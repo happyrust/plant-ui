@@ -1,5 +1,5 @@
 use super::*;
-use crate::branch_structure::{Along, Mark, Mode, folded_key};
+use crate::branch_structure::{Mark, Mode, folded_key};
 use std::collections::HashMap;
 fn choose(
     view: Rect,
@@ -59,11 +59,12 @@ pub(super) fn route_labels(
     d: Density,
     rect: Rect,
     view: &View3dVm,
-    along: &Along,
+    results: &crate::room_range::Results,
     occupied: &[Rect],
     label_bounds: &mut Vec<Rect>,
 ) {
-    let cache_id = ui.id().with("along-label-positions");
+    let along = &results.along;
+    let cache_id = ui.scope_id().with("along-label-positions");
     let mut offsets = ui
         .data(|data| data.get_temp::<HashMap<String, egui::Vec2>>(cache_id))
         .unwrap_or_default();
@@ -72,7 +73,7 @@ pub(super) fn route_labels(
     if along.mode == Mode::All || along.library.current.label_range == crate::route_settings::LabelRange::Nearest || along.report.is_none() {
         dimension_labels(ui, t, d, rect, view, &view.dimension_labels, label_bounds);
     } else {
-        let marks = along.marks();
+        let marks = along.visible_marks(&results.scene);
         let mut minima = HashMap::new();
         for (i, _, r) in &marks {
             if !r.pending && *i < along.done {

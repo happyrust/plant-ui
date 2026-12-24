@@ -40,17 +40,19 @@ enum Item {
     Fit,
     Home,
     Standard,
+    Measure,
     Settings,
     ExitIsolation,
     More,
 }
-const TOOLS: [Item; 7] = [
+const TOOLS: [Item; 8] = [
     Item::Mode(Mode::Orbit),
     Item::Mode(Mode::Pan),
     Item::Mode(Mode::Zoom),
     Item::Fit,
     Item::Home,
     Item::Standard,
+    Item::Measure,
     Item::Settings,
 ];
 
@@ -64,6 +66,7 @@ impl Item {
             Self::Fit => "适应全部",
             Self::Home => "初始视角",
             Self::Standard => "标准视角",
+            Self::Measure => "测量",
             Self::Settings => "视图设置",
             Self::ExitIsolation => "退出隔离",
             Self::More => "更多视口操作",
@@ -109,6 +112,7 @@ impl Item {
             Self::Fit => ph::CORNERS_OUT,
             Self::Home => ph::HOUSE,
             Self::Standard => ph::CUBE,
+            Self::Measure => ph::RULER,
             Self::Settings => ph::SLIDERS_HORIZONTAL,
             Self::ExitIsolation => ph::CUBE_FOCUS,
             Self::More => ph::DOTS_THREE,
@@ -159,6 +163,7 @@ fn settings(ui: &mut Ui, vm: &WorkbenchVm, d: Density, cmds: &mut Vec<Cmd>) {
 fn more(ui: &mut Ui, mode: &mut Mode, vm: &WorkbenchVm, d: Density, cmds: &mut Vec<Cmd>) {
     for item in TOOLS {
         match item {
+            Item::Measure => { ui.menu_button("测量", |ui| super::super::measure_ui::menu(ui,vm,cmds)); }
             Item::Settings => {
                 ui.menu_button(item.title(), |ui| settings(ui, vm, d, cmds));
             }
@@ -287,9 +292,9 @@ pub(in crate::workbench) fn bounds(
     let nominal = d.px(if measuring {
         292.
     } else if isolated {
-        332.
+        364.
     } else {
-        296.
+        332.
     });
     let width = if !measuring && band.width() < d.px(if isolated { 236. } else { 208. }) {
         d.px(if isolated { 82. } else { 46. }).min(band.width())
@@ -445,7 +450,7 @@ pub(in crate::workbench) fn show(
         } else {
             t.text_primary
         };
-        let dropdown = item == Item::Standard && slot >= d.px(34.);
+        let dropdown = matches!(item,Item::Standard|Item::Measure) && slot >= d.px(34.);
         glyph(
             ui,
             item,
@@ -462,12 +467,13 @@ pub(in crate::workbench) fn show(
                 ink,
             );
         }
-        if matches!(item, Item::Standard | Item::Settings | Item::More) {
+        if matches!(item, Item::Standard | Item::Measure | Item::Settings | Item::More) {
             menu.show(|ui| {
                 ui.set_min_width(d.px(128.));
                 egui::ScrollArea::vertical()
                     .max_height((ui.ctx().content_rect().height() - d.px(50.)).max(d.px(32.)))
                     .show(ui, |ui| match item {
+                        Item::Measure => super::super::measure_ui::menu(ui,vm,cmds),
                         Item::Settings => settings(ui, vm, d, cmds),
                         Item::Standard => standard_views(ui, cmds),
                         _ => more(ui, mode, vm, d, cmds),
