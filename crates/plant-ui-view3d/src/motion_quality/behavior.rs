@@ -62,6 +62,7 @@ fn setup() -> (App, Entity, Vec<Entity>) {
                 colour: [255; 4],
             },
             ModelPickTarget {
+                segment: None,
                 refno,
                 noun: Arc::from(if i == 0 { "PIPE" } else { "BOX" }),
             },

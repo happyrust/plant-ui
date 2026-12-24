@@ -49,6 +49,7 @@ fn scene() -> (App, [Entity; 2], Handle<Mesh>, Handle<Mesh>) {
                     room_shell: false,
                 },
                 ModelPickTarget {
+                    segment: None,
                     refno,
                     noun: "VALV".into(),
                 },

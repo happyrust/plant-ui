@@ -150,6 +150,7 @@ mod tests {
             let transform = GlobalTransform::from_translation(Vec3::new(0., 0., z));
             let mut entity = world.spawn((
                 ModelPickTarget {
+                    segment: None,
                     refno: RefU64(id),
                     noun: "TUBI".into(),
                 },
