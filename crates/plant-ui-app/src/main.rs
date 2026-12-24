@@ -1091,7 +1091,7 @@ fn show_app(
             app.vm
                 .room_range
                 .scene
-                .sync_hidden_scopes(&app.model_scopes);
+                .sync_hidden_scopes(&app.tree.eyes.scopes);
             app.spatial.invalidate_annotations();
         }
     }

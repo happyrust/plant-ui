@@ -541,7 +541,7 @@ impl App {
             .map(|(r, m)| (*r, m.visible))
             .collect();
         scene.tubes.clone_from(&self.tube_visibility);
-        scene.sync_hidden_scopes(&self.model_scopes);
+        scene.sync_hidden_scopes(&self.tree.eyes.scopes);
         if !self.vm.room_range.records.is_empty() || self.vm.room_range.along.report.is_some() {
             self.spatial.dirty = true;
         }
