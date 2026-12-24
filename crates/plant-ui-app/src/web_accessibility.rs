@@ -337,3 +337,24 @@ mod tests {
         assert!(command(&vm, 0, "show", false).is_none());
     }
 }
+#[cfg(target_arch = "wasm32")]
+pub(super) fn begin_history_controls(ctx: &egui::Context) -> Option<web_sys::Element> {
+    let canvas = web_sys::window()?
+        .document()?
+        .get_element_by_id("rs-plant")?;
+    if !canvas.has_attribute("data-history-probe") {
+        return None;
+    }
+    plant_ui::history::targets::begin(ctx);
+    Some(canvas)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn publish_history_controls(ctx: &egui::Context, canvas: &web_sys::Element) {
+    let visible = plant_ui::history::targets::take(ctx);
+    if let Ok(json) = serde_json::to_string(&visible)
+        && canvas.get_attribute("data-history-targets").as_deref() != Some(json.as_str())
+    {
+        let _ = canvas.set_attribute("data-history-targets", &json);
+    }
+}

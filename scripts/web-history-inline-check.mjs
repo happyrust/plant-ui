@@ -1,13 +1,11 @@
 //! Interaction checks on the real workbench, using the hit bounds reported by egui.
 // Run against an isolated AMS service. The output folder must be new.
-import { createRequire } from "node:module";
+import { openHistoryBrowser, recordHistory } from "./web-history-browser.mjs";
 import { parseArgs } from "node:util";
-import { tmpdir } from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 
-const {chromium}=createRequire(import.meta.url)("playwright-core");
 const {values}=parseArgs({options:{
  url:{type:"string"},chrome:{type:"string"},out:{type:"string"},mode:{type:"string",default:"link"},
  renderer:{type:"string",default:"webgpu"},args:{type:"string",multiple:true}
@@ -18,72 +16,42 @@ assert(["webgpu","webgl2"].includes(backend));
 assert(["link","narrow","delete","fields","timeline","desktop","pair","scrub"].includes(mode));
 const origin=new URL(url);
 assert(["127.0.0.1","localhost"].includes(origin.hostname));
-assert(!fs.existsSync(out),"Use a fresh evidence folder");
-if(process.platform==="win32"){
- for(const dir of [process.env.TEMP,process.env.TMP,process.env.TMPDIR,tmpdir(),process.env.USERPROFILE,process.env.LOCALAPPDATA,process.env.APPDATA,path.dirname(out)]){
-  assert(dir&&path.isAbsolute(dir)&&/^[DE]:\\/i.test(fs.realpathSync.native(dir)));
-  for(let item=path.resolve(dir);path.dirname(item)!==item;item=path.dirname(item)){
-   assert(!fs.lstatSync(item).isSymbolicLink(),"No junctions in scratch paths");
-  }
- }
-}
 const tag=mode+"-"+backend;
-const tmp=fs.realpathSync.native(tmpdir());
-const root=fs.mkdtempSync(path.join(tmp,'version-browser-'));
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-let browser, page, gpu=false;
-const errors=[],shots=[],reads=[];
-const state=async()=>page.evaluate(()=>JSON.parse(document.querySelector('canvas')?.dataset.history||'null'));
-const snap=async(name,delay=450)=>{await sleep(delay);let s=await state();shots.push([name,s]);await page.screenshot({path:path.join(out,name+'.png')});console.log(name,s?.displayed,s?.phase,s?.range,s?.windowCount,s?.rangePicker,s?.playing,s?.confirm)};
-const wait=async(fn,ms=105000)=>{const stop=Date.now()+ms;let s;while(Date.now()<stop){s=await state();if(errors.length||s?.error)throw Error('failure '+JSON.stringify([errors,s]));if(s&&fn(s))return s;await sleep(85)}throw Error('timeout '+JSON.stringify(s))};
-const click=async(x,y,d=360)=>{
- await page.mouse.move(x,y);
- await sleep(backend==='webgl2'?250:70);
- await page.mouse.down();await sleep(backend==='webgl2'?145:55);await page.mouse.up();
- await sleep(backend==='webgl2'?Math.max(d,730):d);
+const browser=await openHistoryBrowser(values);
+const {page, state, wait, click, key, hit, control, errors, painted}=browser;
+const shots=[],reads=[];
+const snap=async(name,delay=0)=>{
+ if(delay)await sleep(delay);
+ await painted();
+ const s=await state();
+ shots.push([name,s]);
+ await browser.shot(name);
+ console.log(name,s?.displayed,s?.phase,s?.range,s?.windowCount,s?.rangePicker,s?.playing,s?.confirm);
 };
-const key=async(k,d=290)=>{await page.keyboard.press(k);await sleep(d)};
-const type=async(x,y,v)=>{await click(x,y,backend==='webgl2'?690:360);await key('Control+a',backend==='webgl2'?420:150);await page.keyboard.type(v,{delay:backend==="webgl2"?95:39});await sleep(backend==="webgl2"?750:310)};
-async function control(name,x=.5,y=.5){
- const b=(await state())?.inline.bounds[name];
- assert(b, "missing inline control "+name);
- return [b[0]+b[2]*x,b[1]+b[3]*y];
-}
-const hit=async(name,x,y)=>click(...await control(name,x,y));
+const type=async(x,y,v)=>{
+ await click(x,y);
+ await key('Control+a');
+ await page.keyboard.type(v,{delay:backend==="webgl2"?95:39});
+ await painted();
+};
 const fill=async(name,value)=>type(...await control(name),value);
 const nav=async query=>{
  origin.search='renderer='+backend+'&'+query;
  await page.goto(origin.toString(),{waitUntil:'domcontentloaded',timeout:90000});
 };
-function cleanup(){
- const real=fs.realpathSync.native(root);assert(path.dirname(real)===tmp&&real===root);
- const verify=p=>{const s=fs.lstatSync(p);assert(!s.isSymbolicLink());if(s.isDirectory())for(let name of fs.readdirSync(p))verify(path.join(p,name))};
- verify(real);fs.rmSync(real,{recursive:true,maxRetries:5,retryDelay:300});
-}
-(async()=>{
- let pass=false;
- try{
- fs.mkdirSync(out);
- browser=await chromium.launchPersistentContext(path.join(root,'profile'),{executablePath:chrome,headless:true,viewport:{width:1440,height:900},downloadsPath:path.join(root,'downloads'),args:['--disable-breakpad','--disable-crash-reporter','--disable-background-networking','--no-first-run','--disk-cache-dir='+path.join(root,'cache'),'--crash-dumps-dir='+path.join(root,'dumps'),...(values.args||[])]});
- page=browser.pages()[0]??await browser.newPage();
- page.on('pageerror',e=>errors.push(String(e)));
- page.on('console',m=>{const text=m.text(); if(text.includes('BrowserWebGpu'))gpu=true;if(/panicked at|quitting the application|validation error|caught rendering error/i.test(text))errors.push(text.slice(0,250))});
+let pass=false;
+try{
  page.on('response',r=>{let u=new URL(r.url()); if(/history-manifest|history-tree|history\/geometry|node\/versions|attribute-diff/.test(u.pathname))reads.push([u.pathname,u.searchParams.get('sesno'),r.status()])});
- await page.addInitScript(()=>{
-  window.records=[];let last="";
-  new MutationObserver(()=>{let s=JSON.parse(document.querySelector('canvas')?.dataset.history||'null');if(!s)return;
-   let k=[s.displayed,s.phase,s.frames,s.playing,s.confirm,s.rangePicker,s.target,s.loop].join("/");
-   if(last!==k){window.records.push(s);last=k}
-  }).observe(document,{attributes:true,attributeFilter:['data-history'],subtree:true})
- });
+ await recordHistory(page);
  const branch='unit_refno=24384_22402&scope=subtree',site='unit_refno=24384_22399&scope=subtree';
  const row="24384_22403";
  const rect=(s,name)=>{const r=s.inline.bounds[name];assert(r,"missing "+name);return r;};
  const stable=at=>wait(s=>s.displayed===at&&!s.loading&&s.tree===at&&s.b===at&&s.inline.save===at,180000);
  const inside=(r,inner)=>{assert(r[0]<=inner[0]+1&&r[1]<=inner[1]+1&&r[0]+r[2]+1>=inner[0]+inner[2]&&r[1]+r[3]+1>=inner[1]+inner[3],JSON.stringify([r,inner]))};
- const close=async()=>{await hit('close');await sleep(1200);assert.equal(await state(),null)};
+ const close=async()=>{await hit('close');await browser.exitHistory();assert.equal(await state(),null)};
  const split=async()=>{
-   await hit('savesTab');await wait(v=>v.records&&v.inline.bounds.compare);await sleep(600);await snap("records");await hit('compare');
+   await hit('savesTab');await wait(v=>v.records&&v.inline.bounds.compare);await snap("records");await hit('compare');
    await wait(v=>v.a===221&&v.b===222&&v.split&&!v.loading);
    await snap('split');await hit('A');await wait(v=>v.side==='A'&&!v.split&&v.tree===221);
    await hit('B');await wait(v=>v.side==='B'&&!v.split&&v.tree===222);
@@ -120,7 +88,7 @@ function cleanup(){
    }
  } else {
    await nav(branch+"&playback=1&cursor=222&compare_a=221&compare_b=222");
-   await stable(222);await sleep(500);await desktop();
+   await stable(222);await painted();await desktop();
    if(mode==="link"){
      const before=await state();
      await hit("change-"+row);
@@ -137,7 +105,9 @@ function cleanup(){
      const filtered=await wait(s=>s.inline.matched===0,12000);
      assert.equal(filtered.windowCount,10);
      await key("ArrowLeft");assert.equal((await state()).displayed,222,"text editing must not seek");
-     await key("Control+a");await key("Backspace");await key("Escape");await sleep(500);
+     await key("Control+a");await key("Backspace");
+     await wait(v=>v.inline.matched===v.inline.changes && v.inline.matched>0,20000);
+     await key("Escape");await painted();
      assert(await state(),"Escape while editing should keep playback open");
      await hit("savesTab");await snap("saves");await hit("save-221");await stable(221);
      await hit("changesTab");await snap("changes");
@@ -147,7 +117,7 @@ function cleanup(){
      await hit("projection");await wait(v=>v.inline.projection);await snap("ortho");
      await hit("projection");await wait(v=>!v.inline.projection);
    } else if(mode==="narrow"){
-      for(const width of [1366,1000,780,390]){
+      for(const width of [1600,1366,1000,780,390]){
         await page.setViewportSize({width,height:820});
         // WebGL2 can present the previous canvas dimensions for several redraws.
         // Synchronize on layout, then independently assert panel visibility.
@@ -178,11 +148,10 @@ function cleanup(){
  const trace=await page.evaluate(()=>window.records);
  for(const s of trace)if(s.displayed && s.layerCount===1)assert(s.displayed===s.tree&&s.b===s.displayed&&s.inline.save===s.displayed);
  await close();
- assert.equal(gpu,backend==='webgpu');assert.deepEqual(errors,[]);
+ assert.equal(browser.gpu,backend==='webgpu');assert.deepEqual(errors,[]);
  pass=true;console.log("PASS",tag)
  }catch(e){console.error(e);if(page)await snap("error").catch(()=>{});process.exitCode=1}
  finally{
- try{const frames=await page?.evaluate(()=>window.records).catch(()=>[]);if(fs.existsSync(out))fs.writeFileSync(path.join(out,"results.json"),JSON.stringify({mode,backend,pass,gpu,frames,shots,reads,errors}));}
- finally{try{await browser?.close()}finally{cleanup()}}
- }
-})().catch(e=>{console.error(e);process.exitCode=1});
+ try{const frames=await page?.evaluate(()=>window.records).catch(()=>[]);if(fs.existsSync(out))fs.writeFileSync(path.join(out,"results.json"),JSON.stringify({mode,backend,pass,gpu:browser.gpu,frames,shots,reads,errors}));}
+ finally{await browser.close()}
+}

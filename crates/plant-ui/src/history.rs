@@ -11,11 +11,18 @@ mod cinema;
 mod range;
 pub use range::{RangePicker, SaveRange};
 mod panel;
+mod playback;
+mod previous;
+pub mod targets;
 pub use cinema::{
     MovieInput, MovieOutput, Phase, Presentation, SPEED_NAMES, Spot, change_label, reveal_order,
     speed, spots, timeline_position,
 };
 pub use panel::{entry, show, version_menu};
+pub use playback::PlaybackState;
+pub use previous::{OutlineState, PreviousOutline};
+
+pub(crate) use panel::{footer, ribbon};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(try_from = "String")]
@@ -532,16 +539,15 @@ pub struct View {
     pub side: Side,
     pub diff_only: bool,
     pub hide_changes: bool,
-    pub dark: bool,
     pub orthographic: bool,
     pub camera_rot: [[f32; 3]; 3],
     pub camera_seed: Option<crate::CameraPose>,
     /// A separate, non-pickable previous snapshot for the explicitly selected deletion.
-    pub previous: Option<Arc<Frame>>,
+    pub outline: OutlineState,
     pub ghost_count: usize,
+    pub selected_uv: Option<[f32; 2]>,
     pub selected: Option<Id>,
     pub controls: Controls,
-    pub preparing: bool,
     pub progress: (usize, usize),
 }
 #[derive(Debug, Default, Clone)]
@@ -623,8 +629,6 @@ pub struct Inline {
     pub matched: usize,
     pub index_key: Option<(u64, String)>,
     pub rows: [Vec<usize>; 6],
-    pub ghost_error: Option<String>,
-    pub loading_previous: bool,
     /// Logical egui coordinates for browser interaction tests, independent of DPI.
     pub bounds: BTreeMap<String, [f32; 4]>,
 }
@@ -656,9 +660,7 @@ pub struct Studio {
     pub frame_changes: [usize; 3],
     pub manual: [String; 2],
     pub tree_input: String,
-    pub playing: bool,
-    pub loading: bool,
-    pub target: Option<u32>,
+    pub playback: PlaybackState,
     pub next: Option<Instant>,
     pub error: Option<String>,
     pub notice: String,
@@ -687,28 +689,12 @@ impl Studio {
         if !self.presentation.enabled {
             return Phase::Idle;
         }
-        if self.error.is_some() {
-            return Phase::Failed;
-        }
-        if self.presentation.ended {
-            return Phase::Ended;
-        }
-        if self.loading || self.confirm.is_some() {
-            if self.view.preparing
-                && matches!(
-                    self.view.status.phase,
-                    Phase::Empty | Phase::Reveal | Phase::Transition
-                )
-            {
-                return self.view.status.phase;
-            }
-            return if self.pos.cursor.is_some() {
-                Phase::Buffering
-            } else {
-                Phase::Preparing
-            };
-        }
-        self.view.status.phase
+        self.playback.phase(
+            self.pos.cursor.is_some(),
+            self.confirm.is_none(),
+            self.error.is_some(),
+            &self.view.status,
+        )
     }
     pub fn pair(&self) -> Option<(u32, u32)> {
         let (a, b) = (self.pos.a?, self.pos.b?);
@@ -778,9 +764,7 @@ impl Studio {
             .iter()
             .map(|c| (c.refno, c.kind.clone()))
             .collect();
-        self.view.previous = None;
-        self.inline.loading_previous = false;
-        self.inline.ghost_error = None;
+        self.view.outline = OutlineState::None;
         self.inline.scroll_save = true;
         self.inline.scroll_change = self.view.selected;
         self.scene = Some(scene);
