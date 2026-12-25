@@ -790,10 +790,11 @@ fn compare_bar(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool)
             s.inline.mark(side.label(), r.rect);
             if r.clicked() {
                 s.view.split = false;
-                s.view.side = side;
-                s.update_tree();
                 if let Some(id) = s.view.selected {
                     out.push(Action::Select(side, id));
+                } else if s.view.side != side {
+                    s.select_side(side);
+                    out.push(Action::Deselect);
                 }
             }
         }
@@ -1080,6 +1081,9 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
                 t.text_primary,
             );
         }
+        let empty_frame = frame.filter(|f| !s.playback.loading() && f.objects().next().is_none());
+        let own_without_geometry =
+            empty_frame.is_some_and(|f| f.scope == Scope::Own && f.manifest.exists);
         let empty = if !show_texture {
             if phase == Phase::Empty {
                 "空场 · 尚未展示初始模型"
@@ -1090,11 +1094,10 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
             } else {
                 "选择保存记录或对比版本"
             }
-        } else if let Some(f) = frame
-            && f.objects().next().is_none()
-            && !s.playback.loading()
-        {
-            if f.manifest.exists {
+        } else if let Some(f) = empty_frame {
+            if own_without_geometry {
+                "此节点无自身几何"
+            } else if f.manifest.exists {
                 "此时没有可显示的几何"
             } else {
                 "此时节点不存在"
@@ -1111,11 +1114,30 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
                 t.text_primary,
             );
         }
+        let subtree_button = (!compare && !blocking && show_texture && own_without_geometry)
+            .then(|| {
+                let center = pos2(rect.center().x, (rect.top() + bar.top()) * 0.5 + 34.);
+                Rect::from_center_size(center, vec2(156., 32.))
+            })
+            .filter(|button| button.bottom() < bar.top() && rect.contains_rect(*button));
+        if let Some(button) = subtree_button {
+            occupied.push(button);
+        }
         let response = ui.interact(
             rect,
             ui.scope_id().with(("history-view", side)),
             Sense::click_and_drag(),
         );
+        if let Some(button) = subtree_button {
+            let action = ui.put(
+                button,
+                egui::Button::new("查看含子节点模型").min_size(button.size()),
+            );
+            s.inline.mark("showSubtree", action.rect);
+            if action.clicked() {
+                out.push(Action::Open(s.pos.root.clone(), Some(Scope::Subtree), true));
+            }
+        }
         let on_overlay = |p| occupied.iter().any(|rect| rect.contains(p));
         let over = ui.input(|i| i.pointer.hover_pos().is_some_and(on_overlay));
         let started = ui.input(|i| i.pointer.press_origin().is_some_and(on_overlay));
@@ -1174,7 +1196,15 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
         use super::visual::*;
         let r = ui.available_rect_before_wrap();
         let tree = slot(r, 0., 0., 26., r.height());
-        if tool(ui, s, tree, "tree", ph::TREE_STRUCTURE, HISTORY_TREE_TITLE, false) {
+        if tool(
+            ui,
+            s,
+            tree,
+            "tree",
+            ph::TREE_STRUCTURE,
+            HISTORY_TREE_TITLE,
+            false,
+        ) {
             super::inline::toggle(s, narrow, Side::A);
         }
         let mut x = 28.;
@@ -1216,14 +1246,17 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
                 t.text_secondary,
             );
         } else {
-            let saved = s
-                .pos
-                .cursor
-                .map_or_else(|| "—".to_owned(), |at| format!("#{at}"));
+            let saved = s.scene.as_ref().map_or_else(
+                || "—".to_owned(),
+                |scene| format!("#{}", scene.frame(s.view.side).sesno()),
+            );
             let name = s
                 .scene
                 .as_ref()
-                .and_then(|sc| sc.b.tree.nodes.get(&sc.b.manifest.root))
+                .and_then(|sc| {
+                    let frame = sc.frame(s.view.side);
+                    frame.tree.nodes.get(&frame.manifest.root)
+                })
                 .and_then(|n| n.name.as_deref())
                 .filter(|v| !v.is_empty())
                 .unwrap_or(&s.pos.root);

@@ -550,3 +550,84 @@ fn range_picker_has_two_endpoints_and_stays_inside_the_scene() {
         );
     }
 }
+
+#[test]
+fn partial_tree_requires_membership_evidence_before_classifying_a_lost_tube() {
+    let first = fixture(&[(42, 42, 0.)]);
+    let mut later = fixture(&[]);
+    let tree = Arc::make_mut(&mut later.tree);
+    tree.partial = true;
+    tree.total = 4097;
+    for i in 1..=4096 {
+        let id = if i == 1 { Id(1) } else { Id(10000 + i) };
+        tree.add(Node {
+            refno: id,
+            name: None,
+            noun: "BOX".into(),
+            parent: (i > 1).then_some(Id(1)),
+            unit: None,
+            source_dbnum: None,
+            has_children: i == 1,
+        })
+        .unwrap();
+    }
+    assert!(later.needs_membership_from(&first));
+    assert_eq!(later.node_presence(Id(42)), NodePresence::Unread);
+    assert!(!differences(&first, &later).contains_key(&Id(42)));
+    assert!(!differences(&later, &first).contains_key(&Id(42)));
+    let mut missing = later.clone();
+    Arc::make_mut(&mut missing.tree).membership = Arc::new(Default::default());
+    missing
+        .tree
+        .membership
+        .set(
+            missing
+                .tree
+                .nodes
+                .keys()
+                .copied()
+                .chain([Id(9000)])
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(differences(&first, &missing)[&Id(42)], Difference::Deleted);
+    assert_eq!(differences(&missing, &first)[&Id(42)], Difference::Added);
+    later
+        .tree
+        .membership
+        .set(later.tree.nodes.keys().copied().chain([Id(42)]).collect())
+        .unwrap();
+    assert!(!later.needs_membership_from(&first));
+    assert_eq!(differences(&first, &later)[&Id(42)], Difference::Modified);
+    assert_eq!(differences(&later, &first)[&Id(42)], Difference::Modified);
+    let loaded = Arc::make_mut(&mut later.tree);
+    loaded
+        .add(Node {
+            refno: Id(42),
+            name: None,
+            noun: "BRAN".into(),
+            parent: Some(Id(1)),
+            unit: Some(Id(42)),
+            source_dbnum: None,
+            has_children: false,
+        })
+        .unwrap();
+    loaded.partial = false;
+    assert_eq!(differences(&first, &later)[&Id(42)], Difference::Modified);
+}
+
+#[test]
+fn paged_manifest_already_proves_delivery_root_presence() {
+    let first = fixture(&[(42, 42, 0.)]);
+    let mut later = fixture(&[]);
+    Arc::make_mut(&mut later.tree).partial = true;
+    Arc::make_mut(&mut later.manifest).units.push(Member {
+        unit_refno: Id(42),
+        noun: "BRAN".into(),
+        owner: Some(Id(1)),
+        reuse_base: false,
+        source_dbnum: None,
+    });
+    assert!(!later.needs_membership_from(&first));
+    assert_eq!(differences(&first, &later)[&Id(42)], Difference::Modified);
+}

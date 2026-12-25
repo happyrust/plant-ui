@@ -239,6 +239,9 @@ pub struct Tree {
     pub sources: Sources,
     pub previous_sources: Sources,
     pub partial: bool,
+    /// A pinned, complete membership check can be shared with the displayed
+    /// frame without expanding its visible rows or changing the user's selection.
+    pub membership: Arc<std::sync::OnceLock<HashSet<Id>>>,
 }
 impl Tree {
     pub fn add(&mut self, node: Node) -> Result<(), String> {
@@ -410,7 +413,50 @@ pub struct Frame {
     pub scope: Scope,
     pub metrics: Metrics,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodePresence {
+    Present,
+    Absent,
+    Unread,
+}
+
 impl Frame {
+    pub fn node_presence(&self, id: Id) -> NodePresence {
+        if self.tree.nodes.contains_key(&id) {
+            return NodePresence::Present;
+        }
+        if !self.tree.partial || !self.manifest.exists {
+            return NodePresence::Absent;
+        }
+        if self.units.contains_key(&id) || self.manifest.units.iter().any(|m| m.unit_refno == id) {
+            return NodePresence::Present;
+        }
+        if let Some(index) = self.tree.membership.get() {
+            return if index.contains(&id) {
+                NodePresence::Present
+            } else {
+                NodePresence::Absent
+            };
+        }
+        NodePresence::Unread
+    }
+
+    /// Only an object with geometry on one side needs the other side's
+    /// membership. The manifest already proves that a delivery root exists.
+    pub fn needs_membership_from(&self, other: &Self) -> bool {
+        if !self.tree.partial || !self.manifest.exists || self.tree.membership.get().is_some() {
+            return false;
+        }
+        let present: HashSet<_> = self
+            .objects()
+            .map(|p| p.id)
+            .chain(self.manifest.units.iter().map(|m| m.unit_refno))
+            .collect();
+        other
+            .objects()
+            .any(|p| !present.contains(&p.id) && !self.tree.nodes.contains_key(&p.id))
+    }
+
     pub fn sesno(&self) -> u32 {
         self.manifest.pin.sesno
     }
@@ -479,6 +525,16 @@ impl Scene {
         Self { id, a, b, diff }
     }
 }
+// A branch can lose its final implicit tube and still exist.
+// Never infer a deletion from a page that hasn't arrived yet.
+fn one_sided(frame: &Frame, id: Id, missing: Difference) -> Option<Difference> {
+    match frame.node_presence(id) {
+        NodePresence::Present => Some(Difference::Modified),
+        NodePresence::Absent => Some(missing),
+        NodePresence::Unread => None,
+    }
+}
+
 /// A reparented object has one identity across both unit lists. Multiple primitives are a multiset.
 pub fn differences(a: &Frame, b: &Frame) -> BTreeMap<Id, Difference> {
     fn signatures(frame: &Frame) -> BTreeMap<Id, Vec<(Id, &str, [u32; 16], [u32; 16], bool)>> {
@@ -503,17 +559,14 @@ pub fn differences(a: &Frame, b: &Frame) -> BTreeMap<Id, Difference> {
         .copied()
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|id| {
+        .filter_map(|id| {
             let d = match (x.get(&id), y.get(&id)) {
-                // A BRAN may gain or lose its last implicit tube without being created or deleted.
-                (None, Some(_)) if a.tree.nodes.contains_key(&id) => Difference::Modified,
-                (Some(_), None) if b.tree.nodes.contains_key(&id) => Difference::Modified,
-                (None, Some(_)) => Difference::Added,
-                (Some(_), None) => Difference::Deleted,
+                (None, Some(_)) => one_sided(a, id, Difference::Added)?,
+                (Some(_), None) => one_sided(b, id, Difference::Deleted)?,
                 (Some(l), Some(r)) if l != r => Difference::Modified,
                 _ => Difference::Same,
             };
-            (id, d)
+            Some((id, d))
         })
         .collect()
 }
@@ -700,6 +753,39 @@ impl Studio {
         let (a, b) = (self.pos.a?, self.pos.b?);
         (a > 0 && b > 0 && a != b).then(|| (a.min(b), a.max(b)))
     }
+    pub fn active_frame(&self) -> Option<&Frame> {
+        self.scene
+            .as_ref()
+            .map(|sc| sc.frame(self.view.side).as_ref())
+    }
+
+    fn index_changes(&mut self) {
+        self.inline.index_key = None;
+        self.inline.change_index.clear();
+        if let Some(scene) = &self.scene {
+            self.inline.change_index.extend(
+                scene
+                    .frame(self.view.side)
+                    .tree
+                    .changes
+                    .iter()
+                    .map(|change| (change.refno, change.kind.clone())),
+            );
+        }
+    }
+
+    pub fn select_side(&mut self, side: Side) {
+        if self.view.side == side {
+            return;
+        }
+        self.view.side = side;
+        self.props = None;
+        self.delta = None;
+        self.detail_error = None;
+        self.index_changes();
+        self.update_tree();
+    }
+
     pub fn update_tree(&mut self) {
         self.tree_rows = self
             .scene
@@ -757,17 +843,11 @@ impl Studio {
                 }
             }
         }
-        self.inline.change_index = scene
-            .frame(self.view.side)
-            .tree
-            .changes
-            .iter()
-            .map(|c| (c.refno, c.kind.clone()))
-            .collect();
         self.view.outline = OutlineState::None;
         self.inline.scroll_save = true;
         self.inline.scroll_change = self.view.selected;
         self.scene = Some(scene);
+        self.index_changes();
         self.update_tree()
     }
     pub fn matched(&self) -> Vec<&Save> {

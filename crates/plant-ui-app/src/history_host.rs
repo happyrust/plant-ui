@@ -401,6 +401,9 @@ impl History {
         self.returning = None;
         self.approval = None;
         let s = self.studio.as_mut().unwrap();
+        s.pos.replay = true;
+        s.summary = None;
+        s.confirm_pair = false;
         s.view.outline = OutlineState::None;
         s.playback.seek(at, auto);
         if !auto {
@@ -537,20 +540,21 @@ impl History {
     fn properties(&mut self, side: Side, id: Id, bridge: &Bridge) {
         if self.studio.as_ref().is_some_and(|s| s.view.side != side) {
             self.cancel(Lane::Branch);
+            self.cancel(Lane::Details);
         }
         let Some(s) = self.studio.as_mut() else {
             return;
         };
+        s.select_side(side);
+        s.view.selected = Some(id);
+        s.props = None;
+        s.delta = None;
         let Some(scene) = &s.scene else { return };
         let frame = scene.frame(side);
         let Some(pin) = frame.pin_for(id).cloned() else {
             s.detail_error = Some("该节点缺少跨库保存映射".into());
             return;
         };
-        s.view.side = side;
-        s.view.selected = Some(id);
-        s.props = None;
-        s.delta = None;
         let mut parent = frame.tree.nodes.get(&id).and_then(|n| n.parent);
         for _ in 0..frame.tree.nodes.len() {
             let Some(p) = parent else { break };
@@ -721,7 +725,7 @@ impl History {
                 if s.pos.range.is_some_and(|(a, b)| at < a || at > b) {
                     s.notice = "定位结果超出所选时间范围，请调整范围。".into();
                 } else {
-                    self.seek(at, false, bridge)
+                    self.action(Action::Seek(at), bridge)
                 }
             }
             Reply::Properties(props) => s.props = Some(props),
@@ -941,6 +945,9 @@ impl History {
                     ..Default::default()
                 };
                 if keep && scope.is_some() {
+                    if replay && !pos.growth && scope != s.pos.scope {
+                        pos.cursor = s.active_frame().map(Frame::sesno);
+                    }
                     pos.a = s.pos.a;
                     pos.b = s.pos.b;
                 }
@@ -955,8 +962,6 @@ impl History {
                 if s.pos.range.is_some_and(|(a, b)| at < a || at > b) {
                     return;
                 }
-                s.pos.replay = true;
-                s.summary = None;
                 if s.playback.loading()
                     && s.playback.target() == Some(at)
                     && !s.playback.intro()
@@ -1159,6 +1164,10 @@ impl History {
                 s.playback.pause();
                 if let Some(t) = &s.timeline {
                     let target = Target::from(t.as_ref());
+                    s.confirm = None;
+                    s.confirm_pair = false;
+                    s.busy_detail = false;
+                    self.cancel_all();
                     self.send(Lane::Main, Query::Time(target, at), bridge);
                 }
             }
@@ -1184,7 +1193,7 @@ impl History {
                     self.properties(side, id, bridge);
                     return;
                 }
-                s.view.side = Side::B;
+                s.select_side(Side::B);
                 s.tab = Tab::Changes;
                 let frame = &sc.b;
                 let Some(change) = frame.tree.changes.iter().find(|c| c.refno == id) else {
@@ -1228,12 +1237,19 @@ impl History {
                 }
             }
             Action::Deselect => {
+                let cancel_branch = self.pending.get(&Lane::Branch).is_some_and(|job| {
+                    matches!(&job.query, Query::Tree(m, _) if s.active_frame()
+                        .is_none_or(|f| f.manifest.pin != m.pin || f.manifest.root != m.root))
+                });
                 s.view.selected = None;
                 s.view.outline = OutlineState::None;
                 s.props = None;
                 s.delta = None;
                 s.detail_error = None;
-                s.busy_detail = self.pending.contains_key(&Lane::Branch);
+                s.busy_detail = !cancel_branch && self.pending.contains_key(&Lane::Branch);
+                if cancel_branch {
+                    self.cancel(Lane::Branch);
+                }
                 self.cancel(Lane::Details);
                 self.cancel(Lane::Previous);
             }
@@ -1436,6 +1452,12 @@ impl History {
             s.view.split = scene.a.is_some();
             if s.view.split {
                 s.tab = Tab::Model;
+            } else {
+                s.summary = None;
+                s.view.diff_only = false;
+                if matches!(s.tab, Tab::Model | Tab::Attributes) {
+                    s.tab = Tab::Changes;
+                }
             }
             if !s.view.split && s.playback.playing() {
                 s.view.selected = None;
@@ -1559,18 +1581,19 @@ fn publish_status(s: &Studio) {
         let _ = canvas.remove_attribute("data-history-targets");
     }
     let sc = s.scene.as_deref();
+    let active = s.active_frame();
     let mut state = serde_json::json!({
         "displayed":s.pos.cursor,"target":s.playback.target(),"frames":s.displayed,"saves":s.timeline.as_ref().map(|v|v.saves.len()),
         "a":sc.and_then(|v|v.a.as_ref().map(|f|f.sesno())),"b":sc.map(|v|v.b.sesno()),
-        "tree":sc.map(|v|v.frame(s.view.side).sesno()),"side":s.view.side.label(),
+        "tree":active.map(|f|f.sesno()),"side":s.view.side.label(),
         "selection":s.view.selected.map(|v|v.to_string()),"properties":s.props.as_ref().map(|p|p.sesno),
         "confirm":s.confirm,"summary":s.summary.is_some(),"loading":s.playback.loading(),"playing":s.playback.playing(),
         "error":s.error.is_some(),"cancelled":s.canceled,"reads":s.queries,"reused":s.reuse,
         "split":s.view.split,"layerCount":sc.map_or(0,|v|if v.a.is_some(){2}else{1}),
     });
     let movie = serde_json::json!({
-        "units":sc.map(|v|v.b.units.len()),"nodes":sc.map(|v|v.b.tree.total),
-        "readProgress":s.read_progress,"previous":sc.and_then(|v|v.b.tree.previous),
+        "units":active.map(|f|f.units.len()),"nodes":active.map(|f|f.tree.total),
+        "readProgress":s.read_progress,"previous":active.and_then(|f|f.tree.previous),
         "focusPosition":s.view.status.position,"focusStart":s.view.status.start,
         "meshCount":s.view.progress.1,"staged":s.playback.preparing(),
         "owner":s.view.status.groups.get(s.presentation.group).and_then(|g|g.owner).map(|(a,b)|[a.to_string(),b.to_string()]),
@@ -1587,8 +1610,8 @@ fn publish_status(s: &Studio) {
         state.extend(movie);
     }
     state["inline"] = serde_json::json!({
-        "active":true,"bounds":s.inline.bounds,"matched":s.inline.matched,"changes":sc.map(|v|v.frame(s.view.side).tree.changes.len()),
-        "save":sc.map(|v|v.frame(s.view.side).sesno()),"follow":!s.inline.detached,
+        "active":true,"bounds":s.inline.bounds,"matched":s.inline.matched,"changes":active.map(|f|f.tree.changes.len()),
+        "save":active.map(|f|f.sesno()),"follow":!s.inline.detached,
         "ghost":s.view.ghost_count,"previousGeometry":s.view.outline.ready().map(|o|o.key().2),
         "ghostFailed":matches!(s.view.outline,OutlineState::MissingGeometry|OutlineState::NeedsConfirmation|OutlineState::Unavailable),"projection":s.view.orthographic,"camera":s.view.camera_rot,
         "highlight":!s.view.hide_changes,"detail":s.delta.as_ref().map(|(id,_)|id.to_string()),
@@ -2054,6 +2077,152 @@ mod tests {
         assert_eq!(load.sesno, 221);
         assert_eq!(load.selected, Some(vec![id]));
         assert!(rx.try_recv().is_err());
+    }
+
+    fn frame_with_save(root: Id, at: u32, total: usize) -> Arc<Frame> {
+        Arc::new(Frame {
+            manifest: Arc::new(Manifest {
+                root,
+                pin: Pin {
+                    dbnum: 8000,
+                    sesno: at,
+                    revision: "r".into(),
+                },
+                exists: true,
+                sources: Default::default(),
+                threshold: 20,
+                units: vec![],
+            }),
+            tree: Arc::new(Tree {
+                total,
+                previous: Some(at - 1),
+                ..Default::default()
+            }),
+            units: Default::default(),
+            metrics: Default::default(),
+            scope: Scope::Subtree,
+        })
+    }
+
+    #[test]
+    fn changing_the_comparison_side_uses_only_its_tree_and_properties() {
+        let (mut host, bridge, rx) = setup();
+        let root = Id::parse("24384_22399").unwrap();
+        let a = frame_with_save(root, 644, 2585);
+        let mut b = frame_with_save(root, 645, 2575);
+        let tree = Arc::make_mut(&mut Arc::make_mut(&mut b).tree);
+        tree.changes.push(
+            serde_json::from_value(serde_json::json!({
+                "refno":"24384_22399", "noun":"SITE", "kind":"metadata",
+                "name":null, "attributes":["NAME"]
+            }))
+            .unwrap(),
+        );
+        let mut s = Studio::default();
+        s.set_scene(Arc::new(Scene::new(1, Some(a), b)));
+        assert_eq!(s.inline.change_index.get(&root).unwrap(), "metadata");
+        host.studio = Some(s);
+        host.action(Action::Select(Side::B, root), &bridge);
+        let stale = request(&rx);
+        host.action(Action::Select(Side::A, root), &bridge);
+        let a = request(&rx);
+        let Query::Properties(id, pin) = a.query else {
+            panic!("missing A properties")
+        };
+        assert_eq!((id, pin.sesno), (root, 644));
+        host.receive(stale.token, Err(anyhow::anyhow!("late B")), &bridge);
+        let s = host.studio.as_ref().unwrap();
+        let active = s.active_frame().unwrap();
+        assert_eq!(
+            (active.sesno(), active.tree.total, active.tree.previous),
+            (644, 2585, Some(643))
+        );
+        assert!(s.inline.change_index.is_empty() && s.detail_error.is_none());
+        host.action(Action::Select(Side::B, root), &bridge);
+        let s = host.studio.as_ref().unwrap();
+        let active = s.active_frame().unwrap();
+        assert_eq!(
+            (active.sesno(), active.tree.total, active.tree.previous),
+            (645, 2575, Some(644))
+        );
+        assert_eq!(s.inline.change_index.get(&root).unwrap(), "metadata");
+    }
+
+    #[test]
+    fn time_navigation_and_row_click_clear_the_same_comparison() {
+        let root = Id::parse("24384_46").unwrap();
+        for by_time in [false, true] {
+            let (mut host, bridge, rx) = setup();
+            let mut s = Studio::default();
+            s.timeline = Some(Arc::new(timeline(root)));
+            s.pos.a = Some(221);
+            s.pos.b = Some(222);
+            s.pos.cursor = Some(222);
+            s.view.split = true;
+            s.summary = Some(serde_json::from_value(serde_json::json!({
+                "dbnum":8000, "refno":"24384_46","a":221,"b":222,"scope":"subtree",
+                "groups":[],"needs_confirm":false,"units":{"total":1,"changed":0,"complete":true}
+            })).unwrap());
+            s.set_scene(Arc::new(Scene::new(
+                2,
+                Some(frame_with_save(root, 221, 2)),
+                frame_with_save(root, 222, 3),
+            )));
+            host.studio = Some(s);
+            if by_time {
+                host.action(Action::Resolve("2026-08-01T00:00:00Z".into()), &bridge);
+                let time = request(&rx);
+                host.receive(time.token, Ok(Box::new(Reply::Time(15))), &bridge);
+            } else {
+                host.action(Action::Seek(15), &bridge);
+            }
+            let frame = request(&rx);
+            assert!(matches!(frame.query, Query::Frame(Load { sesno: 15, .. })));
+            let s = host.studio.as_ref().unwrap();
+            assert_eq!(s.pair(), Some((221, 222)));
+            assert!(s.pos.replay && s.summary.is_none());
+            host.receive(frame.token, Err(anyhow::anyhow!("retry")), &bridge);
+            let s = host.studio.as_ref().unwrap();
+            assert_eq!(s.pos.cursor, Some(222));
+            assert_eq!(s.scene.as_ref().unwrap().id, 2);
+            host.action(Action::Retry, &bridge);
+            assert!(matches!(
+                request(&rx).query,
+                Query::Frame(Load { sesno: 15, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn subtree_from_only_self_keeps_the_same_save() {
+        let (mut host, bridge, rx) = setup();
+        let root = Id::parse("24384_46").unwrap();
+        let mut s = Studio::default();
+        s.pos.root = root.to_string();
+        s.pos.scope = Some(Scope::Own);
+        s.pos.replay = true;
+        s.pos.cursor = Some(221);
+        s.timeline = Some(Arc::new(timeline(root)));
+        s.set_scene(Arc::new(Scene::new(1, None, frame_with_save(root, 221, 1))));
+        host.studio = Some(s);
+        host.action(
+            Action::Open(root.to_string(), Some(Scope::Subtree), true),
+            &bridge,
+        );
+        let job = request(&rx);
+        assert!(matches!(
+            job.query,
+            Query::Timeline(_, Some(8000), Some(Scope::Subtree))
+        ));
+        host.receive(
+            job.token,
+            Ok(Box::new(Reply::Timeline(timeline(root)))),
+            &bridge,
+        );
+        assert!(matches!(
+            request(&rx).query,
+            Query::Frame(Load { sesno: 221, .. })
+        ));
     }
 
     #[test]
