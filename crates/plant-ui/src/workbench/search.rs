@@ -196,6 +196,7 @@ pub fn search_box(
     );
     let response = field.add(
         TextEdit::singleline(&mut state.input)
+            .align(egui::Align2::LEFT_CENTER)
             .id(id)
             // 框体由 `frame_and_text_rect` 自绘，这里只要一块透明的文字区。
             .frame(egui::Frame::NONE)
@@ -203,7 +204,7 @@ pub fn search_box(
             .desired_width(text_rect.width())
             .font(Font::meta(d))
             .text_color(t.text_primary)
-            .hint_text(RichText::new(hint).color(t.text_muted)),
+            .hint_text(RichText::new(hint).font(Font::meta(d)).color(t.text_muted)),
     );
     if response.changed() {
         state.cursor = 0;

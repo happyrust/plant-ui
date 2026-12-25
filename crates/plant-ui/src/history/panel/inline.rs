@@ -328,6 +328,8 @@ fn saves(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         let r = ui.add(
             egui::TextEdit::singleline(&mut s.pos.filter)
+                .align(egui::Align2::LEFT_CENTER)
+                .margin(egui::Margin::symmetric(7, 2))
                 .desired_width((ui.available_width() - 130.).max(60.))
                 .hint_text("保存号、用户、注释或构件"),
         );
@@ -611,7 +613,10 @@ fn changes(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
         .on_hover_text(format!("{stamp} UTC\n{comment}"));
     let filter = ui.add_sized(
         vec2(w, if compact { 22. } else { 26. }),
-        egui::TextEdit::singleline(&mut s.inline.change_filter).hint_text("搜索构件、参考号或属性"),
+        egui::TextEdit::singleline(&mut s.inline.change_filter)
+            .align(egui::Align2::LEFT_CENTER)
+            .margin(egui::Margin::symmetric(7, 2))
+            .hint_text("搜索构件、参考号或属性"),
     );
     s.inline.mark("changeFilter", filter.rect);
     let query = s.inline.change_filter.trim().to_lowercase();

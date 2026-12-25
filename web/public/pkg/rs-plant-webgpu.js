@@ -3252,7 +3252,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_000000000000000a: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUDevice")], shim_idx: 16182, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUDevice")], shim_idx: 16183, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_d8aeb934400013bc___convert__closures_____invoke___wasm_bindgen_d8aeb934400013bc___sys__JsNullable_wgpu_8ab44f83fc4d5c09___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6c1206e26a8948b0___result__Result_____wasm_bindgen_d8aeb934400013bc___JsError___true_);
             return ret;
         },
@@ -3302,12 +3302,12 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000014: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("any")], shim_idx: 16182, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("any")], shim_idx: 16183, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_d8aeb934400013bc___convert__closures_____invoke___wasm_bindgen_d8aeb934400013bc___sys__JsNullable_wgpu_8ab44f83fc4d5c09___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6c1206e26a8948b0___result__Result_____wasm_bindgen_d8aeb934400013bc___JsError___true__25);
             return ret;
         },
         __wbindgen_generic_0000000000000015: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("undefined")], shim_idx: 16182, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("undefined")], shim_idx: 16183, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_d8aeb934400013bc___convert__closures_____invoke___wasm_bindgen_d8aeb934400013bc___sys__JsNullable_wgpu_8ab44f83fc4d5c09___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6c1206e26a8948b0___result__Result_____wasm_bindgen_d8aeb934400013bc___JsError___true__26);
             return ret;
         },

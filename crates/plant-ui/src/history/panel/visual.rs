@@ -49,15 +49,68 @@ pub(super) fn text(
             ink,
         );
 }
-pub(super) fn icon(ui: &Ui, rect: Rect, glyph: &str, d: Density, ink: Color32) {
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        glyph,
-        Font::icon(d, 16.),
-        ink,
-    );
+// 字体的行框包含基线留白。对齐可见字形，避免图标在方形按钮中偏向一侧。
+fn centered_origin(rect: Rect, ink: Rect) -> egui::Pos2 {
+    rect.center() - ink.center().to_vec2()
 }
+
+fn centered_galley(ui: &Ui, rect: Rect, galley: std::sync::Arc<egui::Galley>, ink: Color32) {
+    let bounds = galley.mesh_bounds;
+    if bounds.is_positive() && rect.is_positive() {
+        ui.painter()
+            .with_clip_rect(ui.clip_rect().intersect(rect))
+            .galley(centered_origin(rect, bounds), galley, ink);
+    }
+}
+
+pub(super) fn icon_sized(ui: &Ui, rect: Rect, glyph: &str, d: Density, size: f32, ink: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(glyph.to_owned(), Font::icon(d, size), ink);
+    centered_galley(ui, rect, galley, ink);
+}
+
+pub(super) fn icon(ui: &Ui, rect: Rect, glyph: &str, d: Density, ink: Color32) {
+    icon_sized(ui, rect, glyph, d, 16., ink);
+}
+
+fn caption_slots(rect: Rect, glyph: f32, gap: f32, caption: f32) -> (Rect, Rect) {
+    let left = (rect.width() - glyph - gap - caption) * 0.5;
+    (
+        slot(rect, left, 0., glyph, rect.height()),
+        slot(rect, left + glyph + gap, 0., caption, rect.height()),
+    )
+}
+
+pub(super) fn icon_caption(
+    ui: &Ui,
+    rect: Rect,
+    glyph: &str,
+    label: &str,
+    d: Density,
+    ink: Color32,
+) {
+    let symbol = ui
+        .painter()
+        .layout_no_wrap(glyph.to_owned(), Font::icon(d, 16.), ink);
+    let gap = d.px(6.);
+    let glyph_width = symbol.mesh_bounds.width().max(0.);
+    let max_width = rect.width() - glyph_width - gap - 6.;
+    if max_width < d.px(12.) || label.is_empty() {
+        centered_galley(ui, rect, symbol, ink);
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), Font::strong(d), ink);
+    job.wrap.max_rows = 1;
+    job.wrap.max_width = max_width;
+    job.wrap.break_anywhere = true;
+    let caption = ui.painter().layout_job(job);
+    let (a, b) = caption_slots(rect, glyph_width, gap, caption.mesh_bounds.width().max(0.));
+    // 留出像素取整余量，裁剪仍限制在原按钮范围内。
+    centered_galley(ui, a.expand(1.).intersect(rect), symbol, ink);
+    centered_galley(ui, b.expand(1.).intersect(rect), caption, ink);
+}
+
 pub(super) fn rule(ui: &Ui, rect: Rect, t: Tokens) {
     ui.painter().hline(
         rect.x_range(),
@@ -92,15 +145,7 @@ pub(super) fn tool(
     }
     let ink = if active { t.accent } else { t.text_secondary };
     if r.width() >= 77. {
-        icon(ui, slot(r, 4., 0., 22., r.height()), glyph, d, ink);
-        text(
-            ui,
-            slot(r, 27., 0., r.width() - 29., r.height()),
-            Align2::CENTER_CENTER,
-            title,
-            Font::strong(d),
-            ink,
-        );
+        icon_caption(ui, r, glyph, title, d, ink);
     } else {
         icon(ui, r, glyph, d, ink);
     }
@@ -183,21 +228,7 @@ pub(crate) fn ribbon(ui: &mut Ui, r: Rect, s: &mut Studio) -> Vec<Action> {
         Stroke::new(1., t.border),
         StrokeKind::Inside,
     );
-    icon(
-        ui,
-        slot(exit, 6., 0., 22., 32.),
-        ph::DOOR_OPEN,
-        d,
-        t.text_secondary,
-    );
-    text(
-        ui,
-        slot(exit, 30., 0., 79., 32.),
-        Align2::CENTER_CENTER,
-        "退出回放",
-        Font::strong(d),
-        t.text_primary,
-    );
+    icon_caption(ui, exit, ph::DOOR_OPEN, "退出回放", d, t.text_primary);
     if close.clicked() {
         actions.push(Action::Close);
     }
@@ -205,19 +236,12 @@ pub(crate) fn ribbon(ui: &mut Ui, r: Rect, s: &mut Studio) -> Vec<Action> {
     if r.width() >= 930. {
         let lock = Rect::from_min_size(pos2(right - 188., exit.top()), vec2(188., 32.));
         ui.painter().rect_filled(lock, 5., t.bg_header);
-        icon(
+        icon_caption(
             ui,
-            slot(lock, 8., 0., 22., 32.),
+            lock,
             ph::LOCK_SIMPLE,
-            d,
-            t.text_secondary,
-        );
-        text(
-            ui,
-            slot(lock, 34., 0., 144., 32.),
-            Align2::LEFT_CENTER,
             "历史回放期间只读",
-            Font::label(d),
+            d,
             t.text_secondary,
         );
         right = lock.left() - 10.;
@@ -262,11 +286,12 @@ pub(crate) fn ribbon(ui: &mut Ui, r: Rect, s: &mut Studio) -> Vec<Action> {
         } else {
             t.text_muted
         };
-        ui.painter().text(
-            pos2(rect.center().x, rect.top() + 14.),
-            Align2::CENTER_CENTER,
+        icon_sized(
+            ui,
+            slot(rect, 0., 0., w, rect.height() - 24.),
             glyph,
-            Font::icon(d, 19.),
+            d,
+            19.,
             ink,
         );
         text(
@@ -389,5 +414,35 @@ pub(crate) fn footer(ui: &Ui, r: Rect, s: &Studio, online: bool) {
             Font::meta(d),
             t.text_secondary,
         );
+    }
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::*;
+
+    #[test]
+    fn glyph_bearings_do_not_shift_the_button_content() {
+        let button = Rect::from_min_size(pos2(60.5, 111.), vec2(36., 36.));
+        for offset in [vec2(0., 0.), vec2(-2., 4.5), vec2(3., -1.)] {
+            let mesh = Rect::from_min_size(offset.to_pos2(), vec2(13., 17.));
+            let placed = mesh.translate(centered_origin(button, mesh).to_vec2());
+            assert_eq!(placed.center(), button.center());
+        }
+    }
+
+    #[test]
+    fn short_and_long_button_captions_keep_equal_outer_padding() {
+        for (width, caption) in [(84., 48.), (116., 54.), (163., 64.), (164.5, 51.)] {
+            let button = Rect::from_min_size(pos2(31., 13.), vec2(width, 32.));
+            let (symbol, label) = caption_slots(button, 14., 6., caption);
+            assert_eq!(label.left() - symbol.right(), 6.);
+            assert_eq!(
+                symbol.left() - button.left(),
+                button.right() - label.right()
+            );
+            assert_eq!(symbol.center().y, label.center().y);
+            assert!(button.contains_rect(symbol.union(label)));
+        }
     }
 }

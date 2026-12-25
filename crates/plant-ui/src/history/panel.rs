@@ -43,6 +43,7 @@ fn label(kind: &str) -> &str {
 fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> bool {
     let r = ui.add(
         egui::TextEdit::singleline(text)
+            .align(egui::Align2::LEFT_CENTER)
             .desired_width(width)
             .hint_text(hint),
     );
@@ -65,6 +66,7 @@ pub fn version_menu(
     } else {
         let edit = ui.add(
             egui::TextEdit::singleline(&mut input)
+                .align(egui::Align2::LEFT_CENTER)
                 .desired_width(194.)
                 .hint_text("输入参考号，如 24384_22399"),
         );
@@ -195,18 +197,20 @@ fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
     }
     ui.add_space(10.);
     ui.horizontal(|ui| {
-        let w = (ui.available_width() - 42.).max(58.);
+        let w = (ui.available_width() - 32. - ui.spacing().item_spacing.x).max(58.);
         let edit = ui.add_sized(
             vec2(w, 30.),
-            egui::TextEdit::singleline(&mut s.tree_input).hint_text("名称、类型或参考号"),
+            egui::TextEdit::singleline(&mut s.tree_input)
+                .align(egui::Align2::LEFT_CENTER)
+                .margin(egui::Margin::symmetric(7, 2))
+                .hint_text("名称、类型或参考号"),
         );
         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if enter
-            || ui
-                .button(ph::MAGNIFYING_GLASS)
-                .on_hover_text("搜索历史树")
-                .clicked()
-        {
+        let search = ui
+            .add_sized(vec2(32., 30.), egui::Button::new(""))
+            .on_hover_text("搜索历史树");
+        visual::icon(ui, search.rect, ph::MAGNIFYING_GLASS, d, t.text_secondary);
+        if enter || search.clicked() {
             out.push(Action::SearchTree(s.tree_input.clone()));
         }
     });
@@ -578,6 +582,7 @@ fn pins(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
             if ui
                 .add(
                     egui::TextEdit::singleline(input)
+                        .align(egui::Align2::CENTER_CENTER)
                         .desired_width(52.)
                         .hint_text("会话号"),
                 )
