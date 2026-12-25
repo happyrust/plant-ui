@@ -51,19 +51,19 @@ fn button(
     let t = super::visual::theme(ui);
     let primary = key == "play";
     let size = if primary { 30. } else { 25. };
-    let icon = RichText::new(icon)
-        .font(Font::icon(d, if primary { 18. } else { 16. }))
-        .color(if primary {
-            t.accent_ink
-        } else if active {
-            t.accent
-        } else {
-            t.text_primary
-        });
+    let ink = if !enabled {
+        t.text_muted
+    } else if primary {
+        t.accent_ink
+    } else if active {
+        t.accent
+    } else {
+        t.text_primary
+    };
     let r = ui
         .add_enabled(
             enabled,
-            egui::Button::new(icon)
+            egui::Button::new("")
                 .min_size(vec2(size, size))
                 .corner_radius(if primary { 15. } else { 4. })
                 .fill(if primary {
@@ -76,6 +76,7 @@ fn button(
                 .stroke(Stroke::NONE),
         )
         .on_hover_text(hint);
+    super::visual::icon_sized(ui, r.rect, icon, d, if primary { 18. } else { 16. }, ink);
     s.inline.mark(key, r.rect);
     r.clicked()
 }
@@ -416,19 +417,12 @@ fn transport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool) {
         24.,
     );
     ui.painter().rect_filled(status, 5., t.accent_bg);
-    icon(
+    icon_caption(
         ui,
-        slot(status, 3., 0., 18., 24.),
+        status,
         ph::CLOCK_COUNTER_CLOCKWISE,
-        d,
-        t.accent,
-    );
-    text(
-        ui,
-        slot(status, 22., 0., status.width() - 23., 24.),
-        Align2::LEFT_CENTER,
         badge(s),
-        Font::strong(d),
+        d,
         t.accent,
     );
     let mut x = status.width() + 11.;
@@ -558,13 +552,7 @@ fn transport(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool) {
         } else {
             t.text_muted
         };
-        ui.painter().text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            glyph,
-            Font::icon(d, if primary { 20. } else { 17. }),
-            ink,
-        );
+        icon_sized(ui, r, glyph, d, if primary { 20. } else { 17. }, ink);
         if response.clicked()
             && let Some(action) = action
         {

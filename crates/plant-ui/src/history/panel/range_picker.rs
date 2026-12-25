@@ -187,6 +187,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
             let edit = sub.add_sized(
                 r.size(),
                 egui::TextEdit::singleline(value)
+                    .align(egui::Align2::CENTER_CENTER)
                     .desired_width((fw - 12.).max(50.))
                     .hint_text("YYYY-MM-DD"),
             );
