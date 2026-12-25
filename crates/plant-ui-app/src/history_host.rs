@@ -59,6 +59,7 @@ pub struct History {
     initial: Option<Position>,
     serial: u64,
     client: Option<Client>,
+    archive_client: Option<Client>,
     pending: HashMap<Lane, Pending>,
     retry: Option<Query>,
     approval: Option<Load>,
@@ -78,7 +79,7 @@ pub struct History {
 
     reset_environment: bool,
 }
-fn parse_position(search: &str) -> Option<Position> {
+pub(crate) fn parse_position(search: &str) -> Option<Position> {
     let fields: HashMap<_, _> =
         url::form_urlencoded::parse(search.trim_start_matches('?').as_bytes())
             .into_owned()
@@ -134,9 +135,18 @@ fn parse_position(search: &str) -> Option<Position> {
         ..Default::default()
     })
 }
+#[cfg(test)]
 fn share(pos: &Position, compare: bool) -> String {
+    share_link(pos, compare, None)
+}
+fn share_link(pos: &Position, compare: bool, archive: Option<&crate::history_api::ArchivePin>) -> String {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     query.append_pair("unit_refno", &pos.root);
+    if let Some(pin) = archive {
+        query.append_pair("history_source","archive")
+            .append_pair("generation",&pin.generation)
+            .append_pair("dbnum",&pin.dbnum.to_string());
+    }
     if let Some(scope) = pos.scope {
         query.append_pair("scope", scope.as_str());
     }
@@ -191,6 +201,13 @@ impl History {
         if active && let Some(pos) = self.initial.take() {
             self.open(pos, None, bridge)
         }
+    }
+    pub fn open_archive(&mut self, client: Client, pos: Position, bridge: &Bridge) {
+        let db = client.archive.as_ref().map(|p| p.dbnum);
+        self.close();
+        self.initial = None;
+        self.archive_client = Some(client);
+        self.open(pos,db,bridge);
     }
     pub fn launch(&mut self, root: Id, db: Option<u32>, replay: bool, bridge: &Bridge) {
         self.stack.clear();
@@ -247,6 +264,7 @@ impl History {
         clear_status();
         self.cancel_all();
         self.studio = None;
+        self.archive_client = None;
         self.stack.clear();
         self.returning = None;
         self.initial_cursor = None;
@@ -300,7 +318,7 @@ impl History {
     }
     fn send(&mut self, lane: Lane, query: Query, bridge: &Bridge) {
         self.cancel(lane);
-        let Some(client) = self.client.clone() else {
+        let Some(client) = self.archive_client.as_ref().or(self.client.as_ref()).cloned() else {
             self.fail("版本功能仅支持已连接的服务供数工程".into());
             return;
         };
@@ -484,6 +502,10 @@ impl History {
     }
     fn prefetch(&mut self, bridge: &Bridge) {
         let Some(s) = &self.studio else { return };
+        if self.archive_client.as_ref().and_then(|c| c.archive.as_ref()).is_some_and(|pin| pin.on_demand)
+            && !s.playback.playing() {
+            return;
+        }
         if s.scene.as_ref().is_none_or(|s| s.a.is_some()) || s.playback.loading() || !s.pos.replay {
             return;
         }
@@ -723,12 +745,22 @@ impl History {
                     return;
                 }
                 s.tab = Tab::Model;
+                // A direct comparison only needs the changed units. Retain the
+                // existing confirmation flow for large or uncertain summaries.
+                let render = self.archive_client.as_ref().and_then(|c| c.archive.as_ref())
+                    .is_some_and(|pin| pin.on_demand)
+                    .then(|| summary.changed_units())
+                    .filter(|units| !units.is_empty());
                 s.summary = Some(summary);
                 s.notice.clear();
                 s.scene = None;
                 s.pos.cursor = None;
                 s.view = View::default();
                 s.tree_rows.clear();
+                if let Some(units) = render {
+                    self.action(Action::Render(units), bridge);
+                    return;
+                }
                 if let Some(t) = &s.timeline {
                     let id = t.root;
                     self.inspect(id, bridge);
@@ -1300,11 +1332,12 @@ impl History {
                 }
             }
             Action::Share => {
-                s.link = share(
+                s.link = share_link(
                     &s.pos,
                     !s.presentation.enabled
                         && (s.scene.as_ref().is_some_and(|sc| sc.a.is_some())
                             || s.pos.cursor.is_none()),
+                    self.archive_client.as_ref().and_then(|c| c.archive.as_ref()),
                 )
             }
             Action::RefreshEnvironment => self.reset_environment = true,
@@ -1625,6 +1658,7 @@ mod tests {
         let mut host = History::default();
         host.connected(
             Client {
+                archive: None,
                 base: "http://127.0.0.1".into(),
                 project: "site".into(),
                 mdb: "/ALL".into(),
@@ -1777,6 +1811,7 @@ mod tests {
         let (b, rx) = bridge();
         host.connected(
             Client {
+                archive: None,
                 base,
                 project: "AvevaMarineSample".into(),
                 mdb: "/ALL".into(),
@@ -1985,6 +2020,55 @@ mod tests {
             panic!()
         };
         assert!(l.approved && Arc::ptr_eq(&l.prepared.unwrap(), &m));
+    }
+
+    #[test]
+    fn on_demand_comparison_requests_only_changed_units_after_summary() {
+        let (mut h, bridge, rx) = setup();
+        let root = Id::parse("24384_46").unwrap();
+        let id = Id::parse("24384_2506").unwrap();
+        let mut client = h.client.clone().unwrap();
+        client.archive = Some(crate::history_api::ArchivePin {
+            on_demand: true,
+            dbnum: 8000,
+            generation: "demand-test".into(),
+            revision: "rev".into(),
+        });
+        let pos = parse_position("unit_refno=24384_46&scope=subtree&compare_autorun=1&compare_a=221&compare_b=222").unwrap();
+        h.open_archive(client, pos, &bridge);
+        let job = request(&rx);
+        h.receive(job.token, Ok(Box::new(Reply::Timeline(timeline(root)))), &bridge);
+        let summary = request(&rx);
+        assert!(matches!(summary.query, Query::Summary(_, 221, 222)));
+        assert!(rx.try_recv().is_err());
+        let delta = serde_json::from_value(serde_json::json!({
+            "dbnum":8000,"refno":"24384/46","scope":"subtree","a":221,"b":222,
+            "needs_confirm":false,"units":{"changed":1,"total":110,"complete":true},
+            "groups":[{"unit_root":"24384/2506","geometry_changed":true,"rows":[],
+                "rows_truncated":0,"counts":{"modified":10}},
+                {"unit_root":"24384/2507","geometry_changed":false,"rows":[],
+                "rows_truncated":0,"counts":{}}]
+        })).unwrap();
+        h.receive(summary.token, Ok(Box::new(Reply::Summary(delta))), &bridge);
+        let Query::Frame(load) = request(&rx).query else { panic!("expected comparison A") };
+        assert_eq!(load.sesno, 221);
+        assert_eq!(load.selected, Some(vec![id]));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn archive_links_retain_the_selected_generation_and_never_include_service_details() {
+        let p = parse_position("unit_refno=24384_22399&scope=subtree&cursor=727&playback=1").unwrap();
+        let pin = crate::history_api::ArchivePin {
+            on_demand: false,
+            dbnum: 8000, generation: "previous/branch +1".into(), revision: "internal".into()
+        };
+        let saved = share_link(&p,false,Some(&pin));
+        assert!(saved.contains("history_source=archive"));
+        assert!(saved.contains("generation=previous%2Fbranch+%2B1"));
+        assert!(saved.contains("dbnum=8000"));
+        assert!(!saved.contains("internal"));
+        assert!(!share_link(&p,false,None).contains("archive"));
     }
 
     #[test]
@@ -2385,6 +2469,7 @@ mod tests {
         let (bridge, rx) = bridge();
         host.connected(
             Client {
+                archive: None,
                 base,
                 project: "AvevaMarineSample".into(),
                 mdb: "/ALL".into(),

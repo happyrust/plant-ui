@@ -20,6 +20,7 @@ mod focus_bounds;
 mod gallery;
 mod http;
 mod history_api;
+mod history_archive;
 mod history_host;
 mod load_timing;
 mod logs;
@@ -169,6 +170,21 @@ pub fn start(canvas: String, config_json: String) -> Result<(), wasm_bindgen::Js
         return Err(wasm_bindgen::JsValue::from_str(
             "canvas 必须是形如 #rs-plant 的 CSS id 选择器",
         ));
+    }
+    let offline = serde_json::from_str::<serde_json::Value>(&config_json)
+        .ok().is_some_and(|v| v["history_offline"] == true);
+    if offline || history_archive::requested(&location_search()) {
+        let origin = web_sys::window().unwrap().location().origin()?;
+        history_archive::set_offline();
+        model_update_api::set_base_url(origin.clone())
+            .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))?;
+        data_publish_api::set_base_url(origin)
+            .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))?;
+        aios_core::set_db_option(Default::default())
+            .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))?;
+        startup::record_config_source("只读历史归档");
+        run(&canvas, "/assets".into(), web_renderer::take_renderer()?);
+        return Ok(());
     }
     let config = startup::browser_runtime_config(&config_json)
         .map_err(|error| wasm_bindgen::JsValue::from_str(&format!("浏览器配置无效：{error:#}")))?;
@@ -1691,6 +1707,7 @@ impl SpoolingModel {
 
 struct App {
     history: history_host::History,
+    archive: history_archive::Browser,
     vm: WorkbenchVm,
     state: WorkbenchState,
     model_update: ModelUpdateVm,
@@ -2983,9 +3000,11 @@ impl App {
         let model_api_url = adopted.model_api_url.clone();
         let data_api_url = adopted.data_api_url.clone();
         // 浏览器端没人交底：那一侧没有库可连，只有服务供数。
-        let read_face = startup
-            .map(|startup| startup.read_face.kind)
-            .unwrap_or_default();
+        let read_face = if history_archive::offline() {
+            settings::ReadFaceKind::Service
+        } else {
+            startup.map(|startup| startup.read_face.kind).unwrap_or_default()
+        };
         let tree_source = startup
             .map(|startup| startup.tree_source.kind)
             .unwrap_or(adopted.tree_source);
@@ -3035,6 +3054,7 @@ impl App {
             },
             state: WorkbenchState::with_tools(tools),
             history: history_host::History::new(),
+            archive: history_archive::Browser::initial(),
             model_update: ModelUpdateVm::default(),
             model_update_state: ModelUpdateState::default(),
             rooms_overview: RoomBrowserVm::default(),
@@ -3170,6 +3190,10 @@ impl App {
             sent_viewport_grid: None,
             sent_look: None,
         };
+        if app.archive.standalone {
+            app.archive.load(&app.bridge, &app.model_api_url);
+            return app;
+        }
         app.reopen_queue_feed(&ctx);
         for w in font_warnings {
             app.logs.warn(&mut app.vm.logs, w);
@@ -3235,6 +3259,9 @@ impl App {
             .or_else(|| self.bridge.evt.try_recv().ok())
         {
             match evt {
+                data::Evt::HistoryCatalog(token, result) => self.archive.receive(
+                    token, result, &self.model_api_url, &mut self.vm, &mut self.history, &self.bridge,
+                ),
                 data::Evt::History(token, result) => self.history.receive(token, result, &self.bridge),
                 data::Evt::SceneTile(epoch, target, tile) => {
                     if epoch == self.model_scope_epoch
@@ -3259,6 +3286,7 @@ impl App {
                 }
                 data::Evt::Ready(Ok(info)) => {
                     self.history.connected(history_api::Client {
+                        archive: None,
                         base: self.model_api_url.clone(),
                         project: info.project.clone(),
                         mdb: info.mdb.clone(),
@@ -6418,6 +6446,7 @@ impl App {
                 Cmd::SetTubeTruncation(on) => self.set_tube_truncation(on),
                 Cmd::SetRoomViewOnlyRoom(on) => self.set_room_view_only_room(on),
                 Cmd::SetViewportStats(on) => self.set_viewport_stats(on),
+                Cmd::OpenHistoryArchive => self.archive.load(&self.bridge, &self.model_api_url),
                 Cmd::PlayHistory(refno) => {
                     if self.read_face == settings::ReadFaceKind::Service {
                         self.history.start_movie(plant_ui::history::Id(refno.0), self.tree.dbnum_of(refno), &self.bridge);
@@ -13957,6 +13986,16 @@ impl App {
             self.finish_camera_move();
         }
         self.pump_events(ui.ctx());
+        if self.archive.open {
+            if self.history.studio.is_none() {
+                self.archive.show(ui, &self.bridge, &self.model_api_url, &mut self.history);
+                return;
+            }
+            if self.archive.banner(ui) {
+                self.history.close();
+                return;
+            }
+        }
         self.history.tick(ui, &self.bridge);
         if let Some(studio) = self.history.studio.as_mut() {
             let actions = workbench::show_history(

@@ -15,8 +15,17 @@ use std::{
 use web_time::Instant;
 
 pub const HISTORY_MAX: usize = 200_000;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivePin {
+    pub on_demand: bool,
+    pub dbnum: u32,
+    pub generation: String,
+    pub revision: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Client {
+    pub archive: Option<ArchivePin>,
     pub base: String,
     pub project: String,
     pub mdb: String,
@@ -330,7 +339,7 @@ fn ms(start: Instant) -> u64 {
     start.elapsed().as_millis() as u64
 }
 impl Client {
-    async fn response(&self, path: &str, etag: Option<&str>) -> Result<ehttp::Response> {
+    fn request_url(&self, path: &str) -> String {
         let mut url = format!("{}/api/v1/{path}", self.base.trim_end_matches('/'));
         for (key, value) in [
             ("project", &self.project),
@@ -342,6 +351,17 @@ impl Client {
                 url.push_str(&format!("{key}={}", urlencode(value)))
             }
         }
+        if let Some(pin) = &self.archive {
+            let separator = if url.contains('?') { '&' } else { '?' };
+            url.push_str(&format!(
+                "{separator}history_source=archive&generation={}&archive_dbnum={}&archive_revision={}",
+                urlencode(&pin.generation), pin.dbnum, urlencode(&pin.revision)
+            ));
+        }
+        url
+    }
+    async fn response(&self, path: &str, etag: Option<&str>) -> Result<ehttp::Response> {
+        let url = self.request_url(path);
         for attempt in 0..=3 {
             let mut req = ehttp::Request::get(&url);
             req.timeout = Some(Duration::from_secs(120));
@@ -362,6 +382,8 @@ impl Client {
                 .and_then(|v| v.as_str())
                 .unwrap_or("读取历史数据失败");
             match code {
+                "SOURCE_CHANGED" if self.archive.as_ref().is_some_and(|pin|pin.on_demand) => bail!("工程源已变化，请刷新历史目录后重新打开"),
+                "SOURCE_CHANGED" if self.archive.is_some() => bail!("归档已更新，请切换归档并刷新目录后重试"),
                 "SOURCE_CHANGED" => bail!("项目历史已更新，请重新查询（SOURCE_CHANGED）"),
                 "HISTORY_INCOMPLETE" => bail!("历史数据不完整，{message}"),
                 "HISTORY_BUSY" if attempt < 3 => {
@@ -394,6 +416,9 @@ impl Client {
     async fn dbnum(&self, id: Id, known: Option<u32>) -> Result<u32> {
         if let Some(db) = known.filter(|n| *n != 0) {
             return Ok(db);
+        }
+        if let Some(pin) = &self.archive {
+            return Ok(pin.dbnum);
         }
         #[derive(Deserialize)]
         struct Report {
@@ -579,7 +604,8 @@ impl Client {
         let mut revision = load
             .revision
             .clone()
-            .or_else(|| load.base.as_ref().map(|v| v.manifest.pin.revision.clone()));
+            .or_else(|| load.base.as_ref().map(|v| v.manifest.pin.revision.clone()))
+            .or_else(|| self.archive.as_ref().map(|p| p.revision.clone()));
         let mut units = Vec::new();
         let mut seen = HashSet::new();
         let mut expected = None;
@@ -1056,6 +1082,7 @@ mod tests {
         let base = std::env::var("PLANT_HISTORY_TEST_URL").unwrap();
         assert!(base.starts_with("http://127.0.0.1:"));
         let api = Client {
+            archive: None,
             base,
             project: "AvevaMarineSample".into(),
             mdb: "/ALL".into(),
@@ -1216,6 +1243,7 @@ mod tests {
         let base = std::env::var("PLANT_HISTORY_TEST_URL").unwrap();
         assert!(base.starts_with("http://127.0.0.1:"));
         let api = Client {
+            archive: None,
             base,
             project: "AvevaMarineSample".into(),
             mdb: "/ALL".into(),
@@ -1278,6 +1306,7 @@ mod tests {
         let base = std::env::var("PLANT_HISTORY_TEST_URL").expect("PLANT_HISTORY_TEST_URL");
         assert!(base.starts_with("http://127.0.0.1:"));
         let api = Client {
+            archive: None,
             base,
             project: "AvevaMarineSample".into(),
             mdb: "/ALL".into(),
@@ -1329,5 +1358,41 @@ mod tests {
             let summary=api.run(Query::Summary(Target{db:8000,root:Id::parse("24384_22401").unwrap(),scope:Scope::Subtree},221,222)).await.unwrap();
             assert!(matches!(summary,Reply::Summary(r) if r.changed_units().len()>=2));
         });
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    #[test]
+    fn unpinned_live_requests_remain_unchanged_and_archive_queries_carry_their_generation() {
+        let mut c = Client {
+            base: "/local".into(),
+            project: "AMS".into(),
+            mdb: "/ALL".into(),
+            namespace: "1516".into(),
+            archive: None,
+        };
+        assert!(!c.request_url("node/versions?dbnum=8000").contains("generation="));
+        c.archive = Some(ArchivePin {
+            on_demand: false,
+            generation: "old+1&other".into(),
+            dbnum: 8000,
+            revision: "view 3".into(),
+        });
+        for endpoint in [
+            "node/versions", "node/versions/resolve", "node/history-tree", "node/history-manifest",
+            "element/attribute-history", "element/attributes-at", "element/attribute-diff",
+            "node/diff-summary", "model/history/geometry",
+        ] {
+            let url=c.request_url(&format!("{endpoint}?dbnum=7998&sesno=127"));
+            let q = url::form_urlencoded::parse(url.split_once('?').unwrap().1.as_bytes()).collect::<BTreeMap<_,_>>();
+            assert_eq!(q["archive_dbnum"],"8000");
+            assert_eq!(q["archive_revision"],"view 3");
+            assert_eq!(q["dbnum"],"7998");
+            assert_eq!(q["generation"],"old+1&other");
+            assert_eq!(q["history_source"],"archive");
+            assert_eq!(q["mdb"],"/ALL");
+        }
     }
 }

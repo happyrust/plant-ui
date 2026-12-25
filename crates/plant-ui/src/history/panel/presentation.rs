@@ -1186,7 +1186,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
         use super::visual::*;
         let r = ui.available_rect_before_wrap();
         let tree = slot(r, 0., 0., 26., r.height());
-        if tool(ui, s, tree, "tree", ph::TREE_STRUCTURE, "模型树", false) {
+        if tool(ui, s, tree, "tree", ph::TREE_STRUCTURE, HISTORY_TREE_TITLE, false) {
             super::inline::toggle(s, narrow, Side::A);
         }
         let mut x = 28.;

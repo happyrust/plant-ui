@@ -131,9 +131,23 @@ fn pane(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, side: Side, narrow: 
     );
     text(
         ui,
-        slot(header, 25., 0., 85., 40.),
+        slot(
+            header,
+            25.,
+            0.,
+            if left {
+                header.width() - if s.can_back { 84. } else { 54. }
+            } else {
+                85.
+            },
+            40.,
+        ),
         Align2::LEFT_CENTER,
-        if left { "模型树" } else { "版本历史" },
+        if left {
+            HISTORY_TREE_TITLE
+        } else {
+            "版本历史"
+        },
         Font::title(d),
         t.text_primary,
     );
@@ -156,7 +170,7 @@ fn pane(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, side: Side, narrow: 
         if left { "closeTree" } else { "closePanel" },
         ph::X,
         if left {
-            "收起模型树"
+            "收起历史模型树"
         } else {
             "收起版本历史"
         },

@@ -603,6 +603,7 @@ pub struct ModelLineBatch {
 pub enum Cmd {
     OpenHistory(aios_core::RefU64, bool),
     PlayHistory(aios_core::RefU64),
+    OpenHistoryArchive,
     SelectElement(aios_core::RefU64),
     /// 导航历史：后退 / 前进 / 跳到某一条。
     ///

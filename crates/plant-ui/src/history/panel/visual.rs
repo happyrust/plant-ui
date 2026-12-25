@@ -233,7 +233,7 @@ pub(crate) fn ribbon(ui: &mut Ui, r: Rect, s: &mut Studio) -> Vec<Action> {
         ("projection", ph::CUBE, "投影", 64., 990.),
         ("highlight", ph::EYE, "高亮变化", 86., 640.),
         ("saves", ph::LIST, "保存记录", 84., 540.),
-        ("tree", ph::TREE_STRUCTURE, "模型树", 72., 0.),
+        ("tree", ph::TREE_STRUCTURE, HISTORY_TREE_TITLE, 90., 0.),
         ("history", ph::CLOCK_COUNTER_CLOCKWISE, "版本历史", 86., 0.),
         ("reset", ph::ARROW_COUNTER_CLOCKWISE, "复位", 78., 305.),
     ] {

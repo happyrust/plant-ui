@@ -320,11 +320,15 @@
           fetch("/assets/config/e3d.project.ron", { cache: "no-store", signal: startup.signal }),
           fetch("./config.json", { cache: "no-store", signal: startup.signal }),
         ]);
+        const current = currentResponse.ok ? await currentResponse.json() : {};
+        if (current.history_offline === true || current.history_on_demand === true ||
+            new URLSearchParams(window.location.search).get("history_source") === "archive") {
+          return { history_offline: true };
+        }
         if (legacyResponse.ok) {
           if (!currentResponse.ok && currentResponse.status !== 404) {
             throw new Error(`config.json: HTTP ${currentResponse.status}`);
           }
-          const current = currentResponse.ok ? await currentResponse.json() : {};
           // 后端访问地址只认 e3d.project.ron 的 api_host（db_host 在 WASM 侧同样取自 ron）；
           // config.json 的 URL 与 window.location.origin 一律不兜底——现场要改地址就改 ron。
           const ron = await legacyResponse.text();
@@ -348,7 +352,6 @@
         if (!currentResponse.ok) {
           throw new Error(`config.json: HTTP ${currentResponse.status}`);
         }
-        const current = await currentResponse.json();
         const configuredModelUrl = current.model_api_url?.trim();
         current.model_api_url =
           configuredModelUrl && configuredModelUrl !== "http://127.0.0.1:8022"
