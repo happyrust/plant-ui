@@ -171,6 +171,7 @@ async fn require_mirror_feature_uncached(feature: &str) -> anyhow::Result<()> {
 
 pub enum Req {
     History(Box<crate::history_api::Job>),
+    HistoryCatalog(u64, String),
     WritePreview(u64, crate::write_preview::Targets),
     Pair(u64, String, crate::site_access::PairAction),
     /// 树范围聚焦（`Cmd::FocusTreeScope`）要的子树包围盒。只查：范围内没有已生成的模型
@@ -590,6 +591,7 @@ impl From<&ReadyInfo> for Scope {
 
 pub enum Evt {
     History(u64, anyhow::Result<Box<crate::history_api::Reply>>),
+    HistoryCatalog(u64, anyhow::Result<crate::history_archive::Catalog>),
     WritePreview(u64, anyhow::Result<()>),
     Pair(u64, anyhow::Result<crate::site_access::PairReply>),
     SubtreeBounds {
@@ -1354,6 +1356,9 @@ async fn handle_read(
     mut task_ctx: bevy_wasm_tasks::TaskContext,
 ) {
     match req {
+        Req::HistoryCatalog(token,base) => {
+            let _ = evt_tx.send(Evt::HistoryCatalog(token,crate::history_archive::fetch(&base).await));
+        }
         Req::History(job) => {
             let crate::history_api::Job {token,client,query,cancel}=*job;
             if let Ok(reply)=futures::future::Abortable::new(face.history(&client,query),cancel).await {
@@ -2616,12 +2621,17 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
         let mut face = face;
         // sim 模式：整个数据线程改由进程内引擎供数——假身份直接 Ready，
         // 后续请求全部路由到剧本状态机，WS 同形明细由 pump 推送。
-        let mut sim_engine = crate::sim::Engine::from_env();
-        let started = match sim_engine.as_ref() {
-            Some(engine) => Ok(engine.ready_info()),
-            None => ready(&face).await,
+        let offline = crate::history_archive::offline();
+        let mut sim_engine = if offline { None } else { crate::sim::Engine::from_env() };
+        let (mut scope, mut index) = if offline {
+            (Scope::default(), SearchIndex::default())
+        } else {
+            let started = match sim_engine.as_ref() {
+                Some(engine) => Ok(engine.ready_info()),
+                None => ready(&face).await,
+            };
+            publish_connection(&face, started, &evt_tx, &ctx).await
         };
-        let (mut scope, mut index) = publish_connection(&face, started, &evt_tx, &ctx).await;
 
         // 在途的交互读。FuturesUnordered 让它们在同一个任务里**并发**推进：
         // 不需要按请求 spawn（wasm 上也没有 tokio::spawn 可用），一条慢查询
@@ -2629,6 +2639,9 @@ pub fn spawn(ctx: egui::Context, tasks: &bevy_wasm_tasks::Tasks<'_>, kind: ReadF
         let mut inflight: FuturesUnordered<InflightQuery> = FuturesUnordered::new();
         loop {
             while let Ok(req) = req_rx.try_recv() {
+                if offline && !matches!(&req, Req::HistoryCatalog(..) | Req::History(..)) {
+                    continue;
+                }
                 // 模型实例冷加载在大库上可达 88 秒，且 Replace / Scopes 之间有
                 // 先后语义，PC 与 Web 都送到专用串行任务；交互读走下面的并发道，
                 // 不与它同席。

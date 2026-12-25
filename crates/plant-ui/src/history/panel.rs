@@ -19,6 +19,8 @@ mod range_picker;
 use crate::{Cmd, settings::ReadFaceKind, vm::WorkbenchVm};
 use egui::{Align, Color32, Layout, RichText, ScrollArea, Sense, Stroke, Ui, vec2};
 
+const HISTORY_TREE_TITLE: &str = "历史模型树";
+
 const KINDS: [(&str, &str); 8] = [
     ("", "全部变更"),
     ("added", "新增"),
@@ -117,6 +119,15 @@ pub fn version_menu(
             ui.close();
         }
     }
+    if service {
+        ui.separator();
+        let archive = ui.add(egui::Button::new("打开历史归档").min_size(vec2(185., 28.)));
+        targets::mark(ui.ctx(), || "versions-archive".into(), archive.rect);
+        if archive.clicked() {
+            cmds.push(Cmd::OpenHistoryArchive);
+            ui.close();
+        }
+    }
 }
 
 pub fn entry(ui: &mut Ui, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
@@ -169,6 +180,19 @@ pub fn show(ui: &mut Ui, s: &mut Studio) -> Vec<Action> {
 fn short_time(stamp: Option<&str>) -> String {
     super::range::clock_text(stamp)
 }
+fn history_tree_labels(scene: Option<&Scene>, side: Side) -> (String, String) {
+    let Some(scene) = scene else {
+        return ("历史模型数 —".into(), String::new());
+    };
+    let frame = scene.frame(side);
+    let version = if scene.a.is_some() {
+        format!("{} · #{}", side.label(), frame.sesno())
+    } else {
+        format!("#{}", frame.sesno())
+    };
+    (format!("历史模型数 {}", frame.tree.total), version)
+}
+
 fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
     use crate::style::theme_tokens::Font;
     use egui::Align2;
@@ -176,25 +200,61 @@ fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
     use visual::*;
     let t = theme(ui);
     let d = density(s);
-    let tabs = row(ui, 36.);
+    let scene = s.scene.as_deref();
+    let (count, version) = history_tree_labels(scene, s.view.side);
+    let font = Font::strong(d);
+    let meta = Font::meta(d);
+    let count_width = ui
+        .painter()
+        .layout_no_wrap(count.clone(), font.clone(), t.accent)
+        .size()
+        .x
+        .ceil();
+    let version_width = ui
+        .painter()
+        .layout_no_wrap(version.clone(), meta.clone(), t.text_secondary)
+        .size()
+        .x
+        .ceil();
+    let stacked = count_width + version_width + 10. > ui.available_width();
+    let tabs = row(ui, if stacked { 50. } else { 36. });
     rule(ui, tabs, t);
-    let title = if s.view.split {
-        format!("模型   {}", s.view.side.label())
+    let (count_rect, version_rect) = if stacked {
+        (
+            slot(tabs, 0., 0., tabs.width(), 26.),
+            slot(tabs, 0., 25., tabs.width(), 23.),
+        )
     } else {
-        "模型".to_owned()
+        (
+            slot(tabs, 0., 0., count_width + 2., 36.),
+            slot(
+                tabs,
+                count_width + 8.,
+                0.,
+                tabs.width() - count_width - 8.,
+                36.,
+            ),
+        )
     };
-    section(ui, slot(tabs, 0., 0., 58., 36.), true, title, d);
-    if let Some(sc) = &s.scene {
-        let f = sc.frame(s.view.side);
-        text(
-            ui,
-            slot(tabs, 66., 0., tabs.width() - 66., 36.),
-            Align2::RIGHT_CENTER,
-            format!("#{}  ·  {} 项", f.sesno(), f.tree.total),
-            Font::meta(d),
-            t.text_secondary,
-        );
-    }
+    text(ui, count_rect, Align2::LEFT_CENTER, count, font, t.accent);
+    text(
+        ui,
+        version_rect,
+        if stacked {
+            Align2::LEFT_CENTER
+        } else {
+            Align2::RIGHT_CENTER
+        },
+        version,
+        meta,
+        t.text_secondary,
+    );
+    ui.interact(
+        count_rect,
+        ui.id().with("history-model-count"),
+        Sense::hover(),
+    )
+    .on_hover_text("所选保存点在当前范围内的历史模型树节点总数，包含未展开的节点。");
     ui.add_space(10.);
     ui.horizontal(|ui| {
         let w = (ui.available_width() - 32. - ui.spacing().item_spacing.x).max(58.);
@@ -208,7 +268,7 @@ fn tree(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let search = ui
             .add_sized(vec2(32., 30.), egui::Button::new(""))
-            .on_hover_text("搜索历史树");
+            .on_hover_text("搜索历史模型树");
         visual::icon(ui, search.rect, ph::MAGNIFYING_GLASS, d, t.text_secondary);
         if enter || search.clicked() {
             out.push(Action::SearchTree(s.tree_input.clone()));
@@ -525,7 +585,7 @@ fn compare_details(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                         });
                     }
                 } else if s.delta.is_none() {
-                    ui.label("在历史树或三维中选择构件查看对应会话的只读属性。");
+                    ui.label("在历史模型树或三维中选择构件查看对应会话的只读属性。");
                 }
             }
         });
@@ -611,4 +671,55 @@ fn pins(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
             out.push(Action::Resolve(s.time_input.trim().into()))
         }
     });
+}
+
+#[cfg(test)]
+mod history_tree_label_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn snapshot(sesno: u32, total: usize) -> Arc<Frame> {
+        Arc::new(Frame {
+            manifest: Arc::new(Manifest {
+                root: Id::parse("24384_46").unwrap(),
+                pin: Pin {
+                    dbnum: 8000,
+                    sesno,
+                    revision: "test".into(),
+                },
+                sources: Default::default(),
+                exists: true,
+                units: vec![],
+                threshold: 20,
+            }),
+            tree: Arc::new(Tree {
+                total,
+                partial: true,
+                ..Default::default()
+            }),
+            units: Default::default(),
+            scope: Scope::Subtree,
+            metrics: Default::default(),
+        })
+    }
+
+    #[test]
+    fn history_count_uses_the_selected_save_even_for_a_partial_tree() {
+        assert_eq!(history_tree_labels(None, Side::B).0, "历史模型数 —");
+        let b = snapshot(711, 3265);
+        let replay = Scene::new(1, None, b.clone());
+        assert_eq!(
+            history_tree_labels(Some(&replay), Side::B),
+            ("历史模型数 3265".into(), "#711".into())
+        );
+        let pair = Scene::new(2, Some(snapshot(709, 3264)), b);
+        assert_eq!(
+            history_tree_labels(Some(&pair), Side::A),
+            ("历史模型数 3264".into(), "A · #709".into())
+        );
+        assert_eq!(
+            history_tree_labels(Some(&pair), Side::B),
+            ("历史模型数 3265".into(), "B · #711".into())
+        );
+    }
 }
