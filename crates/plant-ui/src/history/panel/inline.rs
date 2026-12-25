@@ -117,10 +117,47 @@ fn pane(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, side: Side, narrow: 
     ui.set_clip_rect(ui.clip_rect().intersect(rect));
     let t = theme(ui);
     let d = density(s);
-    let header = row(ui, 40.);
+    let title = if left {
+        HISTORY_TREE_TITLE
+    } else {
+        "版本历史"
+    };
+    let version = s
+        .scene
+        .as_deref()
+        .filter(|_| left)
+        .map(|scene| history_tree_version(scene, s.view.side));
+    let available = ui.available_width() - if left && s.can_back { 59. } else { 29. };
+    let version_width = version.as_ref().map_or(0., |label| {
+        ui.painter()
+            .layout_no_wrap(label.clone(), Font::meta(d), t.text_secondary)
+            .size()
+            .x
+            .ceil()
+            + 2.
+    });
+    let wrap_version = version.is_some()
+        && ui
+            .painter()
+            .layout_no_wrap(title.to_owned(), Font::title(d), t.text_primary)
+            .size()
+            .x
+            .ceil()
+            + version_width
+            + 33.
+            > available;
+    let title_width = if !left {
+        80.
+    } else if wrap_version || version.is_none() {
+        available - 25.
+    } else {
+        available - version_width - 33.
+    };
+    let header = row(ui, if wrap_version { 60. } else { 40. });
+    let h = if wrap_version { 34. } else { 40. };
     icon(
         ui,
-        slot(header, 0., 0., 21., 40.),
+        slot(header, 0., 0., 21., h),
         if left {
             ph::TREE_STRUCTURE
         } else {
@@ -131,26 +168,26 @@ fn pane(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, side: Side, narrow: 
     );
     text(
         ui,
-        slot(
-            header,
-            25.,
-            0.,
-            if left {
-                header.width() - if s.can_back { 84. } else { 54. }
-            } else {
-                85.
-            },
-            40.,
-        ),
+        slot(header, 25., 0., title_width, h),
         Align2::LEFT_CENTER,
-        if left {
-            HISTORY_TREE_TITLE
-        } else {
-            "版本历史"
-        },
+        title,
         Font::title(d),
         t.text_primary,
     );
+    if let Some(version) = version {
+        let (rect, align) = if wrap_version {
+            (
+                slot(header, 25., 31., header.width() - 25., 23.),
+                Align2::LEFT_CENTER,
+            )
+        } else {
+            (
+                slot(header, available - version_width, 0., version_width, h),
+                Align2::RIGHT_CENTER,
+            )
+        };
+        text(ui, rect, align, version, Font::meta(d), t.text_secondary);
+    }
     if !left && header.width() > 240. {
         let chip = slot(header, 105., 8., 62., 24.);
         ui.painter().rect_filled(chip, 4., t.bg_header);
@@ -163,10 +200,11 @@ fn pane(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, side: Side, narrow: 
             t.text_secondary,
         );
     }
+    let action_y = (h - 26.) * 0.5;
     let close = tool(
         ui,
         s,
-        slot(header, header.width() - 25., 7., 25., 26.),
+        slot(header, header.width() - 25., action_y, 25., 26.),
         if left { "closeTree" } else { "closePanel" },
         ph::X,
         if left {
@@ -197,7 +235,7 @@ fn pane(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, side: Side, narrow: 
         && tool(
             ui,
             s,
-            slot(header, header.width() - 55., 7., 25., 26.),
+            slot(header, header.width() - 55., action_y, 25., 26.),
             "up",
             ph::ARROW_LEFT,
             "返回上级",
@@ -217,7 +255,7 @@ fn pane(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, side: Side, narrow: 
         let name = s
             .scene
             .as_ref()
-            .and_then(|v| v.b.tree.nodes.get(&history.root))
+            .and_then(|v| v.frame(s.view.side).tree.nodes.get(&history.root))
             .and_then(|n| n.name.as_deref())
             .filter(|n| !n.is_empty())
             .unwrap_or(&s.pos.root);

@@ -119,6 +119,7 @@ struct VersionPage {
 }
 #[derive(Deserialize)]
 struct ManifestPage {
+    scope: Option<String>,
     dbnum: u32,
     refno: Id,
     sesno: u32,
@@ -135,6 +136,7 @@ struct ManifestPage {
 }
 #[derive(Deserialize)]
 struct TreePage {
+    scope: Option<String>,
     dbnum: u32,
     refno: Id,
     sesno: u32,
@@ -286,6 +288,39 @@ fn check_sources(sources: &Sources) -> Result<()> {
     );
     Ok(())
 }
+fn scope_matches(received: Option<&str>, expected: Scope) -> Result<()> {
+    ensure!(
+        received.is_none_or(|value| value == expected.as_str()),
+        "历史响应的查看范围不一致"
+    );
+    Ok(())
+}
+
+// Older readers omit scope and return a subtree. Use only the pinned
+// root's unit, never the first descendant or a live-tree owner.
+fn own_tree(tree: &mut Tree, root: Id) {
+    tree.nodes.retain(|id, _| *id == root);
+    tree.children.clear();
+    if let Some(n) = tree.nodes.get_mut(&root) {
+        n.has_children = false;
+    }
+    tree.total = tree.nodes.len();
+    tree.partial = false;
+    tree.changes.retain(|c| c.refno == root);
+}
+
+fn own_units(manifest: &Manifest, tree: &Tree) -> Result<Vec<Member>> {
+    let Some(id) = tree.nodes.get(&manifest.root).and_then(|n| n.unit) else {
+        return Ok(Vec::new());
+    };
+    let unit = manifest
+        .units
+        .iter()
+        .find(|u| u.unit_refno == id)
+        .context("所选保存点缺少构件所属的交付单元")?;
+    Ok(vec![unit.clone()])
+}
+
 fn verify_page(
     page: &TreePage,
     manifest: &Manifest,
@@ -600,7 +635,11 @@ impl Client {
             );
             return Ok(m.clone());
         }
-        let base = load.base.as_ref().map(|v| v.sesno());
+        let base = load
+            .base
+            .as_ref()
+            .filter(|v| v.scope == load.target.scope)
+            .map(|v| v.sesno());
         let mut revision = load
             .revision
             .clone()
@@ -611,8 +650,9 @@ impl Client {
         let mut expected = None;
         loop {
             let mut url = format!(
-                "node/history-manifest?dbnum={db}&refno={}&sesno={at}&offset={}&limit=1000",
+                "node/history-manifest?dbnum={db}&refno={}&sesno={at}&scope={}&offset={}&limit=1000",
                 root.wire(),
+                load.target.scope.as_str(),
                 units.len()
             );
             if let Some(v) = base {
@@ -622,6 +662,7 @@ impl Client {
                 url.push_str(&format!("&revision={}", urlencode(r)))
             }
             let page: ManifestPage = self.get(&url).await?;
+            scope_matches(page.scope.as_deref(), load.target.scope)?;
             ensure!(
                 page.dbnum == db
                     && page.refno == root
@@ -637,6 +678,7 @@ impl Client {
             check_sources(&page.sources)?;
             let identity = (
                 page.total,
+                page.scope.clone(),
                 page.sources.clone(),
                 page.exists,
                 page.confirm_threshold,
@@ -680,25 +722,37 @@ impl Client {
         }
     }
     async fn tree(&self, m: &Manifest, parent: Option<Id>, lazy: bool) -> Result<Tree> {
+        self.scoped_tree(m, parent, lazy, Scope::Subtree).await
+    }
+    async fn scoped_tree(
+        &self,
+        m: &Manifest,
+        parent: Option<Id>,
+        lazy: bool,
+        scope: Scope,
+    ) -> Result<Tree> {
         let mut tree = Tree::default();
         let mut offset = 0;
         let mut expected = None;
         let mut changed = HashSet::new();
         loop {
             let mut url = format!(
-                "node/history-tree?dbnum={}&refno={}&sesno={}&revision={}&limit=4096&offset={offset}",
+                "node/history-tree?dbnum={}&refno={}&sesno={}&revision={}&scope={}&limit=4096&offset={offset}",
                 m.pin.dbnum,
                 m.root.wire(),
                 m.pin.sesno,
-                urlencode(&m.pin.revision)
+                urlencode(&m.pin.revision),
+                scope.as_str()
             );
             if let Some(id) = parent {
                 url.push_str(&format!("&parent_refno={}", id.wire()))
             }
             let page: TreePage = self.get(&url).await?;
+            scope_matches(page.scope.as_deref(), scope)?;
             let (total, count) = verify_page(&page, m, parent, offset)?;
             ensure!(
-                *expected.get_or_insert((total, count)) == (total, count),
+                *expected.get_or_insert((total, count, page.scope.clone()))
+                    == (total, count, page.scope.clone()),
                 "历史树分页总量改变"
             );
             if offset == 0 {
@@ -753,6 +807,9 @@ impl Client {
                 ensure!(seen.len() == tree.nodes.len(), "历史树有孤立节点");
             }
         }
+        if scope == Scope::Own {
+            own_tree(&mut tree, m.root);
+        }
         Ok(tree)
     }
     async fn geometry(
@@ -789,9 +846,44 @@ impl Client {
         ensure!(etag.is_none_or(|v| v == geometry.key), "历史几何摘要不一致");
         Ok((Arc::new(geometry.decode(pin, id)?), false))
     }
+    async fn verify_membership(&self, side: &Frame, other: &Frame) -> Result<()> {
+        if !side.needs_membership_from(other) {
+            return Ok(());
+        }
+        let full = self
+            .scoped_tree(&side.manifest, None, false, side.scope)
+            .await?;
+        ensure!(
+            full.previous == side.tree.previous
+                && full.total == side.tree.total
+                && full.sources == side.tree.sources
+                && full.previous_sources == side.tree.previous_sources
+                && side
+                    .tree
+                    .nodes
+                    .iter()
+                    .all(|(id, node)| full.nodes.get(id) == Some(node)),
+            "分页补读与原历史树不一致"
+        );
+        let checked = full.nodes.into_keys().collect::<HashSet<_>>();
+        if let Err(checked) = side.tree.membership.set(checked) {
+            ensure!(side.tree.membership.get() == Some(&checked), "历史节点存在性发生变化");
+        }
+        Ok(())
+    }
     async fn frame(&self, load: Load) -> Result<Reply> {
         let started = Instant::now();
-        let m = self.manifest(&load).await?;
+        let mut m = self.manifest(&load).await?;
+        // Determine the requested element's owner before confirmation or
+        // geometry scheduling. A SITE has no unit of its own.
+        let own = if load.target.scope == Scope::Own {
+            let tree = self.scoped_tree(&m, None, false, Scope::Own).await?;
+            let units = own_units(&m, &tree)?;
+            Arc::make_mut(&mut m).units = units;
+            Some(tree)
+        } else {
+            None
+        };
         let mut metrics = Metrics {
             manifest_ms: ms(started),
             ..Default::default()
@@ -802,7 +894,10 @@ impl Client {
             .map(|v| v.iter().copied().collect::<HashSet<_>>());
         let mut units = BTreeMap::new();
         let mut pending = Vec::new();
-        let base = load.base.as_deref();
+        let base = load
+            .base
+            .as_deref()
+            .filter(|b| b.scope == load.target.scope);
         if let Some(b) = base {
             ensure!(
                 b.manifest.root == m.root
@@ -851,7 +946,10 @@ impl Client {
             && !m.units.iter().any(|v| v.unit_refno == m.root)
             && m.units.len() != 1;
         let tree = async {
-            let t = self.tree(&m, None, lazy).await?;
+            let t = match own {
+                Some(tree) => tree,
+                None => self.tree(&m, None, lazy).await?,
+            };
             Ok::<_, anyhow::Error>((t, ms(work)))
         };
         let shapes = async {
@@ -869,7 +967,7 @@ impl Client {
             }
             Ok::<_, anyhow::Error>(ms(work))
         };
-        let ((mut tree, time), geometry_ms) = futures::try_join!(tree, shapes)?;
+        let ((tree, time), geometry_ms) = futures::try_join!(tree, shapes)?;
         let members: BTreeMap<_, _> = m
             .units
             .iter()
@@ -884,24 +982,24 @@ impl Client {
                 }
             }
         }
-        if load.target.scope == Scope::Own {
-            tree.nodes.retain(|id, _| *id == m.root);
-            tree.children.clear();
-            if let Some(n) = tree.nodes.get_mut(&m.root) {
-                n.has_children = false
-            }
-            tree.total = tree.nodes.len();
-            tree.changes.retain(|c| c.refno == m.root);
-        }
         metrics.tree_ms = time;
         metrics.geometry_ms = geometry_ms;
-        Ok(Reply::Frame(Frame {
+        let frame = Frame {
             manifest: m,
             tree: Arc::new(tree),
             units,
             scope: load.target.scope,
             metrics,
-        }))
+        };
+        if let Some(before) = base {
+            // Resolve only ambiguous one-sided geometry before publishing
+            // the scene. A failed page leaves the last committed frame intact.
+            futures::try_join!(
+                self.verify_membership(before, &frame),
+                self.verify_membership(&frame, before)
+            )?;
+        }
+        Ok(Reply::Frame(frame))
     }
     pub async fn run(&self, query: Query) -> Result<Reply> {
         Ok(match query {
@@ -1005,6 +1103,44 @@ async fn wait_retry(secs: u64) {
 mod tests {
     use super::*;
     use serde_json::json;
+#[test]
+    fn own_scope_uses_pinned_owner_and_never_selects_a_descendant() {
+        let mut m = manifest();
+        let child = Id(42);
+        m.units.push(Member {
+            unit_refno: child,
+            noun: "BRAN".into(),
+            owner: Some(m.root),
+            reuse_base: false,
+            source_dbnum: None,
+        });
+        let mut tree = Tree::default();
+        for (id, unit, parent) in [(m.root, None, None), (child, Some(child), Some(m.root))] {
+            tree.add(Node {
+                refno: id,
+                name: None,
+                noun: "SITE".into(),
+                parent,
+                unit,
+                source_dbnum: None,
+                has_children: true,
+            })
+            .unwrap();
+        }
+        assert!(own_units(&m, &tree).unwrap().is_empty());
+        own_tree(&mut tree, m.root);
+        assert_eq!(tree.total, 1);
+        assert!(!tree.nodes[&m.root].has_children);
+        assert!(tree.children.is_empty());
+        tree.nodes.get_mut(&m.root).unwrap().unit = Some(child);
+        assert_eq!(own_units(&m, &tree).unwrap()[0].unit_refno, child);
+        tree.nodes.get_mut(&m.root).unwrap().unit = Some(Id(76));
+        assert!(own_units(&m, &tree).is_err());
+        assert!(scope_matches(Some("subtree"), Scope::Own).is_err());
+        assert!(scope_matches(None, Scope::Own).is_ok());
+        assert!(scope_matches(Some("self"), Scope::Own).is_ok());
+    }
+
     fn manifest() -> Manifest {
         Manifest {
             root: Id::parse("24384_22399").unwrap(),
