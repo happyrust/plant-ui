@@ -53,9 +53,29 @@ try{
  const split=async()=>{
    await hit('savesTab');await wait(v=>v.records&&v.inline.bounds.compare);await snap("records");await hit('compare');
    await wait(v=>v.a===221&&v.b===222&&v.split&&!v.loading);
-   await snap('split');await hit('A');await wait(v=>v.side==='A'&&!v.split&&v.tree===221);
+   await snap('split');
+   const before=await state();
+   const [x,y]=await control('divider');
+   const width=rect(before,'viewport')[2];
+   const move=async fraction=>{
+     await page.mouse.move(x+width*fraction,y,{steps:5});
+     const next=await wait(s=>Math.abs(rect(s,'viewA')[2]+1-width*(.5+fraction))<2,15000);
+     assert(Math.abs(rect(next,'viewB')[2]+1-width*(.5-fraction))<2);
+     assert.deepEqual(next.inline.camera,before.inline.camera);
+     assert.equal(next.selection,before.selection);
+   };
+   await page.mouse.move(x,y);await painted();await page.mouse.down();await painted();
+   await move(-.12);await move(.12);await page.mouse.up();await painted();
+   await snap('resized');
+   await hit('A');const single=await wait(v=>v.side==='A'&&!v.split&&v.tree===221&&!v.inline.bounds.divider);
+   assert.equal(rect(single,'viewA')[2],width);
    await hit('B');await wait(v=>v.side==='B'&&!v.split&&v.tree===222);
-   await hit('split');await wait(v=>v.split);
+   await hit('split');await wait(v=>v.split&&v.inline.bounds.divider);
+   assert(Math.abs((await control('divider'))[0]-x-width*.12)<2);
+   const [gripX,gripY]=await control('divider');
+   await page.mouse.move(gripX,gripY);await painted();
+   await page.mouse.dblclick(gripX,gripY,{delay:50});
+   await wait(v=>Math.abs(rect(v,'viewA')[2]-rect(v,'viewB')[2])<2,15000);
    await hit('return');await stable(222);await snap('returned');
  };
  const desktop=async()=>{
