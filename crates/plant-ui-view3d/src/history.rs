@@ -152,6 +152,11 @@ pub struct Renderer {
     environment: Vec<(Id, Id, Handle<Mesh>, Transform)>,
 }
 impl Renderer {
+    fn fit_aspect(&self) -> f32 {
+        self.controls
+            .fit_aspect
+            .unwrap_or_else(|| self.size.x.max(1) as f32 / self.size.y.max(1) as f32)
+    }
     pub fn movie_status(&self) -> &plant_ui::history::MovieOutput {
         &self.anim.output
     }
@@ -284,7 +289,11 @@ fn prepare(
         .map_or(4096, |d| d.limits().max_texture_dimension_2d.min(4096));
     let [width, height] = r.controls.size;
     let size = if width > 1 && height > 1 {
-        UVec2::new(width.min(max_dim), height.min(max_dim))
+        let scale = (max_dim as f32 / width.max(height) as f32).min(1.);
+        (Vec2::new(width as f32, height as f32) * scale)
+            .round()
+            .as_uvec2()
+            .max(UVec2::ONE)
     } else if r.targets.is_empty() {
         UVec2::new(720, 540)
     } else {
@@ -455,12 +464,12 @@ fn prepare(
             ..default()
         });
         if r.seed.is_none() {
-            r.orbit.fit(&scene, None, size.x as f32 / size.y as f32);
+            r.orbit.fit(&scene, None, r.fit_aspect());
         }
     } else if r.live.as_ref().is_some_and(|s| {
         s.b.objects().next().is_none() || s.b.manifest.root != scene.b.manifest.root
     }) {
-        r.orbit.fit(&scene, None, size.x as f32 / size.y as f32);
+        r.orbit.fit(&scene, None, r.fit_aspect());
     }
     if scene.a.is_some() && (r.refresh || r.live.as_ref().is_none_or(|s| s.a.is_none())) {
         r.environment = context
@@ -684,8 +693,8 @@ fn interact(
 ) {
     let r = &mut *state;
     let Some(scene) = r.live.clone() else { return };
+    let aspect = r.fit_aspect();
     let c = std::mem::take(&mut r.controls);
-    let aspect = r.size.x.max(1) as f32 / r.size.y.max(1) as f32;
     if c.focus.is_some()
         && let Some((lo, hi)) = r.ghost_bounds
     {

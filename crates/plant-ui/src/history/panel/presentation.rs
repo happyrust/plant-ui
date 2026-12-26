@@ -989,6 +989,121 @@ fn annotation(ui: &Ui, s: &Studio, r: Rect, bar: Rect, t: Tokens) {
     );
 }
 
+struct Divider {
+    hit: Rect,
+    highlighted: bool,
+}
+
+impl Divider {
+    fn interact(
+        ui: &mut Ui,
+        s: &mut Studio,
+        r: Rect,
+        bar: Rect,
+        occupied: &[Rect],
+        blocked: bool,
+    ) -> Self {
+        let limit = (128. / r.width()).clamp(0.1, 0.35);
+        let mut fraction = s
+            .inline
+            .split_fraction
+            .unwrap_or(0.5)
+            .clamp(limit, 1. - limit);
+        let band = |fraction: f32| {
+            let x = r.left() + fraction * r.width();
+            Rect::from_min_max(
+                pos2(x - 11., r.top()),
+                pos2(x + 11., bar.top().max(r.top())),
+            )
+        };
+        let mut hit = band(fraction);
+        let mut highlighted = false;
+        if blocked {
+            s.inline.divider_grab = None;
+        } else {
+            let response = ui.interact(
+                hit,
+                ui.scope_id().with("history-divider"),
+                Sense::click_and_drag(),
+            );
+            let available = |p| hit.contains(p) && !occupied.iter().any(|o| o.contains(p));
+            let (origin, pos, pressed, down, released) = ui.input(|i| {
+                let p = &i.pointer;
+                (
+                    p.press_origin(),
+                    p.interact_pos(),
+                    p.primary_pressed(),
+                    p.primary_down(),
+                    p.primary_released(),
+                )
+            });
+            let hovered = response.hovered() && pos.is_some_and(available);
+            if pressed
+                && response.is_pointer_button_down_on()
+                && let Some(p) = origin.filter(|p| available(*p))
+            {
+                s.inline.divider_grab = Some(p.x - hit.center().x);
+            }
+            let dragging = s.inline.divider_grab.is_some() && (down || released);
+            // egui can count the immediately preceding split-button click as part of a triple.
+            if (response.double_clicked() || response.triple_clicked()) && pos.is_some_and(available)
+            {
+                fraction = 0.5;
+                s.inline.split_fraction = None;
+            } else if dragging && let (Some(p), Some(offset)) = (pos, s.inline.divider_grab) {
+                fraction = ((p.x - offset - r.left()) / r.width()).clamp(limit, 1. - limit);
+                s.inline.split_fraction = Some(fraction);
+            }
+            if !down {
+                s.inline.divider_grab = None;
+            }
+            highlighted = hovered || dragging;
+            if highlighted {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                if !dragging {
+                    response.on_hover_text_at_pointer("左右拖动调整视口宽度，双击恢复等分");
+                }
+            }
+            hit = band(fraction);
+        }
+        s.inline.mark("divider", hit);
+        Self { hit, highlighted }
+    }
+
+    fn paint(&self, ui: &Ui, r: Rect) {
+        let t = super::visual::theme(ui);
+        let c = self.hit.center();
+        let painter = ui.painter();
+        let stroke = if self.highlighted { 3. } else { 2. };
+        painter.vline(c.x, r.y_range(), Stroke::new(stroke + 2., t.bg_panel));
+        painter.vline(c.x, r.y_range(), Stroke::new(stroke, t.accent));
+        if self.hit.height() < 44. {
+            return;
+        }
+        let grip = Rect::from_center_size(c, vec2(self.hit.width(), 36.));
+        let (fill, ink) = if self.highlighted {
+            (t.accent, t.bg_panel)
+        } else {
+            (t.bg_panel, t.accent)
+        };
+        painter.rect(
+            grip,
+            9.,
+            fill,
+            Stroke::new(1.5, t.accent),
+            egui::StrokeKind::Inside,
+        );
+        for sign in [-1., 1.] {
+            for dy in [-3.5, 3.5] {
+                painter.line_segment(
+                    [c + vec2(sign * 6., 0.), c + vec2(sign * 2.5, dy)],
+                    Stroke::new(1.6, ink),
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: bool) {
     let r = ui.available_rect_before_wrap();
     if r.width() < 8. || r.height() < 8. {
@@ -1048,33 +1163,51 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
     if msg {
         occupied.push(notice);
     }
+    let divider = if split {
+        Some(Divider::interact(ui, s, r, bar, &occupied, blocking))
+    } else {
+        s.inline.divider_grab = None;
+        None
+    };
+    // Keep both render targets stable while dragging. Crop each image around its optical axis.
+    s.view.controls.size = [
+        (r.width() * ppp).round() as u32,
+        (r.height() * ppp).round() as u32,
+    ];
+    s.view.controls.fit_aspect = divider.as_ref().map(|d| {
+        let x = d.hit.center().x;
+        ((x - r.left()).min(r.right() - x) - 1.) / r.height()
+    });
     for side in [Side::A, Side::B] {
         if !split && side != s.view.side {
             continue;
         }
         let mut rect = r;
-        if split {
+        let mut input = r;
+        if let Some(d) = &divider {
             if side == Side::A {
-                rect.max.x = r.center().x - 1.;
+                rect.max.x = d.hit.center().x - 1.;
+                input.max.x = d.hit.left().max(r.left());
             } else {
-                rect.min.x = r.center().x + 1.;
+                rect.min.x = d.hit.center().x + 1.;
+                input.min.x = d.hit.right().min(r.right());
             }
         }
-        s.view.controls.size = [(rect.width() * ppp) as u32, (rect.height() * ppp) as u32];
+        let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(rect.width() / r.width(), 1.));
         s.inline
             .mark(if side == Side::A { "viewA" } else { "viewB" }, rect);
         let phase = s.phase();
         let show_texture = (s.scene.is_some() || phase == Phase::Reveal) && phase != Phase::Empty;
         if show_texture && let Some(texture) = s.view.textures[side.index()] {
-            egui::Image::new((texture, rect.size())).paint_at(ui, rect);
+            ui.painter().image(texture, rect, uv, Color32::WHITE);
         }
         let frame = s.scene.as_ref().map(|sc| sc.frame(side));
         if compare && let Some(f) = frame {
             let pos = rect.left_bottom() + vec2(10., -(h + pad + 26.));
-            ui.painter()
-                .rect_filled(Rect::from_min_size(pos, vec2(105., 22.)), 4., t.bg_panel);
-            ui.painter().text(
-                pos + vec2(6., 10.),
+            let painter = ui.painter().with_clip_rect(rect);
+            painter.rect_filled(Rect::from_min_size(pos, vec2(105., 22.)), 4., t.bg_panel);
+            painter.text(
+                pos + vec2(6., 11.),
                 Align2::LEFT_CENTER,
                 format!("{}   #{}", side.label(), f.sesno()),
                 TextStyle::Body.resolve(ui.style()),
@@ -1124,7 +1257,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
             occupied.push(button);
         }
         let response = ui.interact(
-            rect,
+            input,
             ui.scope_id().with(("history-view", side)),
             Sense::click_and_drag(),
         );
@@ -1141,7 +1274,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
         let on_overlay = |p| occupied.iter().any(|rect| rect.contains(p));
         let over = ui.input(|i| i.pointer.hover_pos().is_some_and(on_overlay));
         let started = ui.input(|i| i.pointer.press_origin().is_some_and(on_overlay));
-        if blocking || started || over {
+        if blocking || started || over || divider.as_ref().is_some_and(|d| d.highlighted) {
             continue;
         }
         if response.dragged() {
@@ -1162,14 +1295,12 @@ pub(super) fn show(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, narrow: b
             && !s.playback.loading()
             && let Some(p) = response.interact_pointer_pos()
         {
-            pending_pick = Some((
-                side,
-                [
-                    (p.x - rect.left()) / rect.width(),
-                    (p.y - rect.top()) / rect.height(),
-                ],
-            ));
+            let point = egui::emath::RectTransform::from_to(rect, uv) * p;
+            pending_pick = Some((side, [point.x, point.y]));
         }
+    }
+    if let Some(divider) = &divider {
+        divider.paint(ui, r);
     }
     if let Some(pick) = pending_pick {
         s.view.controls.pick = Some(pick);

@@ -579,6 +579,8 @@ pub struct Controls {
     pub focus: Option<Id>,
     pub fit: bool,
     pub size: [u32; 2],
+    /// Visible aspect of the narrower pane when both cameras share a full-width target.
+    pub fit_aspect: Option<f32>,
     /// Standard directions are expressed in the same scene coordinates as the main camera.
     pub direction: Option<[f32; 2]>,
     pub toggle_projection: bool,
@@ -667,6 +669,8 @@ pub struct Inline {
     pub editing: bool,
     /// A frame swap can change surrounding egui widget IDs during the gesture.
     pub scrubbing: bool,
+    pub split_fraction: Option<f32>,
+    pub divider_grab: Option<f32>,
     pub tree_closed: bool,
     pub panel_closed: bool,
     pub drawer: Option<Side>,

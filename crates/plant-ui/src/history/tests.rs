@@ -290,6 +290,129 @@ fn history_panels_do_not_grow_to_match_long_text_and_can_be_collapsed() {
 }
 
 #[test]
+fn dragging_compare_divider_preserves_camera_and_maps_picks_to_the_cropped_images() {
+    use egui::{Event, Modifiers, PointerButton, Pos2};
+    let ctx = egui::Context::default();
+    let mut s = Studio::default();
+    s.scene = Some(Arc::new(Scene::new(
+        1,
+        Some(Arc::new(fixture(&[(2, 7, 1.)]))),
+        Arc::new(fixture(&[(2, 7, 2.)])),
+    )));
+    s.view.split = true;
+    let draw = |s: &mut Studio, width, events: Vec<Event>| {
+        s.view.controls = Controls::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(width, 744.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show(ui, s);
+            },
+        );
+        output.textures_delta.clear();
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    let center = |s: &Studio, key: &str| {
+        let [x, y, w, h] = s.inline.bounds[key];
+        Pos2::new(x + w / 2., y + h / 2.)
+    };
+    for width in [1440., 390.] {
+        s.inline.split_fraction = None;
+        for _ in 0..3 {
+            draw(&mut s, width, vec![]);
+        }
+        let [left, top, w, h] = s.inline.bounds["viewport"];
+        let size = s.view.controls.size;
+        let middle = center(&s, "divider");
+        assert!((middle.x - left - w / 2.).abs() < 1.);
+        let start = middle + egui::vec2(5., 0.);
+        draw(
+            &mut s,
+            width,
+            vec![Event::PointerMoved(start), button(start, true)],
+        );
+        assert!(s.inline.divider_grab.is_some());
+        for x in [left - 20., left + w + 20.] {
+            draw(
+                &mut s,
+                width,
+                vec![Event::PointerMoved(Pos2::new(x, start.y))],
+            );
+            let min = (128. / w).clamp(0.1, 0.35) * w;
+            let pane = if x < left { "viewA" } else { "viewB" };
+            assert!((s.inline.bounds[pane][2] - min + 1.).abs() < 1.);
+            assert_eq!(s.view.controls.drag, [0.; 2]);
+            assert_eq!(s.view.controls.pan, [0.; 2]);
+            assert!(s.view.controls.pick.is_none());
+            assert_eq!(s.view.controls.size, size);
+        }
+        let end = start + egui::vec2(w * 0.1, 0.);
+        draw(
+            &mut s,
+            width,
+            vec![Event::PointerMoved(end), button(end, false)],
+        );
+        assert!(s.inline.divider_grab.is_none());
+        assert!(s.view.controls.pick.is_none());
+        assert!((center(&s, "divider").x - left - w * 0.6).abs() < 1.);
+        assert!((s.view.controls.fit_aspect.unwrap() - (w * 0.4 - 1.) / h).abs() < 0.001);
+        draw(&mut s, width, vec![]);
+        for (side, key) in [(Side::A, "viewA"), (Side::B, "viewB")] {
+            let point = center(&s, key) - egui::vec2(20., 0.);
+            draw(
+                &mut s,
+                width,
+                vec![Event::PointerMoved(point), button(point, true)],
+            );
+            draw(&mut s, width, vec![button(point, false)]);
+            let (picked, [u, v]) = s.view.controls.pick.unwrap();
+            assert_eq!(picked, side);
+            assert!((u - (0.5 - 20. / w)).abs() < 0.001);
+            assert!((v - (point.y - top) / h).abs() < 0.001);
+        }
+        s.view.split = false;
+        draw(&mut s, width, vec![]);
+        assert!(!s.inline.bounds.contains_key("divider"));
+        assert_eq!(s.view.controls.fit_aspect, None);
+        s.view.split = true;
+        draw(&mut s, width, vec![]);
+        assert!((center(&s, "divider").x - left - w * 0.6).abs() < 1.);
+        s.confirm = Some(123);
+        let point = center(&s, "divider");
+        draw(
+            &mut s,
+            width,
+            vec![Event::PointerMoved(point), button(point, true)],
+        );
+        draw(
+            &mut s,
+            width,
+            vec![Event::PointerMoved(middle), button(middle, false)],
+        );
+        assert_eq!(center(&s, "divider"), point);
+        s.confirm = None;
+        draw(&mut s, width, vec![]);
+        for _ in 0..2 {
+            draw(&mut s, width, vec![Event::PointerMoved(point), button(point, true)]);
+            draw(&mut s, width, vec![button(point, false)]);
+        }
+        assert!((center(&s, "divider").x - middle.x).abs() < 1.);
+        assert!(s.view.controls.pick.is_none());
+    }
+}
+
+#[test]
 fn scrub_release_wins_over_an_intermediate_frame_swap() {
     use egui::{Event, Modifiers, PointerButton, Pos2};
     let ctx = egui::Context::default();
