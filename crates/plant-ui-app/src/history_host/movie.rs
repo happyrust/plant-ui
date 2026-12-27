@@ -185,7 +185,7 @@ impl History {
                     frame.tree.previous_sources.get(&pin.dbnum).map(|p| p.sesno)
                 };
                 if let Some(a) = previous.filter(|a| *a < pin.sesno) {
-                    self.send(Lane::Details, Query::Diff(id, pin, a), bridge);
+                    self.send(Lane::Details, Query::Diff(id, pin, a, frame.tree.previous), bridge);
                 }
             }
         }

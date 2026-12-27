@@ -1066,6 +1066,9 @@ fn detail(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>, frame: &Frame) {
                 );
             }
             if let Some(delta) = changes {
+                if delta.complete == Some(false) {
+                    ui.label("属性不完整，仅比较可读项");
+                }
                 if let Some(note) = &delta.attributes_unavailable {
                     ui.weak(note);
                 }

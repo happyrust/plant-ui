@@ -78,6 +78,9 @@ impl Scope {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Pin {
+    /// Primary archive frame for a repeated foreign source session.
+    #[serde(default)]
+    pub archive_sesno: Option<u32>,
     pub dbnum: u32,
     pub sesno: u32,
     pub revision: String,
@@ -90,6 +93,7 @@ pub struct Delta {
     pub owner: Option<[Id; 2]>,
     pub members: Option<Members>,
     pub attributes_unavailable: Option<String>,
+    pub complete: Option<bool>,
     pub kind: String,
 }
 #[derive(Debug, Clone, Deserialize)]
@@ -177,8 +181,18 @@ pub struct Summary {
     pub needs_confirm: bool,
     pub units: UnitCount,
     #[serde(default)]
+    pub stats: SummaryCoverage,
+    #[serde(default)]
     pub warnings: Vec<String>,
 }
+#[derive(Default, Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SummaryCoverage {
+    pub partial_attributes: usize,
+    pub unknown_inputs: usize,
+    pub attribute_only_units: usize,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct UnitCount {
     pub total: usize,
@@ -201,6 +215,7 @@ pub struct Counts {
     pub added: usize,
     pub modified: usize,
     pub deleted: usize,
+    pub noop: usize,
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct SummaryRow {
@@ -208,7 +223,52 @@ pub struct SummaryRow {
     pub noun: Option<String>,
     pub status: String,
 }
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GeometryReview {
+    pub checked: usize,
+    pub changed: usize,
+    pub remaining: usize,
+}
+
 impl Summary {
+    /// Never present a partial pair, a stale scene or unverified membership
+    /// as a negative result. Each object affects its old and new units once.
+    pub fn review(&self, scene: &Scene) -> Option<GeometryReview> {
+        let a = scene.a.as_ref()?;
+        let b = &scene.b;
+        if (a.sesno(), b.sesno()) != (self.a, self.b)
+            || a.manifest.pin.revision != b.manifest.pin.revision
+            || [a, b].iter().any(|frame| frame.manifest.root != self.refno
+                || frame.manifest.pin.dbnum != self.dbnum || frame.scope.as_str() != self.scope)
+        {
+            return None;
+        }
+        let mut checked: BTreeSet<_> = self.changed_units().into_iter().collect();
+        let mut loaded = BTreeSet::new();
+        let mut changed = BTreeSet::new();
+        for frame in [a, b] {
+            for m in &frame.manifest.units {
+                if frame.units.contains_key(&m.unit_refno) {
+                    loaded.insert(m.unit_refno);
+                } else {
+                    checked.remove(&m.unit_refno);
+                }
+            }
+            for p in frame.objects() {
+                match scene.diff.get(&p.id) {
+                    Some(Difference::Same) => {}
+                    Some(_) => { changed.insert(p.unit); }
+                    None => { checked.remove(&p.unit); }
+                }
+            }
+        }
+        checked.retain(|id| loaded.contains(id));
+        Some(GeometryReview {
+            checked: checked.len(),
+            changed: checked.intersection(&changed).count(),
+            remaining: self.units.changed.saturating_sub(checked.len()),
+        })
+    }
     pub fn changed_units(&self) -> Vec<Id> {
         let mut groups: Vec<_> = self.groups.iter().filter(|g| g.geometry_changed).collect();
         groups.sort_by_key(|g| {

@@ -575,7 +575,9 @@ impl History {
         }
         let Some(t) = s.timeline.as_ref() else { return };
         let mut from = s.pair().map(|v| v.0);
+        let mut archive_a = from;
         let mut to = s.pair().map(|v| Pin {
+            archive_sesno: None,
             dbnum: t.db,
             sesno: v.1,
             revision: String::new(),
@@ -583,6 +585,7 @@ impl History {
         if let Some(sc) = &s.scene {
             let frame = sc.frame(s.view.side);
             if single {
+                archive_a = frame.tree.previous;
                 to = frame.pin_for(id).cloned();
                 from = to.as_ref().and_then(|p| {
                     if p.dbnum == t.db {
@@ -607,7 +610,7 @@ impl History {
         }
         match (from, to) {
             (Some(a), Some(b)) if a < b.sesno => {
-                self.send(Lane::Details, Query::Diff(id, b, a), bridge)
+                self.send(Lane::Details, Query::Diff(id, b, a, archive_a), bridge)
             }
             _ => {
                 s.detail_error = Some("没有可用的前次保存，显示该会话属性".into());
@@ -1097,7 +1100,7 @@ impl History {
                         Some(units)
                     };
                     if units.is_none() {
-                        s.notice = "该范围没有发生几何变化的交付单元。".into();
+                        s.notice = "摘要没有列出待核对的交付单元。".into();
                         return;
                     }
                     let units = if s
@@ -1736,6 +1739,7 @@ mod tests {
             manifest: Arc::new(Manifest {
                 root,
                 pin: Pin {
+                    archive_sesno: None,
                     dbnum: 8000,
                     sesno: 10,
                     revision: "r".into(),
@@ -1942,6 +1946,7 @@ mod tests {
                 manifest: Arc::new(Manifest {
                     root,
                     pin: Pin {
+                        archive_sesno: None,
                         dbnum: 8000,
                         sesno,
                         revision: "rev".into(),
@@ -2022,6 +2027,7 @@ mod tests {
         let m = Arc::new(Manifest {
             root,
             pin: Pin {
+                archive_sesno: None,
                 dbnum: 8000,
                 sesno: 10,
                 revision: "r".into(),
@@ -2084,6 +2090,7 @@ mod tests {
             manifest: Arc::new(Manifest {
                 root,
                 pin: Pin {
+                    archive_sesno: None,
                     dbnum: 8000,
                     sesno: at,
                     revision: "r".into(),
@@ -2280,6 +2287,7 @@ mod tests {
                 manifest: Arc::new(Manifest {
                     root,
                     pin: Pin {
+                        archive_sesno: None,
                         dbnum: 8000,
                         sesno: at,
                         revision: "sample".into(),
@@ -2371,11 +2379,13 @@ mod tests {
             Query::Diff(
                 id,
                 Pin {
+                    archive_sesno: None,
                     dbnum: 8000,
                     sesno: 15,
                     revision: "r".into(),
                 },
                 14,
+                None,
             ),
             &bridge,
         );
