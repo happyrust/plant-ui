@@ -33,6 +33,7 @@ pub struct Client {
 }
 #[derive(Debug, Clone)]
 pub struct Target {
+    pub anchors: Arc<BTreeMap<u32, u32>>,
     pub root: Id,
     pub db: u32,
     pub scope: Scope,
@@ -40,9 +41,23 @@ pub struct Target {
 impl From<&Timeline> for Target {
     fn from(t: &Timeline) -> Self {
         Self {
+            anchors: Arc::new(t.saves.iter().filter_map(|r|
+                r.archive_sesno.map(|at| (r.sesno, at))).collect()),
             root: t.root,
             db: t.db,
             scope: t.scope,
+        }
+    }
+}
+impl Target {
+    fn anchor(&self, at: u32) -> Option<u32> {
+        self.anchors.get(&at).copied()
+    }
+    fn append_anchors(&self, path: &mut String, params: &[(&str, u32)]) {
+        for (name, session) in params {
+            if let Some(at) = self.anchor(*session) {
+                path.push_str(&format!("&{name}={at}"));
+            }
         }
     }
 }
@@ -141,6 +156,7 @@ struct TreePage {
     refno: Id,
     sesno: u32,
     previous: Option<u32>,
+    archive_previous: Option<u32>,
     revision: String,
     nodes: Vec<Node>,
     changes: Vec<Change>,
@@ -606,6 +622,10 @@ impl Client {
                         attribute_only: true,
                         ..Default::default()
                     });
+                    if let (Some(a),Some(b)) = (save.archive_sesno,row.archive_sesno) {
+                        ensure!(a == b, "属性与模型版本来自不同归档主链帧");
+                    }
+                    save.archive_sesno = save.archive_sesno.or(row.archive_sesno);
                     save.delta = row.delta;
                     save.user = row.user;
                     save.comment = row.comment;
@@ -629,9 +649,10 @@ impl Client {
     async fn manifest(&self, load: &Load) -> Result<Arc<Manifest>> {
         let Target { root, db, .. } = load.target;
         let at = load.sesno;
+        let anchor = load.target.anchor(at);
         if let Some(m) = &load.prepared {
             ensure!(
-                m.pin.sesno == at && m.pin.dbnum == db && m.root == root,
+                m.pin.sesno == at && m.pin.dbnum == db && m.root == root && m.pin.archive_sesno == anchor,
                 "失效的历史清单"
             );
             return Ok(m.clone());
@@ -656,7 +677,9 @@ impl Client {
                 load.target.scope.as_str(),
                 units.len()
             );
+            load.target.append_anchors(&mut url, &[("archive_sesno", at)]);
             if let Some(v) = base {
+                load.target.append_anchors(&mut url, &[("archive_base_sesno", v)]);
                 url.push_str(&format!("&base_sesno={v}"))
             }
             if let Some(r) = &revision {
@@ -677,7 +700,7 @@ impl Client {
                 "历史单元清单不完整或来源已改变"
             );
             check_sources(&page.sources)?;
-            ensure!(page.sources.values().all(|pin| pin.archive_sesno.is_none_or(|n| n == at)),
+            ensure!(page.sources.values().all(|pin| pin.archive_sesno.is_none_or(|n| n == anchor.unwrap_or(at))),
                 "历史清单外库主链锚点不一致");
             let identity = (
                 page.total,
@@ -713,7 +736,7 @@ impl Client {
             return Ok(Arc::new(Manifest {
                 root,
                 pin: Pin {
-                    archive_sesno: None,
+                    archive_sesno: anchor,
                     dbnum: db,
                     sesno: at,
                     revision: page.revision,
@@ -751,11 +774,12 @@ impl Client {
             if let Some(id) = parent {
                 url.push_str(&format!("&parent_refno={}", id.wire()))
             }
+            url.push_str(&Self::archive_anchor(&m.pin));
             let page: TreePage = self.get(&url).await?;
             scope_matches(page.scope.as_deref(), scope)?;
             let (total, count) = verify_page(&page, m, parent, offset)?;
-            ensure!(page.sources.values().all(|v| v.archive_sesno.is_none_or(|n| n == m.pin.sesno))
-                && page.previous_sources.values().all(|v| v.archive_sesno.is_none_or(|n| Some(n) == page.previous)),
+            ensure!(page.sources.values().all(|v| v.archive_sesno.is_none_or(|n| n == m.pin.archive_sesno.unwrap_or(m.pin.sesno)))
+                && page.previous_sources.values().all(|v| v.archive_sesno.is_none_or(|n| Some(n) == page.archive_previous.or(page.previous))),
                 "历史树外库主链锚点不一致");
             ensure!(
                 *expected.get_or_insert((total, count, page.scope.clone()))
@@ -1020,7 +1044,10 @@ impl Client {
             Query::Frame(load) => return self.frame(load).await,
             Query::Summary(t, a, b) => {
                 ensure!(a < b, "请选择两个不同的会话");
-                let r:Summary=self.get(&format!("node/diff-summary?dbnum={}&refno={}&scope={}&a={a}&b={b}&include_attributes=true",t.db,t.root.wire(),t.scope.as_str())).await?;
+                let mut path = format!("node/diff-summary?dbnum={}&refno={}&scope={}&a={a}&b={b}&include_attributes=true",
+                    t.db, t.root.wire(), t.scope.as_str());
+                t.append_anchors(&mut path, &[("archive_a",a),("archive_b",b)]);
+                let r: Summary = self.get(&path).await?;
                 ensure!(
                     r.dbnum == t.db
                         && r.refno == t.root
@@ -1144,6 +1171,19 @@ mod tests {
         assert_eq!(Client::archive_anchor(&pin), "&archive_sesno=724");
         pin.archive_sesno = None;
         assert_eq!(Client::archive_anchor(&pin), "");
+    }
+
+    #[test]
+    fn drilled_timeline_binds_both_ends_of_a_foreign_pair() {
+        let mut t = Target {
+            root: Id(1), db: 7998, scope: Scope::Subtree, anchors: Default::default()
+        };
+        let mut path = String::new();
+        t.append_anchors(&mut path, &[("archive_sesno", 25)]);
+        assert!(path.is_empty());
+        t.anchors = Arc::new(BTreeMap::from([(25,724),(26,726)]));
+        t.append_anchors(&mut path, &[("archive_a",25),("archive_b",26)]);
+        assert_eq!(path, "&archive_a=724&archive_b=726");
     }
 
     #[test]
@@ -1275,7 +1315,7 @@ mod tests {
             let child = Id::parse("24384_22403").unwrap();
             let pipe = Id::parse("24384_22401").unwrap();
             for (root, kind) in [(first, "left"), (second, "entered"), (pipe, "reparented")] {
-                let t = Target {
+                let t = Target { anchors: Default::default(),
                     root,
                     db: 8000,
                     scope: Scope::Subtree,
@@ -1329,7 +1369,7 @@ mod tests {
             }
             let root = Id::parse("24384_22399").unwrap();
             let deleted = Id::parse("24384_26496").unwrap();
-            let t = Target {
+            let t = Target { anchors: Default::default(),
                 root,
                 db: 8000,
                 scope: Scope::Subtree,
@@ -1441,7 +1481,7 @@ mod tests {
                 let root = Id::parse(id).unwrap();
                 let load = Load {
                     progress: Default::default(),
-                    target: Target {
+                    target: Target { anchors: Default::default(),
                         db,
                         root,
                         scope: Scope::Subtree,
@@ -1538,7 +1578,7 @@ mod tests {
             }
             println!("total={total} requests={requests} reused={reused}");
             if full&&timeline.saves.len()==499{assert_eq!(total,261799);}
-            let summary=api.run(Query::Summary(Target{db:8000,root:Id::parse("24384_22401").unwrap(),scope:Scope::Subtree},221,222)).await.unwrap();
+            let summary=api.run(Query::Summary(Target { anchors: Default::default(),db:8000,root:Id::parse("24384_22401").unwrap(),scope:Scope::Subtree},221,222)).await.unwrap();
             assert!(matches!(summary,Reply::Summary(r) if r.changed_units().len()>=2));
         });
     }

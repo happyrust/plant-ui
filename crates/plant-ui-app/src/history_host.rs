@@ -571,9 +571,10 @@ impl History {
         }
         let Some(t) = s.timeline.as_ref() else { return };
         let mut from = s.pair().map(|v| v.0);
-        let mut archive_a = from;
+        let anchor = |sesno| t.saves.iter().find(|r| r.sesno == sesno).and_then(|r| r.archive_sesno);
+        let mut archive_a = from.and_then(anchor).or(from);
         let mut to = s.pair().map(|v| Pin {
-            archive_sesno: None,
+            archive_sesno: anchor(v.1),
             dbnum: t.db,
             sesno: v.1,
             revision: String::new(),
@@ -581,7 +582,8 @@ impl History {
         if let Some(sc) = &s.scene {
             let frame = sc.frame(s.view.side);
             if single {
-                archive_a = frame.tree.previous;
+                archive_a = frame.tree.previous_sources.get(&t.db)
+                    .and_then(|p| p.archive_sesno).or(frame.tree.previous);
                 to = frame.pin_for(id).cloned();
                 from = to.as_ref().and_then(|p| {
                     if p.dbnum == t.db {
@@ -601,6 +603,7 @@ impl History {
                     s.detail_error = Some("两侧属性来源不一致，请分别查看两侧属性。".into());
                     return;
                 }
+                archive_a = first.and_then(|pin| pin.archive_sesno).or(archive_a);
                 from = first.map(|p| p.sesno);
             }
         }

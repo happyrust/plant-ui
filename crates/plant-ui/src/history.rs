@@ -142,6 +142,9 @@ impl Change {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Save {
     pub sesno: u32,
+    /// The containing primary save is needed when drilling into a foreign DB.
+    #[serde(default)]
+    pub archive_sesno: Option<u32>,
     pub session_time: Option<String>,
     #[serde(default)]
     pub user: String,
