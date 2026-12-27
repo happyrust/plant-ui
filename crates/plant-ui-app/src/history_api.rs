@@ -417,8 +417,8 @@ impl Client {
                 .and_then(|v| v.as_str())
                 .unwrap_or("读取历史数据失败");
             match code {
-                "SOURCE_CHANGED" if self.archive.as_ref().is_some_and(|pin|pin.on_demand) => bail!("工程源已变化，请刷新历史目录后重新打开"),
-                "SOURCE_CHANGED" if self.archive.is_some() => bail!("归档已更新，请切换归档并刷新目录后重试"),
+                "SOURCE_CHANGED" if self.archive.as_ref().is_some_and(|pin|pin.on_demand) => bail!("工程源已变化，请刷新历史目录后重新打开（SOURCE_CHANGED）"),
+                "SOURCE_CHANGED" if self.archive.is_some() => bail!("归档已更新，请切换归档并刷新目录后重试（SOURCE_CHANGED）"),
                 "SOURCE_CHANGED" => bail!("项目历史已更新，请重新查询（SOURCE_CHANGED）"),
                 "HISTORY_RESOURCE_EXHAUSTED" => bail!("历史服务资源不足，请稍后手动重试（HISTORY_RESOURCE_EXHAUSTED）"),
                 "HISTORY_INCOMPLETE" => bail!("历史数据不完整，{message}"),
