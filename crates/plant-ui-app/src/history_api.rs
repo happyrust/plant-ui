@@ -1120,6 +1120,18 @@ async fn wait_retry(secs: u64) {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
+/// Standalone acceptance must use the catalog pin, not a live ref0 index.
+/// The default live-service checks retain their original discovery path.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn test_archive_pin() -> Option<ArchivePin> {
+    std::env::var_os("PLANT_HISTORY_TEST_ARCHIVE").map(|_| ArchivePin {
+        generation: std::env::var("PLANT_HISTORY_TEST_GENERATION").expect("catalog generation"),
+        revision: std::env::var("PLANT_HISTORY_TEST_REVISION").expect("catalog revision"),
+        dbnum: 8000,
+        on_demand: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1251,7 +1263,7 @@ mod tests {
         let base = std::env::var("PLANT_HISTORY_TEST_URL").unwrap();
         assert!(base.starts_with("http://127.0.0.1:"));
         let api = Client {
-            archive: None,
+            archive: crate::history_api::test_archive_pin(),
             base,
             project: "AvevaMarineSample".into(),
             mdb: "/ALL".into(),
@@ -1477,7 +1489,7 @@ mod tests {
         let base = std::env::var("PLANT_HISTORY_TEST_URL").expect("PLANT_HISTORY_TEST_URL");
         assert!(base.starts_with("http://127.0.0.1:"));
         let api = Client {
-            archive: None,
+            archive: crate::history_api::test_archive_pin(),
             base,
             project: "AvevaMarineSample".into(),
             mdb: "/ALL".into(),
