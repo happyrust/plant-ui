@@ -993,3 +993,29 @@ mod regression {
         assert_eq!(r.points[1], [2., 3., -300.]);
     }
 }
+
+#[cfg(test)]
+mod support_history_tests {
+    use super::*;
+
+    fn panel() -> Record {
+        let points = vec![[1.,2.,3.], [21.,12.,3.]];
+        let inputs=points.iter().enumerate().map(|(i,p)|Anchor::named(
+            RefU64::from_two_nums(7,(i+1) as _), *p, "对应埋板".into())).collect();
+        let mut row=Record::new(Tool::Structure, Method::Support, inputs, points, 0.).unwrap();
+        row.group="对应埋板".into();
+        row.id=1;
+        row
+    }
+    #[test]
+    fn legacy_panel_only_has_a_location() {
+        let saved=Saved{records:vec![panel()],..Default::default()};
+        let raw=serde_json::to_string(&saved).unwrap();
+        let restored=Saved::restore(&raw).unwrap();
+        let r=&restored.records[0];
+        assert!(r.hidden && r.status==Status::History);
+        assert_eq!(r.value,0.);
+        let report=r.report(&restored.settings,&Frame::default());
+        assert!(!report.contains("ΔX")&&!report.contains("方向"),"{report}");
+    }
+}
