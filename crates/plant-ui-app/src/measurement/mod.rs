@@ -862,8 +862,11 @@ impl App {
                 }
                 s.panel = None;
             }
+            Action::FilterSupport(filter) => s.filter_support(filter),
             Action::SupportFocus(sel) => {
-                if let Some(g) = s.support.as_ref().and_then(|v| v.groups.get(sel.group))
+                if let Some(data) = s.support.as_ref()
+                    && let Some(g) = data.groups.get(sel.group)
+                    && s.support_filter.matches(data, g)
                     && sel.part.is_none_or(|i| i < g.parts.len())
                 {
                     s.support_selection = sel;

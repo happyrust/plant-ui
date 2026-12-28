@@ -79,11 +79,11 @@ impl Overlay<'_> {
     }
     /// Only draw positions the service actually supplied. In particular a
     /// centroid is not a contact, and a segment length is not a pipe diameter.
-    fn support_marks(&mut self, data: &SupportResult, s: &Session) -> Vec<(Rect, usize)> {
+    fn support_marks(&mut self, s: &Session) -> Vec<(Rect, usize)> {
         let sel = s.support_selection;
         let palette = Tokens::of(self.t.dark);
         let mut hits = Vec::new();
-        let Some(g) = data.groups.get(sel.group) else {
+        let Some(g) = s.support_group() else {
             return hits;
         };
         for (i, p) in g.parts.iter().enumerate() {
@@ -208,6 +208,17 @@ impl Overlay<'_> {
             self.t.accent
         };
         let label = row.label(prefs, &s.frame);
+        if let Some(location) = row.panel_location() {
+            if let Some(p) = location
+                && let Some(at) = self.pos(p)
+            {
+                if prefs.markers {
+                    self.dot(p, c);
+                }
+                self.text(at, label, c, row.id);
+            }
+            return;
+        }
         let a = row.points[0];
         let mut at = self.pos(a);
         if prefs.markers {
@@ -395,8 +406,8 @@ pub(in crate::workbench) fn overlay(
     }
     let mut support_hits = vec![];
     if s.show_preview {
-        if let Some(data) = s.support.as_ref() {
-            support_hits = draw.support_marks(data, s);
+        if s.support.is_some() {
+            support_hits = draw.support_marks(s);
         } else {
             for r in s.preview.iter().filter(|r| !r.hidden) {
                 draw.record(r, false)

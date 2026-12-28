@@ -16,8 +16,6 @@ struct Draft {
     ids: String,
     error: String,
     expanded: bool,
-    filter: String,
-    pending: bool,
 }
 
 fn guide(q: &Query) -> (&'static str, &'static str) {
@@ -60,7 +58,11 @@ fn ink(t: &Tokens, part: &SupportPart) -> Color32 {
 }
 
 pub(super) fn activate(s: &Session, group: usize, i: usize, cmds: &mut Vec<Cmd>) {
-    let Some(g) = s.support.as_ref().and_then(|r| r.groups.get(group)) else {
+    let Some(g) = s.support.as_ref().and_then(|r| {
+        r.groups
+            .get(group)
+            .filter(|g| s.support_filter.matches(r, g))
+    }) else {
         return;
     };
     let Some(p) = g.parts.get(i) else { return };
@@ -145,14 +147,7 @@ fn details(ui: &mut Ui, g: &SupportGroup, t: &Tokens) {
     ui.weak(&g.basis);
 }
 
-fn show_results(
-    ui: &mut Ui,
-    t: &Tokens,
-    d: Density,
-    s: &Session,
-    draft: &mut Draft,
-    cmds: &mut Vec<Cmd>,
-) {
+fn show_results(ui: &mut Ui, t: &Tokens, d: Density, s: &Session, cmds: &mut Vec<Cmd>) {
     let Some(data) = &s.support else { return };
     let sel = s.support_selection;
     kit::section_header(ui, t, d, "测量结果", "mm");
@@ -180,6 +175,7 @@ fn show_results(
         });
         return;
     }
+    let mut filter = s.support_filter.clone();
     let review = data.groups.iter().filter(|g| g.pending).count();
     ui.horizontal_wrapped(|ui| {
         ui.add(kit::status_tag(
@@ -194,7 +190,7 @@ fn show_results(
             &format!("待复核 {review}"),
             Tone::Warn,
         ));
-        ui.checkbox(&mut draft.pending, "仅待复核");
+        ui.checkbox(&mut filter.pending, "仅待复核");
     });
     ui.horizontal_wrapped(|ui| {
         action(
@@ -209,8 +205,14 @@ fn show_results(
             cmds,
             Action::TogglePreview,
         );
-        if !s.preview.is_empty() {
-            action(ui, t, d, "保留可见结果", cmds, Action::KeepPreview);
+        let count = s.support_rows().len();
+        if ui
+            .add_enabled(count > 0, kit::button(t, d, "保留可见结果"))
+            .on_hover_text(format!("保留筛选范围内未隐藏的 {count} 条测量"))
+            .on_disabled_hover_text("没有可保留的测量")
+            .clicked()
+        {
+            send(cmds, Action::KeepPreview)
         }
         action(
             ui,
@@ -226,26 +228,17 @@ fn show_results(
         t,
         d,
         ui.scope_id().with("support-filter"),
-        &mut draft.filter,
+        &mut filter.text,
         "筛选编号、类型或数值",
         ui.available_width(),
     );
-    let search = draft.filter.trim().to_lowercase();
+    if filter != s.support_filter {
+        send(cmds, Action::FilterSupport(filter));
+        return;
+    }
     let mut shown = 0;
     for (index, g) in data.groups.iter().enumerate() {
-        if draft.pending && !g.pending && !g.parts.iter().any(|p| p.pending) {
-            continue;
-        }
-        if !search.is_empty()
-            && !format!("{} {} {}", data.source, g.title, g.basis)
-                .to_lowercase()
-                .contains(&search)
-            && !g.parts.iter().any(|p| {
-                format!("{} {} {}", p.label, p.reading(), p.reason)
-                    .to_lowercase()
-                    .contains(&search)
-            })
-        {
+        if !s.support_filter.matches(data, g) {
             continue;
         }
         shown += 1;
@@ -383,7 +376,7 @@ pub(in crate::workbench) fn show(
     ui.add_space(d.px(6.));
     let mut q = s.query.clone();
     let sel = s.support_selection;
-    let group = s.support.as_ref().and_then(|r| r.groups.get(sel.group));
+    let group = s.support_group();
     let panel = egui::Frame::new().inner_margin(egui::Margin::symmetric(
         d.px(space::S3) as i8,
         d.px(space::S1) as i8,
@@ -466,8 +459,6 @@ pub(in crate::workbench) fn show(
                 ui.separator();
                 parameter(ui, t, d, &mut q);
                 if s.query != q {
-                    draft.pending = false;
-                    draft.filter.clear();
                     if (s.query.operation == 3) != (q.operation == 3) {
                         draft.ids.clear();
                         draft.error.clear();
@@ -523,8 +514,7 @@ pub(in crate::workbench) fn show(
                     {
                         let mut job = q.clone();
                         job.targets = s.targets.clone();
-                        draft.pending = false;
-                        draft.filter.clear();
+
                         send(cmds, Action::Query(Box::new(job)));
                     }
                 }
@@ -542,7 +532,7 @@ pub(in crate::workbench) fn show(
                         ui.colored_label(t.warn, &s.warning);
                     });
                 }
-                show_results(ui, t, d, s, &mut draft, cmds);
+                show_results(ui, t, d, s, cmds);
             });
     });
     if draft.expanded {
