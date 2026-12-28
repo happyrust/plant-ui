@@ -333,7 +333,12 @@ impl Plugin for View3dPlugin {
                     // 房间体与直段截断排在可见性 / 隔离落地之后、材质刷新之前：补出来的兄弟段
                     // 带着 `ModelMesh` 出生，材质由同帧的 apply_materials 按外观补上。
                     room_clip::apply_room_clip_ops,
-                    room_clip::advance_room_clip,
+                    (
+                        room_clip::advance_room_clip,
+                        room_clip::sync_room_roots,
+                        room_clip::sync_room_lines,
+                    )
+                        .chain(),
                     // 虚拟孔洞（ADR-0031）：指令与布尔推进同样排在材质刷新之前；
                     // 被替换过网格的实体由 apply_hole_materials 在 apply_materials 之后接管材质。
                     virtual_hole::apply_virtual_hole_ops,
@@ -562,6 +567,7 @@ pub struct View3d {
     /// 隔离前逐个模型根的可见性快照（同一 BRAN 的直段可以不同）。`Some` = 正处于隔离中。
     /// 只记第一次：连续隔离退出时回到隔离前的世界，而不是上一间房。
     isolate_restore: Option<HashMap<(RefU64, Entity), bool>>,
+    room_isolation: Option<room_clip::RoomIsolation>,
     /// 仅在标注启用且场景发生变化时重建可见构件的障碍盒。
     dimension_obstacles: Option<(RefU64, [[f32; 3]; 2], Arc<Vec<[[f32; 3]; 2]>>)>,
     /// 尺寸标注层的文字（毫米锚点 + 文字），随 `Dimensions` 命令整层替换（计划 B3）。
@@ -1870,6 +1876,7 @@ fn setup(
         scene_aabb: None,
         bounds_dirty: false,
         isolate_restore: None,
+        room_isolation: None,
         dimension_obstacles: None,
         dimension_labels: Vec::new(),
         dimension_label_uvs: Vec::new(),
@@ -3528,8 +3535,11 @@ fn apply_commands(
                 ModelAction::SetVisible { refnos, visible } => {
                     let selected = visibility_targets(&refnos);
                     let mut applied = Vec::new();
-                    for (_, root, mut visibility) in &mut roots {
+                    for (entity, root, mut visibility) in &mut roots {
                         if selected(root.refno) {
+                            if let Some(filter) = &mut view.room_isolation {
+                                filter.set_manual(entity, visible);
+                            }
                             *visibility = if visible {
                                 Visibility::Visible
                             } else {
@@ -3556,6 +3566,9 @@ fn apply_commands(
                         if let Ok(TubeSegmentRoot(segment)) = tube_roots.get(entity)
                             && wanted.contains(segment)
                         {
+                            if let Some(filter) = &mut view.room_isolation {
+                                filter.set_manual(entity, visible);
+                            }
                             *visibility = if visible {
                                 Visibility::Visible
                             } else {
@@ -3573,7 +3586,10 @@ fn apply_commands(
                 }
                 ModelAction::HideAll => {
                     let mut applied = Vec::new();
-                    for (_, root, mut visibility) in &mut roots {
+                    for (entity, root, mut visibility) in &mut roots {
+                        if let Some(filter) = &mut view.room_isolation {
+                            filter.set_manual(entity, false);
+                        }
                         *visibility = Visibility::Hidden;
                         applied.push(root.refno);
                     }
@@ -3581,7 +3597,10 @@ fn apply_commands(
                 }
                 ModelAction::ShowAll => {
                     let mut applied = Vec::new();
-                    for (_, root, mut visibility) in &mut roots {
+                    for (entity, root, mut visibility) in &mut roots {
+                        if let Some(filter) = &mut view.room_isolation {
+                            filter.set_manual(entity, true);
+                        }
                         *visibility = Visibility::Visible;
                         applied.push(root.refno);
                     }
@@ -3616,7 +3635,14 @@ fn apply_commands(
                 }
                 ModelAction::Isolate { refnos, matching } => {
                     let targets: HashSet<RefU64> = refnos.into_iter().collect();
-                    let by_owner = matching == IsolateMatching::RefnoOrOwner;
+                    let by_owner = matches!(
+                        matching,
+                        IsolateMatching::RefnoOrOwner | IsolateMatching::RoomScope
+                    );
+                    let room = matches!(
+                        matching,
+                        IsolateMatching::RoomScope | IsolateMatching::RoomExact
+                    );
                     if view.isolate_restore.is_none() {
                         view.isolate_restore = Some(
                             roots
@@ -3629,9 +3655,17 @@ fn apply_commands(
                     }
                     let mut shown = Vec::new();
                     let mut hidden = Vec::new();
-                    for (_, root, mut visibility) in &mut roots {
-                        let keep = targets.contains(&root.refno)
+                    if !room {
+                        view.room_isolation = None;
+                    }
+                    let mut filter = room.then(|| view.room_isolation.take().unwrap_or_default());
+                    for (entity, root, mut visibility) in &mut roots {
+                        let mut keep = targets.contains(&root.refno)
                             || (by_owner && targets.contains(&root.owner));
+                        if let Some(filter) = filter.as_mut() {
+                            filter.remember(entity, *visibility);
+                            keep &= !filter.hidden(entity);
+                        }
                         *visibility = if keep {
                             Visibility::Visible
                         } else {
@@ -3643,16 +3677,24 @@ fn apply_commands(
                             hidden.push(root.refno);
                         }
                     }
+                    if let Some(mut filter) = filter {
+                        filter.reset(targets, by_owner);
+                        view.room_isolation = Some(filter);
+                    }
                     record_applied_visibility(&mut view, shown, true);
                     record_applied_visibility(&mut view, hidden, false);
                 }
                 ModelAction::ExitIsolate => {
+                    let room = view.room_isolation.take();
                     if let Some(snapshot) = view.isolate_restore.take() {
                         // 逐根恢复，整支管的回执按仍有任一根可见聚合。
                         let mut restored = HashMap::<RefU64, bool>::new();
                         for (entity, root, mut visibility) in &mut roots {
-                            let visible =
-                                snapshot.get(&(root.refno, entity)).copied().unwrap_or(true);
+                            let visible = room
+                                .as_ref()
+                                .and_then(|filter| filter.original(entity))
+                                .or_else(|| snapshot.get(&(root.refno, entity)).copied())
+                                .unwrap_or(true);
                             visibility.set_if_neq(if visible {
                                 Visibility::Visible
                             } else {
@@ -4293,6 +4335,7 @@ pub(crate) fn blank_view() -> View3d {
         scene_aabb: None,
         bounds_dirty: false,
         isolate_restore: None,
+        room_isolation: None,
         dimension_obstacles: None,
         dimension_labels: Vec::new(),
         dimension_label_uvs: Vec::new(),

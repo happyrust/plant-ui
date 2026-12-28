@@ -2030,7 +2030,7 @@ pub fn handle(engine: &mut Engine, req: crate::data::Req, evt_tx: &std::sync::mp
         Req::PanelRoom(refno) => Evt::PanelRoom(refno, Ok(None)),
         Req::RoomPanels(refno) => Evt::RoomPanels(refno, Ok(Vec::new())),
         // 同理，任何房间在剧本里都查不到。
-        Req::RoomDetail { id, room } => Evt::RoomDetail {
+        Req::RoomDetail { id, room, .. } => Evt::RoomDetail {
             id,
             room,
             result: Ok(None),

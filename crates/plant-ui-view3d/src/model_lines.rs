@@ -45,6 +45,15 @@ pub(crate) struct ModelLinesLayer {
     pub(crate) kind: LineKind,
 }
 
+/// Immutable PML1 group boundaries within the merged mesh. The display scope
+/// is not necessarily the generation root; never clip all lines in a mixed scope.
+#[derive(Component)]
+pub(super) struct LineSources {
+    pub original: Handle<Mesh>,
+    pub ranges: Vec<(RefU64, std::ops::Range<usize>)>,
+    pub clipped: Option<(u64, usize, u64)>,
+}
+
 #[derive(Resource)]
 pub(crate) struct ModelLinesMaterials {
     by_kind: [Handle<StandardMaterial>; 5],
@@ -118,7 +127,7 @@ pub fn merge_batches_by_kind(batches: &[ModelLineBatch]) -> BTreeMap<LineKind, V
         merged
             .entry(batch.kind)
             .or_default()
-            .extend_from_slice(&batch.points);
+            .extend_from_slice(&batch.points[..batch.points.len() / 6 * 6]);
     }
     merged
 }
@@ -162,10 +171,31 @@ pub(crate) fn apply_model_lines_ops(
                 continue;
             };
             let handle = meshes.add(mesh);
+            let mut cursor = 0;
+            let ranges = batches
+                .iter()
+                .filter(|b| b.kind == kind)
+                .filter_map(|b| {
+                    let count = b
+                        .points
+                        .chunks_exact(6)
+                        .filter(|s| s.iter().all(|v| v.is_finite()))
+                        .count()
+                        * 2;
+                    let start = cursor;
+                    cursor += count;
+                    (count != 0).then_some((b.root, start..cursor))
+                })
+                .collect();
             let vis = state.entity_visibility(scope, kind);
             let entity = commands
                 .spawn((
-                    Mesh3d(handle),
+                    Mesh3d(handle.clone()),
+                    LineSources {
+                        original: handle,
+                        ranges,
+                        clipped: None,
+                    },
                     MeshMaterial3d(materials.handle(kind)),
                     scene_transform(),
                     vis,

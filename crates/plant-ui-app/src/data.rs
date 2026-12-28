@@ -197,6 +197,7 @@ pub enum Req {
     RoomDetail {
         id: u64,
         room: RefU64,
+        routes: bool,
     },
     /// 房间视图的房间体（2026-09-29 直段截断计划 M1）：这间房在册面板的模型记录。
     ///
@@ -1415,14 +1416,14 @@ async fn handle_read(
             };
             let _ = evt_tx.send(Evt::RoomPanels(refno, r));
         }
-        Req::RoomDetail { id, room: refno } => {
+        Req::RoomDetail { id, room: refno, routes } => {
             let r = if face.kind() == ReadFaceKind::Service {
                 let identity = crate::spatial_api::Identity {
                     project: scope.project.clone(),
                     mdb: scope.mdb.clone(),
                     namespace: scope.ns.clone(),
                 };
-                crate::room_catalog::detail(&crate::model_update_api::base_url(), &identity, refno).await
+                crate::room_catalog::detail(&crate::model_update_api::base_url(), &identity, refno, routes).await
             } else {
                 plant_ui_data::room::room_detail(refno.into(), 8).await
             };

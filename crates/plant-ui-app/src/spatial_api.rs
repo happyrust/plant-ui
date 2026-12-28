@@ -14,6 +14,10 @@ use plant_ui::room_tree::{LeafSelector, RoomsResponse, TreeResponse};
 
 use crate::model_update_api;
 
+// 同一聚合路由服务于树、补叶和聚焦。AMS R320 聚合 5 千余候选在本地约 25 秒，
+// 不能让树在普通 GET 的 15 秒处先于明细超时。其它 API 仍用各自的时限。
+pub(crate) const ROOM_TREE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// 一次取数失败的分型。界面按型给出路，不解析 message 字符串（S2-D）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpatialError {
@@ -203,7 +207,7 @@ pub async fn room_tree(
     room: RefU64,
     only: Option<&LeafSelector>,
 ) -> Result<TreeResponse, SpatialError> {
-    model_update_api::get::<TreeResponse>(base, &room_tree_path(identity, room, only))
+    model_update_api::get_with_timeout(base, &room_tree_path(identity, room, only), ROOM_TREE_TIMEOUT)
         .await
         .map_err(|error| classify(&error, false))
 }
