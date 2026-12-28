@@ -876,7 +876,12 @@ impl State {
                         else if vm.measurement.tool.is_some_and(crate::measurement::Tool::panel){crate::measurement::Panel::Special}
                         else{crate::measurement::Panel::Result};
                     if ui.button(if compact{ph::LIST}else{"测量面板"}).on_hover_text("工具、读数与历史记录").clicked(){
-                        cmds.push(Cmd::Measure(crate::measurement::Action::Panel((vm.measurement.panel!=Some(panel)).then_some(panel))));
+                        let action = if vm.measurement.support_active() {
+                            crate::measurement::Action::OpenSupport
+                        } else {
+                            crate::measurement::Action::Panel((vm.measurement.panel!=Some(panel)).then_some(panel))
+                        };
+                        cmds.push(Cmd::Measure(action));
                     }
                 }
                 ui.add(

@@ -73,6 +73,7 @@ fn evidence(item: &Value) -> Result<(Method, String), String> {
             .ok_or("支吊架复核原因无效")?
         {
             "positive_gap" => "存在正间隙，仅为近邻",
+            "ambiguous_end" => "安装端不唯一",
             "endpoint_fallback" => "使用型钢端点代替连接节点",
             "geometry_incomplete" => "网格或开孔不完整",
             "arm_fallback" => "采用横臂自由端代替圆板",
@@ -96,7 +97,7 @@ fn evidence(item: &Value) -> Result<(Method, String), String> {
 }
 fn measured(a: P, b: P, r: &Value) -> Result<f64, String> {
     let d = number(&r["distance_mm"])?;
-    if (distance(a, b) - d).abs() > 0.1 {
+    if d < 0. || (distance(a, b) - d).abs() > 0.1 {
         return Err("支吊架距离与测点坐标不相符".into());
     }
     Ok(d)
@@ -121,13 +122,20 @@ pub(super) fn decode(q: &Query, id: RefU64, v: &Value, out: &mut Output) -> Resu
         .collect();
     versions.sort_unstable();
     warnings(v, out);
-    let name = SUPPORT[q.operation].1;
+    let mut result = SupportResult {
+        source: id.to_slash_string(),
+        partial: v["partial"] == true,
+        versions: versions.clone(),
+        groups: Vec::new(),
+    };
+    let name = SUPPORT.get(q.operation).ok_or("未知支吊架计算")?.1;
     for key in ["results", "candidates"] {
         for r in list(v, key)? {
             let (method, basis) = evidence(r)?;
             if (method == Method::Support) != (key == "results") {
                 return Err("支吊架复核分组与确认状态不一致".into());
             }
+            let first = out.records.len();
             let mut add = |other: RefU64,
                            pts: [P; 2],
                            d: f64,
@@ -219,6 +227,9 @@ pub(super) fn decode(q: &Query, id: RefU64, v: &Value, out: &mut Output) -> Resu
                     let center = point(&r["panel_center"])?;
                     let gap = number(&r["contact_distance_mm"])?;
                     let intersects = r["intersects"].as_bool().ok_or("未提供埋板相交状态")?;
+                    if gap < 0. {
+                        return Err("埋板间隙不能为负".into());
+                    }
                     if !intersects && gap > 1e-5 && method == Method::Support {
                         return Err("存在正间隙的埋板不能确认为接触".into());
                     }
@@ -320,8 +331,10 @@ pub(super) fn decode(q: &Query, id: RefU64, v: &Value, out: &mut Output) -> Resu
                     }
                 }
             }
+            result.groups.push(diagram_group(q, r, first)?);
         }
     }
+    out.support = Some(result);
     if out.records.is_empty() {
         out.warnings.push(
             if v["partial"] == true {
@@ -333,6 +346,226 @@ pub(super) fn decode(q: &Query, id: RefU64, v: &Value, out: &mut Output) -> Resu
         );
     }
     Ok(())
+}
+
+// Use the validated JSON, never parse localized record labels. Each service item
+// owns its own set of rows, including absent directions without a preview index.
+fn diagram_group(q: &Query, r: &Value, first: usize) -> Result<SupportGroup, String> {
+    let (method, basis) = evidence(r)?;
+    let pending = method == Method::Review;
+    let mut parts = Vec::new();
+    let mut next = first;
+    let part = |label: &str, value: f64, points: Option<[P; 2]>| SupportPart {
+        row: Some(first),
+        label: label.into(),
+        value: Some(value),
+        pending,
+        reason: basis.clone(),
+        points,
+    };
+    let missing = |label: &str, reason: &str| SupportPart {
+        row: None,
+        label: label.into(),
+        value: None,
+        pending: false,
+        reason: reason.into(),
+        points: None,
+    };
+    let id = |key| reference(r, key).map(|s| s.to_slash_string());
+    let (title, kind) = match q.operation {
+        0 => {
+            let anchor = id("anchor_refno")?;
+            let p = point(&r["anchor_point"])?;
+            if !q.s2 {
+                let fallback = r["anchor_kind"] == "beam.free_end";
+                let name = if fallback {
+                    "横臂替代点"
+                } else if r["anchor_kind"] == "disc.center" {
+                    "圆板中心"
+                } else {
+                    "定位点"
+                };
+                if fallback && !pending {
+                    return Err("横臂替代点不能作为已确认圆板".into());
+                }
+                parts.push(part("标高 Z", p[2], Some([p, p])));
+                (
+                    format!("{name} · {anchor}"),
+                    SupportKind::Anchor { point: p, fallback },
+                )
+            } else {
+                for (i, key) in ["x", "y", "z"].iter().enumerate() {
+                    let hit = &r["distances"][*key];
+                    let axis = key.to_uppercase();
+                    if hit.is_null() {
+                        parts.push(missing(&axis, "搜索范围内无可用交点"));
+                        continue;
+                    }
+                    let (status, reason) = evidence(hit)?;
+                    let sign = if point(&hit["direction"])?[i] < 0. {
+                        "−"
+                    } else {
+                        "+"
+                    };
+                    let target = reference(hit, "refno")?.to_slash_string();
+                    parts.push(SupportPart {
+                        row: Some(next),
+                        label: format!("{sign}{axis}"),
+                        value: Some(number(&hit["distance_mm"])?),
+                        pending: status == Method::Review,
+                        reason: format!(
+                            "{} {target} · {reason}",
+                            hit["noun"].as_str().unwrap_or("目标")
+                        ),
+                        points: Some([p, point(&hit["hit_point"])?]),
+                    });
+                    next += 1;
+                }
+                if next == first {
+                    parts.push(part("标高 Z", p[2], Some([p, p])));
+                }
+                (
+                    format!("方钢起端 · {anchor}"),
+                    SupportKind::Axes { point: p },
+                )
+            }
+        }
+        1 | 2 => {
+            let center = point(&r["panel_center"])?;
+            let label = format!(
+                "{} · {} / 型钢 {}",
+                r["name"].as_str().unwrap_or("埋板"),
+                id("panel_refno")?,
+                id("section_refno")?
+            );
+            if q.operation == 1 {
+                let contact = if r["contact_point"].is_null() {
+                    None
+                } else {
+                    Some(point(&r["contact_point"])?)
+                };
+                // A point on a plate and its centroid are not a gap measurement line.
+                parts.push(part(
+                    "表面间隙",
+                    number(&r["contact_distance_mm"])?,
+                    contact.map(|p| [p, p]),
+                ));
+                (
+                    label,
+                    SupportKind::Plate {
+                        center,
+                        contact,
+                        intersects: r["intersects"] == true,
+                    },
+                )
+            } else {
+                let start = point(&r["anchor_point"])?;
+                let delta = point(&r["vector"])?;
+                let mut a = start;
+                for (i, key) in ["ΔX", "ΔY", "ΔZ"].iter().enumerate() {
+                    let mut b = a;
+                    b[i] = center[i];
+                    parts.push(part(key, delta[i], Some([a, b])));
+                    a = b;
+                }
+                (
+                    format!(
+                        "{label} · 生根点 {} {}",
+                        id("anchor_refno")?,
+                        r["anchor_kind"].as_str().unwrap_or("")
+                    ),
+                    SupportKind::Offset {
+                        start,
+                        center,
+                        delta,
+                    },
+                )
+            }
+        }
+        3 => {
+            let segment = r["segment_refno"]
+                .as_str()
+                .ok_or("管夹缺少管段")?
+                .replace('_', "/");
+            let implicit = r["implicit"]
+                .as_bool()
+                .unwrap_or_else(|| segment.contains('~'));
+            let fit = &r["fit"];
+            parts.push(part(
+                "轴线偏差",
+                number(&r["distance_mm"])?,
+                Some([point(&r["clamp_point"])?, point(&r["axis_point"])?]),
+            ));
+            let fit = if fit.is_null() {
+                None
+            } else {
+                let ends = [point(&fit["segment_start"])?, point(&fit["segment_end"])?];
+                let diameter = number(&fit["outside_diameter_mm"])?;
+                let opening = number(&fit["opening_mm"])?;
+                parts.push(part("管外径", diameter, Some(ends)));
+                parts.push(part("估计开口", opening, Some(ends)));
+                Some(SupportFit {
+                    diameter,
+                    opening,
+                    ends,
+                    matched: fit["diameter_match"] == true,
+                    overlap: fit["axial_overlap"] == true,
+                })
+            };
+            let component = r["component_refno"]
+                .as_str()
+                .map(|v| format!(" · 关联构件 {}", v.replace('_', "/")))
+                .unwrap_or_default();
+            let label = if implicit {
+                "隐式直段"
+            } else {
+                "显式管件"
+            };
+            (
+                format!("BRAN {} · {label} {segment}{component}", id("bran_refno")?),
+                SupportKind::Clamp {
+                    segment,
+                    implicit,
+                    fit,
+                },
+            )
+        }
+        4 => {
+            let p = point(&r["support_point"])?;
+            for (key, label) in [("left", "左跨"), ("right", "右跨")] {
+                let h = &r[key];
+                if h.is_null() {
+                    parts.push(missing(label, "此侧无可用邻架"));
+                    continue;
+                }
+                let (status, reason) = evidence(h)?;
+                parts.push(SupportPart {
+                    row: Some(next),
+                    label: label.into(),
+                    value: Some(number(&h["distance_mm"])?),
+                    pending: pending || status == Method::Review,
+                    reason: format!(
+                        "邻架 {} · {reason}",
+                        reference(h, "support_refno")?.to_slash_string()
+                    ),
+                    points: Some([p, point(&h["point"])?]),
+                });
+                next += 1;
+            }
+            (
+                format!("BRAN {}", id("bran_refno")?),
+                SupportKind::Span { point: p },
+            )
+        }
+        _ => return Err("未知支吊架计算".into()),
+    };
+    Ok(SupportGroup {
+        title,
+        basis,
+        pending,
+        kind,
+        parts,
+    })
 }
 
 #[cfg(test)]
@@ -377,6 +610,11 @@ mod tests {
         assert_eq!(out.records.len(), 2);
         assert_eq!(out.records[0].method, Method::Support);
         assert_eq!(out.records[1].method, Method::Review);
+        let parts = &out.support.as_ref().unwrap().groups[0].parts;
+        assert_eq!(parts[0].row, None);
+        assert_eq!(parts[1].row, Some(0));
+        assert!(!parts[1].pending && parts[2].pending);
+        assert_eq!(parts[2].label, "−Z");
         assert_eq!(out.records[1].versions, [(9, 88)]);
         assert!(out.records[1].detail.contains("开孔"));
         assert!(out.warnings[0].contains("X 轴未命中"));
@@ -415,6 +653,9 @@ mod tests {
         v["results"] = json!([]);
         let out = read(&query(1), &v).unwrap();
         assert!(out.records.is_empty() && out.warnings[0].contains("未匹配"));
+        let empty = out.support.unwrap();
+        assert!(empty.groups.is_empty() && !empty.partial);
+        assert_eq!(empty.versions, [(9, 88)]);
     }
     #[test]
     fn clamp_fit_and_span_endpoints_are_checked() {
@@ -439,5 +680,67 @@ mod tests {
         assert!(out.warnings.iter().any(|s| s.contains("左侧")));
         v["results"][0]["right"]["distance_mm"] = json!(0);
         assert!(read(&query(4), &v).is_err());
+    }
+}
+
+#[cfg(test)]
+mod diagram_tests {
+    use super::*;
+    #[test]
+    fn absent_side_does_not_steal_the_right_preview_index() {
+        let q = Query {
+            operation: 4,
+            ..Default::default()
+        };
+        let r = json!({"confidence":"confirmed","reason_codes":[],"basis":"atta","bran_refno":"1_2","support_point":[0,1,2],
+            "left":null,"right":{"confidence":"confirmed","reason_codes":[],"basis":"atta","support_refno":"1_3","point":[2,1,2],"distance_mm":2}});
+        let g = diagram_group(&q, &r, 7).unwrap();
+        assert_eq!(g.parts[0].value, None);
+        assert_eq!(g.parts[0].row, None);
+        assert_eq!(g.parts[1].row, Some(7));
+        assert_eq!(g.parts[1].value, Some(2.));
+    }
+    #[test]
+    fn one_offset_record_keeps_three_signed_world_components() {
+        let q = Query {
+            operation: 2,
+            ..Default::default()
+        };
+        let r = json!({"confidence":"confirmed","reason_codes":[],"basis":"node","panel_refno":"1_2","section_refno":"1_4","anchor_refno":"1_6",
+            "panel_center":[4,1,9],"anchor_point":[1,2,3],"vector":[3,-1,6]});
+        let g = diagram_group(&q, &r, 2).unwrap();
+        assert_eq!(
+            g.parts.iter().map(|p| p.reading()).collect::<Vec<_>>(),
+            ["+3.000", "-1.000", "+6.000"]
+        );
+        assert!(g.parts.iter().all(|p| p.row == Some(2)));
+        assert_eq!(g.parts[1].points, Some([[4., 2., 3.], [4., 1., 3.]]));
+    }
+    #[test]
+    fn contact_without_point_never_draws_centroid_as_contact() {
+        let q = Query {
+            operation: 1,
+            ..Default::default()
+        };
+        let r = json!({"confidence":"confirmed","reason_codes":[],"basis":"mesh","panel_refno":"1_2","section_refno":"1_4",
+            "contact_point":null,"panel_center":[4,1,9],"contact_distance_mm":0,"intersects":true});
+        let g = diagram_group(&q, &r, 0).unwrap();
+        assert_eq!(g.parts[0].points, None);
+        assert_eq!(g.parts[0].value, Some(0.));
+    }
+    #[test]
+    fn clamp_fit_is_not_a_second_or_third_distance_record() {
+        let q = Query {
+            operation: 3,
+            ..Default::default()
+        };
+        let r = json!({"confidence":"review","reason_codes":["diameter_mismatch"],"basis":"axis","bran_refno":"1_2",
+            "segment_refno":"1_3~1_4","implicit":true,"clamp_point":[0,0,0],"axis_point":[0,0,0],"distance_mm":0.0052,
+            "fit":{"outside_diameter_mm":89,"opening_mm":93.5701,"diameter_match":false,"axial_overlap":true,
+            "segment_start":[0,0,0],"segment_end":[0,0,100]}});
+        let g = diagram_group(&q, &r, 4).unwrap();
+        assert_eq!(g.parts.len(), 3);
+        assert!(g.parts.iter().all(|p| p.pending && p.row == Some(4)));
+        assert_eq!(g.parts[0].reading(), "0.00520");
     }
 }

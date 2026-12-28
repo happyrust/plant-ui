@@ -25,6 +25,7 @@ pub enum Pane {
     /// 模型树里自画子页签：plant-ui 的面板本身就是页签，再套一层是两套页签样式（计划 D1）。
     RoomTree,
     SpatialQuery,
+    SupportCalculation,
     /// PBS 树（plant3d-web「PBS」页签移植，ADR-0037）：与模型树、房间树同一侧、同一组页签，理由同房间树（计划 D1）。
     PbsTree,
     /// Spooling（卷管 / 管段）：`SPLDRG` / `SPOOL` / `PSPOOL` / `HSPOOL` / `FIELD` / `PPIECE`
@@ -47,6 +48,7 @@ impl Pane {
         match self {
             Pane::ModelTree => (ph::TREE_STRUCTURE, "模型树"),
             Pane::RoomTree => (ph::TREE_VIEW, "房间树"),
+            Pane::SupportCalculation => (ph::RULER, "支吊架计算"),
             Pane::SpatialQuery => (ph::BOUNDING_BOX, "空间查询"),
             Pane::PbsTree => (ph::TREE, "PBS 树"),
             Pane::Spooling => (ph::PACKAGE, "管段"),
@@ -245,6 +247,7 @@ impl TabViewer for Viewer<'_> {
             Pane::ModelTree => {
                 super::tree::show_filtered(ui, self.t, self.d, self.vm, self.tree_filter, self.cmds)
             }
+            Pane::SupportCalculation => super::measure_ui::support::show(ui,self.t,self.d,self.vm,self.cmds),
             Pane::SpatialQuery => self.spatial.show(ui, self.t, self.vm, self.cmds),
             Pane::RoomTree => {
                 super::room_tree::show(ui, self.t, self.d, self.vm, self.room_tree, self.cmds)

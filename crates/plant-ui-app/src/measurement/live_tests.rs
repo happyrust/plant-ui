@@ -451,6 +451,18 @@ async fn measurement_support_live_ams() {
                 .map(|r| (r.method, r.value))
                 .collect::<Vec<_>>()
         );
+        let result = out.support.as_ref().expect("支吊架结构化图解");
+        assert_eq!(result.source, source);
+        assert!(!result.versions.is_empty());
+        for g in &result.groups {
+            for p in &g.parts {
+                if let Some(i) = p.row {
+                    assert!(i < out.records.len() && p.value.is_some());
+                } else {
+                    assert!(p.value.is_none() && p.points.is_none());
+                }
+            }
+        }
         if out.records.is_empty() {
             assert!(matches!(operation, 1 | 2) && !out.warnings.is_empty());
             continue;
@@ -500,5 +512,31 @@ async fn measurement_support_live_ams() {
                 _ => (),
             }
         }
+    }
+}
+
+/// Dedicated replay gate: the 722 capture contains only a subset of the 721 requests.
+#[tokio::test]
+#[ignore = "需要固定 AMS 7999@88 与 1112@722 的埋板回放，不能用其他会话替代"]
+async fn measurement_support_deleted_panels_ams() {
+    let (base, identity) = ams().await;
+    for (operation, source) in [(1, "24383/89904"), (2, "24383/88342")] {
+        let q = Query {
+            tool: Tool::Structure,
+            mode: Mode::Support,
+            operation,
+            targets: vec![target(source, "STRU")],
+            nouns: String::new(),
+            ..Default::default()
+        };
+        let out = service::compute(&base, &identity, q, &AtomicBool::new(false), |_, _| {})
+            .await
+            .unwrap();
+        let result = out.support.expect("即使没有匹配也必须保留来源和会话");
+        assert_eq!(result.source, source);
+        assert!(result.versions.contains(&(7999, 88)) && result.versions.contains(&(1112, 722)));
+        assert!(!result.partial, "缺少覆盖不能推定删除");
+        assert!(result.groups.is_empty() && out.records.is_empty());
+        assert!(out.warnings.iter().any(|w| w.contains("未匹配")));
     }
 }

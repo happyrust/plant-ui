@@ -109,6 +109,7 @@ pub const SUPPORT: [(&str, &str); 5] = [
 #[derive(Debug, Clone, Default)]
 pub struct Output {
     pub records: Vec<Record>,
+    pub support: Option<SupportResult>,
     pub warnings: Vec<String>,
     pub candidates: Vec<RefU64>,
     pub group: String,

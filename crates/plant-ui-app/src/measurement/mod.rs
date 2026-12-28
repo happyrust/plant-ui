@@ -223,7 +223,7 @@ impl Runtime {
             s.loading.clear();
             self.cache_token = token();
             s.reconcile(&changed, &gone);
-            s.preview.clear();
+            s.clear_preview();
         }
         for row in &mut s.saved.records {
             if row.status == Status::Missing
@@ -334,7 +334,7 @@ impl App {
             s.design.clear();
             s.loading.clear();
             s.invalidate_rays();
-            s.preview.clear();
+            s.clear_preview();
             s.warning.clear();
             self.survey.versions.clear();
         }
@@ -463,7 +463,7 @@ impl App {
                 }
                 s.box_pick = false;
                 s.pick_list = false;
-                s.preview.clear();
+                s.clear_preview();
             }
         }
     }
@@ -498,6 +498,10 @@ impl App {
             return;
         }
         let s = &mut self.vm.measurement;
+        if q.mode == Mode::Support {
+            s.clear_preview();
+            s.warning.clear();
+        }
         if q.use_scene {
             q.targets = self
                 .vm
@@ -639,12 +643,18 @@ impl App {
                     .records
                     .iter()
                     .flat_map(|r| &r.versions)
+                    .chain(out.support.iter().flat_map(|r| &r.versions))
                     .any(|(db, no)| self.survey.versions.get(db).is_some_and(|old| old > no))
                 {
                     s.error = "测量结果版本过旧，请重算".into();
                     return;
                 }
-                for &(db, no) in out.records.iter().flat_map(|r| &r.versions) {
+                for &(db, no) in out
+                    .records
+                    .iter()
+                    .flat_map(|r| &r.versions)
+                    .chain(out.support.iter().flat_map(|r| &r.versions))
+                {
                     self.survey
                         .versions
                         .entry(db)
@@ -696,6 +706,8 @@ impl App {
                 }
                 if job.tool.panel() {
                     s.info = format!("共 {} 条结果", records.len());
+                    s.support = out.support;
+                    s.support_selection = SupportSelection::default();
                     s.preview = records;
                     s.show_preview = true;
                     return;
@@ -830,6 +842,41 @@ impl App {
         let store = self.read_face == ReadFaceKind::Store;
         let s = &mut self.vm.measurement;
         match action {
+            Action::OpenSupport => {
+                self.state
+                    .focus(plant_ui::workbench::Pane::SupportCalculation);
+                if !s.support_active() {
+                    self.survey.stop();
+                    self.survey.cache_token = token();
+                    s.enter(Some(Tool::Structure), false, store);
+                    s.query.mode = Mode::Support;
+                    s.query.nouns.clear();
+                    self.vm.room_range.picking = None;
+                    if let Some(id) = self.vm.selection.primary() {
+                        s.targets.push(Anchor::named(
+                            id,
+                            [0.; 3],
+                            self.tree.noun_of(id).unwrap_or("构件").into(),
+                        ));
+                    }
+                }
+                s.panel = None;
+            }
+            Action::SupportFocus(sel) => {
+                if let Some(g) = s.support.as_ref().and_then(|v| v.groups.get(sel.group))
+                    && sel.part.is_none_or(|i| i < g.parts.len())
+                {
+                    s.support_selection = sel;
+                    s.show_preview = true;
+                    if let Some(row) = sel
+                        .part
+                        .and_then(|i| g.parts[i].row)
+                        .and_then(|i| s.preview.get_mut(i))
+                    {
+                        row.hidden = false;
+                    }
+                }
+            }
             Action::Start(t) => {
                 if t.service() && store {
                     s.error = "需切换到模型服务供数".into();
@@ -944,11 +991,13 @@ impl App {
                     s.choices = items;
                     s.choice_ray = Some(ray);
                     s.choice_layer = layer;
-                    s.panel = Some(if s.tool.is_some_and(Tool::panel) {
-                        Panel::Special
-                    } else {
-                        Panel::Result
-                    })
+                    if !s.support_active() {
+                        s.panel = Some(if s.tool.is_some_and(Tool::panel) {
+                            Panel::Special
+                        } else {
+                            Panel::Result
+                        })
+                    }
                 } else {
                     self.choose_survey(items[0].anchor.clone(), ray, layer)
                 }
@@ -1017,9 +1066,15 @@ impl App {
                 s.info.clear();
                 s.error.clear();
                 s.last_request = None;
+                if s.query.mode == Mode::Support
+                    && q.mode == Mode::Support
+                    && (s.query.operation == 3) != (q.operation == 3)
+                {
+                    s.targets.clear();
+                }
                 s.query = *q;
                 s.invalidate_job();
-                s.preview.clear();
+                s.clear_preview();
                 s.warning.clear();
                 self.survey.stop()
             }
@@ -1029,7 +1084,8 @@ impl App {
                 s.error.clear();
                 s.last_request = None;
                 s.targets.clear();
-                s.preview.clear();
+                s.warning.clear();
+                s.clear_preview();
                 s.invalidate_job();
                 self.survey.stop()
             }
@@ -1048,7 +1104,7 @@ impl App {
                         s.targets.push(a)
                     }
                 }
-                s.preview.clear()
+                s.clear_preview()
             }
             Action::PickList(box_pick) => {
                 s.pick_list = true;

@@ -126,7 +126,7 @@ const TREES: [Pane; 4] = [
     Pane::PbsTree,
     Pane::Spooling,
 ];
-const ANALYSIS: [Pane; 3] = [Pane::SpatialQuery, Pane::Room, Pane::VirtualHoles];
+const ANALYSIS: [Pane; 4] = [Pane::SpatialQuery, Pane::Room, Pane::VirtualHoles, Pane::SupportCalculation];
 fn slot(pane: Pane) -> Option<usize> {
     if TREES.contains(&pane) {
         Some(BROWSER)
@@ -629,6 +629,7 @@ fn tabs(
             Pane::ModelTree => "模型",
             Pane::RoomTree => "房间",
             Pane::PbsTree => "PBS",
+            Pane::SupportCalculation if r.width() < d.px(80.) => "支吊架",
             _ => pane.title().1,
         };
         let button = ui.interact(r, ui.scope_id().with(("switch", group, n)), Sense::click());
@@ -834,6 +835,9 @@ impl Panels {
                 s.manual_props = true;
             }
             if close.clicked() {
+                if p.pane == Pane::SupportCalculation && viewer.vm.measurement.support_active() {
+                    viewer.cmds.push(crate::Cmd::Measure(crate::measurement::Action::Exit));
+                }
                 s.focused = None;
             }
         }
@@ -858,6 +862,11 @@ impl Panels {
         if !entries.is_empty() {
             let line = Rect::from_min_size(body.min, vec2(body.width(), d.px(30.)));
             if let Some((j, next)) = tabs(ui, line, "dock", &entries, p.pane, viewer) {
+                if next == Pane::SupportCalculation {
+                    viewer.cmds.push(crate::Cmd::Measure(crate::measurement::Action::OpenSupport));
+                } else if p.pane == Pane::SupportCalculation && viewer.vm.measurement.support_active() {
+                    viewer.cmds.push(crate::Cmd::Measure(crate::measurement::Action::Exit));
+                }
                 self.items[j].pane = next;
                 self.change(s, j, self.items[j].place);
             }

@@ -104,3 +104,38 @@ export function fixture(path,params,body){
     case "/api/v1/spatial/rooms":return {rooms:[]};
   }
 }
+
+// Schematic test fixture in the local three-cube coordinate system. Never a
+// substitute for installation or AMS data. Keep server-side confidence per axis.
+export function supportFixture(path, params) {
+  const ref = params.get("refno")?.replace("/", "_");
+  if (params.get("result_mode") !== "review" || !ref) return;
+  const confirmed = { confidence:"confirmed", reason_codes:[], basis:"mesh" };
+  const pending = reason => ({confidence:"review", reason_codes:[reason],basis:"mesh"});
+  const plate = {...confirmed,panel_refno:"7_2",section_refno:"7_1",name:"DEMO-PLATE",panel_center:[200,100,0],
+    contact_distance_mm:0,intersects:true,contact_point:[180,0,0]};
+  const s2 = params.get("suppo_type")==="S2";
+  const data={unit:"mm",result_mode:"review",source_refno:ref,source:{noun:path.endsWith("pcla-component")?"PCLA":"STRU"},
+    source_version:{dbnum:7,sesno:88,databases:[{dbnum:7,sesno:88,db_type:"DESI"}]},
+    applied:{tolerance:Number(params.get("tolerance"))},partial:false,warnings:[],results:[],candidates:[]};
+  switch(path.split("/").at(-1)) {
+    case "support-position":
+      data.applied=s2?{suppo_type:"S2",target_nouns:[],radius:Number(params.get("radius"))}:{suppo_type:"S1"};
+      if (s2) {
+        data.partial=true;
+        data.candidates.push({...pending("geometry_incomplete"),anchor_kind:"box.start",anchor_refno:"7_1",
+          anchor_point:[0,0,0],suppo_type:"S2",distances:{x:null,
+            y:{...confirmed,noun:"WALL",refno:"7_2",hit_point:[0,300,0],direction:[0,1,0],distance_mm:300},
+            z:{...pending("geometry_incomplete"),noun:"FLOOR",refno:"7_3",hit_point:[0,0,-250],direction:[0,0,-1],distance_mm:250}}});
+      } else data.results.push({...confirmed,anchor_kind:"disc.center",anchor_refno:"7_1",anchor_point:[0,0,180],suppo_type:"S1",distances:null});
+      break;
+    case "support-panel": data.results.push(plate);break;
+    case "support-panel-offset":data.results.push({...plate,anchor_point:[-200,180,-100],anchor_refno:"7_3",anchor_kind:"PNOD.NPOS",vector:[400,-80,100]});break;
+    case "pcla-component":data.candidates.push({...pending("diameter_mismatch"),bran_refno:"7_2",segment_refno:"7_1~7_2",component_refno:"7_1",implicit:true,
+      clamp_point:[0,0,0],axis_point:[0,0,0],distance_mm:0,fit:{diameter_match:false,axial_overlap:true,segment_start:[-300,0,0],segment_end:[300,0,0],opening_mm:93.57,outside_diameter_mm:89}});break;
+    case "support-span":data.results.push({...confirmed,bran_refno:"7_1",support_point:[0,0,0],
+      left:{...confirmed,support_refno:"7_2",point:[-500,0,0],distance_mm:500},right:{...confirmed,support_refno:"7_3",point:[500,0,0],distance_mm:500}});break;
+    default:return;
+  }
+  return data;
+}

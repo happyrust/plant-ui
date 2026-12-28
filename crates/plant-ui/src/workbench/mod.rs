@@ -85,7 +85,7 @@ fn dock_side_of(pane: Pane) -> Option<DockSide> {
             Some(DockSide::Left)
         }
         // 虚拟孔洞与属性 / 房间同一格页签：都是「选中一条记录看详情」的右侧面板。
-        Pane::Properties | Pane::Room | Pane::VirtualHoles => Some(DockSide::Right),
+        Pane::Properties | Pane::Room | Pane::VirtualHoles | Pane::SupportCalculation => Some(DockSide::Right),
         Pane::CommandLine | Pane::Logs | Pane::TaskQueue | Pane::Jobs | Pane::IncrementRecords | Pane::History => {
             Some(DockSide::Bottom)
         }
@@ -296,7 +296,7 @@ fn build_dock(
 }
 
 fn inspector_tabs() -> Vec<Pane> {
-    vec![Pane::Properties, Pane::Room, Pane::VirtualHoles]
+    vec![Pane::Properties, Pane::Room, Pane::VirtualHoles, Pane::SupportCalculation]
 }
 
 fn inspector_fraction(width: f32) -> f32 {
