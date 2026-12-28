@@ -1,6 +1,6 @@
 //! Logical coordinates 360 × 192; the same hit regions serve dock and enlarged view.
 use super::*;
-use egui::{Align2, FontId, Painter, Sense, Shape};
+use egui::{Align2, Painter, Sense, Shape};
 
 struct Diagram<'a> {
     painter: Painter,
@@ -55,7 +55,7 @@ impl Diagram<'_> {
             self.pt(x, y),
             Align2::CENTER_CENTER,
             text,
-            FontId::proportional((12. * self.scale).clamp(10., 22.)),
+            Font::annotation((12. * self.scale).clamp(10., 22.)),
             color,
         );
     }
@@ -163,9 +163,13 @@ impl Diagram<'_> {
                 Align2::CENTER_CENTER,
                 val,
                 if p.value.is_none() {
-                    FontId::proportional(fs)
+                    Font::annotation(fs)
                 } else {
-                    FontId::monospace(fs)
+                    {
+                        let mut face = Font::mono_meta(Density::Standard);
+                        face.size = fs;
+                        face
+                    }
                 },
                 color,
             );
