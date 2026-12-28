@@ -60,5 +60,7 @@ Windows 原生客户端通过专用检查端口逐项操作，隔离配置、按
 
 | 文件 | SHA-256 |
 |---|---|
-| rs-plant_bg.wasm | cb32a0615ebe3b4d2d4dc42c55d8ff7475c34758504600ea6617d3a7e0aea08c |
-| rs-plant-webgpu_bg.wasm | faf45d5625fb291103f850c4b2297a66da907e575a1c0943fbe0ed7c50b28e13 |
+| rs-plant_bg.wasm | 9f9dcafb11f79dcfa6bd51adc54be2584946ffdbefc5a3779fe98d090b02bff2 |
+| rs-plant-webgpu_bg.wasm | 6149d71915cfc410f8006a8d401248460b6417ed496bb588f8089284028bd7f4 |
+
+首次推送的增量规范检查发现图解有三处直接创建字体（F02）。改为复用组件库字体后，按上游基线和修正前版本分别执行带 --base 的 UI 规范检查，重新构建并验证上述两份网页包。
