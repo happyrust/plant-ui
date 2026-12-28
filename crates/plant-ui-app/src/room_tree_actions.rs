@@ -35,6 +35,13 @@ pub(super) struct Actions {
     counts: Option<u64>,
     requests: HashMap<u64, (RefU64, Option<LeafSelector>)>,
     pending: Vec<Pending>,
+    locate: Option<Locate>,
+    pub(super) locate_issue: Option<&'static str>,
+}
+
+struct Locate {
+    target: RefU64,
+    waiting: Option<RoomNodeId>,
 }
 
 impl Actions {
@@ -49,6 +56,7 @@ impl Actions {
         self.counts = None;
         self.requests.clear();
         self.pending.clear();
+        self.cancel_locate();
     }
 
     pub fn begin_roots(&mut self, tree: &mut RoomTreeModel, tx: &Sender<data::Req>) {
@@ -292,6 +300,7 @@ impl App {
         ) {
             self.apply_room_tree_effect(effect);
         }
+        self.resume_room_location();
         self.rebuild_room_tree();
     }
 
@@ -299,6 +308,143 @@ impl App {
         match effect {
             Effect::Execute(id, action) => self.execute_room_tree_action(id, action),
             Effect::Warn(message) => self.logs.warn(&mut self.vm.logs, message),
+        }
+    }
+}
+
+impl Actions {
+    pub(super) fn locating(&self) -> bool {
+        self.locate.is_some()
+    }
+
+    pub(super) fn cancel_locate(&mut self) -> bool {
+        let pending = self.locate.take().is_some();
+        self.locate_issue.take().is_some() || pending
+    }
+
+    fn start_locate(&mut self, target: RefU64) {
+        self.locate_issue = None;
+        self.locate = Some(Locate {
+            target,
+            waiting: None,
+        });
+    }
+
+    // 先查本地。冷树只取归属候选房，逐次补一组叶子，复用手工展开中的请求。
+    fn locate_step(
+        &mut self,
+        tree: &mut RoomTreeModel,
+        tx: &Sender<data::Req>,
+        primary: Option<RefU64>,
+        rooms: &plant_ui::vm::RoomVm,
+        noun: Option<&str>,
+    ) -> Result<Option<RoomNodeId>, &'static str> {
+        use plant_ui::vm::RoomVm;
+        let Some(job) = self.locate.take() else {
+            return Ok(None);
+        };
+        let target = job.target;
+        if primary != Some(target) {
+            return Ok(None);
+        }
+        if let Some(hit) = tree.reveal_selection(target) {
+            return Ok(Some(hit));
+        }
+        if let Some(ref id) = job.waiting {
+            if tree.loading.contains(id) {
+                self.locate = Some(job);
+                return Ok(None);
+            }
+            if tree.error_of(id).is_some() {
+                return Err("房间分支加载失败，点击重试");
+            }
+        }
+        let relations = match rooms {
+            RoomVm::Loading(_) => {
+                self.locate = Some(job);
+                return Ok(None);
+            }
+            RoomVm::Ready(data) if data.refno == target => &data.relations,
+            RoomVm::Pending { refno, partial, .. } if *refno == target => partial,
+            _ => return Err("暂时无法查询所属房间，点击重试"),
+        };
+        for rel in relations {
+            let Some(room) = rel.room else { continue };
+            if tree.root(room).is_none() || tree.is_empty_room(room) {
+                continue;
+            }
+            let root = RoomNodeId::Room(room);
+            let (waiting, need) = if !tree.is_fetched(room) {
+                (root, ExpandNeed::Tree(room))
+            } else {
+                let next =
+                    tree.pending_leaf_nodes_under(&root)
+                        .into_iter()
+                        .min_by_key(|(_, selector)| match selector {
+                            LeafSelector::Unit(unit) if Some(*unit) == rel.holder => 0,
+                            LeafSelector::OtherNoun(n)
+                                if noun.is_some_and(|v| n.eq_ignore_ascii_case(v)) =>
+                            {
+                                0
+                            }
+                            LeafSelector::Unit(_) => 1,
+                            _ => 2,
+                        });
+                let Some((id, selector)) = next else { continue };
+                (id.clone(), ExpandNeed::Leaves(id, selector))
+            };
+            self.ensure(tree, tx, need)
+                .map_err(|_| "房间分支请求失败，点击重试")?;
+            self.locate = Some(Locate {
+                target,
+                waiting: Some(waiting),
+            });
+            return Ok(None);
+        }
+        Err(if matches!(rooms, RoomVm::Pending { .. }) {
+            "房间归属尚未就绪，稍后重试"
+        } else {
+            "房间树中未找到此构件，点击重试"
+        })
+    }
+}
+
+impl App {
+    pub(super) fn locate_room_selection(&mut self) {
+        let Some(target) = self.vm.selection.primary() else {
+            return;
+        };
+        self.room_tree_reveal = None;
+        let retry = self.room_tree_actions.locate_issue.is_some();
+        self.room_tree_actions.start_locate(target);
+        if !matches!(&self.vm.rooms, plant_ui::vm::RoomVm::Loading(_))
+            && (retry
+                || !matches!(&self.vm.rooms, plant_ui::vm::RoomVm::Ready(data) if data.refno == target))
+        {
+            self.ask_rooms(target);
+        }
+        self.resume_room_location();
+    }
+
+    pub(super) fn resume_room_location(&mut self) {
+        match self.room_tree_actions.locate_step(
+            &mut self.room_tree,
+            &self.bridge.req,
+            self.vm.selection.primary(),
+            &self.vm.rooms,
+            self.vm.selection_noun.as_deref(),
+        ) {
+            Ok(Some(id)) => {
+                if let RoomNodeId::Room(room) = &id {
+                    self.expand_room_tree(ExpandNeed::Tree(*room));
+                }
+                self.room_tree_reveal = Some(id);
+            }
+            Ok(None) => {}
+            Err(issue) => {
+                self.room_tree_actions.locate_issue = Some(issue);
+                self.logs.warn(&mut self.vm.logs, issue);
+            }
         }
     }
 }
@@ -370,6 +516,85 @@ mod tests {
 
     fn selector() -> Option<LeafSelector> {
         Some(LeafSelector::OtherNoun("PANE".into()))
+    }
+
+    #[test]
+    fn locate_waits_for_membership_then_expands_a_lazy_path_without_a_scene_action() {
+        use plant_ui::vm::{RoomRelationVm, RoomVm, RoomsDataVm};
+        let target = RefU64::from_two_nums(9001, 6);
+        let (tx, rx) = mpsc::channel();
+        let mut tree = model();
+        let mut actions = Actions::default();
+        let settled = RoomVm::Ready(RoomsDataVm {
+            refno: target,
+            relations: vec![RoomRelationVm {
+                room: Some(room()),
+                room_num: "R1".into(),
+                room_code: None,
+                panel: None,
+                holder: None,
+                assignment_status: None,
+                inside_count: None,
+                center_dist: None,
+                via_member: false,
+            }],
+        });
+        actions.start_locate(target);
+        let step = |actions: &mut Actions, tree: &mut RoomTreeModel, rooms: &RoomVm| {
+            actions
+                .locate_step(tree, &tx, Some(target), rooms, Some("PANE"))
+                .unwrap()
+        };
+        assert_eq!(step(&mut actions, &mut tree, &RoomVm::Loading(None)), None);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(step(&mut actions, &mut tree, &settled), None);
+        let epoch = request(&rx, None);
+        assert_eq!(step(&mut actions, &mut tree, &settled), None);
+        assert!(rx.try_recv().is_err());
+        assert!(
+            actions
+                .receive(&mut tree, &tx, epoch, room(), None, Ok(panes(&[])))
+                .is_empty()
+        );
+        assert_eq!(step(&mut actions, &mut tree, &settled), None);
+        let epoch = request(&rx, selector());
+        assert!(
+            actions
+                .receive(
+                    &mut tree,
+                    &tx,
+                    epoch,
+                    room(),
+                    selector(),
+                    Ok(panes(&[5, 6]))
+                )
+                .is_empty()
+        );
+        let hit = step(&mut actions, &mut tree, &settled).unwrap();
+        assert_eq!(tree.selected_refnos(), [target]);
+        assert!(
+            tree.ancestors(&hit)
+                .iter()
+                .all(|id| tree.expanded.contains(id))
+        );
+        assert!(!actions.locating() && rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn locate_does_not_follow_a_stale_selection_or_survive_refresh() {
+        use plant_ui::vm::RoomVm;
+        let (tx, rx) = mpsc::channel();
+        let mut tree = model();
+        let mut actions = Actions::default();
+        actions.start_locate(room());
+        assert_eq!(
+            actions.locate_step(&mut tree, &tx, None, &RoomVm::Uninit, None),
+            Ok(None)
+        );
+        assert!(!actions.locating() && tree.selected().is_empty());
+        actions.start_locate(room());
+        actions.reset(&mut tree);
+        assert!(!actions.locating() && rx.try_recv().is_err());
     }
 
     #[test]

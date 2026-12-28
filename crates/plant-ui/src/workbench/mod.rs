@@ -593,7 +593,7 @@ impl WorkbenchState {
 
     pub fn reset_layout(&mut self) {
         if self.panels.is_some() {
-            self.use_preset(LayoutPreset::Floating, true);
+            self.use_preset(LayoutPreset::default(), true);
             return;
         }
         self.vis = DockVisibility {

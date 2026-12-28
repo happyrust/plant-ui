@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LayoutPreset {
-    #[default]
     Floating,
     Hybrid,
+    #[default]
     Docked,
 }
 
@@ -170,11 +170,11 @@ pub(super) struct Panels {
 impl Default for Panels {
     fn default() -> Self {
         Self {
-            preset: LayoutPreset::Floating,
+            preset: LayoutPreset::default(),
             items: [
                 Panel {
                     pane: Pane::ModelTree,
-                    place: Place::Float,
+                    place: Place::Left,
                     open: true,
                     folded: false,
                     x: 12,
@@ -184,7 +184,7 @@ impl Default for Panels {
                 },
                 Panel {
                     pane: Pane::Properties,
-                    place: Place::Float,
+                    place: Place::Right,
                     open: true,
                     folded: false,
                     x: -12,
@@ -293,7 +293,7 @@ impl WorkbenchState {
                 self.use_preset(preset, false);
             }
             Some(LayoutAction::Reset) if self.classic => self.reset_layout(),
-            Some(LayoutAction::Reset) => self.use_preset(LayoutPreset::Floating, true),
+            Some(LayoutAction::Reset) => self.use_preset(LayoutPreset::default(), true),
             Some(LayoutAction::Select) => {
                 ctx.data_mut(|m| m.insert_temp(Id::unique("wb-select"), true));
             }
@@ -1243,6 +1243,39 @@ mod tests {
     }
 
     #[test]
+    fn new_and_reset_workspaces_dock_the_browser_and_properties() {
+        let ctx = Context::default();
+        let vm = WorkbenchVm::default();
+        let size = vec2(1440., 900.);
+        let mut state = WorkbenchState::default();
+        let check_docked = |state: &WorkbenchState| {
+            assert_eq!(current_layout(&ctx), (LayoutPreset::Docked, false));
+            let panels = state.panels.as_ref().unwrap();
+            assert_eq!(panels.items[BROWSER].place, Place::Left);
+            assert_eq!(panels.items[PROPS].place, Place::Right);
+            assert!(state.is_pane_active(Pane::ModelTree));
+            assert!(state.is_pane_active(Pane::Properties));
+            assert!(panel_obstacles(&ctx).is_empty());
+        };
+        frame(&ctx, &mut state, &vm, size, vec![]);
+        check_docked(&state);
+
+        layout_action(&ctx, LayoutAction::Apply(LayoutPreset::Floating));
+        frame(&ctx, &mut state, &vm, size, vec![]);
+        let mut loaded = WorkbenchState::with_tools(state.ribbon.prefs.clone());
+        frame(&ctx, &mut loaded, &vm, size, vec![]);
+        assert_eq!(current_layout(&ctx), (LayoutPreset::Floating, false));
+        assert_eq!(panel_obstacles(&ctx).len(), 2);
+
+        layout_action(&ctx, LayoutAction::Reset);
+        frame(&ctx, &mut loaded, &vm, size, vec![]);
+        check_docked(&loaded);
+        state.reset_layout();
+        frame(&ctx, &mut state, &vm, size, vec![]);
+        check_docked(&state);
+    }
+
+    #[test]
     fn presets_keep_the_same_scene_and_the_user_selected_browser() {
         let mut vm = WorkbenchVm::default();
         let ctx = Context::default();
@@ -1292,6 +1325,7 @@ mod tests {
         let ctx = Context::default();
         let mut state = WorkbenchState::default();
         let size = vec2(1440., 900.);
+        layout_action(&ctx, LayoutAction::Apply(LayoutPreset::Floating));
         for _ in 0..3 {
             frame(&ctx, &mut state, &vm, size, vec![]);
         }
@@ -1342,6 +1376,7 @@ mod tests {
         let ctx = Context::default();
         let mut state = WorkbenchState::default();
         state.restore_layout(&vm, vec2(1440., 900.));
+        state.use_preset(LayoutPreset::Floating, false);
         state.prepare_panels(&ctx, 1440., &vm);
         state.focus(Pane::SpatialQuery);
         state.prepare_panels(&ctx, 1440., &vm);
@@ -1372,6 +1407,7 @@ mod tests {
         let vm = WorkbenchVm::default();
         let mut state = WorkbenchState::default();
         let desktop = vec2(1440., 900.);
+        layout_action(&ctx, LayoutAction::Apply(LayoutPreset::Floating));
         frame(&ctx, &mut state, &vm, desktop, vec![]);
         state.focus(Pane::RoomTree);
         frame(&ctx, &mut state, &vm, desktop, vec![]);
@@ -1426,6 +1462,7 @@ mod tests {
     #[test]
     fn clipped_panels_always_keep_accessible_headers() {
         let mut panels = Panels::default();
+        panels.apply(LayoutPreset::Floating, false);
         panels.items[PROPS].x = -25000;
         panels.items[BROWSER].y = 30000;
         panels.items[PROPS].width = 30000;
