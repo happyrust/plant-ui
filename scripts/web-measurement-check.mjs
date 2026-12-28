@@ -23,7 +23,8 @@ const server=createServer(async(req,res)=>{
   }
   if(process.env.PLANT_MEASURE_DEBUG && path.startsWith("/api/"))console.log(req.method,req.url);
   if(path.endsWith(".mesh"))return res.writeHead(200,{"Content-Type":"application/octet-stream"}).end(cuboid(180));
-  const value=supportFixture(path,searchParams) ?? fixture(path,searchParams,data);
+  const result=supportFixture(path,searchParams);
+  const value=(process.env.PLANT_SUPPORT_CHECK==="retain"?retentionFixture(path,result):result) ?? fixture(path,searchParams,data);
   if(value)return json(value);
   const file=path==="/"?root+"index.html":resolve(pkg,path.slice(5));
   if((path!=="/"&&(!path.startsWith("/pkg/")||!file.startsWith(pkg+sep)))||!statSync(file,{throwIfNoEntry:false})?.isFile()){
@@ -33,6 +34,24 @@ const server=createServer(async(req,res)=>{
   createReadStream(file).pipe(res);
 });
 server.on("upgrade",(_request,socket)=>socket.destroy());
+
+// Two engineering pairs can share world coordinates. The mixed span is a
+// separate branch from the first result, so the test must filter to retain it.
+function retentionFixture(path, data) {
+  const row=data?.results?.[0];
+  if(!row)return data;
+  if(path.endsWith("/support-panel-offset")){
+    data.results.push({...row,section_refno:"7_4",anchor_refno:"7_5"});
+  }
+  if(path.endsWith("/support-span")){
+    const pending={confidence:"review",reason_codes:["possible_neighbor"]};
+    data.candidates.push({...row,...pending,bran_refno:"7_6",
+      left:{...row.left,...pending,point:[-720,0,0],distance_mm:720},
+      right:{...row.right,point:[950,0,0],distance_mm:950}});
+  }
+  return data;
+}
+
 async function test(browser,backend){
   const page=await browser.newPage({viewport:{width:1600,height:990}});
   const errors=[];
@@ -79,6 +98,87 @@ async function test(browser,backend){
     await settle(1000);
     await snap("home");
     await click(264,57);
+    if(process.env.PLANT_SUPPORT_CHECK==="retain"){
+      // Reuse the loaded example and select the same visible source for each query.
+      await page.setViewportSize({width:1600,height:1540});
+      await settle(830); await click(1040,90); await settle(520);
+      const current = () => page.evaluate(()=>window.readMeasures());
+      // The filter is a full-width field immediately below the save button row.
+      const controlsY = async () => {
+        const y = await page.evaluate(async image => {
+          const im=new Image();
+          im.src="data:image/png;base64,"+image;
+          await im.decode();
+          const canvas=document.createElement("canvas");
+          canvas.width=im.width;canvas.height=im.height;
+          const ctx=canvas.getContext("2d");ctx.drawImage(im,0,0);
+          const buf=ctx.getImageData(1250,810,310,655).data;
+          const border=(x,y)=>{
+            let count=0;
+            for(let j=x;j<x+52;j++){
+              const i=((y-810)*310+j-1250)*4;
+              const r=buf[i],g=buf[i+1],b=buf[i+2];
+              if(r>=135 && r<246 && b-r>4 && b-r<70 && b>=g && g>=r)count++;
+            }
+            return count>42;
+          };
+          const edge=y=>[1267,1347,1454].every(x=>border(x,y));
+          for(let j=855;j<1400;j++){
+            if(!edge(j))continue;
+            for(let k=j+24;k<j+33;k++)if(edge(k))return Math.round((j+k)/2);
+          }
+        },(await page.screenshot()).toString("base64"));
+        assert.ok(y, "保留操作未出现");
+        return y;
+      };
+      const save = async count => {
+        await click(1380,await controlsY());
+        await page.waitForFunction(n=>window.readMeasures().length>=n,count,{timeout:6000});
+        await settle(400);
+        const saved=await current();
+        assert.equal(saved.length,count,backend+" persisted count");
+        return saved;
+      };
+      const calculate = async (x,y,at,name) => {
+        await click(x,y); await settle(400);
+        if(name==="support-panel"){
+          await click(721,805);
+          await settle(480);
+        }
+        const reply=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith("/"+name),{timeout:9000});
+        await click(1301,at);const payload=await (await reply).json();
+        assert.equal(payload.result_mode,"review");await settle(700);
+        await snap("retain-"+name);
+        return payload;
+      };
+      await calculate(1417,254,770,"support-panel");
+      const [panel]=await save(1);
+      assert.equal(panel.value,0);
+      assert.deepEqual(panel.points,[[180,0,0],[180,0,0]]);
+      assert.deepEqual(panel.support.relation.Panel.center,[200,100,0]);
+      await calculate(1527,254,786,"support-panel-offset");
+      const offsets=await save(3);
+      assert.deepEqual(offsets.slice(1).map(r=>r.support.relation.Offset.section),["7/1","7/4"]);
+      assert.deepEqual(await save(3),offsets);
+      await calculate(1496,290,786,"support-span");
+      await click(1300,(await controlsY())+36);await page.keyboard.type("7/6",{delay:90});await settle(500);
+      await snap("retain-filtered");
+      const records=await save(5);
+      const spans=records.slice(3);
+      assert.deepEqual(spans.map(r=>r.support.relation.Span.branch),["7/6","7/6"]);
+      assert.deepEqual(spans.map(r=>r.method),["Review","Support"]);
+      assert.deepEqual(spans.map(r=>r.value),[720,950]);
+      await click(1300,(await controlsY())+36);
+      await page.keyboard.press("Control+a");await page.keyboard.type("nonexistent",{delay:45});
+      await settle(500);
+      await click(1380,await controlsY());await settle(400);
+      assert.deepEqual(await current(),records,"无匹配时不得保留其他组");
+      await page.reload();await page.waitForFunction(()=>window.snap?.connected&&!window.snap.blocked,null,{timeout:30000});
+      assert.deepEqual(await current(),records);
+      console.log(backend,"retained plate, two pairs, two independent sides and reload");
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if(process.env.PLANT_SUPPORT_CHECK==="1"){
       await page.setViewportSize({width:1600,height:1380});
       await settle(800);
