@@ -109,7 +109,7 @@ fn clicking_a_dimension_focuses_its_own_measurement_and_empty_side_has_no_focus(
             parts: vec![
                 SupportPart {
                     row: Some(0),
-                    label: "左跨".into(),
+                    label: SupportLabel::Span(true),
                     value: Some(1100.),
                     pending: false,
                     reason: "附件".into(),
@@ -117,7 +117,7 @@ fn clicking_a_dimension_focuses_its_own_measurement_and_empty_side_has_no_focus(
                 },
                 SupportPart {
                     row: None,
-                    label: "右跨".into(),
+                    label: SupportLabel::Span(false),
                     value: None,
                     pending: false,
                     reason: "此侧无可用邻架".into(),
@@ -161,12 +161,10 @@ fn clicking_diagram_tag_via_egui_returns_only_the_requested_part() {
         basis: "atta".into(),
         pending: false,
         kind: SupportKind::Span { point: [0.; 3] },
-        parts: ["左跨", "右跨"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| SupportPart {
+        parts: (0..2)
+            .map(|i| SupportPart {
                 row: Some(i),
-                label: name.into(),
+                label: SupportLabel::Span(i == 0),
                 value: Some(100. + i as f64),
                 pending: false,
                 reason: String::new(),

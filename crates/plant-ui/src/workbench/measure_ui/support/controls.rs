@@ -108,7 +108,7 @@ pub(super) fn row_ui(
     paint.text(
         left,
         Align2::LEFT_CENTER,
-        &p.label,
+        p.label.to_string(),
         Font::meta(d),
         t.text_secondary,
     );

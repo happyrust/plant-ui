@@ -293,6 +293,8 @@ pub struct Record {
     pub group: String,
     #[serde(default)]
     pub versions: Vec<(u32, i64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<SupportEvidence>,
 }
 impl Record {
     pub fn new(
@@ -314,6 +316,7 @@ impl Record {
             detail: String::new(),
             group: String::new(),
             versions: vec![],
+            support: None,
         };
         if !row.valid() {
             return Err("测量缺少有效的坐标或读数".into());
@@ -332,6 +335,11 @@ impl Record {
             _ => 2,
         };
         self.value.is_finite()
+            && self.support.as_ref().is_none_or(|e| {
+                self.tool == Tool::Structure
+                    && matches!(self.method, Method::Support | Method::Review)
+                    && e.relation.valid()
+            })
             && self.points.len() == min
             && self.inputs.len() == sources
             && self.inputs.iter().all(Anchor::valid)
@@ -374,6 +382,7 @@ impl Record {
             ""
         };
         let text = match self.tool {
+            _ if self.panel_location().is_some() => format!("表面间隙 {v} {u}"),
             Tool::Elevation => {
                 let abs = if s.absolute || !s.relative {
                     format!("标高 {v} {u}")
@@ -401,6 +410,15 @@ impl Record {
         format!("{prefix}{text}")
     }
     pub fn components(&self, s: &Settings, frame: &Frame) -> String {
+        if let Some(location) = self.panel_location() {
+            return match location {
+                Some(p) => format!(
+                    "板面测点 [{:.3}, {:.3}, {:.3}] mm · 世界坐标",
+                    p[0], p[1], p[2]
+                ),
+                None => "无可核实的板面测点，仅定位板件".into(),
+            };
+        }
         let a = self.points[0];
         if self.tool == Tool::Angle {
             return format!(
@@ -458,20 +476,26 @@ impl Record {
             .map(Anchor::caption)
             .collect::<Vec<_>>()
             .join(" → ");
+        let warning = self.support_warning();
         format!(
-            "{} {}  {}  {}\n{}\n{}\n{}\n{}",
+            "{} {}  {}  {}\n{}\n{}\n{}\n{}{}",
             self.tool.label(),
             self.label(s, f),
             self.method.label(),
             self.status.text(),
             names,
-            if self.method == Method::Perpendicular {
+            if self.method == Method::Perpendicular || self.panel_location().is_some() {
                 "世界坐标系"
             } else {
                 &f.name
             },
             self.components(s, f),
-            self.detail
+            self.detail,
+            if warning.is_empty() {
+                String::new()
+            } else {
+                format!("\n{warning}")
+            }
         )
     }
 }

@@ -69,6 +69,7 @@ pub enum Action {
     Start(Tool),
     OpenSupport,
     SupportFocus(SupportSelection),
+    FilterSupport(SupportFilter),
     Exit,
     Cancel,
     Back,
@@ -152,6 +153,7 @@ pub struct Session {
     pub preview: Vec<Record>,
     pub support: Option<SupportResult>,
     pub support_selection: SupportSelection,
+    pub support_filter: SupportFilter,
     pub targets: Vec<Anchor>,
     pub query: Query,
     pub box_pick: bool,
@@ -216,6 +218,7 @@ impl Session {
             self.warning.clear();
         }
         self.support_selection = SupportSelection::default();
+        self.support_filter = SupportFilter::default();
     }
     pub fn support_active(&self) -> bool {
         self.tool == Some(Tool::Structure) && self.query.mode == Mode::Support
@@ -327,10 +330,18 @@ impl Session {
                 .unwrap_or_else(|| "计算中…".into());
         }
         if self.support_active() {
-            let target = if self.query.operation==3 {"管夹 PCLA"}else{"支架"};
-            return if self.pick_list {format!("点选{target}，Enter 确认")}
-                else if self.support.is_some() {"支吊架 · 点击图中读数定位".into()}
-                else {format!("支吊架 · 选择{target}")};
+            let target = if self.query.operation == 3 {
+                "管夹 PCLA"
+            } else {
+                "支架"
+            };
+            return if self.pick_list {
+                format!("点选{target}，Enter 确认")
+            } else if self.support.is_some() {
+                "支吊架 · 点击图中读数定位".into()
+            } else {
+                format!("支吊架 · 选择{target}")
+            };
         }
         if self.pick_list {
             return if self.box_pick {
@@ -756,25 +767,40 @@ impl Session {
         Ok(None)
     }
     pub fn keep_preview(&mut self) {
-        let mut saved = 0;
-        for mut row in self.preview.clone().into_iter().filter(|r| !r.hidden) {
-            if let Some(old) = self.saved.records.iter().find(|x| {
-                x.tool == row.tool
-                    && x.group == row.group
-                    && x.method == row.method
-                    && x.points == row.points
-                    && x.inputs
-                        .iter()
-                        .map(|a| (&a.refno, &a.segment))
-                        .eq(row.inputs.iter().map(|a| (&a.refno, &a.segment)))
-            }) {
-                row.id = old.id
+        let support = self.support.is_some();
+        let rows: Vec<_> = if support {
+            self.support_rows()
+        } else {
+            self.preview
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| (!r.hidden).then_some(i))
+                .collect()
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let (mut added, mut updated, mut skipped) = (0, 0, 0);
+        for i in rows {
+            let mut row = self.preview[i].clone();
+            if let Some(old) = self.saved.records.iter().find(|x| x.same_preview(&row)) {
+                row.id = old.id;
+                if support && old == &row {
+                    skipped += 1;
+                    continue;
+                }
+                updated += 1;
+            } else {
+                added += 1;
             }
             self.retain(row);
-            saved += 1
         }
         self.show_preview = false;
-        self.info = format!("已保留 {saved} 条结果");
+        self.info = if support {
+            format!("新增 {added} 条，更新 {updated} 条，跳过 {skipped} 条")
+        } else {
+            format!("已保留 {} 条结果", added + updated)
+        };
     }
     pub fn reconcile(&mut self, changed: &HashSet<RefU64>, gone: &HashSet<RefU64>) {
         let mut touched = false;
@@ -991,5 +1017,190 @@ mod regression {
         s.angles = AngleUnit::Gradians;
         assert_eq!(s.value(90., true).0, "100.00");
         assert_eq!(r.points[1], [2., 3., -300.]);
+    }
+}
+
+#[cfg(test)]
+mod support_history_tests {
+    use super::*;
+
+    fn panel() -> Record {
+        let points = vec![[1., 2., 3.], [21., 12., 3.]];
+        let inputs = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                Anchor::named(
+                    RefU64::from_two_nums(7, (i + 1) as _),
+                    *p,
+                    "对应埋板".into(),
+                )
+            })
+            .collect();
+        let mut row = Record::new(Tool::Structure, Method::Support, inputs, points, 0.).unwrap();
+        row.group = "对应埋板".into();
+        row.id = 1;
+        row
+    }
+    #[test]
+    fn legacy_panel_only_has_a_location() {
+        let saved = Saved {
+            records: vec![panel()],
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&saved).unwrap();
+        let restored = Saved::restore(&raw).unwrap();
+        let r = &restored.records[0];
+        assert!(r.hidden && r.status == Status::History);
+        assert_eq!(r.value, 0.);
+        let report = r.report(&restored.settings, &Frame::default());
+        assert!(
+            !report.contains("ΔX") && !report.contains("方向"),
+            "{report}"
+        );
+    }
+
+    fn sample() -> Session {
+        let mut s = Session::default();
+        s.enter(Some(Tool::Structure), false, false);
+        s.query.mode = Mode::Support;
+        let mut groups = vec![];
+        for (index, section) in ["7/30", "7/31"].into_iter().enumerate() {
+            let mut r = panel();
+            r.group = "埋板偏移".into();
+            r.id = 0;
+            r.value = distance(r.points[0], r.points[1]);
+            r.versions = vec![(10, 8)];
+            r.support = Some(SupportEvidence {
+                relation: SupportRelation::Offset {
+                    section: section.into(),
+                    anchor: format!("7/{}", 41 + index),
+                },
+                partial: true,
+                warnings: vec!["缺少网格".into()],
+            });
+            s.preview.push(r);
+            groups.push(SupportGroup {
+                title: format!("型钢 {section}"),
+                basis: "PNOD".into(),
+                pending: index == 1,
+                kind: SupportKind::Offset {
+                    start: [1., 2., 3.],
+                    center: [21., 12., 3.],
+                    delta: [20., 10., 0.],
+                },
+                parts: [20., 10., 0.]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| SupportPart {
+                        row: Some(index),
+                        label: SupportLabel::Delta(i),
+                        value: Some(v),
+                        pending: index == 1,
+                        reason: "PNOD".into(),
+                        points: None,
+                    })
+                    .collect(),
+            });
+        }
+        s.support = Some(SupportResult {
+            source: "7/1".into(),
+            versions: vec![(10, 8)],
+            partial: true,
+            groups,
+        });
+        s
+    }
+
+    #[test]
+    fn support_filter_sets_scope_for_diagram_and_retention() {
+        let mut s = sample();
+        s.support_selection.part = Some(1);
+        s.filter_support(SupportFilter {
+            text: "7/31".into(),
+            pending: false,
+        });
+        assert_eq!(s.support_group().unwrap().title, "型钢 7/31");
+        assert_eq!(s.support_selection.part, None);
+        assert_eq!(s.support_rows(), [1]);
+        s.preview[1].hidden = true;
+        s.keep_preview();
+        assert!(s.saved.records.is_empty());
+        s.preview[1].hidden = false;
+        s.keep_preview();
+        assert_eq!(s.saved.records.len(), 1);
+        assert!(
+            matches!(&s.saved.records[0].support.as_ref().unwrap().relation,SupportRelation::Offset{section,..} if section=="7/31")
+        );
+        s.filter_support(SupportFilter {
+            text: "not present".into(),
+            pending: false,
+        });
+        assert!(s.support_group().is_none());
+        s.keep_preview();
+        assert_eq!(s.saved.records.len(), 1);
+        s.filter_support(SupportFilter {
+            text: String::new(),
+            pending: true,
+        });
+        assert_eq!(s.support_group().unwrap().title, "型钢 7/31");
+        s.clear_preview();
+        assert_eq!(s.support_filter, SupportFilter::default());
+        assert!(s.support_group().is_none());
+    }
+
+    #[test]
+    fn coincident_pairs_keep_their_id_and_evidence_after_reopen() {
+        let mut s = sample();
+        s.keep_preview();
+        assert_eq!(s.saved.records.len(), 2);
+        assert_ne!(s.saved.records[0].id, s.saved.records[1].id);
+        let first = s.saved.clone();
+        s.keep_preview();
+        assert_eq!(s.saved, first);
+        let raw = serde_json::to_string(&s.saved).unwrap();
+        s.saved = Saved::restore(&raw).unwrap();
+        assert_eq!(s.saved.records.len(), 2);
+        for row in &s.saved.records {
+            assert!(row.hidden);
+            let report = row.report(&s.saved.settings, &Frame::default());
+            assert!(report.contains("覆盖不完整") && report.contains("缺少网格"));
+        }
+        s.keep_preview();
+        assert_eq!(s.saved.records.len(), 2);
+        s.preview[0].versions[0].1 += 1;
+        s.keep_preview();
+        assert_eq!(s.saved.records.len(), 3);
+        s.preview[0].method = Method::Review;
+        s.keep_preview();
+        assert_eq!(s.saved.records.len(), 4);
+    }
+
+    #[test]
+    fn no_measured_line_for_plate_contact_or_missing_witness() {
+        for contact in [Some([20., 10., 0.]), None] {
+            let mut row = panel();
+            let center = [0., 0., 0.];
+            row.points = vec![contact.unwrap_or(center); 2];
+            row.support = Some(SupportEvidence {
+                partial: false,
+                warnings: vec![],
+                relation: SupportRelation::Panel {
+                    section: "7/32".into(),
+                    contact,
+                    center,
+                },
+            });
+            let saved = Saved {
+                records: vec![row],
+                ..Default::default()
+            };
+            let state = Saved::restore(&serde_json::to_string(&saved).unwrap()).unwrap();
+            let restored = &state.records[0];
+            assert_eq!(restored.panel_location(), Some(contact));
+            let output = restored.report(&state.settings, &Frame::default());
+            assert!(!output.contains("ΔX") && !output.contains("方向"));
+            assert_eq!(output.contains("仅定位板件"), contact.is_none());
+        }
     }
 }

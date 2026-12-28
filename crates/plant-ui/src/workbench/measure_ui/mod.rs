@@ -270,6 +270,10 @@ fn history(ui: &mut Ui, s: &Session, form: &mut Form, cmds: &mut Vec<Cmd>) {
                     ui.label(a.caption());
                 }
                 ui.label(r.components(&s.saved.settings, &s.frame));
+                let warning = r.support_warning();
+                if !warning.is_empty() {
+                    ui.label(warning);
+                }
                 if !r.detail.is_empty() {
                     ui.weak(&r.detail);
                 }
