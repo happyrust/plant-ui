@@ -1675,15 +1675,21 @@ impl RoomTreeModel {
             .unwrap_or_default()
     }
 
-    /// 显隐 / 隔离作用的场景 refno：节点下的构件 + 它们所属 BRAN 的整体（直管挂在 BRAN 自己的
+    /// 加载 / 显隐 / 隔离作用的场景 refno：节点下的构件 + 它们所属 BRAN 的整体（直管挂在 BRAN 自己的
     /// refno 上）。构件行不扩（一个管件就是一个管件，E3D 口径）。
     pub fn scene_refnos_under(&self, id: &RoomNodeId) -> Vec<RefU64> {
+        self.load_targets_under(id).0
+    }
+
+    /// 返回实际装载范围与去重构件数；BRAN 是隐式直段的载体，不另算作登记构件。
+    pub fn load_targets_under(&self, id: &RoomNodeId) -> (Vec<RefU64>, usize) {
         let Some(node) = self.node(id) else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
         let mut out = refnos_under(node);
+        let member_count = out.len();
         if node.kind() == RoomNodeKind::Element {
-            return out;
+            return (out, member_count);
         }
         let mut seen: HashSet<RefU64> = out.iter().copied().collect();
         for bran in bran_units_under(node) {
@@ -1691,7 +1697,7 @@ impl RoomTreeModel {
                 out.push(bran);
             }
         }
-        out
+        (out, member_count)
     }
 
     /// 过滤后的根清单（按空房过滤 + 厂房筛选 + 楼层筛选 + 关键字子串，不分大小写；refno 认 `a_b` 与 `a/b`）。
@@ -2497,6 +2503,29 @@ mod tests {
         assert_eq!(others.meta, "1");
         assert_eq!(others.children[0].label, "SCTN");
         assert_eq!(others.children[0].children[0].refno, Some(r(1, 30)));
+    }
+
+    #[test]
+    fn loading_a_room_includes_tube_carriers_without_counting_them_as_members() {
+        let mut model = RoomTreeModel::default();
+        model.set_roots(sample_roots());
+        let room = r(1, 100);
+        model.set_tree(room, sample_tree()).unwrap();
+        let id = RoomNodeId::Room(room);
+        let root = model.node(&id).unwrap();
+        let bran = &root.children[0].children[0].children[0];
+        let (targets, count) = model.load_targets_under(&id);
+        assert_eq!(count, 3);
+        assert_eq!(targets, model.scene_refnos_under(&id));
+        assert_eq!(
+            targets,
+            [r(1, 11), r(1, 12), r(1, 30), r(1, 10)]
+        );
+        assert_eq!(
+            model.load_targets_under(&bran.id),
+            (vec![r(1, 11), r(1, 12), r(1, 10)], 2)
+        );
+        assert_eq!(model.load_targets_under(&bran.children[0].id), (vec![r(1, 11)], 1));
     }
 
     #[test]

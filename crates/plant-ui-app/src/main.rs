@@ -9880,25 +9880,25 @@ impl App {
                     }));
             }
             RoomTreeDeferred::LoadModels { confirmed, frame } => {
-                let refnos = self.room_tree.refnos_under(&id);
+                let (refnos, member_count) = self.room_tree.load_targets_under(&id);
                 if refnos.is_empty() {
                     self.logs
                         .info(&mut self.vm.logs, format!("房间树：{label} 下没有构件"));
                     return;
                 }
-                if !confirmed && refnos.len() > LARGE_LOAD_CONFIRM_THRESHOLD {
+                // 直段挂在 BRAN 上，加载与「显示」必须使用同一范围；确认框仍按树中构件计数。
+                if !confirmed && member_count > LARGE_LOAD_CONFIRM_THRESHOLD {
                     self.deployment_preview.cancel_confirmation();
                     self.room_tree_confirm = Some(RoomTreeConfirmVm {
                         id,
                         label,
-                        count: refnos.len(),
+                        count: member_count,
                     });
                     return;
                 }
-                // 加载 = 显示这些构件（来源：加载链按生成根走，不扩 BRAN），范围回包落地后再取景。
                 self.logs.info(
                     &mut self.vm.logs,
-                    format!("房间树：加载 {label} 下 {} 个构件的模型", refnos.len()),
+                    format!("房间树：加载 {label} 下 {} 个构件的模型", member_count),
                 );
                 // `frame` 是挂起那一刻记下的：期间用户发起过别的取景意图，这条就只显示不取景。
                 // 只许**写**、不许清：`frame=false` 时 `room_tree_frame` 里可能正躺着更新那次

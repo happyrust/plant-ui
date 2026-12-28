@@ -1395,6 +1395,38 @@ pub struct RoomViewVm {
     pub truncation: TruncationVm,
 }
 
+/// 按实际模型实例计数，不把同一阀门的多个网格算成多件。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteClipStats {
+    pub crossing: usize,
+    pub stopped: usize,
+    pub revealed: usize,
+    pub unknown: usize,
+    pub incomplete: bool,
+}
+
+impl RouteClipStats {
+    pub fn summary(&self) -> String {
+        let mut lines = Vec::new();
+        if self.stopped > 0 {
+            lines.push(format!("截止后隐藏 {} 件", self.stopped));
+        }
+        if self.crossing > 0 {
+            lines.push(format!("跨墙保留 {} 件", self.crossing));
+        }
+        if self.revealed > 0 {
+            lines.push(format!("补回相交管件 {} 件", self.revealed));
+        }
+        if self.unknown > 0 {
+            lines.push(format!("网格无法判定 {} 件，保持原显示", self.unknown));
+        }
+        if self.incomplete {
+            lines.push("分支清单不完整，部分房外管件可能仍可见".into());
+        }
+        lines.join(" · ")
+    }
+}
+
 /// 房间视图里房间体与直段截断的进度（2026-09-29 直段截断计划 §4.6）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum TruncationVm {
@@ -1418,8 +1450,9 @@ pub enum TruncationVm {
         components: usize,
         /// 场景里找到的候选直段与直管件。截断开着而它为 0，就什么都没截到，HUD 说原因。
         found: usize,
-        /// 这间房的分支出了房间之后、整件在房间外而不画的管件网格数。
+        /// 整件在房间外的管件实例数。
         parts_hidden: usize,
+        route: RouteClipStats,
     },
     /// 房间体取不全，这次不截断。带原因，HUD 与日志照原样说。
     Unavailable(String),

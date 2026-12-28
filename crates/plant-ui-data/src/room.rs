@@ -77,9 +77,10 @@ pub struct RoomDetail {
     /// 直段截断要截的直管件（FTUB / STRT / CTSTRA），按成员强度序去重。它们有自己的参考号、网格挂在
     /// 自己名下，不随分支走。
     pub straight_components: Vec<RefU64>,
-    /// 路由成员：[`Self::tube_carriers`] 名下带模型的全部元素，首见去重。截断开着时，它们当中不是
-    /// 成员、又整件落在房间体外的不显示（分支出了房间之后的管件不画）。
+    /// 路由成员：候选分支后代，含在册的管件。只在三维里按位置过滤，不改变归属。
     pub route_members: Vec<RefU64>,
+    /// Ordered primary member paths. An unordered set must never be treated as flow order.
+    pub route_paths: Vec<Vec<RefU64>>,
     /// 路由成员没取到时的原因。取不到不算房间详情失败：直段照样截，只是房间外的管件藏不掉，
     /// 宿主要把这句话说出来。
     pub route_members_error: Option<String>,
@@ -467,10 +468,19 @@ pub async fn room_detail(room: RefnoEnum, preview: usize) -> Result<Option<RoomD
         })
         .collect();
 
-    let (route_members, route_members_error) = match route_members_of(&tube_carriers).await {
+    let (mut route_members, route_members_error) = match route_members_of(&tube_carriers).await {
         Ok(members) => (members, None),
         Err(error) => (Vec::new(), Some(format!("{error:#}"))),
     };
+
+    // Even if inst_relate is incomplete, a known parent or grandparent proves membership.
+    let mut seen: HashSet<_> = route_members.iter().copied().collect();
+    route_members.extend(member_refnos.iter().copied().filter(|id| {
+        lineage.get(id).is_some_and(|line| {
+            is_tube_carrier(line.owner_noun.as_deref())
+                || is_tube_carrier(line.grand_owner_noun.as_deref())
+        }) && seen.insert(*id)
+    }));
 
     let room_num = room_num_of_name(&name);
     Ok(Some(RoomDetail {
@@ -486,6 +496,7 @@ pub async fn room_detail(room: RefnoEnum, preview: usize) -> Result<Option<RoomD
         tube_carriers,
         straight_components,
         route_members,
+        route_paths: Vec::new(), // inst_relate.anc is a set, not a route order.
         route_members_error,
     }))
 }

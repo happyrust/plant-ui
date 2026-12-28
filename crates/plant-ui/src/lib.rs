@@ -111,11 +111,13 @@ pub enum ModelAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolateMatching {
     /// 模型自己的 refno 或它的 owner 命中目标都算。目标是容器时，底下的构件跟着一起留下。
-    /// 「房间」页签的「隔离成员」与截断关着的房间视图用它。
+    /// 「房间」页签的「隔离成员」用它。
     RefnoOrOwner,
-    /// 只认模型自己的 refno。截断开着的房间视图用它（2026-09-29 直段截断计划 §4.4）：直段以所属
-    /// 分支的 refno 渲染，分支进了目标只说明它的直段是截断候选。按 owner 展开的话，整根分支连同墙外
-    /// 的阀门都会亮起来。
+    /// 仅在册成员与相关分支作为基础集，按空间相交结果补回管件。
+    RoomExact,
+    /// 同时保留相交装载范围的其他模型。
+    RoomScope,
+    /// 非房间视图的严格 refno 隔离。
     Exact,
 }
 

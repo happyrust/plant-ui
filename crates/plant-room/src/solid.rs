@@ -58,6 +58,27 @@ impl Panel {
     }
 }
 
+/// Position of a fitting surface relative to the room. Boundary contact is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartPlacement {
+    Inside,
+    Crossing,
+    Outside,
+    Unknown,
+}
+
+impl PartPlacement {
+    /// All submeshes of one physical placement must agree before hiding the placement.
+    pub fn combine(self, other: Self) -> Self {
+        use PartPlacement::*;
+        match (self, other) {
+            (Crossing, _) | (_, Crossing) | (Inside, Outside) | (Outside, Inside) => Crossing,
+            (Unknown, _) | (_, Unknown) => Unknown,
+            _ => self,
+        }
+    }
+}
+
 /// 一间房的房间体：全部在册面板的判定三角网（世界系，毫米）。
 pub struct RoomSolid {
     panels: Vec<Panel>,
@@ -91,6 +112,105 @@ impl RoomSolid {
         self.panels.iter().any(|panel| {
             box_overlaps(&panel.aabb, point, point) && point_inside_panel(&panel.mesh, &to_point(point))
         })
+    }
+
+    /// Test the displayed triangles, not the corners or centre line of a proxy box.
+    /// Positions are world millimetres. Bad geometry must not cause a false hide.
+    pub fn part_placement(&self, points: &[DVec3], indices: &[u32]) -> PartPlacement {
+        use PartPlacement::*;
+        if indices.is_empty()
+            || indices.len() % 3 != 0
+            || points.iter().any(|p| !p.is_finite())
+            || indices.iter().any(|&i| i as usize >= points.len())
+        {
+            return Unknown;
+        }
+        let (lo, hi) = points
+            .iter()
+            .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(lo, hi), &p| {
+                (lo.min(p), hi.max(p))
+            });
+        if !box_overlaps(&self.bounds, lo, hi) {
+            return if indices.chunks_exact(3).any(|tri| {
+                let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| points[i as usize]);
+                (b - a).cross(c - a).length_squared() > 0.0
+            }) {
+                Outside
+            } else {
+                Unknown
+            };
+        }
+        for panel in &self.panels {
+            if !box_overlaps(&panel.aabb, lo, hi) {
+                continue;
+            }
+            // A wall must meet this mesh's box before it can meet any of its triangles.
+            for &wall in &panel.triangles {
+                let wlo = wall[0].min(wall[1]).min(wall[2]);
+                let whi = wall[0].max(wall[1]).max(wall[2]);
+                if wlo.cmpgt(hi).any() || whi.cmplt(lo).any() {
+                    continue;
+                }
+                for tri in indices.chunks_exact(3) {
+                    let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| points[i as usize]);
+                    if a.min(b).min(c).cmpgt(whi).any() || a.max(b).max(c).cmplt(wlo).any() {
+                        continue;
+                    }
+                    if (b - a).cross(c - a).length_squared() > 0.0 && touches([a, b, c], wall) {
+                        return Crossing;
+                    }
+                }
+            }
+        }
+        // No boundary crossing: one sample per connected surface is sufficient.
+        // Disconnected solids in a baked mesh may sit on opposite sides of the wall.
+        let mut visited = vec![false; points.len()];
+        let mut placement = None;
+        for tri in indices.chunks_exact(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| i as usize);
+            if (points[b] - points[a])
+                .cross(points[c] - points[a])
+                .length_squared()
+                == 0.0
+            {
+                continue;
+            }
+            if !visited[a] && !visited[b] && !visited[c] {
+                let current = if self.contains_point(points[a]) {
+                    Inside
+                } else {
+                    Outside
+                };
+                if placement.is_some_and(|p| p != current) {
+                    return Crossing;
+                }
+                placement = Some(current);
+            }
+            visited[a] = true;
+            visited[b] = true;
+            visited[c] = true;
+        }
+        if placement == Some(Outside) {
+            // A closed part can enclose a whole panel without either surface cutting the other.
+            for panel in &self.panels {
+                let min = panel.aabb.mins;
+                let max = panel.aabb.maxs;
+                let p = DVec3::new(min.x as f64, min.y as f64, min.z as f64);
+                let q = DVec3::new(max.x as f64, max.y as f64, max.z as f64);
+                if lo.cmple(p).all() && hi.cmpge(q).all() {
+                    let vertices: Vec<_> = points.iter().map(|v| v.as_vec3()).collect();
+                    let Some(mesh) =
+                        crate::panel_tri_mesh(&vertices, indices, glam::Mat4::IDENTITY)
+                    else {
+                        return Unknown;
+                    };
+                    if point_inside_panel(&mesh, &panel.mesh.vertices()[0]) {
+                        return Crossing;
+                    }
+                }
+            }
+        }
+        placement.unwrap_or(Unknown)
     }
 
     /// 线段 `a → b` 落在房间体内的那几截，用线段参数 `[t0, t1]` 表示（0 = `a`，1 = `b`），
@@ -135,6 +255,32 @@ impl RoomSolid {
         }
         normalize(spans, MIN_PIECE_MM / length)
     }
+}
+
+/// Triangle separating axes. The in-plane axes also handle coplanar wall contact.
+/// Project near the origin to avoid cancellation at large plant coordinates.
+fn touches(first: [DVec3; 3], second: [DVec3; 3]) -> bool {
+    let origin = first[0];
+    let a = first.map(|p| p - origin);
+    let b = second.map(|p| p - origin);
+    let edges = |[x, y, z]: [DVec3; 3]| [y - x, z - y, x - z];
+    let (u, v) = (edges(a), edges(b));
+    let (n, m) = (u[0].cross(u[1]), v[0].cross(v[1]));
+    let separated = |axis: DVec3| {
+        let interval = |tri: [DVec3; 3]| {
+            let [x, y, z] = tri.map(|p| axis.dot(p));
+            (x.min(y).min(z), x.max(y).max(z))
+        };
+        let ((alo, ahi), (blo, bhi)) = (interval(a), interval(b));
+        let eps = axis.length() * BOX_EPS_MM;
+        ahi + eps < blo || bhi + eps < alo
+    };
+    !separated(n)
+        && !separated(m)
+        && !u
+            .iter()
+            .any(|x| separated(n.cross(*x)) || v.iter().any(|y| separated(x.cross(*y))))
+        && !v.iter().any(|y| separated(m.cross(*y)))
 }
 
 fn to_point(p: DVec3) -> Point<Real> {
@@ -275,6 +421,52 @@ mod tests {
 
     fn p(x: f64, y: f64, z: f64) -> DVec3 {
         DVec3::new(x, y, z)
+    }
+
+    #[test]
+    fn r124_triangle_contact_is_not_a_box_or_axis_test() {
+        use PartPlacement::*;
+        let solid = cube_room();
+        let tri = |a, b, c| solid.part_placement(&[a, b, c], &[0, 1, 2]);
+        assert_eq!(
+            tri(
+                p(-500., 500., 500.),
+                p(1500., 500., 500.),
+                p(500., 2000., 500.)
+            ),
+            Crossing
+        );
+        assert_eq!(
+            tri(p(0., 100., 500.), p(0., 500., 100.), p(0., 100., 100.)),
+            Crossing
+        );
+        assert_eq!(
+            tri(
+                p(100., 100., 500.),
+                p(100., 500., 100.),
+                p(100., 100., 100.)
+            ),
+            Inside
+        );
+        assert_eq!(
+            tri(
+                p(900., 1200., 500.),
+                p(1200., 900., 500.),
+                p(1500., 1400., 500.)
+            ),
+            Outside
+        );
+        assert_eq!(solid.part_placement(&[DVec3::ZERO], &[0, 1, 2]), Unknown);
+        assert_eq!(solid.part_placement(&[DVec3::NAN], &[0, 0, 0]), Unknown);
+        assert_eq!(
+            solid.part_placement(&[DVec3::splat(-5.)], &[0, 0, 0]),
+            Unknown
+        );
+        let (v, i) = box_mesh(Vec3::splat(-500.), Vec3::splat(1500.));
+        assert_eq!(
+            solid.part_placement(&v.iter().map(|p| p.as_dvec3()).collect::<Vec<_>>(), &i),
+            Crossing
+        );
     }
 
     #[test]

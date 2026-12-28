@@ -261,8 +261,40 @@ pub(crate) fn failure(error: &anyhow::Error) -> String {
     .to_owned()
 }
 
+/// Present only when the service supports route_members=1. Keep it separate from
+/// the tree: these are physical candidates, not additional registered members.
+#[derive(serde::Deserialize)]
+struct RoutePage {
+    revision: String,
+    complete: bool,
+    #[serde(default)]
+    ordered: bool,
+    by_branch: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl RoutePage {
+    fn merge(&mut self, other: Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.revision == other.revision && !self.revision.is_empty() && self.revision != "0",
+            "分支清单版本已变化，请刷新房间"
+        );
+        self.complete &= other.complete;
+        self.ordered &= other.ordered;
+        for (branch, ids) in other.by_branch {
+            if let Some(previous) = self.by_branch.get(&branch) {
+                anyhow::ensure!(previous == &ids, "同一分支的清单已变化，请刷新房间");
+            } else {
+                self.by_branch.insert(branch, ids);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct DetailPage {
+    #[serde(default)]
+    route_members: Option<RoutePage>,
     #[serde(default)]
     leaf_pages: Option<usize>,
     #[serde(default)]
@@ -283,6 +315,7 @@ fn room_members(
     room: RefU64,
     item: &RoomListItem,
     tree: &TreeResponse,
+    routes: Option<&RoutePage>,
 ) -> anyhow::Result<RoomDetail> {
     use plant_ui_data::room::{is_countable_room_member, straight_components_of, tube_carriers_of};
     let Some(source) = tree.rooms.iter().find(|r| parse(&r.refno) == Some(room)) else {
@@ -302,6 +335,29 @@ fn room_members(
         set.len() == item.panel_count,
         "房间面板清单不完整，请刷新或更新模型服务"
     );
+    let mut route_members = Vec::new();
+    let mut route_paths = Vec::new();
+    let mut supplied = HashSet::new();
+    if let Some(page) = routes {
+        for (branch, children) in &page.by_branch {
+            let root = parse(branch).ok_or_else(|| anyhow::anyhow!("路由分支编号无效"))?;
+            supplied.insert(root);
+            let mut path = Vec::new();
+            let mut seen = HashSet::from([root]);
+            for child in children {
+                let id = parse(child).ok_or_else(|| anyhow::anyhow!("分支构件编号无效"))?;
+                if seen.insert(id) && !set.contains(&id) {
+                    route_members.push(id);
+                    if page.ordered {
+                        path.push(id);
+                    }
+                }
+            }
+            if !path.is_empty() {
+                route_paths.push(path);
+            }
+        }
+    }
     let mut lineage = HashMap::new();
     let mut carriers = Vec::new();
     let mut seen = HashSet::new();
@@ -340,9 +396,27 @@ fn room_members(
     };
     for spec in &source.specs {
         for unit in spec.unit_types.iter().flat_map(|g| &g.units) {
-            if matches!(unit.noun.as_str(), "BRAN" | "HANG" | "CWBRAN") {
+            if matches!(
+                unit.noun.trim().to_ascii_uppercase().as_str(),
+                "BRAN" | "HANG" | "CWBRAN"
+            ) {
                 let id = parse(&unit.refno).ok_or_else(|| anyhow::anyhow!("单元参考号无效"))?;
                 carriers.push(id);
+                // Old/partial service: the room's own branch leaves and tube ends
+                // still give proven route membership, never infer it from MODEL.owner.
+                route_members.extend(
+                    unit.elements
+                        .iter()
+                        .flatten()
+                        .filter_map(|leaf| parse(&leaf.refno)),
+                );
+                route_members.extend(
+                    unit.tubes
+                        .iter()
+                        .flatten()
+                        .flat_map(|tube| [&tube.from, &tube.to])
+                        .filter_map(|end| parse(end)),
+                );
             }
             collect(&unit.elements, unit.count)?;
         }
@@ -352,8 +426,18 @@ fn room_members(
     }
     anyhow::ensure!(seen.len() == source.count, "房间明细未取齐，请刷新清单");
     carriers.extend(tube_carriers_of(&members, &lineage));
+    if let Some(page) = routes {
+        carriers.extend(page.by_branch.keys().filter_map(|key| parse(key)));
+    }
     let mut used = HashSet::new();
     carriers.retain(|v| used.insert(*v));
+    let incomplete = (routes.is_none() && !members.is_empty())
+        || carriers.iter().any(|id| !supplied.contains(id))
+        || routes.is_some_and(|page| {
+            !page.complete || !page.ordered || page.revision.is_empty() || page.revision == "0"
+        });
+    let mut route_seen = HashSet::new();
+    route_members.retain(|id| !set.contains(id) && !used.contains(id) && route_seen.insert(*id));
     let name = item
         .name
         .clone()
@@ -371,8 +455,10 @@ fn room_members(
         member_refnos: members,
         pending_recalc: false,
         tube_carriers: carriers,
-        route_members: Vec::new(),
-        route_members_error: None,
+        route_members,
+        route_paths,
+        route_members_error: incomplete
+            .then(|| "分支清单或顺序不完整，按已知构件和直段端点过滤".into()),
     })
 }
 
@@ -381,6 +467,7 @@ pub(crate) async fn detail(
     base: &str,
     identity: &spatial_api::Identity,
     room: RefU64,
+    routes: bool,
 ) -> anyhow::Result<Option<RoomDetail>> {
     let registry = spatial_api::rooms(base, identity).await?;
     anyhow::ensure!(
@@ -397,9 +484,17 @@ pub(crate) async fn detail(
     else {
         return Ok(None);
     };
-    let path = spatial_api::room_tree_path(identity, room, None);
-    let tree = fetch_pages(base, &path, registry.definition_version.as_deref()).await?;
-    Ok(Some(room_members(room, item, &tree)?))
+    let mut path = spatial_api::room_tree_path(identity, room, None);
+    if routes {
+        path.push_str("&route_members=1");
+    }
+    let page = fetch_detail_pages(base, &path, registry.definition_version.as_deref()).await?;
+    Ok(Some(room_members(
+        room,
+        item,
+        &page.tree,
+        page.route_members.as_ref(),
+    )?))
 }
 
 pub(crate) fn split_version(token:&str)->(&str,Option<&str>){
@@ -410,13 +505,21 @@ pub(crate) async fn fetch_pages(
     path: &str,
     version: Option<&str>,
 ) -> anyhow::Result<TreeResponse> {
+    Ok(fetch_detail_pages(base, path, version).await?.tree)
+}
+
+async fn fetch_detail_pages(
+    base: &str,
+    path: &str,
+    version: Option<&str>,
+) -> anyhow::Result<DetailPage> {
     let fetch = |page: usize| {
         let url = format!("{path}&leaf_page={page}");
         async move {
             let data: DetailPage = super::model_update_api::get_with_timeout(
                 base,
                 &url,
-                std::time::Duration::from_secs(30),
+                spatial_api::ROOM_TREE_TIMEOUT,
             )
             .await
             .map_err(|_| anyhow::anyhow!("未能读取房间明细，请检查模型服务后重试"))?;
@@ -471,9 +574,14 @@ pub(crate) async fn fetch_pages(
                         .and_then(|s| s.definition_version.as_ref()),
             "房间明细已更新，请重试"
         );
+        match (&mut first.route_members, part.route_members) {
+            (Some(a), Some(b)) => a.merge(b)?,
+            (None, None) => {}
+            _ => anyhow::bail!("分页分支清单不一致，请刷新房间"),
+        }
         first.tree = room_tree::merge_tree_leaves(&first.tree, &part.tree);
     }
-    Ok(first.tree)
+    Ok(first)
 }
 #[cfg(test)]
 mod tests {
@@ -595,13 +703,101 @@ mod tests {
         }))
         .unwrap();
         let id = parse(&item.refno).unwrap();
-        let detail = room_members(id, &item, &tree).unwrap();
+        let detail = room_members(id, &item, &tree, None).unwrap();
         assert_eq!(detail.member_count, 1);
         assert_eq!(detail.members[0].inside_count, None);
-        assert!(room_members(RefU64(99), &item, &tree).is_err());
+        assert!(room_members(RefU64(99), &item, &tree, None).is_err());
         tree.rooms[0].specs[0].others.by_noun[0].elements = None;
-        assert!(room_members(id, &item, &tree).is_err());
+        assert!(room_members(id, &item, &tree, None).is_err());
     }
+    #[test]
+    fn r124_old_service_uses_only_branch_leaves_and_endpoints_and_warns() {
+        let mut item = sample("a", None).rooms.remove(0);
+        item.panel_refnos.push("24381_5064".into());
+        let tree: TreeResponse = serde_json::from_value(serde_json::json!({
+            "rooms":[{"room_num":"L505","refno":"24381_5062","count":1,
+            "specs":[{"spec_value":1,"count":1,"unit_types":[{"noun":"BRAN","count":1,
+            "units":[{"refno":"24381_1","noun":"BRAN","count":1,"min_distance":0.0,
+            "elements":[{"refno":"24381_2","noun":"ELBO","distance":0.0}],
+            "tubes":[{"from":"24381_2","to":"24381_3","ordinal":1,"from_noun":"ELBO",
+            "to_noun":"VALV","length":20.0,"distance":0.0,
+            "aabb":{"min":[0,0,0],"max":[10,10,10]}}]}]}],
+            "others":{"count":0,"by_noun":[]}}]}],
+            "total_count":1,"leaves_inline":true,"leaf_count":2,"leaf_cap":3
+        }))
+        .unwrap();
+        let detail = room_members(parse(&item.refno).unwrap(), &item, &tree, None).unwrap();
+        assert_eq!(detail.member_count, 1);
+        assert!(detail.route_members_error.is_some());
+        assert_eq!(
+            detail.route_members,
+            ["24381_2", "24381_3"].map(|s| parse(s).unwrap())
+        );
+    }
+
+    #[test]
+    fn r124_supplement_merges_across_pages_without_adding_registered_members() {
+        let page = |rev: &str, key: &str, child: &str| -> RoutePage {
+            serde_json::from_value(serde_json::json!({
+                "revision":rev, "complete":true, "ordered":true, "by_branch":{(key):[child]}
+            }))
+            .unwrap()
+        };
+        let mut routes = page("21", "24381_10", "24381_11");
+        routes.merge(page("21", "24381_20", "24381_21")).unwrap();
+        assert!(routes.merge(page("22", "24381_30", "24381_31")).is_err());
+        let mut item = sample("a", None).rooms.remove(0);
+        item.panel_refnos.push("24381_5064".into());
+        let tree: TreeResponse = serde_json::from_value(serde_json::json!({
+            "rooms":[{"room_num":"L505","refno":"24381_5062","count":1,
+            "specs":[{"spec_value":1,"count":1,"unit_types":[{"noun":"BRAN","count":1,
+            "units":[{"refno":"24381_10","noun":"BRAN","count":1,"min_distance":0.0,
+            "elements":[{"refno":"24381_12","noun":"ELBO","distance":0.0}]}]}]}]}],
+            "total_count":1,"leaves_inline":true,"leaf_count":1,"leaf_cap":3
+        }))
+        .unwrap();
+        let d = room_members(parse(&item.refno).unwrap(), &item, &tree, Some(&routes)).unwrap();
+        assert_eq!(d.member_refnos, [parse("24381_12").unwrap()]);
+        assert_eq!(d.tube_carriers.len(), 2);
+        assert_eq!(d.route_members.len(), 3);
+        assert!(d.route_members_error.is_none());
+        assert!(routes.merge(page("21", "24381_10", "24381_99")).is_err());
+    }
+
+    #[test]
+    fn r124_wire_supplement_is_separate_from_room_counts_and_preview() {
+        let mut item = sample("a", None).rooms.remove(0);
+        item.panel_refnos.push("24381_5064".into());
+        let page: DetailPage = serde_json::from_value(serde_json::json!({
+            "rooms":[{"room_num":"L505","refno":"24381_5062","count":1,
+            "specs":[{"spec_value":1,"count":1,"unit_types":[{"noun":"BRAN","count":1,
+            "units":[{"refno":"24381_10","noun":"BRAN","count":1,"min_distance":0.0,
+            "elements":[{"refno":"24381_12","noun":"ELBO","distance":0.0}]}]}]}]}],
+            "total_count":1,"leaves_inline":true,"leaf_count":1,"leaf_cap":3,
+            "route_members":{"revision":"8000000000012345678","complete":true,"ordered":true,
+                "by_branch":{"24381_10":["24381_10","24381_12","24381_13","24381_13"]}}
+        }))
+        .unwrap();
+        let id = parse(&item.refno).unwrap();
+        let d = room_members(id, &item, &page.tree, page.route_members.as_ref()).unwrap();
+        assert_eq!(d.member_count, 1);
+        assert_eq!(d.members.len(), 1);
+        assert_eq!(
+            d.route_members,
+            ["24381_12", "24381_13"].map(|s| parse(s).unwrap())
+        );
+        assert!(d.route_members_error.is_none());
+        assert_eq!(d.route_paths, vec![d.route_members.clone()]);
+        let mut partial = page.route_members.unwrap();
+        partial.complete = false;
+        assert!(
+            room_members(id, &item, &page.tree, Some(&partial))
+                .unwrap()
+                .route_members_error
+                .is_some()
+        );
+    }
+
     #[test]
     #[ignore = "需要指定真实 AMS 房间清单和房间明细目录"]
     fn check_local_ams_capture_when_provided() {
@@ -617,7 +813,7 @@ mod tests {
             .iter()
             .find(|r| parse(&r.refno) == Some(id))
             .unwrap();
-        let d = room_members(id, item, &page.tree).unwrap();
+        let d = room_members(id, item, &page.tree, page.route_members.as_ref()).unwrap();
         assert!(!d.panels.is_empty());
         assert_eq!(d.member_refnos.len(), d.member_count);
         eprintln!(

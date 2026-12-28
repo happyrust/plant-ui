@@ -1364,7 +1364,7 @@ fn room_scope_chip(only_room: bool) -> (&'static str, &'static str) {
     if only_room {
         (
             "只显示本房间 开",
-            "场景里只留这间房的成员与它们所在的分支。\n点击关闭：同一装载范围里的其它模型照常显示。",
+            "只留这间房的成员与分支。截断开启时也保留同分支在房内或跨墙的管件。\n点击关闭：同一装载范围里的其它模型照常显示。",
         )
     } else {
         (
@@ -1396,8 +1396,7 @@ fn truncation_chip(room: &RoomViewVm) -> TruncationChip {
         (_, false) => (
             "截断直段 关".to_owned(),
             false,
-            "整根分支显示。\n点击开启：直段与直管件只画房间体内的那一截，房间外的管件不显示。"
-                .to_owned(),
+            "当前不截断。\n点击开启：管线到断面或边界管件为止，重新进入房间后再显示。".to_owned(),
         ),
         (TruncationVm::Loading { done, total }, true) => (
             "截断直段 开 …".to_owned(),
@@ -1423,6 +1422,7 @@ fn truncation_chip(room: &RoomViewVm) -> TruncationChip {
                 components,
                 found,
                 parts_hidden,
+                route,
             },
             true,
         ) => {
@@ -1450,15 +1450,21 @@ fn truncation_chip(room: &RoomViewVm) -> TruncationChip {
                     String::new()
                 };
                 format!(
-                    "只画直段与直管件在房间体内的那一截，房间外的管件不显示。\n\
+                    "只画直段与直管件在房间体内的那一截；管线到断面或边界管件为止，重新进入房间后再显示。\n\
                      截断 {cut} 段 · 房间外 {hidden} 段不画 · 整段在内 {whole} 段{skipped}{parts}。\n\
                      候选分支 {carriers} 根、直管件 {components} 件。"
                 )
             };
+            let route = route.summary();
+            let state = if route.is_empty() {
+                state
+            } else {
+                format!("{state}\n{route}")
+            };
             (
                 "截断直段 开".to_owned(),
                 true,
-                format!("{state}\n点击关闭：整根分支显示。"),
+                format!("{state}\n点击关闭：恢复截断前的显示。"),
             )
         }
     };
@@ -2419,6 +2425,7 @@ mod tests {
             components: 1,
             found: cut + hidden + whole + skipped,
             parts_hidden: 0,
+            route: Default::default(),
         }
     }
 
@@ -2433,6 +2440,31 @@ mod tests {
             components,
             found: 0,
             parts_hidden: 0,
+            route: Default::default(),
+        }
+    }
+
+    #[test]
+    fn r124_summary_exposes_partial_coverage_without_losing_other_counts() {
+        let mut vm = ready(1, 2, 3, 0);
+        if let TruncationVm::Ready { route, .. } = &mut vm {
+            *route = crate::vm::RouteClipStats {
+                crossing: 3,
+                stopped: 2,
+                revealed: 2,
+                unknown: 1,
+                incomplete: true,
+            };
+        }
+        let hint = truncation_chip(&room_view(true, vm)).hint;
+        for expected in [
+            "截止后隐藏 2 件",
+            "跨墙保留 3 件",
+            "补回相交管件 2 件",
+            "网格无法判定 1 件",
+            "分支清单不完整",
+        ] {
+            assert!(hint.contains(expected), "{hint}");
         }
     }
 
@@ -2803,6 +2835,7 @@ mod tests {
                 components,
                 found,
                 parts_hidden: 4,
+                route: Default::default(),
             },
         ));
         assert!(
@@ -2821,6 +2854,7 @@ mod tests {
                 components: 1,
                 found: 0,
                 parts_hidden: 3,
+                route: Default::default(),
             },
         ));
         assert!(

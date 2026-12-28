@@ -47,7 +47,7 @@ struct Active {
     epoch: u64,
     awaiting: Option<Framing>,
     volume_failed: bool,
-    announced: Option<bool>,
+    announced: Option<plant_ui_view3d::RoomClipStatus>,
 }
 
 #[derive(Default)]
@@ -55,6 +55,7 @@ pub(super) struct RoomView {
     next_id: u64,
     viewport: Option<(Query, Framing)>,
     pane_request: Option<Query>,
+    refresh: Option<Query>,
     pane: Option<RefU64>,
     auto: bool,
     mirror_unavailable: bool,
@@ -121,6 +122,7 @@ impl RoomView {
     pub fn leave(&mut self, hud: &mut Option<RoomViewVm>) {
         self.viewport = None;
         *hud = None;
+        self.refresh = None;
         if self.active.take().is_some() {
             self.updates.push(RoomVolumeUpdate::Clear);
         }
@@ -139,6 +141,7 @@ impl RoomView {
             room,
         };
         if matches!(target, Target::Focus) {
+            self.refresh = None;
             if let Some(active) = &mut self.active
                 && active.awaiting.is_some()
             {
@@ -195,7 +198,11 @@ impl App {
         if self
             .bridge
             .req
-            .send(data::Req::RoomDetail { id, room })
+            .send(data::Req::RoomDetail {
+                id,
+                room,
+                routes: matches!(target, Target::Focus),
+            })
             .is_err()
         {
             self.receive_room_detail(
@@ -212,6 +219,21 @@ impl App {
         room: RefU64,
         result: anyhow::Result<Option<RoomDetail>>,
     ) {
+        if self.room_view.refresh == Some(Query { id, room }) {
+            self.room_view.refresh = None;
+            let result = result.and_then(|d| {
+                d.filter(|detail| detail.room == room)
+                    .ok_or_else(|| anyhow::anyhow!("房间已变更，请刷新清单"))
+            });
+            if let Ok(detail) = &result {
+                self.room_panel_cache.insert(room, detail.panels.clone());
+                if self.room_view.pane() == Some(room) && self.room_view.pane_request.is_none() {
+                    self.vm.room_detail = RoomDetailVm::Ready(build_room_detail(detail));
+                }
+            }
+            self.room_scene().refresh_detail(result);
+            return;
+        }
         let Some((for_pane, frame)) = self.room_view.claim(Query { id, room }) else {
             return;
         };
@@ -347,10 +369,7 @@ impl Scene<'_> {
         if let Some(error) = &detail.route_members_error {
             self.logs.warn(
                 &mut self.vm.logs,
-                format!(
-                    "房间 {} 的分支成员没取到：{error}；分支出了房间之后的管件这次藏不掉",
-                    detail.room_num
-                ),
+                format!("房间 {}：{error}；部分房外管件可能仍可见", detail.room_num),
             );
         }
         self.vm.room_view = Some(RoomViewVm {
@@ -376,14 +395,61 @@ impl Scene<'_> {
     }
 
     pub fn reload(&mut self) {
+        // A newer focus owns the camera and the next membership snapshot.
+        if self.view.viewport.is_some() {
+            return;
+        }
+        let id = self.view.next();
+        let Some(active) = &mut self.view.active else {
+            return;
+        };
+        let room = active.detail.room;
+        self.view.refresh = Some(Query { id, room });
+        active.epoch = id;
+        active.awaiting.get_or_insert(Framing::Reload);
+        self.view.updates.push(RoomVolumeUpdate::Clear);
+        if let Some(hud) = &mut self.vm.room_view {
+            hud.truncation = TruncationVm::Loading { done: 0, total: 0 };
+        }
         self.isolate();
         if self
-            .view
-            .active
-            .as_ref()
-            .is_some_and(|a| !a.detail.panels.is_empty())
+            .tx
+            .send(data::Req::RoomDetail {
+                id,
+                room,
+                routes: true,
+            })
+            .is_err()
         {
-            self.request_volume();
+            self.view.refresh = None;
+            self.refresh_detail(Err(anyhow::anyhow!("数据线程已断开")));
+        }
+    }
+
+    fn refresh_detail(&mut self, result: anyhow::Result<RoomDetail>) {
+        let Some(active) = self.view.active.as_mut() else {
+            return;
+        };
+        match result {
+            Ok(detail) => {
+                if let Some(hud) = &mut self.vm.room_view {
+                    hud.member_count = detail.member_count;
+                    hud.room_num = detail.room_num.clone();
+                }
+                if let Some(reason) = &detail.route_members_error {
+                    self.logs.warn(
+                        &mut self.vm.logs,
+                        format!("房间 {}：{reason}", detail.room_num),
+                    );
+                }
+                active.detail = detail;
+                self.isolate();
+                self.request_volume();
+            }
+            Err(error) => {
+                active.awaiting = None;
+                self.fallback(format!("无法刷新房间分支清单：{error}"), false);
+            }
         }
     }
 
@@ -415,6 +481,9 @@ impl Scene<'_> {
     }
 
     pub fn settle(&mut self, epoch: u64, room: RefU64, result: anyhow::Result<Vec<GeomInstQuery>>) {
+        if self.view.refresh.is_some() {
+            return;
+        }
         let Some(ctx) = self
             .view
             .active
@@ -469,6 +538,8 @@ impl Scene<'_> {
                 components: ctx.detail.straight_components.clone(),
                 members: ctx.detail.member_refnos.clone(),
                 route_members: ctx.detail.route_members.clone(),
+                route_paths: ctx.detail.route_paths.clone(),
+                routes_incomplete: ctx.detail.route_members_error.is_some(),
                 truncate,
                 unavailable,
             }));
@@ -482,7 +553,7 @@ impl Scene<'_> {
             return;
         };
         ctx.volume_failed = true;
-        ctx.announced = Some(hud.truncate);
+        ctx.announced = None;
         let room_num = ctx.detail.room_num.clone();
         let focus = frame.then(|| room_view_fallback_focus(&ctx.detail, self.scopes));
         hud.truncation = TruncationVm::Unavailable(reason.clone());
@@ -512,7 +583,7 @@ impl Scene<'_> {
         self.logs.info(
             &mut self.vm.logs,
             if on {
-                "直段截断已开：直段只画房间体内的那一截，房间外的管件不显示"
+                "直段截断已开：管线到断面或边界管件为止，重新进入房间后再显示"
             } else {
                 "直段截断已关：整根分支显示"
             },
@@ -528,7 +599,7 @@ impl Scene<'_> {
         self.logs.info(
             &mut self.vm.logs,
             if on {
-                "只显示本房间已开：场景里只留这间房的成员与它们所在的分支"
+                "只显示本房间已开：截断时也保留同分支在房内或跨墙的管件"
             } else {
                 "只显示本房间已关：同一装载范围里的其它模型照常显示"
             },
@@ -541,16 +612,24 @@ impl Scene<'_> {
             return;
         };
         // 兜底之后的「不可用」是宿主定的；帧号不对的是上一间房（或重装前）的回执。
-        if ctx.awaiting.is_some() || ctx.volume_failed || status.generation != ctx.epoch {
+        if ctx.awaiting.is_some()
+            || ctx.volume_failed
+            || status.generation != ctx.epoch
+            || self
+                .vm
+                .room_view
+                .as_ref()
+                .is_some_and(|hud| hud.truncate != status.truncate)
+        {
             return;
         }
         let settled = matches!(
             status.phase,
             plant_ui_view3d::RoomClipPhase::Ready | plant_ui_view3d::RoomClipPhase::Unavailable(_)
         );
-        let announce = settled && ctx.announced != Some(status.truncate);
+        let announce = settled && ctx.announced.as_ref() != Some(&status);
         if announce {
-            ctx.announced = Some(status.truncate);
+            ctx.announced = Some(status.clone());
         }
         let room_num = ctx.detail.room_num.clone();
         if let Some(view) = self.vm.room_view.as_mut() {
@@ -575,7 +654,7 @@ impl Scene<'_> {
 
 /// 房间视图的隔离指令（直段截断计划 §4.4；2026-12-08 起由「只显示本房间」定，不再跟着截断开关走）。
 ///
-/// - 只显示本房间：只认 refno。成员与截断候选（路由容器）进来，不按 owner 展开，也不并已加载范围。
+/// - 只显示本房间：基础集合只认成员和分支 refno，视口只在截断就绪时临时补回相交的路由构件。
 /// - 关着（出厂）：成员经已加载范围展开，refno 或 owner 命中都留，同一装载范围里不属于这间房的
 ///   模型照常显示。这间房的分支出了房间之后的那一截由视口按位置藏（直段截断、管件整件在外的不画）。
 ///
@@ -600,7 +679,7 @@ fn room_view_isolate(
             .collect();
         plant_ui::ModelAction::Isolate {
             refnos,
-            matching: IsolateMatching::Exact,
+            matching: IsolateMatching::RoomExact,
         }
     } else {
         let seed: Vec<RefU64> = panel_seed
@@ -615,7 +694,7 @@ fn room_view_isolate(
             .collect();
         plant_ui::ModelAction::Isolate {
             refnos,
-            matching: IsolateMatching::RefnoOrOwner,
+            matching: IsolateMatching::RoomScope,
         }
     }
 }
@@ -657,6 +736,7 @@ fn truncation_vm(status: &plant_ui_view3d::RoomClipStatus) -> TruncationVm {
             components: status.components,
             found: status.found,
             parts_hidden: status.parts_hidden,
+            route: status.route,
         },
         RoomClipPhase::Unavailable(reason) => TruncationVm::Unavailable(reason.clone()),
     }
@@ -664,6 +744,16 @@ fn truncation_vm(status: &plant_ui_view3d::RoomClipStatus) -> TruncationVm {
 
 /// 截断做完那一句日志的正文。一段都没找到时不报一串零，说候选几根、为什么没截到。
 fn truncation_summary(status: &plant_ui_view3d::RoomClipStatus) -> String {
+    let mut summary = tube_summary(status);
+    let route = status.route.summary();
+    if !route.is_empty() {
+        summary.push_str(" · ");
+        summary.push_str(&route);
+    }
+    summary
+}
+
+fn tube_summary(status: &plant_ui_view3d::RoomClipStatus) -> String {
     if status.carriers == 0
         && status.components == 0
         && status.found == 0
@@ -776,6 +866,26 @@ mod tests {
         epoch
     }
 
+    fn refresh(scene: &mut Scene<'_>, rx: &mpsc::Receiver<data::Req>) {
+        let data::Req::RoomDetail {
+            id,
+            room,
+            routes: true,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("重装必须先刷新分支清单")
+        };
+        assert!(scene.view.refresh.take() == Some(Query { id, room }));
+        assert!(matches!(
+            scene.view.drain().collect::<Vec<_>>().as_slice(),
+            [RoomVolumeUpdate::Clear]
+        ));
+        let mut detail = room_detail(&[20], &[10], &[11]);
+        detail.room = room;
+        detail.route_members = vec![RefU64(17)];
+        scene.refresh_detail(Ok(detail));
+    }
+
     fn enter(scene: &mut Scene<'_>, rx: &mpsc::Receiver<data::Req>) -> u64 {
         let request = scene.view.request(RefU64(1), Target::Focus);
         let (true, Some(frame)) = scene.view.claim(request).unwrap() else {
@@ -868,6 +978,8 @@ mod tests {
             scene.view.fit();
             scene.settle(old, RefU64(1), Ok(vec![panel()]));
             assert!(scene.commands.is_empty());
+            assert!(matches!(scene.view.drain().collect::<Vec<_>>().as_slice(),
+                [RoomVolumeUpdate::Set(batch)] if batch.generation == old));
             let (_, Some(frame)) = scene.view.claim(new).unwrap() else {
                 panic!()
             };
@@ -880,16 +992,23 @@ mod tests {
             scene.settle(epoch, RefU64(2), Ok(Vec::new()));
             scene.settle(epoch, RefU64(1), Ok(vec![panel()]));
             assert!(matches!(scene.commands.as_slice(), [
-                Cmd::Model(ModelAction::Isolate { matching: IsolateMatching::Exact, .. }),
+                Cmd::Model(ModelAction::Isolate { matching: IsolateMatching::RoomExact, .. }),
                 Cmd::Model(ModelAction::FocusBounds { min_mm, max_mm })
             ] if *min_mm == [1.,2.,3.] && *max_mm == [4.,5.,6.]));
             scene.commands.clear();
+            // The current room's geometry arrived before the reload.
+            assert!(matches!(scene.view.drain().collect::<Vec<_>>().as_slice(),
+                [RoomVolumeUpdate::Clear, RoomVolumeUpdate::Set(batch)] if batch.generation == epoch));
             scene.reload();
+            refresh(scene, &rx);
             scene.view.fit();
             scene.settle(volume(&rx), RefU64(1), Ok(vec![panel()]));
             assert!(matches!(
                 scene.commands.as_slice(),
-                [Cmd::Model(ModelAction::Isolate { .. })]
+                [
+                    Cmd::Model(ModelAction::Isolate { .. }),
+                    Cmd::Model(ModelAction::Isolate { .. })
+                ]
             ));
         });
     }
@@ -912,12 +1031,13 @@ mod tests {
             assert!(scene.commands.is_empty() && scene.view.drain().next().is_none());
             scene.only_room(true);
             scene.reload();
+            refresh(scene, &rx);
             scene.settle(volume(&rx), RefU64(1), Ok(vec![panel()]));
             assert!(
-                matches!(scene.view.drain().next(),Some(RoomVolumeUpdate::Set(batch)) if !batch.truncate)
+                matches!(scene.view.drain().next(),Some(RoomVolumeUpdate::Set(batch)) if !batch.truncate && batch.route_members == [RefU64(17)])
             );
             assert!(
-                matches!(scene.commands.last(), Some(Cmd::Model(ModelAction::Isolate { refnos, matching: IsolateMatching::Exact })) if !refnos.contains(&RefU64(20)))
+                matches!(scene.commands.last(), Some(Cmd::Model(ModelAction::Isolate { refnos, matching: IsolateMatching::RoomExact })) if !refnos.contains(&RefU64(20)))
             );
             assert!(
                 scene
@@ -925,6 +1045,28 @@ mod tests {
                     .iter()
                     .all(|c| matches!(c, Cmd::Model(ModelAction::Isolate { .. })))
             );
+        });
+    }
+
+    #[test]
+    fn r124_reload_discards_stale_metadata_and_never_steals_a_new_focus() {
+        scene_test(|scene, rx| {
+            let old = enter(scene, &rx);
+            scene.reload();
+            let refresh = scene.view.refresh.expect("reload requested");
+            scene.settle(old, RefU64(1), Ok(vec![panel()]));
+            assert!(matches!(
+                scene.view.drain().collect::<Vec<_>>().as_slice(),
+                [RoomVolumeUpdate::Clear]
+            ));
+            let next = scene.view.request(RefU64(2), Target::Focus);
+            assert!(scene.view.refresh.is_none());
+            assert!(scene.view.claim(refresh).is_none());
+            assert!(scene.view.claim(next).is_some());
+            scene.reload();
+            assert!(scene.view.refresh.is_some());
+            scene.view.leave(&mut scene.vm.room_view);
+            assert!(scene.view.refresh.is_none());
         });
     }
 
@@ -1016,6 +1158,7 @@ mod tests {
             tube_carriers: refnos(carriers),
             straight_components: Vec::new(),
             route_members: Vec::new(),
+            route_paths: Vec::new(),
             route_members_error: None,
         }
     }
@@ -1033,14 +1176,14 @@ mod tests {
             room_view_isolate(&detail, true, &scopes, false),
             plant_ui::ModelAction::Isolate {
                 refnos: vec![elbo, bran],
-                matching: IsolateMatching::Exact,
+                matching: IsolateMatching::RoomExact,
             }
         );
         assert_eq!(
             room_view_isolate(&detail, false, &scopes, false),
             plant_ui::ModelAction::Isolate {
                 refnos: vec![elbo, bran, valve],
-                matching: IsolateMatching::RefnoOrOwner,
+                matching: IsolateMatching::RoomScope,
             }
         );
         let plant_ui::ModelAction::Isolate { refnos, .. } =
@@ -1072,6 +1215,7 @@ mod tests {
             components: 2,
             found: 15 + skipped,
             parts_hidden: 0,
+            route: Default::default(),
         };
         assert_eq!(
             truncation_vm(&status(RoomClipPhase::Ready, 0)),
@@ -1084,6 +1228,7 @@ mod tests {
                 components: 2,
                 found: 15,
                 parts_hidden: 0,
+                route: Default::default(),
             }
         );
         assert_eq!(
