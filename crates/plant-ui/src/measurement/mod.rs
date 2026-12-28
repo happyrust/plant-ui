@@ -3,6 +3,8 @@
 pub mod geometry;
 pub use geometry::{Frame, Geometry, P, Triangle, design, distance, valid, viewer};
 mod jobs;
+mod support;
+pub use support::*;
 pub mod pipes;
 mod session;
 pub mod snap;

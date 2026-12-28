@@ -2,6 +2,7 @@
 //! Every operation, including a retained label's context action, goes through Cmd.
 mod overlay;
 mod special;
+pub(in crate::workbench) mod support;
 use super::picking::project_point;
 use crate::{
     Cmd, ModelAction, RefU64,
@@ -109,6 +110,10 @@ pub(super) fn menu(ui: &mut Ui, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
         }
     }
     ui.separator();
+    if ui.button("支吊架计算").clicked() {
+        send(cmds, Action::OpenSupport);
+        ui.close();
+    }
     if ui.button("测量记录").clicked() {
         send(cmds, Action::Panel(Some(Panel::History)));
         ui.close();

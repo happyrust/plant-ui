@@ -67,6 +67,8 @@ impl Saved {
 pub enum Action {
     TogglePreview,
     Start(Tool),
+    OpenSupport,
+    SupportFocus(SupportSelection),
     Exit,
     Cancel,
     Back,
@@ -148,6 +150,8 @@ pub struct Session {
     pub busy: bool,
     pub generation: u64,
     pub preview: Vec<Record>,
+    pub support: Option<SupportResult>,
+    pub support_selection: SupportSelection,
     pub targets: Vec<Anchor>,
     pub query: Query,
     pub box_pick: bool,
@@ -205,6 +209,17 @@ impl Session {
         self.layer_indices.clear();
         self.replace = None;
     }
+    pub fn clear_preview(&mut self) {
+        self.preview.clear();
+        if self.support.take().is_some() {
+            self.info.clear();
+            self.warning.clear();
+        }
+        self.support_selection = SupportSelection::default();
+    }
+    pub fn support_active(&self) -> bool {
+        self.tool == Some(Tool::Structure) && self.query.mode == Mode::Support
+    }
     pub fn invalidate_job(&mut self) {
         self.serial = self.serial.wrapping_add(1);
         self.busy = false;
@@ -236,7 +251,7 @@ impl Session {
         self.tool = tool;
         self.quick = quick && tool.is_some();
         self.free = quick || store;
-        self.preview.clear();
+        self.clear_preview();
         self.targets.clear();
         self.warning.clear();
         self.pick_list = false;
@@ -310,6 +325,12 @@ impl Session {
                 .progress
                 .map(|(i, n)| format!("计算中 {i}/{n}"))
                 .unwrap_or_else(|| "计算中…".into());
+        }
+        if self.support_active() {
+            let target = if self.query.operation==3 {"管夹 PCLA"}else{"支架"};
+            return if self.pick_list {format!("点选{target}，Enter 确认")}
+                else if self.support.is_some() {"支吊架 · 点击图中读数定位".into()}
+                else {format!("支吊架 · 选择{target}")};
         }
         if self.pick_list {
             return if self.box_pick {
@@ -539,7 +560,7 @@ impl Session {
         if self.tool.is_some_and(|t| t.clearance() == clearance) {
             self.invalidate_job();
             self.reset_draft();
-            self.preview.clear();
+            self.clear_preview();
             self.generation = self.generation.wrapping_add(1)
         }
         if !clearance {
@@ -602,7 +623,7 @@ impl Session {
             } else {
                 self.targets.push(a)
             }
-            self.preview.clear();
+            self.clear_preview();
             self.warning.clear();
             self.last_request = None;
             return Ok(None);

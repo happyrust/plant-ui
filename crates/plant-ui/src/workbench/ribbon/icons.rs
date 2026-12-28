@@ -136,6 +136,15 @@ pub(super) fn paint(
                 path(&[(n, 18. - n), (n + h, 18. - n + h)], accent);
             }
         }
+        SupportCalculation => {
+            box_at(3., 10., 18., 3., fill, line);
+            for x in [6., 18.] {
+                path(&[(x, 13.), (x, 21.)], line);
+                path(&[(x-3., 21.), (x+3., 21.)], line);
+                path(&[(x, 3.), (x, 8.)], accent);
+            }
+            path(&[(6., 5.), (18., 5.)], accent);
+        }
         SpatialQuery => {
             box_at(2., 3., 15., 13., fill, line);
             painter.circle(pos(14., 13.), 5.4 * scale, t.bg_panel, accent);

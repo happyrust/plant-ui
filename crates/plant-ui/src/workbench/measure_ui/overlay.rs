@@ -77,6 +77,89 @@ impl Overlay<'_> {
             break;
         }
     }
+    /// Only draw positions the service actually supplied. In particular a
+    /// centroid is not a contact, and a segment length is not a pipe diameter.
+    fn support_marks(&mut self, data: &SupportResult, s: &Session) -> Vec<(Rect, usize)> {
+        let sel = s.support_selection;
+        let palette = Tokens::of(self.t.dark);
+        let mut hits = Vec::new();
+        let Some(g) = data.groups.get(sel.group) else {
+            return hits;
+        };
+        for (i, p) in g.parts.iter().enumerate() {
+            if matches!(&g.kind, SupportKind::Clamp { .. }) && i > 0 {
+                if sel.part == Some(i)
+                    && let Some([a, b]) = p.points
+                    && let Some(row) = p.row.and_then(|n| s.preview.get(n))
+                    && !row.hidden
+                    && row.visible(&self.vm.room_range.scene)
+                {
+                    self.line(a, b, palette.accent);
+                    self.dot(a, palette.accent);
+                    self.dot(b, palette.accent);
+                }
+                continue;
+            }
+            let Some(row) = p.row.and_then(|n| s.preview.get(n)) else {
+                continue;
+            };
+            if row.hidden || !row.visible(&self.vm.room_range.scene) {
+                continue;
+            }
+            let Some([a, b]) = p.points else {
+                continue;
+            };
+            let selected = sel.part == Some(i);
+            let color = if p.pending {
+                palette.warn
+            } else {
+                palette.success
+            };
+            let weight = if selected { 3. } else { 1.6 };
+            self.dot(a, color);
+            if a != b {
+                self.dot(b, color);
+                if let (Some(x), Some(y)) = (self.pos(a), self.pos(b)) {
+                    if p.pending
+                        && x.is_finite()
+                        && y.is_finite()
+                        && x.distance(y) < 4. * self.rect.size().length()
+                    {
+                        self.painter.extend(egui::Shape::dashed_line(
+                            &[x, y],
+                            Stroke::new(self.d.px(weight), color),
+                            self.d.px(7.),
+                            self.d.px(4.),
+                        ));
+                    } else {
+                        self.segment(x, y, color, weight);
+                    }
+                }
+            }
+            let Some(at) = self
+                .pos(V::from(a).midpoint(b.into()).into())
+                .or_else(|| self.pos(a))
+            else {
+                continue;
+            };
+            let before = self.labels.len();
+            let status = if p.pending { "!" } else { "✓" };
+            let label = format!("{status} {} {} mm", p.label, p.reading());
+            self.text(at, label, color, 0);
+            if let Some(bounds) = self.labels.get(before).copied() {
+                if selected {
+                    self.painter.rect_stroke(
+                        bounds.expand(1.),
+                        4.,
+                        Stroke::new(2., color),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                hits.push((bounds, i));
+            }
+        }
+        hits
+    }
     fn feature(&self, geom: Geometry, extent: Option<f64>, c: Color32) {
         match geom {
             Geometry::Line(a, b) => self.line(a, b, c),
@@ -310,9 +393,14 @@ pub(in crate::workbench) fn overlay(
             draw.preview(&candidates)
         }
     }
+    let mut support_hits = vec![];
     if s.show_preview {
-        for r in s.preview.iter().filter(|r| !r.hidden) {
-            draw.record(r, false)
+        if let Some(data) = s.support.as_ref() {
+            support_hits = draw.support_marks(data, s);
+        } else {
+            for r in s.preview.iter().filter(|r| !r.hidden) {
+                draw.record(r, false)
+            }
         }
     }
     if !s.quick
@@ -327,6 +415,23 @@ pub(in crate::workbench) fn overlay(
         draw.record(row, s.selected == Some(row.id))
     }
     let mut captured = false;
+    if !s.pick_list && s.support_active() && !s.busy {
+        for (bounds, i) in support_hits {
+            let r = ui.interact(
+                bounds,
+                response.id.with(("support-reading", s.serial, i)),
+                egui::Sense::click(),
+            );
+            if r.clicked() {
+                cmds.push(Cmd::FocusPane(crate::workbench::Pane::SupportCalculation));
+                support::activate(s, s.support_selection.group, i, cmds);
+            }
+            captured |= r.hovered() || r.clicked();
+        }
+        if captured {
+            return true;
+        }
+    }
     // A normal left click belongs to the measurement even when its pixel
     // happens to be covered by an earlier result label.
     if s.active()

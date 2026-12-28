@@ -31,6 +31,7 @@ impl Tool {
             Fit | Projection | SpatialQuery | Isolate => "视口",
             All | HideAll => "全局显示",
             Stats => "性能",
+            SupportCalculation => "专项工具",
             Measure(m) if m.panel() => "专项工具",
             Measure(m) if m.service() => "管道测量",
             Measure(crate::measurement::Tool::Shortest | crate::measurement::Tool::Surface | crate::measurement::Tool::Objects) => "最近距离",
@@ -127,7 +128,7 @@ impl<'a> Plan<'a> {
         };
         // Measurement has more commands than the original tabs. Keep its
         // compact, icon-only presentation available before folding groups.
-        let min=if tools.iter().any(|v|matches!(v,Tool::Measure(_))) { 38_f32.min(min) }else{min};
+        let min=if tools.iter().any(|v|matches!(v,Tool::Measure(_))) { 34_f32.min(min) }else{min};
         let mut plan = Self {
             shown: panels.len(),
             panels,

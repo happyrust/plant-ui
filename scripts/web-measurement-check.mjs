@@ -5,7 +5,7 @@ import { createReadStream, readFileSync, statSync, mkdirSync } from "node:fs";
 import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { strict as assert } from "node:assert";
-import { cuboid, fixture } from "./measurement-fixture.mjs";
+import { cuboid, fixture, supportFixture } from "./measurement-fixture.mjs";
 const root=fileURLToPath(new URL("../web/public/",import.meta.url));
 const pkg=resolve(process.env.PLANT_UI_PKG||root+"pkg");
 const dest=process.env.PLANT_MEASURE_SHOTS;
@@ -23,7 +23,7 @@ const server=createServer(async(req,res)=>{
   }
   if(process.env.PLANT_MEASURE_DEBUG && path.startsWith("/api/"))console.log(req.method,req.url);
   if(path.endsWith(".mesh"))return res.writeHead(200,{"Content-Type":"application/octet-stream"}).end(cuboid(180));
-  const value=fixture(path,searchParams,data);
+  const value=supportFixture(path,searchParams) ?? fixture(path,searchParams,data);
   if(value)return json(value);
   const file=path==="/"?root+"index.html":resolve(pkg,path.slice(5));
   if((path!=="/"&&(!path.startsWith("/pkg/")||!file.startsWith(pkg+sep)))||!statSync(file,{throwIfNoEntry:false})?.isFile()){
@@ -62,6 +62,8 @@ async function test(browser,backend){
     await page.goto("http://127.0.0.1:"+server.address().port+"/?look=e3d&load_timing=1&scene_stream=0&scene_dtx=0&renderer="+backend);
     await page.waitForFunction(()=>window.snap?.connected&&!window.snap.blocked&&window.snap.rows.some(r=>r.name.includes("MEASURE-SCENE")),null,{timeout:60000});
     assert.equal(await page.evaluate(()=>window.backend),backend);
+    // The first connected event can precede the first rendered WebGPU frame.
+    await page.waitForTimeout(1400);
     const act=async op=>page.evaluate(op=>{
       const r=window.snap.rows.find(r=>r.name.includes("MEASURE-SCENE"));
       document.getElementById("wb-access").dataset.intent=window.snap.version+"|"+op+(op==="show"?"":":"+r.id);
@@ -77,10 +79,133 @@ async function test(browser,backend){
     await settle(1000);
     await snap("home");
     await click(264,57);
+    if(process.env.PLANT_SUPPORT_CHECK==="1"){
+      await page.setViewportSize({width:1600,height:1380});
+      await settle(800);
+      await click(1040,90);
+      await settle(500);
+      await snap("guide-open");
+      const primary=async()=>{
+        const png=(await page.screenshot()).toString("base64");
+        return page.evaluate(async data=>{
+          const im=new Image();im.src="data:image/png;base64,"+data;await im.decode();
+          const c=document.createElement("canvas");c.width=im.width;c.height=im.height;
+          const ctx=c.getContext("2d");ctx.drawImage(im,0,0);
+          const p=ctx.getImageData(0,0,c.width,c.height).data;
+          const match=(x,y)=>{const k=(y*c.width+x)*4;return Math.abs(p[k]-76)+Math.abs(p[k+1]-115)+Math.abs(p[k+2]-146)<12};
+          for(let y=420;y<c.height-35;y++)if(match(1274,y)&&match(1555,y)&&match(1274,y+18)&&match(1555,y+18))return y+14;
+          return null;
+        },png);
+      };
+      const operations=[
+        ["s1",1306,254,"support-position",1520,402,"Support"],
+        ["s2",1400,326,"support-position",1455,496,"Review"],
+        ["panel",1417,254,"support-panel",1504,385,"Support"],
+        ["offset",1527,254,"support-panel-offset",1364,473,"Support"],
+        ["clamp",1339,290,"pcla-component",1330,374,"Review"],
+        ["span",1496,290,"support-span",1462,376,"Support"]
+      ];
+      for(const [name,x,y,url,hx,hy,method] of operations){
+        await click(x,y);await settle(200);
+        await snap("guide-"+name+"-before");
+        if (name === "s1") {
+          await click(735,710);
+        } else if (name === "clamp" || name==="span") {
+          const y = await page.evaluate(async data=>{
+            const im = new Image();im.src="data:image/png;base64,"+data;await im.decode();
+            const c=document.createElement("canvas");c.width=im.width;c.height=im.height;
+            const ctx=c.getContext("2d");ctx.drawImage(im,0,0);
+            const data1=ctx.getImageData(1450,610,1,160).data;
+            let count=0;
+            for(let j=0;j<160;j++){
+              let i=j*4;
+              count=Math.abs(data1[i]-243)+Math.abs(data1[i+1]-245)+Math.abs(data1[i+2]-248)<12?count+1:0;
+              if(count===16)return j+610;
+            }
+          },(await page.screenshot()).toString("base64"));
+          assert.ok(y,"没有参考号输入框");
+          await click(1320,y);await page.keyboard.type("7/2",{delay:110});await settle(350);await click(1550,y);
+        }
+        await settle(500);
+        await snap("guide-"+name+"-input");
+        const at=await primary();assert.ok(at,"找不到已启用的主按钮 "+name);
+        const hit=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith("/"+url),{timeout:8000});
+        await click(1309,at);
+        const res=await hit, values=await res.json();
+        assert.equal(values.candidates.length,method==="Review"?1:0);
+        const p=new URL(res.url()).searchParams;
+        assert.equal(p.get("result_mode"),"review");
+        assert.equal(p.get("refno").replace("_","/"),"7/2");
+        if(name==="s1"||name==="s2")assert.equal(p.get("suppo_type"),name.toUpperCase());
+        assert.ok(values.results.length+values.candidates.length);
+        await settle(780);
+        await snap("guide-"+name+"-result");
+        await click(hx,hy);await settle(600);
+        const active=await page.evaluate(async ({data,x,y})=>{
+          const im=new Image();im.src="data:image/png;base64,"+data;await im.decode();
+          const c=document.createElement("canvas");c.width=im.width;c.height=im.height;
+          const ctx=c.getContext("2d");ctx.drawImage(im,0,0);
+          const px=ctx.getImageData(x-37,y-10,74,20).data;
+          let count=0;for(let i=0;i<px.length;i+=4)if(Math.abs(px[i]-225)+Math.abs(px[i+1]-235)+Math.abs(px[i+2]-243)<8)count++;
+          return count;
+        },{data:(await page.screenshot()).toString("base64"),x:hx,y:hy});
+        assert.ok(active>200,"点击图中尺寸未选中 "+name+" "+active);
+        await snap("guide-"+name+"-focus");
+
+        if (name === "offset") {
+          // From the active X dimension, pick Y in the viewport, then the Z row
+          // in the dock. Use the unscaled DEMO viewport and the R45 palette.
+          const sample = async (rect, color) => page.evaluate(async ({data, rect, color}) => {
+            const img = new Image();
+            img.src = "data:image/png;base64," + data;
+            await img.decode();
+            const c = document.createElement("canvas");
+            c.width = img.width;
+            c.height = img.height;
+            const ctx = c.getContext("2d");
+            ctx.drawImage(img, 0, 0);
+            const pixels = ctx.getImageData(...rect).data;
+            let count = 0;
+            for (let i=0; i<pixels.length; i+=4) {
+              if (Math.abs(pixels[i]-color[0])+Math.abs(pixels[i+1]-color[1])+Math.abs(pixels[i+2]-color[2])<10) count++;
+            }
+            return count;
+          }, {data:(await page.screenshot()).toString("base64"), rect, color});
+          const selection = [225,235,243];
+          await click(862,789);
+          await settle(550);
+          await snap("guide-offset-reverse");
+          assert.ok(await sample([1469,447,74,20],selection)>200, "视口标注未联动 ΔY");
+          await click(1380,1292);
+          await settle(550);
+          await snap("guide-offset-row");
+          assert.ok(await sample([1486,385,74,20],selection)>200, "结果行未联动 ΔZ");
+        }
+
+        console.log(backend,name,"computed",p.get("refno"),at,method);
+        const expandX={s1:1390,s2:1416,panel:1415,offset:1460,clamp:1394,span:1467};
+        await click(expandX[name],name==="s1"||name==="s2"?363:327);
+        await settle(430);await snap("guide-"+name+"-large");
+        const expanded=await page.evaluate(async data=>{
+          const im=new Image();im.src="data:image/png;base64,"+data;await im.decode();
+          const c=document.createElement("canvas");c.width=im.width;c.height=im.height;
+          const ctx=c.getContext("2d");ctx.drawImage(im,0,0);
+          const px=ctx.getImageData(365,465,810,455).data;
+          let sum=0;
+          for(let i=0;i<px.length;i+=4) if(px[i]===243&&px[i+1]===245&&px[i+2]===248)sum++;
+          return sum;
+        },(await page.screenshot()).toString("base64"));
+        assert.ok(expanded>80000,"图解放大未生效 "+name+" "+expanded);
+        await page.keyboard.press("Escape");await settle(500);
+      }
+      assert.deepEqual(errors,[]);
+      return;
+    }
+
     await click(148,99);
     await snap("tool");
-    await click(690,546);
-    await click(800,556);
+    await click(575,493);
+    await click(745,532);
     await snap("result");
     await page.waitForFunction(()=>window.readMeasures().some(r=>r.tool==="Distance"),null,{timeout:6000});
     const [distance]=await page.evaluate(()=>window.readMeasures());
@@ -95,16 +220,16 @@ async function test(browser,backend){
       await snap(tool);
     };
     const at=async (x,y)=>{await click(x,y);await settle(100)};
-    const left=()=>at(628,510), middle=()=>at(796,549);
+    const left=()=>at(575,493), middle=()=>at(745,532);
     await click(215,98);await left();await verify("Elevation","Direct",0);
     await click(280,98);await left();await middle();await verify("Delta","Direct",0);
-    await click(346,98);await click(1066,316);await left();await middle();await at(603,455);await verify("Angle","Angle");
-    await click(430,98);await left();await at(770,582);await verify("Shortest","Shortest",500);
-    await click(495,98);await left();await middle();await verify("Surface","Mesh");
-    await click(560,98);await left();await middle();await verify("Objects","Sample",140);
-    await click(643,98);await left();await verify("PipeWall","Sample",140);
-    await click(708,98);await left();await middle();await verify("Centers","Center",500);
-    await click(775,98);
+    await click(346,98);await click(966,305);await left();await middle();await at(603,455);await verify("Angle","Angle");
+    await click(418,90);await at(573,521);await at(699,557);await verify("Shortest","Shortest",500);
+    await click(476,90);await left();await middle();await verify("Surface","Mesh");
+    await click(550,90);await left();await middle();await verify("Objects","Sample",140);
+    await click(628,90);await left();await verify("PipeWall","Sample",140);
+    await click(691,90);await left();await middle();await verify("Centers","Center",500);
+    await click(755,90);
     await left();await middle();
     await page.keyboard.press("Enter");await settle(600);
     await snap("wall");
@@ -112,19 +237,19 @@ async function test(browser,backend){
     const measurePair=async(name,y)=>{
       await left();await middle();await settle();
       await snap(name+"Entry");
-      await click(985,y);await settle(600);await snap(name+"Calculation");
+      await click(893,y);await settle(600);await snap(name+"Calculation");
     };
-    await click(858,98);await measurePair("row",621);
-    await click(1080,685);await verify("Rows","Gap",140);
-    await click(923,98);await measurePair("pipe",628);
-    await click(1080,692);await verify("Pipes","Surface",140);
-    await click(986,98);await left();await settle();await snap("structureEntry");
-    await click(985,607);await settle(700);await snap("structureCalculation");
-    await click(985,673);await settle(650);await snap("refined");
-    await click(1080,704);await verify("Structure","Surface",140);
+    await click(841,90);await measurePair("row",589);
+    await click(990,656);await verify("Rows","Gap",140);
+    await click(905,90);await measurePair("pipe",596);
+    await click(990,663);await verify("Pipes","Surface",140);
+    await click(970,90);await left();await settle();await snap("structureEntry");
+    await click(898,578);await settle(700);await snap("structureCalculation");
+    await click(914,645);await settle(650);await snap("refined");
+    await click(990,677);await verify("Structure","Surface",140);
     await page.keyboard.press("Escape");await settle();
     await snap("retained");
-    await click(1067,97);await settle();await snap("history");
+    await click(1118,92);await settle();await snap("history");
     await page.keyboard.press("Escape");await settle();
     await snap("tabs");
     await page.setViewportSize({width:536,height:328});await settle(600);

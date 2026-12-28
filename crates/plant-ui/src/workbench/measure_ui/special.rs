@@ -139,7 +139,7 @@ fn insulation(ui: &mut Ui, q: &mut Query) {
         }
     });
 }
-fn scene(cmds: &mut Vec<Cmd>, op: Op, ids: Vec<RefU64>) {
+pub(super) fn scene(cmds: &mut Vec<Cmd>, op: Op, ids: Vec<RefU64>) {
     cmds.push(Cmd::Spatial(range::Action::Scene(Targets {
         op,
         ids,
@@ -167,6 +167,10 @@ pub(super) fn show(
     ui.horizontal_wrapped(|ui| {
         for &(mode, name) in modes {
             if ui.selectable_label(q.mode == mode, name).clicked() && q.mode != mode {
+                if mode == Mode::Support {
+                    send(cmds, Action::OpenSupport);
+                    return;
+                }
                 q = Query {
                     mode,
                     tool: q.tool,
@@ -177,9 +181,6 @@ pub(super) fn show(
                     },
                     ..Default::default()
                 };
-                if mode == Mode::Support {
-                    q.nouns.clear()
-                }
                 if mode == Mode::Along {
                     form.along.active = true
                 }
@@ -218,27 +219,8 @@ pub(super) fn show(
             ui.weak("成排偏差 1 mm，夹角容差 0.5°。自动识别至少三根管道。");
         });
     } else if q.mode == Mode::Support {
-        egui::ComboBox::from_id_salt("support")
-            .selected_text(SUPPORT[q.operation].1)
-            .show_ui(ui, |ui| {
-                for (i, (_, label)) in SUPPORT.iter().enumerate() {
-                    ui.selectable_value(&mut q.operation, i, *label);
-                }
-            });
-        if q.operation == 0 {
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut q.s2, false, "S1 圆板中心");
-                ui.selectable_value(&mut q.s2, true, "S2 方钢与墙距");
-            });
-            if q.s2 {
-                number(ui, "搜索半径", &mut q.range, 1., 100000.);
-                ui.add(
-                    egui::TextEdit::singleline(&mut q.nouns).hint_text("附加定位块，如 BOX,CYLI"),
-                );
-            }
-        } else {
-            number(ui, "匹配容差", &mut q.tolerance, 0., 100000.);
-        }
+        button(ui, "打开支吊架计算", cmds, Action::OpenSupport);
+        return;
     } else if q.mode == Mode::Whole {
         ui.horizontal_wrapped(|ui| {
             for (key, label) in [
