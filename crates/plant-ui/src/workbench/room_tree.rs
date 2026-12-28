@@ -29,6 +29,88 @@ pub struct State {
     synced: String,
 }
 
+fn appearance_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    d: Density,
+    current: crate::room_space::RoomAppearance,
+    cmds: &mut Vec<Cmd>,
+) {
+    use crate::room_space::RoomAppearance as Style;
+    let button = ui
+        .add(widgets::tool_btn(
+            t,
+            d,
+            ph::CUBE,
+            current != Style::default(),
+        ))
+        .on_hover_text("空间外观");
+    ui.ctx().accesskit_node_builder(button.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label("空间外观");
+    });
+    egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(
+                    d.px(246.0)
+                        .min(ui.ctx().content_rect().width() - 32.)
+                        .max(140.),
+                );
+                ui.spacing_mut().item_spacing = egui::vec2(d.px(5.), d.px(6.));
+                ui.strong("空间外观");
+                ui.visuals_mut().widgets.inactive.bg_fill = t.border;
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = t.bg_header;
+                ui.visuals_mut().widgets.inactive.fg_stroke.color = t.text_primary;
+                ui.visuals_mut().selection.bg_fill = t.accent;
+                ui.visuals_mut().slider_trailing_fill = true;
+                let mut style = current;
+                let mut commit = false;
+                ui.horizontal_wrapped(|ui| {
+                    for (name, preset) in [
+                        ("推荐", Style::RECOMMENDED),
+                        ("仅轮廓", Style::OUTLINE),
+                        ("纯填充", Style::FILL),
+                        ("隐藏房间", Style::HIDDEN),
+                    ] {
+                        let label = RichText::new(name).color(if style == preset {
+                            t.accent_ink
+                        } else {
+                            t.text_primary
+                        });
+                        if ui.selectable_label(style == preset, label).clicked() {
+                            style = preset;
+                            commit = true;
+                        }
+                    }
+                });
+                ui.separator();
+                for (name, value) in [
+                    ("近面不透明度", &mut style.front),
+                    ("远面不透明度", &mut style.back),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{}%", *value)).color(t.accent_strong));
+                        });
+                    });
+                    ui.spacing_mut().slider_width = ui.available_width();
+                    let resp = ui.add(egui::Slider::new(value, 0..=100).show_value(false));
+                    commit |= resp.drag_stopped() || (resp.changed() && !resp.dragged());
+                }
+                ui.horizontal_wrapped(|ui| {
+                    commit |= ui.checkbox(&mut style.edges, "显示轮廓").changed();
+                    commit |= ui.checkbox(&mut style.label, "显示房间号").changed();
+                });
+                if style != current || commit {
+                    cmds.push(Cmd::RoomAppearance { style, commit });
+                }
+            });
+        });
+}
+
 pub fn show(
     ui: &mut Ui,
     t: &Tokens,
@@ -37,9 +119,18 @@ pub fn show(
     state: &mut State,
     cmds: &mut Vec<Cmd>,
 ) {
-    if ui.button("空间查询 · 查看范围与周边物项").clicked() {
-        cmds.push(Cmd::FocusPane(Pane::SpatialQuery));
-    }
+    ui.horizontal(|ui| {
+        if ui
+            .button("空间查询")
+            .on_hover_text("查看范围与周边物项")
+            .clicked()
+        {
+            cmds.push(Cmd::FocusPane(Pane::SpatialQuery));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            appearance_button(ui, t, d, vm.room_appearance, cmds);
+        });
+    });
     match &vm.room_tree {
         // 第一次画出来才拉根清单（plant3d-web：页签不在前台不拉数据）。这一帧先画成加载态，
         // 宿主处理命令后下一帧就是 Loading，不会反复发。

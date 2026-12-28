@@ -135,7 +135,16 @@ struct ManifestPage {
     confirm_threshold: usize,
 }
 #[derive(Deserialize)]
+struct HistoricalPanel {
+    panel: Id,
+    room: Id,
+}
+
+#[derive(Deserialize)]
 struct TreePage {
+    // Optional, version-scoped extension. Older servers omit this completely.
+    #[serde(default)]
+    room_panels: Vec<HistoricalPanel>,
     scope: Option<String>,
     dbnum: u32,
     refno: Id,
@@ -767,6 +776,15 @@ impl Client {
                         && tree.previous_sources == page.previous_sources,
                     "历史树跨页保存不一致"
                 )
+            }
+            // Only consume attachments after the session, revision and source pins match.
+            for edge in page.room_panels {
+                if edge.panel.0 != 0 && edge.room.0 != 0 {
+                    let owners = tree.room_panels.entry(edge.panel).or_default();
+                    if !owners.contains(&edge.room) {
+                        owners.push(edge.room);
+                    }
+                }
             }
             for node in page.nodes {
                 ensure!(

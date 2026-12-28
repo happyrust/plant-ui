@@ -975,7 +975,10 @@ fn show_app(
             .chain(app.vm.selection.iter().filter(|r| *r != primary).take(32))
             .find_map(|r| view3d.model_bounds_mm(r).map(|bounds| (r, bounds)))
     });
-    app.vm.measurement_projection = (app.vm.measuring || app.vm.measurement.render() || !app.vm.selection.is_empty()).then(|| {
+    app.vm.room_label = view3d.room_space_label();
+    app.vm.room_appearance = app.room_style_preview
+        .unwrap_or_else(|| app.settings_state.saved.room_appearance.restored());
+    app.vm.measurement_projection = (app.vm.room_label.is_some() || app.vm.measuring || app.vm.measurement.render() || !app.vm.selection.is_empty()).then(|| {
         (view3d.clip_from_world
             * bevy::prelude::Mat4::from_scale(bevy::prelude::Vec3::splat(
                 plant_ui_view3d::MODEL_SCALE,
@@ -1115,6 +1118,8 @@ fn show_app(
     app.sync_spatial_dimensions(&mut view3d);
     app.flush_survey(&mut view3d);
     // 房间体图层按序交：换房间是「先撤旧的、再挂新的」两条，顺序不能乱。
+    let focused = app.vm.room_view.as_ref().map(|r| (r.room, r.room_num.clone()));
+    view3d.sync_room_spaces(&app.space_registry, app.space_current, focused, app.vm.room_appearance);
     for update in app.room_view.drain() {
         match update {
             RoomVolumeUpdate::Set(batch) => view3d.set_room_volume(batch),
@@ -1886,6 +1891,11 @@ struct App {
     /// 取景意图和只读模型请求各有自己的生命周期，关闭标注不取消其他显示请求。
     pipe_model: pipe_dimensions::PipeModel,
     room_view: room_view::RoomView,
+    space_registry: std::sync::Arc<plant_ui::room_space::RoomSpaceRegistry>,
+    space_epoch: u64,
+    space_current: Option<RefU64>,
+    space_frame: Option<RefU64>,
+    room_style_preview: Option<plant_ui::room_space::RoomAppearance>,
     /// 虚拟孔洞会话（ADR-0031）：孔洞列表、映射与布尔状态的编排账。内存-only，
     /// 布尔结果只换三维画面，不写回正式模型。
     hole_session: VirtualHoleSession,
@@ -3134,6 +3144,11 @@ impl App {
             dimensions_epoch: 0,
             pipe_model: Default::default(),
             room_view: room_view::RoomView::default(),
+            space_registry: Default::default(),
+            space_epoch: 0,
+            space_current: None,
+            space_frame: None,
+            room_style_preview: None,
             hole_session: VirtualHoleSession::new(),
             pending_hole_ops: Vec::new(),
             line_layers: plant_ui::LineLayerVisibility::default(),
@@ -3343,9 +3358,8 @@ impl App {
                     // 在册房间表：右键菜单靠它认出「这一行是房间」，选中时靠它认出「这块是
                     // 房间面板」好开房间 X-Ray。230 行级，连上就取一次；取不到只是少一项菜单、
                     // 选中面板退回看模型树认，不进日志——房间树那条路自己会报查询失败。
-                    self.vm.room_refnos.clear();
-                    self.panel_rooms.clear();
-                    let _ = self.bridge.req.send(data::Req::PanelRooms);
+                    self.reset_spaces();
+                    let _ = self.bridge.req.send(data::Req::PanelRooms(self.space_epoch));
                     if self.room_browser_state.open {
                         self.room_browser_state.reset_contents();
                         self.room_catalog.begin(&mut self.rooms_overview, &self.bridge.req);
@@ -3669,11 +3683,8 @@ impl App {
                                 response.status.as_str(),
                                 plant_ui::room_tree::STATUS_READY
                                     | plant_ui::room_tree::STATUS_DEGRADED
-                            ) && self.vm.room_refnos.is_empty()
-                            {
-                                let (rooms, panels) =
-                                    plant_ui::room_tree::panel_room_registry(&response);
-                                self.apply_panel_room_registry(rooms, panels);
+                            ) {
+                                self.apply_panel_room_registry(plant_ui::room_space::RoomSpaceRegistry::from_rooms(&response));
                             }
                             self.vm.room_range.catalog.clone_from(&response.rooms);
                             self.room_tree.set_roots(response);
@@ -3818,9 +3829,9 @@ impl App {
                 }
                 // 在册房间表：右键菜单靠它认出「这一行是房间」，选中时靠它认出房间面板。
                 // 取一次就够，失败只是少一项菜单，不打扰用户——房间树那条路自己会说查询失败。
-                data::Evt::PanelRooms(result) => {
-                    if let Ok((rooms, panels)) = result {
-                        self.apply_panel_room_registry(rooms, panels);
+                data::Evt::PanelRooms(epoch, result) => {
+                    if epoch == self.space_epoch && let Ok(registry) = result {
+                        self.apply_panel_room_registry(registry);
                     }
                 }
                 // Spooling：六类分组统计回包。
@@ -4435,6 +4446,7 @@ impl App {
                             // `world_aabb`，而视口那边装模型的系统排在执行命令之前，
                             // 所以同一帧「装进场景 + 取景」是成立的，不必再等网格文件。
                             if self.pending_room_frame == Some(target) {
+                                let refs = self.room_frame_targets(target, &refs);
                                 self.pending_room_frame = None;
                                 self.view3d_commands.push(Cmd::Model(
                                     plant_ui::ModelAction::FocusGroup { refnos: refs },
@@ -5052,7 +5064,9 @@ impl App {
                             );
                             // 数据缓存刚换代，属性、归属与房间面板集都不能继续沿用。
                             self.clear_room_xray();
+                            self.space_epoch = self.space_epoch.wrapping_add(1);
                             self.room_panel_cache.clear();
+                            let _ = self.bridge.req.send(data::Req::PanelRooms(self.space_epoch));
                             if let Some(refno) = self.vm.selection.primary() {
                                 self.refetch_props(refno);
                                 self.refetch_rooms(refno);
@@ -6449,6 +6463,18 @@ impl App {
                 Cmd::ClearPipeDimensions => self.clear_pipe_dimensions(),
                 Cmd::SetTubeTruncation(on) => self.set_tube_truncation(on),
                 Cmd::SetRoomViewOnlyRoom(on) => self.set_room_view_only_room(on),
+                Cmd::RoomAppearance { style, commit } => {
+                    let style = style.normalized();
+                    self.room_style_preview = Some(style);
+                    self.vm.room_appearance = style;
+                    if commit && style != plant_ui::room_space::RoomAppearance::HIDDEN {
+                        self.room_style_preview = None;
+                        self.settings_state.set_room_appearance(style);
+                        self.persist_settings(&self.settings_state.saved.clone());
+                    }
+                    dirty = true;
+                    ctx.request_repaint();
+                }
                 Cmd::SetViewportStats(on) => self.set_viewport_stats(on),
                 Cmd::OpenHistoryArchive => self.archive.load(&self.bridge, &self.model_api_url),
                 Cmd::PlayHistory(refno) => {
@@ -8063,6 +8089,11 @@ impl App {
         self.refresh_selection_summary();
         self.sync_selection_branch();
         if before != self.vm.selection.primary() {
+            if let Some(room) = self.vm.selection.primary()
+                .and_then(|id| self.space_registry.room_for(id, self.space_current))
+            {
+                self.space_current = Some(room);
+            }
             self.clear_room_xray();
         }
         match self.vm.selection.primary() {
@@ -8460,16 +8491,33 @@ impl App {
     /// 认面板先看在册登记表、再看模型树（`vm.selection_noun`，选中与树重建时同步）：从房间树、
     /// 三维拾取或搜索选中时，模型树多半还没展开到那一行，只看树就认不出来。登记表晚到、
     /// 树重建之后各再看一眼。
-    fn apply_panel_room_registry(&mut self, rooms: HashSet<RefU64>, panels: Vec<(RefU64, RefU64)>) {
-        self.vm.room_refnos = rooms;
-        let mut by_room: HashMap<RefU64, Vec<RefU64>> = HashMap::new();
-        for &(panel, room) in &panels {
-            by_room.entry(room).or_default().push(panel);
+    fn reset_spaces(&mut self) {
+        self.space_registry = Default::default();
+        self.vm.room_refnos.clear();
+        self.panel_rooms.clear();
+        self.space_current = None;
+        self.space_frame = None;
+        self.space_epoch = self.space_epoch.wrapping_add(1);
+        self.room_panel_cache.clear();
+    }
+
+    fn apply_panel_room_registry(&mut self, reg: plant_ui::room_space::RoomSpaceRegistry) {
+        self.space_epoch = self.space_epoch.wrapping_add(1);
+        if let Some(selected) = self.vm.selection.primary()
+            && let Some(room) = reg.room_for(selected, self.space_current)
+            && self.space_current.is_none()
+        {
+            self.space_current = Some(room);
         }
-        for (room, list) in by_room {
-            self.room_panel_cache.entry(room).or_insert(list);
+        self.vm.room_refnos = reg.panels.keys().copied().collect();
+        self.room_panel_cache = reg.panels.iter()
+            .filter(|(_, panels)| !panels.is_empty())
+            .map(|(&room, panels)| (room, panels.clone())).collect();
+        self.panel_rooms = reg.rooms.iter()
+            .filter_map(|(&panel, rooms)| rooms.first().map(|&room| (panel, room))).collect();
+        if *self.space_registry != reg {
+            self.space_registry = std::sync::Arc::new(reg);
         }
-        self.panel_rooms = panels.into_iter().collect();
         self.ask_panel_room();
         if self.room_view.pane().is_none()
             && let Some(primary) = self.vm.selection.primary()
@@ -8688,16 +8736,23 @@ impl App {
     /// `Evt::ModelScope` 回包，包围盒此刻就在视口手上，当场下发；否则记下这间房，
     /// 等范围落地那一刻再补取景。
     fn show_room_model(&mut self, room: RefU64) {
+        self.space_current = Some(room);
         self.show_and_frame_scope(room);
     }
 
-    /// 初始范围和房间共用显示及取景逻辑，查询在途时保留目标。
+    /// 仅在登记边界完整到达时用它取景，绝不以缺失面板拼出完整空间。
+    fn room_frame_targets(&self, target: RefU64, fallback: &[RefU64]) -> Vec<RefU64> {
+        self.space_registry.panels.get(&target)
+            .filter(|p| !p.is_empty() && p.iter().all(|id| fallback.contains(id)))
+            .cloned().unwrap_or_else(|| fallback.to_vec())
+    }
+
     fn show_and_frame_scope(&mut self, target: RefU64) {
         self.supersede_camera_intents();
         self.set_model_visible(vec![target], true);
         match self.tree.eyes.scopes.get(&target) {
             Some(refnos) => {
-                let refnos = refnos.clone();
+                let refnos = self.room_frame_targets(target, refnos);
                 self.pending_room_frame = None;
                 self.view3d_commands
                     .push(Cmd::Model(plant_ui::ModelAction::FocusGroup { refnos }));
@@ -8759,6 +8814,11 @@ impl App {
     fn set_model_visible(&mut self, refnos: Vec<RefU64>, visible: bool) {
         if !self.vm.data_source_ok && visible {
             return;
+        }
+        if visible && refnos.len() == 1
+            && let Some(room) = self.space_registry.room_for(refnos[0], self.space_current)
+        {
+            self.space_current = Some(room);
         }
         if !visible && pipe_dimensions::hide_affects_pipe(
             &self.vm.dimensions,
@@ -9306,6 +9366,7 @@ impl App {
     }
 
     fn reset_for_reconnect(&mut self) {
+        self.reset_spaces();
         self.finish_tree_location(false);
         self.state.reset_increment_records();
         self.clear_publish_receipts();
@@ -9835,6 +9896,7 @@ impl App {
                 }
             }
             RoomTreeAction::Select { id, modifiers } => {
+                if let Some(room) = id.room() { self.space_current = Some(room); }
                 // Shift 区间按此刻的可见行序算，那个序就是上一帧画出去的 rows。
                 let order: Vec<RoomNodeId> = match &self.vm.room_tree {
                     RoomTreeVm::Ready(data) => data.rows.iter().map(|row| row.id.clone()).collect(),
@@ -9912,10 +9974,13 @@ impl App {
                     self.set_tube_segment_visible(bran, segment, visible, &label);
                     return;
                 }
-                let refnos = self.room_tree.scene_refnos_under(&id);
+                let mut refnos = self.room_tree.scene_refnos_under(&id);
+                if let RoomNodeId::Room(room) = id {
+                    if visible { self.space_current = Some(room); }
+                    if !refnos.contains(&room) { refnos.push(room); }
+                }
                 if refnos.is_empty() {
-                    self.logs
-                        .info(&mut self.vm.logs, format!("房间树：{label} 下没有构件"));
+                    self.logs.info(&mut self.vm.logs, format!("房间树：{label} 下没有构件"));
                     return;
                 }
                 self.set_model_visible(refnos, visible);
@@ -9938,6 +10003,17 @@ impl App {
                     }));
             }
             RoomTreeDeferred::Focus => {
+                if let RoomNodeId::Room(room) = &id
+                    && let Some(panels) = self.space_registry.panels.get(room)
+                    && !panels.is_empty()
+                    && panels.iter().all(|id| self.loaded_models.contains(id))
+                {
+                    self.space_current = Some(*room);
+                    self.view3d_commands.push(Cmd::Model(plant_ui::ModelAction::FocusGroup {
+                        refnos: panels.clone(),
+                    }));
+                    return;
+                }
                 if let Some(aabb) = self
                     .room_tree
                     .node(&id)
@@ -9975,8 +10051,8 @@ impl App {
                     }));
             }
             RoomTreeDeferred::LoadModels { confirmed, frame } => {
-                let refnos = self.room_tree.scene_refnos_under(&id);
-                if refnos.is_empty() {
+                let mut refnos = self.room_tree.scene_refnos_under(&id);
+                if refnos.is_empty() && !matches!(id, RoomNodeId::Room(_)) {
                     self.logs
                         .info(&mut self.vm.logs, format!("房间树：{label} 下没有构件"));
                     return;
@@ -9998,6 +10074,13 @@ impl App {
                 // `frame` 是挂起那一刻记下的：期间用户发起过别的取景意图，这条就只显示不取景。
                 // 只许**写**、不许清：`frame=false` 时 `room_tree_frame` 里可能正躺着更新那次
                 // 「加载模型」登记的账，这里写成 None 就成了执行点作废更新的意图。
+                if let RoomNodeId::Room(room) = id {
+                    if frame {
+                        self.space_current = Some(room);
+                        self.space_frame = Some(room);
+                    }
+                    if !refnos.contains(&room) { refnos.push(room); }
+                }
                 if frame {
                     self.room_tree_frame = Some(refnos.clone());
                 }
@@ -10058,6 +10141,18 @@ impl App {
             .iter()
             .any(|target| self.tree.eyes.querying.contains(target))
         {
+            return;
+        }
+        if let Some(room) = self.space_frame.take()
+            && let Some(registered) = self.space_registry.panels.get(&room)
+            && !registered.is_empty()
+            && self.tree.eyes.scopes.get(&room)
+                .is_some_and(|scope| registered.iter().all(|id| scope.contains(id)))
+        {
+            self.room_tree_frame = None;
+            self.view3d_commands.push(Cmd::Model(plant_ui::ModelAction::FocusGroup {
+                refnos: registered.clone(),
+            }));
             return;
         }
         let targets = self.room_tree_frame.take().unwrap_or_default();
@@ -10198,6 +10293,7 @@ impl App {
     ///
     /// 进入房间、加载模型和挂接图层仍然继续，只取消取景。
     fn supersede_camera_intents(&mut self) {
+        self.space_frame = None;
         self.pipe_model.frame = false;
         self.cancel_spatial_focus();
         self.focus_bounds_request.cancel();

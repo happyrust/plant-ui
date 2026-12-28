@@ -22,6 +22,7 @@ pub mod branch_structure;
 pub mod route_settings;
 pub mod room_range;
 pub mod room_tree;
+pub mod room_space;
 pub mod settings;
 /// Spooling 面板的动作与纯计算。数据查询在 `plant_ui_data::spooling`，
 /// 状态在 `vm::SpoolingVm`。与模型树分开：spool 不挂在 SITE 下。
@@ -670,6 +671,8 @@ pub enum Cmd {
     /// 与 [`Self::SetTubeTruncation`] 同理是一项显示偏好：宿主记进设置（桌面端落盘），正在进行的房间视图
     /// 立即按新口径重新隔离。关着时，同一装载范围里不属于这间房的模型照常显示。
     SetRoomViewOnlyRoom(bool),
+    /// Preview updates the viewport only. Commit persists the last visible style.
+    RoomAppearance { style: room_space::RoomAppearance, commit: bool },
     /// 把这间房自己的模型（墙面板那些几何）取回来显示，再取景到它。
     ///
     /// 与 [`Self::FocusRoom`] 分成两条：那条是「只看这间房」——隔离既有场景再

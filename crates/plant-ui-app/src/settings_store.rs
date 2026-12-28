@@ -284,6 +284,8 @@ pub fn browser_look() -> Option<plant_ui::ViewportLook> {
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct BrowserPreferences {
     #[serde(default)]
+    room_appearance: plant_ui::room_space::RoomAppearance,
+    #[serde(default)]
     shortcuts: plant_ui::settings::shortcuts::Bindings,
     theme: plant_ui::settings::Theme,
     #[serde(default)]
@@ -309,6 +311,7 @@ impl From<&Settings> for BrowserPreferences {
     fn from(s: &Settings) -> Self {
         Self {
             shortcuts: s.shortcuts.clone(),
+            room_appearance: s.room_appearance.restored(),
             theme: s.theme,
             e3d_background: s.e3d_background,
             selection_appearance: s.selection_appearance,
@@ -336,6 +339,7 @@ pub fn restore_browser_preferences(s: &mut Settings) {
         && let Ok(prefs) = serde_json::from_str::<BrowserPreferences>(&text)
     {
         s.shortcuts = prefs.shortcuts;
+        s.room_appearance = prefs.room_appearance.restored();
         s.theme = prefs.theme;
         s.e3d_background = prefs.e3d_background;
         s.selection_appearance = prefs.selection_appearance;
@@ -444,6 +448,21 @@ mod tests {
     }
 
     #[test]
+    fn room_preferences_restore_without_persisting_hide() {
+        use plant_ui::room_space::RoomAppearance as Style;
+        let mut saved = Settings::default();
+        saved.room_appearance = Style::OUTLINE;
+        let mut json = serde_json::to_value(BrowserPreferences::from(&saved)).unwrap();
+        let roundtrip: BrowserPreferences = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(roundtrip.room_appearance, Style::OUTLINE);
+        json.as_object_mut().unwrap().remove("room_appearance");
+        let legacy: BrowserPreferences = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.room_appearance, Style::RECOMMENDED);
+        saved.room_appearance = Style::HIDDEN;
+        assert_eq!(BrowserPreferences::from(&saved).room_appearance, Style::RECOMMENDED);
+    }
+
+    #[test]
     fn settings_survive_a_round_trip_through_ron() {
         let settings = Settings {
             theme: plant_ui::settings::Theme::Dark,
@@ -467,6 +486,7 @@ mod tests {
             tools: Default::default(),
             room_view_truncate_tubes: false,
             room_view_only_room: true,
+            room_appearance: plant_ui::room_space::RoomAppearance::OUTLINE,
             look: {
                 // 故意每一格都离开出厂位：枚举字面要是 RON 认得出的标识符（下划线，不是连字符）。
                 let mut look = plant_ui::ViewportLook::default();

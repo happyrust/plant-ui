@@ -89,6 +89,7 @@ mod replay;
 #[cfg(all(target_arch = "wasm32", feature = "viewport-bench"))]
 mod cpu_probe;
 mod room_clip;
+mod room_space;
 mod selection_outline;
 mod stats;
 mod virtual_hole;
@@ -337,6 +338,7 @@ impl Plugin for View3dPlugin {
                     // 被替换过网格的实体由 apply_hole_materials 在 apply_materials 之后接管材质。
                     virtual_hole::apply_virtual_hole_ops,
                     virtual_hole::advance_virtual_hole,
+                    (room_space::classify, room_space::sync).chain(),
                     apply_materials,
                     virtual_hole::apply_hole_materials,
                     animate_snap,
@@ -352,6 +354,9 @@ impl Plugin for View3dPlugin {
                     aim_headlight.before(TransformSystems::Propagate),
                     // 发布的是本帧真正用于渲染的姿态，所以要等传播完。
                     publish_camera.after(TransformSystems::Propagate),
+                    room_space::project.after(publish_camera)
+                        .after(VisibilitySystems::VisibilityPropagate)
+                        .before(render_gate::gate_viewport_render),
                     // 后处理的深度范围同理用本帧的相机位姿。
                     sync_camera_look
                         .after(TransformSystems::Propagate)
@@ -566,6 +571,7 @@ pub struct View3d {
     dimension_label_uvs: Vec<Option<[f32; 2]>>,
     /// 房间体图层的待办（直段截断计划 M2）：宿主经 `set_room_volume` 等交来，`room_clip` 按序执行。
     room_clip_ops: VecDeque<room_clip::RoomClipOp>,
+    spaces: room_space::SpaceState,
     /// 房间体图层上一拍的回执；没有房间体时为 `None`。
     room_clip_status: Option<RoomClipStatus>,
     /// 房间视图里「视图适应」与 Home 对准的房间体包围盒（场景世界系）。没有房间体时为 `None`。
@@ -1868,6 +1874,7 @@ fn setup(
         dimension_labels: Vec::new(),
         dimension_label_uvs: Vec::new(),
         room_clip_ops: VecDeque::new(),
+        spaces: Default::default(),
         room_clip_status: None,
         room_frame_bounds: None,
         virtual_hole_ops: VecDeque::new(),
@@ -4290,6 +4297,7 @@ pub(crate) fn blank_view() -> View3d {
         dimension_labels: Vec::new(),
         dimension_label_uvs: Vec::new(),
         room_clip_ops: VecDeque::new(),
+        spaces: Default::default(),
         room_clip_status: None,
         room_frame_bounds: None,
         virtual_hole_ops: VecDeque::new(),

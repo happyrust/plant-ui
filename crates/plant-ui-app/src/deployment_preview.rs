@@ -337,6 +337,10 @@ impl App {
     }
 
     fn show_deployment_preview(&mut self, room: RefU64, refs: Vec<RefU64>) {
+        if self.deployment_preview.frame {
+            self.space_current = Some(room);
+            self.space_frame = Some(room);
+        }
         if self.deployment_preview.receipt_id.is_some() {
             self.deployment_preview.members = refs.iter().copied().filter(|r| *r != room).collect();
         }

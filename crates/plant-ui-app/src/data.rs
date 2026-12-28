@@ -223,7 +223,7 @@ pub enum Req {
     },
     /// 全部在册 PANEL → 所属房间（230 行级，轻）。右键菜单靠它认出「这一行是房间」，
     /// 一次取回放进 Vm，之后纯内存判定。
-    PanelRooms,
+    PanelRooms(u64),
     /// Spooling 面板的六类分组统计（`pe` 上按 noun 分组计数，轻）。
     ///
     /// 与模型树同一个数据面，但入口不同：spool 的 owner 链不经过 `SITE`，
@@ -648,7 +648,7 @@ pub enum Evt {
         response: Option<plant_ui::room_tree::RoomsResponse>,
     },
     /// 全部在册 PANEL → 所属房间。
-    PanelRooms(anyhow::Result<(std::collections::HashSet<RefU64>, Vec<(RefU64, RefU64)>)>),
+    PanelRooms(u64, anyhow::Result<plant_ui::room_space::RoomSpaceRegistry>),
     /// Spooling 六类分组统计。
     SpoolingOverview(anyhow::Result<Vec<plant_ui_data::spooling::SpoolGroup>>),
     /// 某一类 spool 元素的行。`noun` 原样带回，晚到的旧分组结果要认得出来才好丢。
@@ -1134,7 +1134,7 @@ fn boxed_query(fut: impl Future<Output = ()> + 'static) -> InflightQuery {
 /// 服务供数下从模型服务 `GET /api/v1/spatial/rooms` 取得在册房间与房间面板登记表（不依赖直连 SurrealDB）。
 async fn service_room_registry(
     scope: &Scope,
-) -> anyhow::Result<(std::collections::HashSet<RefU64>, Vec<(RefU64, RefU64)>)> {
+) -> anyhow::Result<plant_ui::room_space::RoomSpaceRegistry> {
     let identity = crate::spatial_api::Identity {
         project: scope.project.clone(),
         mdb: scope.mdb.clone(),
@@ -1153,7 +1153,7 @@ async fn service_room_registry(
             response.status
         );
     }
-    Ok(plant_ui::room_tree::panel_room_registry(&response))
+    Ok(plant_ui::room_space::RoomSpaceRegistry::from_rooms(&response))
 }
 
 /// 房间体的取材与眼睛显示同一条只读路径（ADR-0030）：查询房间范围内已生成的几何，
@@ -1391,10 +1391,8 @@ async fn handle_read(
         }
         Req::PanelRoom(refno) => {
             let r = if face.kind() == plant_ui::settings::ReadFaceKind::Service {
-                service_room_registry(&scope).await.map(|(_, panels)| {
-                    panels
-                        .into_iter()
-                        .find_map(|(p, room)| (p == refno).then_some(room))
+                service_room_registry(&scope).await.map(|registry| {
+                    registry.rooms.get(&refno).and_then(|ids| ids.first().copied())
                 })
             } else {
                 match require_mirror_feature("房间").await {
@@ -1406,11 +1404,8 @@ async fn handle_read(
         }
         Req::RoomPanels(refno) => {
             let r = if face.kind() == plant_ui::settings::ReadFaceKind::Service {
-                service_room_registry(&scope).await.map(|(_, panels)| {
-                    panels
-                        .into_iter()
-                        .filter_map(|(panel, room)| (room == refno).then_some(panel))
-                        .collect()
+                service_room_registry(&scope).await.map(|mut registry| {
+                    registry.panels.remove(&refno).unwrap_or_default()
                 })
             } else {
                 match require_mirror_feature("房间").await {
@@ -1568,19 +1563,19 @@ async fn handle_read(
                 let _ = evt_tx.send(Evt::RoomsOverview { epoch, result });
             }
         }
-        Req::PanelRooms => {
+        Req::PanelRooms(epoch) => {
             let r = if face.kind() == plant_ui::settings::ReadFaceKind::Service {
                 service_room_registry(&scope).await
             } else {
                 match require_mirror_feature("房间").await {
                     Ok(()) => plant_ui_data::room::all_panel_rooms().await.map(|rows| {
                         let rooms = rows.iter().map(|&(_, room)| room).collect();
-                        (rooms, rows)
+                        plant_ui::room_space::RoomSpaceRegistry::new(rooms, rows, Default::default())
                     }),
                     Err(error) => Err(error),
                 }
             };
-            let _ = evt_tx.send(Evt::PanelRooms(r));
+            let _ = evt_tx.send(Evt::PanelRooms(epoch, r));
         }
         Req::SpoolingOverview => {
             // 走同一条镜像就绪闸：没连上库时给的是「镜像这一侧不通」那句注释，

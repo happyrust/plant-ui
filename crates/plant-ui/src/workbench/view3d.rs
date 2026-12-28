@@ -292,6 +292,29 @@ fn show_with_panels(
     } else {
         super::publish_view_region(ui.ctx(), rect, &occupied);
     }
+    if let (Some((name,point)),Some(projection))=(&vm.room_label,&vm.measurement_projection)
+        && let Some([x,y])=super::picking::project_point(projection,*point)
+    {
+        let p=rect.min+((pos2(x,y)-uv.min)/uv.size())*rect.size();
+        if rect.contains(p) {
+            let label=format!("{name} · 虚拟空间");
+            let ink=t.text_primary;
+            let painter=ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+            let galley=painter.layout_no_wrap(label,Font::meta(d),ink);
+            let size=galley.size()+vec2(d.px(16.), d.px(8.));
+            for offset in [vec2(0.,-32.),vec2(0.,32.),vec2(-90.,-12.),vec2(90.,-12.)] {
+                let tag=Rect::from_center_size(p+offset,size);
+                if rect.shrink(5.).contains_rect(tag) && !occupied.iter().any(|r|r.intersects(tag.expand(3.))) {
+                    let stroke=Stroke::new(1.,t.accent_strong);
+                    painter.line_segment([p,tag.center()],stroke);
+                    painter.circle_filled(p,2.,ink);
+                    painter.rect(tag,5.,t.bg_panel,stroke,StrokeKind::Inside);
+                    painter.galley(tag.center()-galley.size()*0.5,galley.clone(),ink);
+                    break;
+                }
+            }
+        }
+    }
     let free = |p: egui::Pos2| rect.contains(p) && !occupied.iter().any(|r| r.contains(p));
     dimension_labels(ui,t,d,rect,view,&view.hole_labels,&mut label_bounds);
     route_labels(ui,t,d,rect,view,&vm.room_range,&occupied,&mut label_bounds);

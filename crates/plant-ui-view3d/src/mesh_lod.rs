@@ -73,7 +73,7 @@ struct MeshFacts {
 
 #[derive(Component)]
 pub(super) struct DisplayMesh {
-    original: Handle<Mesh>,
+    pub(super) original: Handle<Mesh>,
     // 区分首次投影和已有滞回状态。等待副本时仍显示 L0。
     previous: Option<Level>,
     // The mesh currently owned by LOD. Full is temporary while changing
