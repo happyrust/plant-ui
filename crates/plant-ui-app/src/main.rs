@@ -3550,6 +3550,10 @@ impl App {
                             RoomVm::Failed(format!("房间归属查询失败：{text}"))
                         }
                     };
+                    if self.room_tree_actions.locating() {
+                        self.resume_room_location();
+                        self.rebuild_room_tree();
+                    }
                 }
                 data::Evt::ElementRooms { .. } => {}
                 // 换分支或清除后丢弃晚到的回包，只把当前分支的完整记录交给覆盖层。
@@ -8092,6 +8096,9 @@ impl App {
         }
         // 房间树的外部选中联动（计划 D6）：别处选中了一个构件，若它在**已取过树的房**下且面板在前台，
         // 展开到它并滚到可见；不为它去拉没展开的房。树内自己点的不再反过来动。
+        if before != self.vm.selection.primary() && self.room_tree_actions.cancel_locate() {
+            self.rebuild_room_tree();
+        }
         if !self.room_tree_internal_selection
             && before != self.vm.selection.primary()
             && let Some(refno) = self.vm.selection.primary()
@@ -8439,11 +8446,13 @@ impl App {
         self.room_access.clear(&mut self.vm.room_edit_access);
         self.vm.rooms.begin_query();
         self.rooms_seq += 1;
-        let _ = self.bridge.req.send(data::Req::ElementRooms {
+        if self.bridge.req.send(data::Req::ElementRooms {
             refno,
             noun: self.tree.noun_of(refno).map(str::to_owned),
             seq: self.rooms_seq,
-        });
+        }).is_err() {
+            self.vm.rooms = RoomVm::Failed("房间归属查询服务未连接".into());
+        }
     }
 
     /// 主选中是房间面板就去查它属于哪间房（回包落地开房间 X-Ray），每个主选中只查一次。
@@ -9614,6 +9623,8 @@ impl App {
                     }
                 };
                 RoomTreeVm::Ready(RoomTreeDataVm {
+                    locating: self.room_tree_actions.locating(),
+                    locate_issue: self.room_tree_actions.locate_issue,
                     rows: self.room_tree.rows(&EyeSource {
                         model: &eye,
                         tube: &tube_eye,
@@ -9794,9 +9805,23 @@ impl App {
     }
 
     fn room_tree_action(&mut self, action: RoomTreeAction) {
+        if matches!(
+            &action,
+            RoomTreeAction::Select { .. }
+                | RoomTreeAction::ToggleExpand(_)
+                | RoomTreeAction::SetFilter(_)
+                | RoomTreeAction::SetBuildingFilter(_)
+                | RoomTreeAction::SetFloorFilter(_)
+                | RoomTreeAction::SetHideEmpty(_)
+                | RoomTreeAction::ClearFilters
+        ) {
+            self.room_tree_actions.cancel_locate();
+            self.room_tree_reveal = None;
+        }
         match action {
             RoomTreeAction::Load => self.room_tree_load(false),
             RoomTreeAction::Refresh => self.room_tree_load(true),
+            RoomTreeAction::RevealSelection => self.locate_room_selection(),
             RoomTreeAction::SetFilter(text) => self.room_tree.set_filter(text),
             RoomTreeAction::SetHideEmpty(hide) => self.room_tree.set_hide_empty(hide),
             RoomTreeAction::SetBuildingFilter(building) => {
@@ -9950,7 +9975,7 @@ impl App {
                     }));
             }
             RoomTreeDeferred::LoadModels { confirmed, frame } => {
-                let refnos = self.room_tree.refnos_under(&id);
+                let refnos = self.room_tree.scene_refnos_under(&id);
                 if refnos.is_empty() {
                     self.logs
                         .info(&mut self.vm.logs, format!("房间树：{label} 下没有构件"));
@@ -10039,6 +10064,9 @@ impl App {
         let mut refnos: Vec<RefU64> = Vec::new();
         let mut seen: HashSet<RefU64> = HashSet::new();
         for target in targets {
+            if self.loaded_models.contains(&target) && seen.insert(target) {
+                refnos.push(target);
+            }
             for model in self.tree.eyes.scopes.get(&target).into_iter().flatten() {
                 if seen.insert(*model) {
                     refnos.push(*model);
@@ -10054,6 +10082,7 @@ impl App {
     /// 「在房间树查看」一间房（「房间」页签过来）：切到房间树页签、取它的树、展开到第一层、滚到它。
     /// 根清单还没到就先去拉，到了再定位；不在册就在日志里说一句。
     fn reveal_room_in_tree(&mut self, room: RefU64) {
+        self.room_tree_actions.cancel_locate();
         self.state.focus(Pane::RoomTree);
         if !matches!(self.room_tree.status, RootsStatus::Ready { .. }) {
             self.room_tree_reveal_room = Some(room);
@@ -10083,7 +10112,8 @@ impl App {
         let Some(id) = &self.room_tree_reveal else {
             return;
         };
-        let shown = matches!(&self.vm.room_tree, RoomTreeVm::Ready(data) if data.rows.iter().any(|row| &row.id == id));
+        let shown = self.state.is_pane_active(Pane::RoomTree)
+            && matches!(&self.vm.room_tree, RoomTreeVm::Ready(data) if data.rows.iter().any(|row| &row.id == id));
         if shown {
             self.room_tree_reveal = None;
             self.rebuild_room_tree();

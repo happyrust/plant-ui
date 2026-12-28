@@ -1104,6 +1104,9 @@ pub enum RoomTreeVm {
 
 #[derive(Debug, Clone, Default)]
 pub struct RoomTreeDataVm {
+    /// 只改变同步按钮的图标与悬停提示，不挤占树的行高。
+    pub locating: bool,
+    pub locate_issue: Option<&'static str>,
     pub rows: Vec<RoomTreeRowVm>,
     /// 在册房间数。
     pub total: usize,

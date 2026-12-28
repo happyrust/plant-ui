@@ -1101,6 +1101,8 @@ pub struct SelectModifiers {
 /// 「房间树」面板发出的动作，宿主取数、缓存、再转成既有的 [`crate::ModelAction`]。
 #[derive(Debug, Clone, PartialEq)]
 pub enum RoomTreeAction {
+    /// 显式同步到全局主选中，不修改三维选集。
+    RevealSelection,
     /// 拉在册房间清单：面板第一次画出来（`RoomTreeVm::Idle`）或失败态上的「重试」。
     Load,
     /// 刷新钮：丢掉全部缓存（根清单与各房的树）重拉。
@@ -1997,10 +1999,17 @@ impl RoomTreeModel {
         Some(hit)
     }
 
-    /// 「在房间树查看」一间房：过滤条件把它挡住就清过滤，展开厂房 / 楼层 / 房间、单选它。不在册回 `None`；
-    /// 树还没取时由调用方按 [`Self::needs_tree`] 去取。
-    pub fn reveal_room(&mut self, room: RefU64) -> Option<RoomNodeId> {
-        let room_num = self.root(room)?.room_num.clone();
+    /// 显式定位才清除挡住命中项的筛选，自动跟随仍只查缓存。
+    pub fn reveal_selection(&mut self, target: RefU64) -> Option<RoomNodeId> {
+        if self.root(target).is_some() {
+            return self.reveal_room(target);
+        }
+        let id = self.reveal_refno(target)?;
+        self.unmask_room(id.room()?);
+        Some(id)
+    }
+
+    fn unmask_room(&mut self, room: RefU64) {
         if !self
             .filtered_roots()
             .iter()
@@ -2015,6 +2024,13 @@ impl RoomTreeModel {
             self.search_collapsed.clear();
             self.search_collapsed_key = (String::new(), None, None);
         }
+    }
+
+    /// 「在房间树查看」一间房：过滤条件把它挡住就清过滤，展开厂房 / 楼层 / 房间、单选它。不在册回 `None`；
+    /// 树还没取时由调用方按 [`Self::needs_tree`] 去取。
+    pub fn reveal_room(&mut self, room: RefU64) -> Option<RoomNodeId> {
+        let room_num = self.root(room)?.room_num.clone();
+        self.unmask_room(room);
         let group = parse_room_num_group(&room_num);
         let b_id = RoomNodeId::Building(group.building.clone());
         let f_id = RoomNodeId::Floor {
@@ -2862,6 +2878,24 @@ mod tests {
         assert_eq!(model.reveal_room(room), Some(RoomNodeId::Room(room)));
         assert!(model.filter.is_empty());
         assert_eq!(model.reveal_room(r(9, 9)), None, "不在册");
+    }
+
+    #[test]
+    fn explicit_reveal_unmasks_only_a_hidden_hit_and_reopens_ancestors() {
+        let mut tree = RoomTreeModel::default();
+        tree.set_roots(sample_roots());
+        tree.set_tree(r(1, 100), sample_tree()).unwrap();
+        tree.set_filter("泵房".into());
+        assert!(tree.reveal_selection(r(9, 9)).is_none());
+        assert_eq!(tree.filter, "泵房");
+        let target = tree.reveal_selection(r(1, 12)).unwrap();
+        assert!(tree.filter.is_empty());
+        assert!(tree.rows(&eyes(&unloaded)).iter().any(|row| row.id == target && row.primary));
+        tree.set_filter("R101".into());
+        tree.toggle_expand(&RoomNodeId::Building(UNKNOWN_BUILDING.into()));
+        assert_eq!(tree.reveal_selection(r(1, 12)), Some(target.clone()));
+        assert_eq!(tree.filter, "R101");
+        assert!(tree.rows(&eyes(&unloaded)).iter().any(|row| row.id == target && row.primary));
     }
 
     #[test]

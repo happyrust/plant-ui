@@ -463,7 +463,7 @@ impl WorkbenchState {
             }) {
                 self.apply_layout(old);
             } else {
-                self.use_preset(super::LayoutPreset::Floating, true);
+                self.use_preset(super::LayoutPreset::default(), true);
             }
         }
         self.profile.last_layout = (!migrate).then(|| self.snapshot());

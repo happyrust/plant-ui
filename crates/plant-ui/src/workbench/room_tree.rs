@@ -1,8 +1,7 @@
-//! 房间树视图（plant3d-web 模型树「房间」页签的移植，ADR 0068）：顶部搜索框 + 刷新 + 在册数，
-//! 取树失败的节点逐条列在树上方，下面是虚拟滚动的 `tree_row_ui` 行。
+//! 房间树：搜索、定位选中构件、刷新与筛选。诊断信息收在刷新按钮的悬停提示中。
 //!
-//! 行的手势与模型树（`tree.rs`）完全一致：点箭头展开 / 折叠、点眼睛只切可见性、点行选中
-//! （Ctrl / Shift）、双击展开、右键落在选择集外才重设选中。不同的只是行的身份是
+//! 行的基础手势与模型树一致：点箭头展开 / 折叠、点眼睛只切可见性、点行选中
+//! （Ctrl / Shift）、双击展开分支或显示并定位构件、右键落在选择集外才重设选中。不同的只是行的身份是
 //! [`RoomNodeId`] 而不是 refno：分组行（专业 / 单元类型 / 其他构件）没有 refno，所以这里发的是
 //! `Cmd::RoomTree(..)`，由宿主收齐节点下的 refno 再转成既有的 `ModelAction`。
 //!
@@ -102,19 +101,28 @@ pub fn show(
             egui::Frame::new().fill(t.bg_panel).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 ui.spacing_mut().item_spacing.y = 0.0;
-                header(ui, t, d, data, state, cmds);
+                header(
+                    ui,
+                    t,
+                    d,
+                    data,
+                    vm.selection.primary().is_some(),
+                    state,
+                    cmds,
+                );
                 body(ui, t, d, vm, data, cmds);
             });
         }
     }
 }
 
-/// 搜索框 + 刷新 + 状态行 + 失败条。
+/// 两行工具区。没有选择时仍保留同步按钮的位置。
 fn header(
     ui: &mut Ui,
     t: &Tokens,
     d: Density,
     data: &RoomTreeDataVm,
+    has_selection: bool,
     state: &mut State,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -128,13 +136,15 @@ fn header(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(d.px(4.0), space::S1);
             ui.horizontal(|ui| {
-                let tool_w = d.px(26.0);
-                let tools = if state.draft.is_empty() { 1.0 } else { 2.0 };
-                let hint = format!("搜索厂房 / 楼层 / 房间号 / 名称（在册 {} 间）", data.total);
+                let tool_w = d.px(30.0) + ui.spacing().item_spacing.x;
+                let tools = if state.draft.is_empty() { 2.0 } else { 3.0 };
+                let hint = format!("搜索房间（{} 间）", data.total);
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.draft)
                         .id(Id::unique("room-tree-search"))
-                        .desired_width((ui.available_width() - tool_w * tools).max(d.px(80.0)))
+                        .desired_width(
+                            (ui.available_width() - tool_w * tools - d.px(12.0)).max(d.px(40.0)),
+                        )
                         .font(Font::meta(d))
                         .background_color(t.bg_input)
                         .text_color(t.text_primary)
@@ -156,16 +166,56 @@ fn header(
                     state.synced.clear();
                     cmds.push(Cmd::RoomTree(RoomTreeAction::SetFilter(String::new())));
                 }
+                let icon = if data.locating {
+                    ph::SPINNER
+                } else if data.locate_issue.is_some() && has_selection {
+                    ph::WARNING
+                } else {
+                    ph::CROSSHAIR
+                };
+                let sync = ui.add_enabled(
+                    has_selection && !data.locating,
+                    widgets::tool_btn(t, d, icon, data.locating),
+                );
+                ui.ctx().accesskit_node_builder(sync.id, |node| {
+                    node.set_role(egui::accesskit::Role::Button);
+                    node.set_label("同步定位选中构件");
+                });
+                if sync
+                    .on_disabled_hover_text(if data.locating {
+                        "正在定位…"
+                    } else {
+                        "请先选择构件"
+                    })
+                    .on_hover_text(
+                        data.locate_issue
+                            .unwrap_or("同步定位：在房间树中显示当前选中构件"),
+                    )
+                    .clicked()
+                {
+                    cmds.push(Cmd::RoomTree(RoomTreeAction::RevealSelection));
+                }
                 if ui
                     .add(widgets::tool_btn(t, d, ph::ARROWS_CLOCKWISE, false))
-                    .on_hover_text("重新拉取在册房间（丢掉已取的树）")
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "刷新房间树（匹配 {} / {} 间）",
+                            data.matched, data.total
+                        ));
+                        if let Some(note) = &data.note {
+                            ui.label(note);
+                        }
+                        for error in &data.errors {
+                            ui.label(format!("{}：{}", error.label, error.message));
+                        }
+                    })
                     .clicked()
                 {
                     cmds.push(Cmd::RoomTree(RoomTreeAction::Refresh));
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = d.px(6.0);
+                ui.spacing_mut().item_spacing.x = d.px(4.0);
                 let mut hide_empty = data.hide_empty;
                 if ui
                     .checkbox(
@@ -182,12 +232,12 @@ fn header(
                 if !data.building_options.is_empty() {
                     let b_label = match &data.building_filter {
                         Some(b) => format!("厂房：{b}"),
-                        None => "厂房：全部".to_owned(),
+                        None => "全部厂房".to_owned(),
                     };
                     let mut selected_b = data.building_filter.clone();
                     let b_resp = ComboBox::from_id_salt("room-tree-building-filter")
                         .selected_text(RichText::new(b_label).font(Font::micro(d)))
-                        .width(d.px(88.0))
+                        .width(d.px(75.0))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut selected_b, None, "全部厂房");
                             for b in &data.building_options {
@@ -200,12 +250,12 @@ fn header(
 
                     let f_label = match &data.floor_filter {
                         Some(f) => format!("楼层：{f}"),
-                        None => "楼层：全部".to_owned(),
+                        None => "全部楼层".to_owned(),
                     };
                     let mut selected_f = data.floor_filter.clone();
                     let f_resp = ComboBox::from_id_salt("room-tree-floor-filter")
                         .selected_text(RichText::new(f_label).font(Font::micro(d)))
-                        .width(d.px(78.0))
+                        .width(d.px(73.0))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut selected_f, None, "全部楼层");
                             for f in &data.floor_options {
@@ -235,39 +285,6 @@ fn header(
                     cmds.push(Cmd::RoomTree(RoomTreeAction::ClearFilters));
                 }
             });
-            let status = if data.matched == data.total {
-                format!("在册 {} 间房", data.total)
-            } else {
-                format!("匹配 {} / {} 间房", data.matched, data.total)
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = d.px(4.0);
-                ui.label(
-                    RichText::new(status)
-                        .font(Font::micro(d))
-                        .color(t.text_muted),
-                );
-                if let Some(note) = &data.note {
-                    ui.label(
-                        RichText::new(format!("· {note}"))
-                            .font(Font::micro(d))
-                            .color(t.warn),
-                    );
-                }
-                ui.label(
-                    RichText::new("· 厂房 → 楼层 → 房间 → 专业 → 最小交付单元 → 构件")
-                        .font(Font::micro(d))
-                        .color(t.text_muted),
-                );
-            });
-            for error in &data.errors {
-                let line = format!("{}：{}", error.label, error.message);
-                ui.add(
-                    egui::Label::new(RichText::new(&line).font(Font::micro(d)).color(t.danger))
-                        .truncate(),
-                )
-                .on_hover_text(line);
-            }
         });
 }
 
@@ -382,7 +399,14 @@ fn row_ui(
             )
         })
         .inner;
-    if !row.hover.is_empty() && row.hover != row.label {
+    if out
+        .eye_rect
+        .is_some_and(|rect| out.response.hover_pos().is_some_and(|p| rect.contains(p)))
+    {
+        out.response
+            .clone()
+            .on_hover_text(if row.next_visible { "显示" } else { "隐藏" });
+    } else if !row.hover.is_empty() && row.hover != row.label {
         out.response.clone().on_hover_text(&row.hover);
     }
     let accessible_label = format!("room-tree {:?}; label={}", row.kind, row.label);
@@ -408,8 +432,14 @@ fn row_ui(
                 visible: row.next_visible,
             }));
         }
-    } else if out.response.double_clicked() && row.expandable.is_some() && !on_caret {
-        cmds.push(Cmd::RoomTree(RoomTreeAction::ToggleExpand(row.id.clone())));
+    } else if out.response.double_clicked() && !on_caret {
+        if row.expandable.is_some() {
+            cmds.push(Cmd::RoomTree(RoomTreeAction::ToggleExpand(row.id.clone())));
+        } else if live && row.kind == RoomNodeKind::Element {
+            cmds.push(show_and_locate(row.id.clone()));
+        } else if live && row.kind == RoomNodeKind::Tube {
+            cmds.push(Cmd::RoomTree(RoomTreeAction::Focus(row.id.clone())));
+        }
     } else if out.response.clicked() {
         if on_caret && !out.response.double_clicked() {
             cmds.push(Cmd::RoomTree(RoomTreeAction::ToggleExpand(row.id.clone())));
@@ -435,7 +465,13 @@ fn row_ui(
         .context_menu(|ui| row_menu(ui, d, row, live, cmds));
 }
 
-/// Vm 的四态可见性翻成组件层的画法（同 `tree::eye_of`）。
+fn show_and_locate(id: RoomNodeId) -> Cmd {
+    Cmd::RoomTree(RoomTreeAction::LoadModels {
+        id,
+        confirmed: false,
+    })
+}
+
 fn eye_of(vis: RowVisibility) -> Eye {
     match vis {
         RowVisibility::Unloaded => Eye::Unloaded,
@@ -471,17 +507,38 @@ fn row_menu(ui: &mut Ui, d: Density, row: &RoomTreeRowVm, live: bool, cmds: &mut
         if grouped {
             ui.separator();
         }
-        let focus = ui.button(format!("{}  聚焦", ph::CROSSHAIR_SIMPLE));
-        if focus.clicked() {
-            cmds.push(Cmd::RoomTree(RoomTreeAction::Focus(id.clone())));
+        let scope = match row.kind {
+            RoomNodeKind::Element | RoomNodeKind::Unit => row.refno,
+            _ => None,
+        };
+        let hint = if is_tube {
+            "定位到这段直管，无需先加载"
+        } else if scope.is_some() {
+            "定位到该对象的范围，无需先加载"
+        } else {
+            "定位到这一支已加载的构件；尚未加载时请用「显示并定位」"
+        };
+        if ui
+            .button(format!("{}  定位", ph::CROSSHAIR_SIMPLE))
+            .on_hover_text(hint)
+            .clicked()
+        {
+            cmds.push(match scope {
+                Some(target) => Cmd::FocusTreeScope(target),
+                None => Cmd::RoomTree(RoomTreeAction::Focus(id.clone())),
+            });
             ui.close();
         }
-        if is_tube {
-            focus.on_hover_text("按这段直管自己的世界盒取景，不要求已加载");
-        } else {
-            focus.on_hover_text(
-                "对准这一支下已加载几何的并集盒；一个都没加载时相机不动，先「加载模型」",
-            );
+        if !is_tube
+            && ui
+                .button(format!("{}  显示并定位", ph::CUBE))
+                .on_hover_text(format!(
+                    "显示这一支并取景；超过 {LARGE_LOAD_CONFIRM_THRESHOLD} 个构件先确认"
+                ))
+                .clicked()
+        {
+            cmds.push(show_and_locate(id.clone()));
+            ui.close();
         }
         if row.kind == RoomNodeKind::Room
             && let Some(room) = row.refno
@@ -542,25 +599,6 @@ fn row_menu(ui: &mut Ui, d: Density, row: &RoomTreeRowVm, live: bool, cmds: &mut
                 "只动这一段直段（要先显示所属 BRAN）；之后对整根 BRAN 的显示 / 隐藏会把它一并盖掉";
             show.on_hover_text(SEGMENT_HINT);
             hide.on_hover_text(SEGMENT_HINT);
-        }
-        if !is_tube {
-            let count = row
-                .count
-                .map(|count| format!("（{count} 个构件）"))
-                .unwrap_or_default();
-            if ui
-                .button(format!("{}  加载模型{count}", ph::DOWNLOAD_SIMPLE))
-                .on_hover_text(format!(
-                    "显示这一支下全部构件的模型并取景；超过 {LARGE_LOAD_CONFIRM_THRESHOLD} 个先确认"
-                ))
-                .clicked()
-            {
-                cmds.push(Cmd::RoomTree(RoomTreeAction::LoadModels {
-                    id: id.clone(),
-                    confirmed: false,
-                }));
-                ui.close();
-            }
         }
         grouped = true;
     }
