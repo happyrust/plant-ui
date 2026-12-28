@@ -246,7 +246,7 @@ pub(crate) fn collect_view_stats(
     mut scratch: Local<StatsScratch>,
     navigation: Option<Res<crate::navigation::Navigation>>,
     cameras: Query<(&Camera, &VisibleEntities), With<ViewportRenderCamera>>,
-    instances: Query<&Mesh3d, With<ModelMesh>>,
+    instances: Query<&Mesh3d, (With<ModelMesh>, Without<crate::room_space::Boundary>)>,
     (proxies, dtx_pages): BatchSources,
     meshes: Res<Assets<Mesh>>,
     device: Option<Res<RenderDevice>>,

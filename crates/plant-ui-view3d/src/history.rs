@@ -228,6 +228,10 @@ fn retire(r: &mut Renderer, commands: &mut Commands) {
         r.retired.push_back((3, t.image));
     }
 }
+fn historical_boundary(frame: &plant_ui::history::Frame, id: Id) -> bool {
+    frame.tree.room_panels.get(&id).is_some_and(|owners| !owners.is_empty())
+}
+
 fn material_index(diff: Difference, selected: bool) -> usize {
     if selected {
         return 4;
@@ -253,6 +257,8 @@ fn prepare(
         (Without<Object>, bevy::ecs::query::Allow<bevy::ecs::entity_disabling::Disabled>),
     >,
     device: Option<Res<RenderDevice>>,
+    volumes: Option<Res<room_clip::RoomVolumeMaterials>>,
+    viewer: Option<Res<View3d>>,
 ) {
     let r = &mut *state;
     for t in &mut r.retired {
@@ -537,6 +543,28 @@ fn prepare(
             } else {
                 r.staging.assets[&p.mesh].clone()
             };
+            if !p.invalid_tube && let Some(materials) = volumes.as_deref()
+                && historical_boundary(f, p.id)
+            {
+                let style = viewer.as_ref().map(|v| v.room_style()).unwrap_or_default();
+                let root = commands.spawn((
+                    transform, Visibility::Visible,
+                    Object {side,id:p.id,diff},
+                    MeshMaterial3d(r.palette[0].clone()),
+                )).id();
+                let outline = meshes.get(&mesh).and_then(room_clip::PanelOutline::of);
+                if style.front != 0 || style.back != 0 {
+                    for mat in [&materials.back,&materials.front] {
+                        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), ChildOf(root),
+                            RenderLayers::layer(LEFT+side.index()), NotShadowCaster, NotShadowReceiver));
+                    }
+                }
+                if style.edges && let Some(lines)=outline.and_then(|o|o.lines) {
+                    commands.spawn((Mesh3d(meshes.add(lines)),MeshMaterial3d(materials.edges.clone()),
+                        ChildOf(root),RenderLayers::layer(LEFT+side.index()), NotShadowCaster,NotShadowReceiver));
+                }
+                continue;
+            }
             commands.spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(
@@ -814,6 +842,17 @@ mod tests {
             .into(),
         })
     }
+    #[test]
+    fn historical_boundaries_are_local_to_the_pinned_side() {
+        let mut a = frame(1217, 0.);
+        let b = frame(1219, 1.);
+        let tree = Arc::make_mut(&mut Arc::make_mut(&mut a).tree);
+        tree.room_panels.insert(Id(42), vec![Id(11)]);
+        assert!(historical_boundary(&a,Id(42)));
+        assert!(!historical_boundary(&b,Id(42)));
+        assert!(!historical_boundary(&a,Id(43)));
+    }
+
     #[test]
     fn valid_live_camera_keeps_projection_and_zoom_while_invalid_seeds_fall_back() {
         let seed = CameraPose {

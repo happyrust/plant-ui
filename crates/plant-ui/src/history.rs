@@ -230,6 +230,8 @@ pub struct Node {
 }
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
+    /// Only explicit panel → room evidence carried by this pinned tree. Never use live membership.
+    pub room_panels: HashMap<Id, Vec<Id>>,
     pub nodes: HashMap<Id, Node>,
     pub children: HashMap<Id, Vec<Id>>,
     pub loaded: HashSet<Id>,

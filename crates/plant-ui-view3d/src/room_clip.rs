@@ -52,13 +52,13 @@ const PRISM_TOL: f32 = 1e-4;
 /// 直管件的管轴判据：网格沿几根轴都算棱柱时（实心方盒三根都算），最长的那根至少是次长的这么多倍
 /// 才认它是管轴。短而粗的方盒判不出方向，宁可原样画，也不沿截面方向截错。
 const COMPONENT_AXIS_RATIO: f32 = 2.0;
-/// 房间体填充的淡蓝（与 X-Ray 同一个色相）与正反两档的不透明度。从房外看，朝向相机的近墙与顶板
+/// 虚拟空间浅青填充与正反两档不透明度。从房外看，朝向相机的近墙与顶板
 /// 盖在房内设备上，只留一层薄纱；背向相机的远墙与地面在设备后面当底，浓一点把房间的形状托出来。
-const ROOM_FILL_RGB: [u8; 3] = [89, 169, 255];
-const ROOM_FRONT_ALPHA: u8 = 24;
-const ROOM_BACK_ALPHA: u8 = 56;
-/// 房间体的特征边线：深一档的蓝，在深色与浅色两套视口底色上都看得清。
-const ROOM_EDGE_COLOR: Color = Color::srgb_u8(38, 132, 255);
+const ROOM_FILL_RGB: [u8; 3] = [67, 191, 197];
+const ROOM_FRONT_ALPHA: u8 = 23;
+const ROOM_BACK_ALPHA: u8 = 54;
+/// 虚拟空间特征边线，使用与普通选中高亮不同的深青色。
+const ROOM_EDGE_COLOR: Color = Color::srgb_u8(22, 125, 137);
 /// 特征边的折角阈值：相邻两面的法线夹角超过它，公共边就画出来。墙角、墙与地面 / 顶板的交线是
 /// 90°，同一面墙剖分出来的对角线是 0°。
 const FEATURE_EDGE_DEG: f32 = 20.0;
@@ -260,22 +260,23 @@ fn section_material() -> StandardMaterial {
 /// 房间体图层的三枚材质：正面一档、背面一档填充与特征边线。
 #[derive(Resource, Default)]
 pub(crate) struct RoomVolumeMaterials {
-    front: Handle<StandardMaterial>,
-    back: Handle<StandardMaterial>,
-    edges: Handle<StandardMaterial>,
+    pub(super) front: Handle<StandardMaterial>,
+    pub(super) back: Handle<StandardMaterial>,
+    pub(super) edges: Handle<StandardMaterial>,
 }
 
-/// 房间体填充：受光照的半透明淡蓝，墙面按朝向分出明暗。`front` 只画朝向相机的面，否则只画
+/// 房间体填充：无光照浅青色，按朝向分出深浅。`front` 只画朝向相机的面，否则只画
 /// 背向相机的面。
 fn room_fill_material(front: bool) -> StandardMaterial {
     let [r, g, b] = ROOM_FILL_RGB;
     let alpha = if front { ROOM_FRONT_ALPHA } else { ROOM_BACK_ALPHA };
     StandardMaterial {
         base_color: Color::srgba_u8(r, g, b, alpha),
+        unlit: true,
         alpha_mode: AlphaMode::Blend,
         perceptual_roughness: 1.0,
         reflectance: 0.0,
-        // 背面一档靠它把法线翻向相机，照亮的是看得见的那一侧。
+        // 分开剔除正反面，避免每一档都重复绘制两面。
         double_sided: true,
         cull_mode: Some(if front { Face::Back } else { Face::Front }),
         // 两档挂在同一个位置上，排序距离相同：正面一档排后画，叠在背面一档上。小于 1 才不落成
@@ -544,15 +545,17 @@ struct PanelMesh {
 }
 
 /// 一块面板网格的轮廓。
-struct PanelOutline {
+pub(super) struct PanelOutline {
     /// 特征边（折角超过阈值的棱、敞口的边）连成的 `LineList`；一条都没有为 `None`。
-    lines: Option<Mesh>,
+    pub(super) lines: Option<Mesh>,
     /// 闭合、绕向一致而且有向体积为负：三角形法线朝里，正反两档要对调着画。
-    inward: bool,
+    pub(super) inward: bool,
+    pub(super) strokes: std::sync::Arc<[super::room_space::Segment]>,
 }
 
 /// 焊好之后的一条边。
 struct WeldedEdge {
+    adjacent: Vec3,
     /// 第一个面的法线。
     normal: Vec3,
     faces: u32,
@@ -564,7 +567,7 @@ struct WeldedEdge {
 }
 
 impl PanelOutline {
-    fn of(mesh: &Mesh) -> Option<PanelOutline> {
+    pub(super) fn of(mesh: &Mesh) -> Option<PanelOutline> {
         let (vertices, indices) = triangles_of(mesh)?;
         let (min, max) = vertices
             .iter()
@@ -610,11 +613,13 @@ impl PanelOutline {
                     .entry((u.min(w), u.max(w)))
                     .and_modify(|edge| {
                         edge.faces += 1;
+                        edge.adjacent = normal;
                         edge.crease |= normal.dot(edge.normal).abs() < cos;
                         edge.turn += turn;
                     })
                     .or_insert(WeldedEdge {
                         normal,
+                        adjacent: normal,
                         faces: 1,
                         crease: false,
                         turn,
@@ -642,8 +647,17 @@ impl PanelOutline {
                 .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
         });
+        let outward = if closed && volume < 0. { -1. } else { 1. };
+        let strokes = feature.into_iter().map(|(a,b)| {
+            let edge = &edges[&(a,b)];
+            super::room_space::Segment {
+                a:points[a as usize], b:points[b as usize],
+                normals: [edge.normal * outward, edge.adjacent * outward],
+            }
+        }).collect();
         Some(PanelOutline {
             lines,
+            strokes,
             inward: closed && volume < 0.0,
         })
     }
@@ -834,6 +848,7 @@ impl Active {
                             Mesh3d(handle.clone()),
                             MeshMaterial3d(material.clone()),
                             NotShadowCaster,
+                            super::room_space::FocusPart(false),
                             NotShadowReceiver,
                             ChildOf(shell),
                         ))
@@ -930,10 +945,13 @@ impl Active {
                     .insert(MeshMaterial3d(materials.back.clone()));
             }
             if let Some(lines) = outline.lines {
+                let simple = meshes.add(lines);
                 commands.spawn((
-                    Mesh3d(meshes.add(lines)),
+                    super::room_space::Stroke::new(outline.strokes, simple.clone(), true),
+                    Mesh3d(simple),
                     MeshMaterial3d(materials.edges.clone()),
                     NotShadowCaster,
+                    super::room_space::FocusPart(true),
                     NotShadowReceiver,
                     ChildOf(panel.shell),
                 ));

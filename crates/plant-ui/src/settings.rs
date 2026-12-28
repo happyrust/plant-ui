@@ -216,6 +216,7 @@ pub struct Settings {
     /// 「房间视图」）。出厂 `false`：别的管线照常显示，只有这间房的分支在墙上截断。老 `settings.ron`
     /// 没这一格按出厂值。开关只在房间视图的 HUD 上。
     pub room_view_only_room: bool,
+    pub room_appearance: crate::room_space::RoomAppearance,
     /// 三维视口外观（E3D 外观移植计划）。出厂 = E3D 外观 + 出厂 E3D 3.1 预设；老 `settings.ron`
     /// 没这一格就是出厂值，于是老用户升级即切到 E3D 外观，设置窗一键切回 PBR。随本文件按机器落盘。
     pub look: ViewportLook,
@@ -245,6 +246,7 @@ impl Default for Settings {
             tree_full_names: false,
             room_view_truncate_tubes: true,
             room_view_only_room: false,
+            room_appearance: Default::default(),
             look: ViewportLook::default(),
             viewport_stats: false,
         }
@@ -304,6 +306,13 @@ impl State {
         settings.shortcuts.repair();
         self.draft = settings.clone();
         self.saved = settings;
+    }
+
+    pub fn set_room_appearance(&mut self, style: crate::room_space::RoomAppearance) {
+        if style != crate::room_space::RoomAppearance::HIDDEN {
+            self.saved.room_appearance = style.normalized();
+            self.draft.room_appearance = self.saved.room_appearance;
+        }
     }
 
     /// 房间视图 HUD 上拨了「截断直段」。已存与草稿一起改：设置窗正开着时，别的没存的改动留着，

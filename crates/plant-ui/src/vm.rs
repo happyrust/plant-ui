@@ -294,6 +294,8 @@ pub struct WorkbenchVm {
     /// 正在进行的房间视图（隔离 + 取景）。`Some` 时视口 HUD 挂房间徽章与
     /// 「退出」入口；退出隔离或重连时由宿主清掉。
     pub room_view: Option<RoomViewVm>,
+    pub room_appearance: crate::room_space::RoomAppearance,
+    pub room_label: Option<(String, [f32; 3])>,
     /// 「虚拟孔洞」页签（ADR-0031 阶段一 / 阶段二）。会话状态（孔洞、映射、布尔
     /// 结果）归宿主的 `VirtualHoleSession`；这里只放绘制层需要的只读投影。
     pub virtual_holes: VirtualHolesVm,
