@@ -15,6 +15,8 @@ use std::{
 #[derive(Debug, Deserialize)]
 pub struct Catalog {
     #[serde(default)]
+    pub legacy_unverified: bool,
+    #[serde(default)]
     pub on_demand: bool,
     pub offline: bool,
     pub project: String,
@@ -71,6 +73,9 @@ impl Generation {
 }
 impl Catalog {
     fn label(&self) -> &'static str {
+        if self.legacy_unverified {
+            return "旧版只读 · 来源未验证";
+        }
         if self.on_demand {
             "按需生成"
         } else if self.offline {
