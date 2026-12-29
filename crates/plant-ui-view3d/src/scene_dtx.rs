@@ -195,6 +195,7 @@ pub(super) struct Cache {
     suspended: bool,
     generation: u64,
     look: Option<ViewportLook>,
+    colour_revision: u64,
     queue: VecDeque<Vec<Part>>,
     pages: HashSet<Entity>,
     staged: Vec<StagedPage>,
@@ -600,7 +601,6 @@ fn prepare(
         }
     }
     let supported = assets.selection.active.is_some()
-        && view.look.mode == LookMode::E3d
         && !mesh_lod::owns_display(lod.as_deref(), &view);
     // 测量等暂时使用原始绘制。选中、悬停、隔离、X-Ray 根据实际材质和可见名单逐件回退。
     let suspend = mesh_lod::exact_required(&view, Some(&clip), Some(&holes))
@@ -611,6 +611,7 @@ fn prepare(
         || source_changed
         || retired
         || !supported
+        || (cache.look.is_some() && cache.colour_revision != view.colours.revision)
         || cache.look.is_some_and(|look| look != view.look);
     if reset && (cache.planned || !cache.inputs.is_empty()) {
         if view.load_tracker.timing && !cache.pages.is_empty() {
@@ -628,6 +629,7 @@ fn prepare(
         let generation = cache.generation.wrapping_add(1);
         *cache = Cache {
             generation,
+            colour_revision:view.colours.revision,
             ..default()
         };
         spatial.redraw = true;
@@ -645,6 +647,7 @@ fn prepare(
         cache.quiet_frames = cache.quiet_frames.saturating_add(1);
         if cache.quiet_frames >= 4 {
             cache.look = Some(view.look);
+            cache.colour_revision=view.colours.revision;
             cache.planned = true;
             if parts.iter().len() >= settings.threshold && cache.bytes < MAX_BYTES {
                 // 上轮仍有待构建的页时，保留原有预算优先级。

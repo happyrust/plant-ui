@@ -108,7 +108,7 @@ class Timing(unittest.TestCase):
                 compare(bad, 2)
 
     def test_order(self):
-        cases = list(plan("dense", "pbr", "gpu", 6))
+        cases = list(plan("dense", "e3d", "gpu", 6))
         self.assertEqual(len(cases), 18)
         self.assertEqual(
             len({tuple(x[4] for x in cases[i : i + 3]) for i in range(0, 18, 3)}), 6

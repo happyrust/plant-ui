@@ -3613,3 +3613,47 @@ mod tests {
         });
     }
 }
+
+#[derive(serde::Deserialize)]
+struct ColourResponse{
+    source:String,
+    items:Vec<ColourItem>,
+}
+#[derive(serde::Deserialize)]
+struct ColourItem{
+    refno:String,
+    noun:String,
+    facts:plant_ui::colours::Facts,
+}
+/// Accept only the requested identities. One bad response must not poison later batches.
+fn checked_colour_response(reply:ColourResponse,requested:&[RefU64])->anyhow::Result<Vec<(RefU64,String,plant_ui::colours::Facts)>>{
+    anyhow::ensure!(reply.source=="e3d-io","未知配色数据源");
+    let mut allowed:std::collections::HashSet<_>=requested.iter().copied().collect();
+    let mut items=Vec::new();
+    for row in reply.items {
+        let target=parse_pdms_refno(row.refno.trim_start_matches('=')).context("无效配色编号")?;
+        anyhow::ensure!(allowed.remove(&target),"配色批次包含重复或未请求的构件");
+        items.push((target,row.noun,row.facts));
+    }
+    Ok(items)
+}
+
+pub(crate) async fn colour_facts(base:&str,project:&str,mdb:&str,namespace:&str,ids:&[RefU64])->anyhow::Result<Vec<(RefU64,String,plant_ui::colours::Facts)>>{
+    let refs:Vec<_>=ids.iter().map(|id|id.to_slash_string()).collect();
+    let data=serde_json::json!({"project":project,"mdb":mdb,"namespace":namespace,"refnos":refs});
+    let reply=post(base,"/api/v1/model/colour-facts",data.to_string(),Duration::from_secs(20)).await?;
+    checked_colour_response(reply,ids)
+}
+#[cfg(test)]
+mod colour_tests{
+    use super::*;
+    #[test]
+    fn response_scope_and_duplicate_keys_are_checked(){
+        let id=RefU64::from_two_nums(3,7);
+        let entry=||ColourItem{refno:"3/7".into(),noun:"PANE".into(),facts:Default::default()};
+        let batch=|items|ColourResponse{source:"e3d-io".into(),items};
+        assert!(checked_colour_response(batch(vec![entry()]),&[id]).is_ok());
+        assert!(checked_colour_response(batch(vec![entry(),entry()]),&[id]).is_err());
+        assert!(checked_colour_response(batch(vec![entry()]),&[]).is_err());
+    }
+}

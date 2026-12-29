@@ -514,6 +514,8 @@ pub struct HealthCapabilities {
     /// → `None` = 这个后端不打包。字面值宽松：一个声明格写坏了不该让整份 `/health` 解析失败。
     #[serde(default, deserialize_with = "lenient_u64")]
     pub model_records_batch_max_roots: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_u64")]
+    pub colour_facts_max_keys: Option<u64>,
     /// PMB1 网格批读的键数上限。旧服务没有这一项。
     #[serde(default, deserialize_with = "lenient_u64")]
     pub mesh_batch_max_keys: Option<u64>,

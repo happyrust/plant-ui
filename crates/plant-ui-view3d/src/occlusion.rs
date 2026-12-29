@@ -38,27 +38,6 @@ impl Mode {
     }
 }
 
-// Only standard materials actually assigned to solid PBR models can
-// participate in depth-only occlusion passes. Keep auxiliary lines out.
-type DepthSet =
-    std::sync::Arc<std::sync::RwLock<std::collections::HashSet<bevy::asset::UntypedAssetId>>>;
-#[derive(Clone, Default, Resource)]
-pub(crate) struct ModelDepthMaterials(pub(crate) DepthSet);
-
-fn publish_depth_materials(
-    options: Res<mesh_opt::Options>,
-    materials: Res<LookMaterials>,
-    table: Res<ModelDepthMaterials>,
-) {
-    if options.occlusion == Mode::Off || !materials.is_changed() {
-        return;
-    }
-    if let Ok(mut ids) = table.0.write() {
-        ids.clear();
-        materials.depth_ids(&mut ids);
-    }
-}
-
 #[derive(Resource, Default, Clone)]
 struct Support(Arc<AtomicU8>);
 fn check(
@@ -122,13 +101,9 @@ pub(super) fn install(app: &mut App, options: mesh_opt::Options) {
     {
         return;
     }
-    let depth_ids = ModelDepthMaterials::default();
-    app.insert_resource(depth_ids.clone())
-        .add_systems(PostUpdate, publish_depth_materials);
     let caps = Support::default();
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render
-            .insert_resource(depth_ids)
             .insert_resource(caps.clone())
             .add_systems(RenderStartup, check);
     }
@@ -181,7 +156,7 @@ struct Tuner {
     discard: usize,
     wait: usize,
     samples: Vec<f64>,
-    revision: Option<(u64, UVec2, bool, u64)>,
+    revision: Option<(u64, UVec2, u64)>,
     #[cfg(target_arch = "wasm32")]
     no_data: usize,
     reference_windows: usize,
@@ -351,7 +326,6 @@ fn update(
         && !holes.needs_exact_meshes();
     let supported = can_enable(caps) && safe_view;
     let observe = options.occlusion == Mode::Auto
-        && view.look.mode == LookMode::E3d
         && view.interacting()
         && view.drag_downgrade
         && safe_view
@@ -382,7 +356,6 @@ fn update(
     let signature = (
         view.geometry_epoch,
         view.size,
-        view.look.mode == LookMode::Pbr,
         prediction.generation,
     );
     #[cfg(target_arch = "wasm32")]

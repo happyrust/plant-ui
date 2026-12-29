@@ -2,7 +2,7 @@
 //!
 //! 放在一处，是因为后一件完全依赖前一件：
 //!
-//! - **房间体图层**：宿主交来这间房在册面板的模型记录，这里把它们画成半透明的房间体：受光照的
+//! - **房间体图层**：宿主交来这间房在册面板的模型记录，这里把它们画成半透明的房间体：使用固定配色的
 //!   正反两档淡蓝填充，加上特征边线（墙角、墙与地面 / 顶板的交线）。它不挂拾取、不进可见性账，
 //!   与尺寸标注层一样挂在 `SceneRoot` 旁边，所以隔离、显示 / 隐藏、整场重装都碰不到它。面板网格
 //!   全部就位后，用 `plant_room` 建出房间体（判定三角网）。
@@ -280,8 +280,6 @@ fn room_fill_material(front: bool) -> StandardMaterial {
         base_color: Color::srgba_u8(r, g, b, alpha),
         unlit: true,
         alpha_mode: AlphaMode::Blend,
-        perceptual_roughness: 1.0,
-        reflectance: 0.0,
         // 分开剔除正反面，避免每一档都重复绘制两面。
         double_sided: true,
         cull_mode: Some(if front { Face::Back } else { Face::Front }),
@@ -861,6 +859,7 @@ type Tubes<'w, 's> = Query<
         &'static TubeBody,
         &'static ModelMesh,
         &'static ModelPickTarget,
+        Option<&'static crate::colour_runtime::Input>,
         &'static ChildOf,
         &'static mut Mesh3d,
         &'static mut Transform,
@@ -1160,12 +1159,12 @@ impl Active {
         for (entity, outcome) in self.done.drain() {
             match outcome {
                 Outcome::Hidden => {
-                    if let Ok((_, _, _, _, _, _, _, mut visibility)) = tubes.get_mut(entity) {
+                    if let Ok((.., mut visibility)) = tubes.get_mut(entity) {
                         *visibility = Visibility::Inherited;
                     }
                 }
                 Outcome::Cut(extras) => {
-                    if let Ok((_, body, _, _, _, mut mesh, mut transform, _)) =
+                    if let Ok((_, body, _, _, _, _, mut mesh, mut transform, _)) =
                         tubes.get_mut(entity)
                     {
                         *transform = body.base;
@@ -1180,7 +1179,7 @@ impl Active {
                     }
                 }
                 Outcome::Sliced { original, extras } => {
-                    if let Ok((_, _, _, _, _, mut mesh, _, _)) = tubes.get_mut(entity) {
+                    if let Ok((.., mut mesh, _, _)) = tubes.get_mut(entity) {
                         mesh.0 = original;
                     }
                     for extra in extras {
@@ -1315,7 +1314,7 @@ impl Active {
             let Some(entity) = self.queue.pop_front() else {
                 break;
             };
-            let Ok((_, body, model, pick, child_of, mut mesh, mut transform, mut visibility)) =
+            let Ok((_, body, model, pick, colour_input, child_of, mut mesh, mut transform, mut visibility)) =
                 tubes.get_mut(entity)
             else {
                 // 这段直段已经随模型卸掉了。
@@ -1356,6 +1355,7 @@ impl Active {
                                 body,
                                 model,
                                 pick,
+                                colour_input,
                                 parent: child_of.parent(),
                                 mesh: &mut mesh,
                                 transform: &mut transform,
@@ -1418,6 +1418,7 @@ impl Active {
                             body,
                             model,
                             pick,
+                            colour_input,
                             parent: child_of.parent(),
                             mesh: &mut mesh,
                             transform: &mut transform,
@@ -1786,6 +1787,7 @@ fn slice(
         body,
         model,
         pick,
+        colour_input,
         parent,
         mesh,
         transform: _,
@@ -1818,7 +1820,7 @@ fn slice(
         if index == 0 {
             mesh.0 = piece;
         } else {
-            let sibling = commands.spawn((
+            let mut sibling = commands.spawn((
                 Mesh3d(piece),
                 body.base,
                 model.clone(),
@@ -1826,6 +1828,7 @@ fn slice(
                 TubeExtra,
                 ChildOf(parent),
             ));
+            if let Some(input)=colour_input {sibling.insert(input.clone());}
             extras.push(sibling.id());
         }
         for cap in caps {
@@ -1849,6 +1852,7 @@ struct CutTarget<'a> {
     body: &'a TubeBody,
     model: &'a ModelMesh,
     pick: &'a ModelPickTarget,
+    colour_input: Option<&'a crate::colour_runtime::Input>,
     parent: Entity,
     mesh: &'a mut Mesh3d,
     transform: &'a mut Transform,
@@ -1856,7 +1860,7 @@ struct CutTarget<'a> {
 
 /// 截一段：第一截改写子实体本身，其余每截补一个兄弟实体，每个截点（落在管端之间的）盖一片断口。
 /// 交回补出来的实体。兄弟段只带 `ModelMesh` 出生、不抄材质：材质由同帧的 `apply_materials`
-/// 按当前外观补上（两种外观是两种组件类型，这里不该知道是哪种）。
+/// 按当前 E3D 配色补上。
 fn cut(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -1870,6 +1874,7 @@ fn cut(
         body,
         model,
         pick,
+        colour_input,
         parent,
         mesh,
         transform,
@@ -1901,6 +1906,7 @@ fn cut(
             if body.invalid_line.is_some() {
                 sibling.insert((NotShadowCaster, NotShadowReceiver));
             }
+            if let Some(input)=colour_input {sibling.insert(input.clone());}
             extras.push(sibling.id());
         }
         // 断口只给实体管：虚线表示「画不出实体管」，没有截面可言。
@@ -2546,6 +2552,21 @@ mod tests {
     }
 
     #[test]
+    fn translucent_room_faces_do_not_require_scene_lights() {
+        use bevy::color::ColorToPacked;
+        for (front, alpha, face) in [
+            (true, ROOM_FRONT_ALPHA, Face::Back),
+            (false, ROOM_BACK_ALPHA, Face::Front),
+        ] {
+            let material = room_fill_material(front);
+            assert!(material.unlit);
+            assert_eq!(material.alpha_mode, AlphaMode::Blend);
+            assert_eq!(material.cull_mode, Some(face));
+            assert_eq!(material.base_color.to_srgba().to_u8_array()[3], alpha);
+        }
+    }
+
+    #[test]
     fn prototypes_are_read_as_prisms_along_local_z() {
         assert_eq!(
             segment(&cylinder_v3()),
@@ -2820,8 +2841,10 @@ mod tests {
                 MeshMaterial3d::<StandardMaterial>(Handle::default()),
                 Transform::IDENTITY,
                 ModelMesh {
+                    edges: true,
                     refno,
                     owner: refno,
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [0; 4],
                     line,
                     room_shell: false,
@@ -3487,8 +3510,6 @@ mod tests {
             .insert_resource(crate::e3d_look::env_cube::SglEnvCube(None))
             .insert_resource(crate::XRayMaterial(Handle::default()))
             .add_systems(Update, crate::apply_materials.after(advance_room_clip));
-        // PBR 外观：材质是 StandardMaterial，断口的剖切色也是，一把尺子量到底。
-        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::Pbr;
         let section = app
             .world_mut()
             .resource_mut::<Assets<StandardMaterial>>()
@@ -3507,8 +3528,10 @@ mod tests {
                 Mesh3d(cylinder),
                 Transform::IDENTITY,
                 ModelMesh {
+                    edges: true,
                     refno: bran,
                     owner: bran,
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [250, 250, 30, 255],
                     line: false,
                     room_shell: false,
@@ -3528,7 +3551,7 @@ mod tests {
         let material_of = |world: &World, entity: Entity| {
             world
                 .entity(entity)
-                .get::<MeshMaterial3d<StandardMaterial>>()
+                .get::<MeshMaterial3d<crate::e3d_look::material::SglLookMaterial>>()
                 .unwrap()
                 .0
                 .clone()
@@ -3559,7 +3582,9 @@ mod tests {
         let caps: Vec<Entity> = caps.iter(world).collect();
         assert_eq!(caps.len(), 2);
         for cap in caps {
-            assert_eq!(material_of(world, cap), section, "断口不跟着变色");
+            let cap_material = world.get::<MeshMaterial3d<StandardMaterial>>(cap).unwrap();
+            assert_eq!(cap_material.0, section, "断口不跟着变色");
+            assert!(!world.entity(cap).contains::<MeshMaterial3d<crate::e3d_look::material::SglLookMaterial>>());
             assert_eq!(
                 world.entity(cap).get::<ModelPickTarget>().map(|pick| pick.refno),
                 Some(bran),
@@ -3593,8 +3618,10 @@ mod tests {
                 MeshMaterial3d::<StandardMaterial>(Handle::default()),
                 Transform::IDENTITY,
                 ModelMesh {
+                    edges: true,
                     refno,
                     owner: refno,
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [0; 4],
                     line: false,
                     room_shell: false,

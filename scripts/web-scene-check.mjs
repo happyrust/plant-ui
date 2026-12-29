@@ -1,4 +1,4 @@
-// node scripts/web-scene-check.mjs [--motion-quality | --dtx | --dtx-compact | --draws | --blocks | --pipeline | --worker | --adaptive | --upload | --camera]，依赖 Chrome、playwright-core 和双后端发布包。
+// node scripts/web-scene-check.mjs [--design-colours | --palette-editor | --engineering | --motion-quality | --dtx | --dtx-compact | --draws | --blocks | --pipeline | --worker | --adaptive | --upload | --camera]，依赖 Chrome、playwright-core 和双后端发布包。
 // 只启动回环服务器，使用本地模拟数据。要求测试机能够提供 WebGPU 和 WebGL 2.0。
 import { strict as assert } from "node:assert";
 import { createServer } from "node:http";
@@ -107,6 +107,9 @@ if (process.argv.includes("--mixed-mesh") && !process.argv.includes("--adaptive"
   throw new Error("混合样例需要 --adaptive");
 }
 // 工程件故意置于末尾。请求日志验证它们能前移，最后的回执仍须覆盖全部网格。
+const designColours = process.argv.includes("--design-colours");
+const engineering = designColours || process.argv.includes("--engineering") || process.argv.includes("--palette-editor")
+  ? await import("./web-engineering-colour-check.mjs") : null;
 const checkQuality = process.argv.includes("--motion-quality");
 const checkSparse = process.argv.includes("--dtx-compact");
 const checkDtx = process.argv.includes("--dtx") || checkSparse || checkQuality;
@@ -365,7 +368,7 @@ const checkBlocks = process.argv.includes("--blocks");
 const isBlockTest = () => scenario === "blocks" || scenario === "scalar";
 const checkDraws = process.argv.includes("--draws");
 const drawResults = [];
-const isDrawTest = () => isBlockTest() || ["unique", "merged", "repeat", "dtx"].includes(scenario);
+const isDrawTest = () => !!engineering || isBlockTest() || ["unique", "merged", "repeat", "dtx"].includes(scenario);
 let seen = [],
   scenario = "normal";
 const server = createServer(async (request, response) => {
@@ -408,6 +411,7 @@ const server = createServer(async (request, response) => {
         mesh_batch_max_bytes: 33554432,
         mesh_batch_lod_version: 1,
         model_lines: false,
+        colour_facts_max_keys: designColours ? 512 : undefined,
       },
     });
   if (path === "/api/v1/tree/roots") {
@@ -505,8 +509,9 @@ const server = createServer(async (request, response) => {
     return binary(fixture);
   }
   if (path === "/api/v1/tree/children") return json({ source: records.roots.source, nodes: [] });
+  if (designColours && path === "/api/v1/model/colour-facts") return json(engineering.designFacts(body));
   if (path === "/api/v1/model/records") {
-    const items = checkCamera
+    const items = designColours ? engineering.designRows(tube) : engineering ? engineering.engineeringRows(tube) : checkCamera
       ? cameraRows()
       : isWorkerTest()
         ? shapes(false).slice(0, workerCount)
@@ -893,7 +898,7 @@ async function checkScene(browser, mode, backend, storage = "default") {
     await page.goto(
       "http://127.0.0.1:" +
         server.address().port +
-        "/?look=e3d&load_timing=1&" +
+        (engineering ? "/?load_timing=1&" : "/?look=e3d&load_timing=1&") +
         flags +
         (checkDtx ? "" : "&scene_dtx=0") +
         (backend === "webgl2" ? "&renderer=webgl2" : ""),
@@ -1006,6 +1011,12 @@ async function checkScene(browser, mode, backend, storage = "default") {
       () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
     );
     assert.equal(await page.evaluate(() => window.backend), backend);
+    if (engineering) {
+      if (designColours) await engineering.verifyDesign(page, backend, failures, seen);
+      else if (process.argv.includes("--palette-editor")) await engineering.verifyPaletteEditor(page, backend, failures);
+      else await engineering.verifyEngineering(page, backend, failures, reports);
+      return;
+    }
     if (checkCamera) {
       if (movingCamera) assert.equal(await page.evaluate(() => window.cameraWheels), 8);
       assert.deepEqual(failures, []);
@@ -1484,7 +1495,9 @@ async function checkScene(browser, mode, backend, storage = "default") {
 const browser = await chromium.launch({ executablePath: process.env.PLANT_UI_CHROME, headless: true });
 try {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  if (checkWorker) {
+  if (engineering) {
+    for (const backend of ["webgpu", "webgl2"]) await checkScene(browser, "engineering", backend);
+  } else if (checkWorker) {
     const round = Number(process.env.PLANT_SCENE_ROUND || 1);
     if (!Number.isSafeInteger(round) || round < 1) throw new Error("轮次应为正整数");
     let modes = checkCamera
@@ -1542,6 +1555,7 @@ try {
   }
   if (
     !checkDtx &&
+    !engineering &&
     !checkWorker &&
     !pipelineTest &&
     !checkBlocks &&

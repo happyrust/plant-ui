@@ -18,7 +18,6 @@ struct Replay {
     total: u32,
     expected: Vec<RefU64>,
     interact: bool,
-    switch_look: bool,
     gate: replay_gate::Readiness,
 }
 pub(super) fn install(app: &mut App) {
@@ -26,7 +25,7 @@ pub(super) fn install(app: &mut App) {
         app.init_resource::<Replay>()
             .add_systems(PreUpdate, begin)
             // Set projection and pose in Update. PostUpdate computes the camera
-            // matrix, frustum, headlight and visibility from this same pose.
+            // matrix, frustum and visibility from this same pose.
             .add_systems(Update, drive.after(animate_snap).before(update_grid))
             .add_systems(PostUpdate, check_display.after(mesh_lod::select))
             .add_systems(PostUpdate, observe_view.after(scene_batches::filter_draws));
@@ -108,7 +107,6 @@ fn begin(mut s: ResMut<Replay>, mut v: ResMut<View3d>) {
         .into_iter()
         .collect();
     s.interact = get("__plantInteract").as_bool().unwrap_or(false);
-    s.switch_look = get("__plantSwitch").as_bool() == Some(true);
     v.load(rows);
     cpu_probe::mark("recordsQueued");
     publish("__plantExpected", s.total);
@@ -165,17 +163,6 @@ fn drive(
         publish("__plantLoaded", true);
     }
     let i = s.tick;
-    // Diagnostic pages can exercise both drawing paths on the same camera.
-    // Never change the look during the sampled lap.
-    if s.switch_look && i < s.warm && i.is_multiple_of(90) {
-        let mut look = v.look();
-        look.mode = if i.is_multiple_of(180) {
-            LookMode::Pbr
-        } else {
-            LookMode::E3d
-        };
-        v.set_look(look);
-    }
     let n = s.frames;
     let end = s.warm + n;
     if i > end + s.still + 8 {

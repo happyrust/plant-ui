@@ -154,6 +154,7 @@ pub(super) fn display(
         .get_or_insert_with(|| {
             materials.add(StandardMaterial {
                 base_color: Color::srgb(0.58, 0.64, 0.68),
+                unlit: true,
                 cull_mode: None,
                 double_sided: true,
                 ..default()

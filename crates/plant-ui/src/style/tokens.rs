@@ -47,6 +47,16 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// 视口的 sRGB 字节值由渲染预设提供，不参与亮暗主题变换。
+    pub const fn viewport_rgb([r, g, b]: [u8; 3]) -> Color32 {
+        rgb(r, g, b)
+    }
+
+    pub const fn selection_swatch(value: u32) -> Color32 {
+        let [_, r, g, b] = value.to_be_bytes();
+        Self::viewport_rgb([r, g, b])
+    }
+
     pub const fn dark() -> Self {
         Self {
             dark: true,

@@ -76,6 +76,7 @@ impl ModelRecordUnion {
                 .as_object_mut()
                 .expect("GeomInstQuery serializes as an object")
                 .remove("owner");
+            identity.as_object_mut().unwrap().remove("colour_facts");
             let key = serde_json::to_string(&identity)?;
             let count = scope_counts.entry(key.clone()).or_default();
             *count += 1;

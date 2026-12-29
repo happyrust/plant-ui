@@ -207,7 +207,7 @@ def run_matrix(
         or any(not re.fullmatch(r"[a-z0-9_-]+", s) for s in scenes)
     ):
         raise ValueError("invalid snapshot")
-    if not looks or len(set(looks)) != len(looks) or not set(looks) <= {"e3d", "pbr"}:
+    if not looks or list(looks) != ["e3d"]:
         raise ValueError("invalid looks")
     if backend not in ("webgpu", "webgl2") or stock and backend != "webgpu":
         raise ValueError("invalid backend")
@@ -461,7 +461,7 @@ if __name__ == "__main__":
         p.add_argument(name, type=Path)
     p.add_argument("--scenes", nargs="+", required=True)
     p.add_argument("--variants", default="ABCDEF")
-    p.add_argument("--looks", nargs="+", choices=["e3d", "pbr"], default=["e3d", "pbr"])
+    p.add_argument("--looks", nargs="+", choices=["e3d"], default=["e3d"])
     p.add_argument("--backend", choices=["webgpu", "webgl2"], default="webgpu")
     p.add_argument("--rounds", type=int, default=6)
     p.add_argument("--warm", type=int, default=480)

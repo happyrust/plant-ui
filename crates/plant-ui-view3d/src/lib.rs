@@ -42,7 +42,7 @@ use bevy::render::{Render, RenderApp, RenderSystems, renderer::render_system};
 use bevy::transform::TransformSystems;
 use bevy_egui::{EguiTextureHandle, EguiUserTextures, egui};
 use plant_ui::{
-    AntiAlias, CameraGesture, CameraMotion, CameraPose, IsolateMatching, LookMode, ModelAction,
+    AntiAlias, CameraGesture, CameraMotion, CameraPose, IsolateMatching, ModelAction,
     ModelRecord, TubeSegment, ViewportLook,
 };
 
@@ -50,6 +50,7 @@ pub mod e3d_look;
 mod batch_stats;
 pub mod history;
 mod look_materials;
+mod colour_runtime;
 mod mesh_opt;
 mod occlusion;
 mod scene_load;
@@ -72,8 +73,6 @@ mod mesh_lod;
 mod mesh_lod_decode;
 #[cfg(any(target_arch = "wasm32", test))]
 mod webgl_order;
-#[cfg(any(target_arch = "wasm32", test))]
-mod pbr_path;
 #[cfg(target_arch = "wasm32")]
 mod mesh_worker;
 pub mod model_lines;
@@ -118,8 +117,6 @@ pub const MODEL_SCALE: f32 = 0.01;
 /// 上一行的倒数。网格与三轴按真实长度反推世界尺寸走它，两个方向同源，
 /// 改比例只动 `MODEL_SCALE` 一处。
 const MM_PER_WORLD: f32 = 1.0 / MODEL_SCALE;
-const HEADLIGHT_LIFT: f32 = 0.6;
-const HEADLIGHT_SIDE: f32 = 0.35;
 
 /// ViewCube 视角跳转的插值时长。Autodesk 规范里是 0.5s，S1-C 定 0.3s——
 /// orbit 焦点不动，短一点更跟手。
@@ -155,13 +152,7 @@ const AXIS_COLORS: [Color; 3] = [
     Color::srgb(0.298, 0.686, 0.431),
     Color::srgb(0.294, 0.482, 0.898),
 ];
-/// 模型 PBR 参数：管道厂里的构件多是漆过的金属与混凝土，低金属度、偏粗糙，
-/// 高光收敛一点才不至于每根管子都糊成一片镜面。金属度全交给贴图时代之前，
-/// 这一档定死是从 rs-plant3-d 的观感里对出来的。
-const MODEL_METALLIC: f32 = 0.1;
-const MODEL_ROUGHNESS: f32 = 0.7;
-/// 选中色：PBR 外观下选中件的填色，也是两种外观下选中描边的颜色（缺省配色，见
-/// `look_materials::SelectionPalette`）。与 rs-plant3-d outline 的 ORANGE_RED 同源。
+/// 经典选中轮廓使用橙红色。
 const SELECT_COLOR: Color = Color::srgb(1.0, 0.27, 0.0);
 /// 房间面板 X-Ray：淡蓝、约 25% 不透明度。
 const XRAY_COLOR: Color = Color::srgba_u8(89, 169, 255, 64);
@@ -174,7 +165,7 @@ const INVALID_TUBI_GAP_MM: f32 = 80.0;
 const DIMENSION_COLOR: Color = Color::srgb_u8(240, 240, 240);
 /// 开机默认网格线色（深色主题的 viewport token #46586A）。首帧 App 就会按当前主题发
 /// `SetViewportGrid` 盖掉，这里只求「主题命令到达前别闪一下别的颜色」。视口底色不归 Bevy 侧：
-/// 主相机清成透明，PBR 外观下露出绘制层按主题画在纹理底下的渐变，E3D 外观下由后处理合成段画进离屏图。
+/// 主相机清成透明，后处理合成就绪前使用绘制层的主题渐变。
 const DEFAULT_GRID: Color = Color::srgb(0.275, 0.345, 0.416);
 
 pub struct View3dPlugin;
@@ -245,8 +236,6 @@ impl Plugin for View3dPlugin {
         history::install(app);
         let options = mesh_opt::Options::startup();
         occlusion::install(app, options);
-        #[cfg(any(target_arch = "wasm32", test))]
-        pbr_path::install(app, options);
         app.insert_resource(options)
             .init_resource::<mesh_opt::Inventory>()
             .init_resource::<ViewportResizeSync>()
@@ -344,7 +333,7 @@ impl Plugin for View3dPlugin {
                     virtual_hole::apply_virtual_hole_ops,
                     virtual_hole::advance_virtual_hole,
                     (room_space::classify, room_space::sync).chain(),
-                    apply_materials,
+                    (colour_runtime::paint,apply_materials).chain(),
                     virtual_hole::apply_hole_materials,
                     animate_snap,
                     update_grid,
@@ -356,7 +345,6 @@ impl Plugin for View3dPlugin {
             .add_systems(
                 PostUpdate,
                 (
-                    aim_headlight.before(TransformSystems::Propagate),
                     // 发布的是本帧真正用于渲染的姿态，所以要等传播完。
                     publish_camera.after(TransformSystems::Propagate),
                     room_space::project.after(publish_camera)
@@ -540,7 +528,7 @@ pub struct View3d {
     geometry_epoch: u64,
     selected: HashSet<RefU64>,
     /// 主选中 = 宿主 `Selection::primary()`（最后一次点中的那一个），E3D 口径的 CE：E3D 外观下
-    /// 它染 CE yellow，其余选中染 highlight white；PBR 外观下两者同色。总在 `selected` 里。
+    /// 主选中染 CE 黄，其余选中染 highlight 白。主选中始终在 selected 集合里。
     primary: Option<RefU64>,
     selection_dirty: bool,
     /// 悬停目标换了、还没刷进材质。与 `selection_dirty` 分开：选择集变了要全场重挑，悬停变了
@@ -557,6 +545,7 @@ pub struct View3d {
     xray: HashSet<RefU64>,
     clearance_targets: HashMap<RefU64, [u8; 4]>,
     material_dirty: bool,
+    colours: colour_runtime::Runtime,
     /// 每个模型（与它的 owner）的包围盒。只经 [`Self::extend_model_bounds`] / [`Self::remove_bounds`] /
     /// [`Self::clear_bounds`] 改，免得漏翻 `bounds_dirty`。
     bounds: HashMap<RefU64, (Vec3, Vec3)>,
@@ -594,7 +583,7 @@ pub struct View3d {
     hole_label_uvs: Vec<Option<[f32; 2]>>,
     /// 三维外观（E3D 外观移植计划）：设置下发的整份。换了就翻 `material_dirty`，材质全场重挑。
     /// 视口底色：E3D 外观下由后处理的合成段在字节域里画进离屏图、输出不透明；绘制层按外观画的那层渐变
-    /// （宿主 `look_background`）只在 PBR 外观、设备跑不了后处理、或管线还没编好的头几帧露出来。
+    /// 设备不支持后处理或管线未就绪时，宿主提供底色。
     /// Bevy 侧没有背景相机：主相机清成透明（`Color::NONE`），底下露的就是绘制层那层。
     look: ViewportLook,
     theme_background: Option<(Color, Color)>,
@@ -785,6 +774,7 @@ impl View3d {
             self.pick_revision = self.pick_revision.wrapping_add(1);
         }
         if let ModelAction::Unload { refnos } = &action {
+            self.reset_colour_requests();
             let removed: HashSet<_> = refnos.iter().copied().collect();
             for batch in &mut self.pending_models {
                 batch.retain(|model| {
@@ -872,8 +862,7 @@ impl View3d {
         self.commands.push_back(ViewCommand::Look(look));
     }
 
-    /// 此刻生效的外观。
-    /// 同步工作台背景。清除覆盖后，E3D 合成恢复预设的灰色背景。
+    /// 与工作台底图共用端色。没有宿主时回退到工程灰。
     pub fn set_theme_background(&mut self, colors: Option<(egui::Color32, egui::Color32)>) {
         self.theme_background = colors.map(|(top, bottom)| (srgb(top), srgb(bottom)));
     }
@@ -1657,9 +1646,6 @@ enum ViewCommand {
 struct ViewCamera;
 
 #[derive(Component)]
-struct Headlight;
-
-#[derive(Component)]
 struct SceneRoot;
 
 /// 尺寸标注层的实体（计划 B3）。与 `SceneRoot` 平级而不挂在它底下：整场换模型
@@ -1683,23 +1669,24 @@ struct ModelRoot {
 #[derive(Component, Clone)]
 struct TubeSegmentRoot(TubeSegment);
 
-/// 模型网格的身份与颜色键。材质不存在这里：两种外观是两种组件类型，这一刻该挂哪枚由
-/// `apply_materials` 按外观 × 配色方案 × 状态在 [`LookMaterials`] 里现挑（E3D 外观移植计划）。
+/// 保存原件身份和颜色键，由 `apply_materials` 按当前配色和显示状态选择材质。
 #[derive(Component, Clone)]
 struct ModelMesh {
+    edges: bool,
     refno: RefU64,
     owner: RefU64,
-    /// 按类型算出的 sRGB 字节（`type_color`，alpha = 半透明）。「按类型」配色与 PBR 外观直接用它，
+    /// 按类型算出的 sRGB 字节，alpha 记录透明度。
     /// E3D 出厂配色只留 alpha。存字节而不存材质，换配色方案才不用重新走一遍类型解析。
     colour: [u8; 4],
-    /// 无光照线（无效 TUBI 的 `LineList` 兜底）还是实体网格。线在两种外观下都是无光照
-    /// `StandardMaterial`，实体在 E3D 外观下换 `SglLookMaterial`。
+    /// 装载时按实际叶类型归类，切换方案无需重读模型。
+    engineering: EngineeringRole,
+    /// 无效 TUBI 使用无光照线材质，实体使用 SGL 材质。
     line: bool,
     /// 房间壳（[`is_room_shell`]）：类型色不透明，选中 / 悬停时由 `LookMaterials` 压成半透明。
     room_shell: bool,
 }
 
-/// 拾取只依赖模型身份，不依赖它使用 StandardMaterial 还是专用虚线材质。
+/// 拾取只依赖模型身份，实体和辅助线采用相同的筛选规则。
 #[derive(Component, Clone)]
 struct ModelPickTarget {
     refno: RefU64,
@@ -1871,7 +1858,8 @@ fn setup(
         hover_applied: None,
         xray: HashSet::new(),
         clearance_targets: HashMap::new(),
-        material_dirty: false,
+        material_dirty: true,
+        colours: Default::default(),
         bounds: HashMap::new(),
         scene_aabb: None,
         bounds_dirty: false,
@@ -1892,10 +1880,7 @@ fn setup(
         look,
         theme_background: None,
         pixels_per_point: 1.0,
-        selection_appearance: plant_ui::settings::SelectionAppearance {
-            style: plant_ui::settings::SelectionStyle::Classic,
-            ..default()
-        },
+        selection_appearance: Default::default(),
         stats_enabled: false,
         stats: Default::default(),
         gpu: adapter
@@ -1916,8 +1901,7 @@ fn setup(
     };
     commands.insert_resource(SglEnvCube(env_cube));
 
-    // 主相机清成透明：视口底色不在 Bevy 里画——PBR 外观下是绘制层按主题画在这张纹理底下的渐变，
-    // E3D 外观下由后处理合成段画进离屏图（见 `View3d::look`）。
+    // 主相机清成透明，底色由绘制层或 E3D 合成提供。
     let mut view_camera = commands.spawn((
         Camera3d::default(),
         Camera {
@@ -1940,13 +1924,6 @@ fn setup(
         && scene_hints::enabled("force_direct", false);
     if !indirect.0 || force_direct {
         view_camera.insert(NoIndirectDrawing);
-    }
-    #[cfg(target_arch = "wasm32")]
-    if adapter.as_deref().is_some_and(|gpu| {
-        use bevy::render::settings::Backends;
-        Backends::from(gpu.get_info().backend) == Backends::BROWSER_WEBGPU
-    }) {
-        view_camera.insert(pbr_path::WebGpuView);
     }
     // 选中描边的遮罩相机挂成主相机的子实体；它的两张图只跟视口的屏幕分辨率走，与主相机的超采样倍数无关。
     let view_camera = view_camera.id();
@@ -1974,22 +1951,6 @@ fn setup(
             }
         ));
     }
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 1_600.0,
-            shadow_maps_enabled: false,
-            ..default()
-        },
-        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.8, -0.7, 0.0)),
-        Headlight,
-    ));
-    // 环境光：PBR 下背光面若全黑，模型会看着像剪影。给一档柔和环境把暗部提起来，
-    // 之前 unlit 时不需要它，这次开 PBR 才补上。
-    commands.insert_resource(GlobalAmbientLight {
-        color: Color::WHITE,
-        brightness: 220.0,
-        affects_lightmapped_meshes: false,
-    });
     commands.insert_resource(XRayMaterial(materials.add(xray_material())));
     commands.insert_resource(DimensionMaterial(
         materials.add(fallback_line_material(DIMENSION_COLOR)),
@@ -2131,29 +2092,6 @@ fn snap_grid_step(mm: f32) -> f32 {
     }
 }
 
-fn headlight_aim(camera: &Transform) -> Option<Vec3> {
-    (*camera.forward() + *camera.right() * HEADLIGHT_SIDE - Vec3::Y * HEADLIGHT_LIFT)
-        .try_normalize()
-}
-
-fn aim_headlight(
-    camera: Query<&Transform, (With<ViewCamera>, Without<Headlight>)>,
-    mut lights: Query<&mut Transform, With<Headlight>>,
-) {
-    let Ok(camera) = camera.single() else {
-        return;
-    };
-    let Some(aim) = headlight_aim(camera) else {
-        return;
-    };
-    for mut light in &mut lights {
-        let mut aimed = *light;
-        aimed.look_to(aim, Vec3::Y);
-        // 相机不动时朝向不变，不写就不触发变更检测；空闲停画靠它判断场景静止。
-        light.set_if_neq(aimed);
-    }
-}
-
 /// 把相机姿态与轴端标签位置发布给绘制层。ViewCube 与轴标签都长在 egui 里，
 /// 它们要的「相机现在朝哪」只有这一侧有真值。
 fn publish_camera(
@@ -2215,8 +2153,7 @@ fn publish_camera(
 
 /// E3D 边线、伪阴影或选中遮挡判断需要法线纹理时挂 NormalPrepass。
 /// 线性深度与选中标记共用它，无需额外的深度拷贝。WebGL2 不支持读多重采样纹理，E3D 两端均关闭 MSAA。
-/// 并按设置与本帧场景深度范围填 `SglLookPost`（宿主插的 [`SglLookDebugView`] 也在这里带进去）；PBR 外观摘掉 prepass、
-/// MSAA 回 4×、后处理关（不提取，节点不跑）。跑在变换传播之后，深度范围用的是本帧真正渲染的相机位姿。
+/// 变换传播后再按当前相机姿态计算场景深度范围和后处理参数。
 fn sync_camera_look(
     mut commands: Commands,
     mut view: ResMut<View3d>,
@@ -2238,9 +2175,8 @@ fn sync_camera_look(
     let look = view.look;
     // 边线 / 伪阴影这条链只在 E3D 外观且设备有半浮点颜色附件时才挂；不支持的设备上 E3D 外观 = 材质 + 背景，
     // prepass / 后处理 / 超采样都不起，MSAA 照旧。
-    let e3d = look.mode == LookMode::E3d && view.post_effects_supported;
-    // FXAA 是 E3D 3.1 新增的可选后处理，与超采样互斥；PBR 外观维持今天的 MSAA 4×，不挂它。
-    let fxaa = e3d && look.aa == AntiAlias::Fxaa;
+    let use_post = view.post_effects_supported;
+    let fxaa = use_post && look.aa == AntiAlias::Fxaa;
     // 合成按相机此刻真正画着的那张图的倍数做块平均，不按目标值：切倍数那一两帧两者不等。
     let scale = view.rendering_scale();
     // 只在缓存过期时才可变借用：`ResMut` 一写就标脏，平时只读不碰。
@@ -2252,7 +2188,7 @@ fn sync_camera_look(
     for (entity, transform, projection, mut msaa, mut post, has_prepass, has_fxaa, outline) in
         &mut cameras
     {
-        let prepass = e3d
+        let prepass = use_post
             && (!look.effects_off()
                 || outline.is_some_and(selection_outline::SelectionOutline::needs_prepass));
         if prepass != has_prepass {
@@ -2269,11 +2205,11 @@ fn sync_camera_look(
                 commands.entity(entity).remove::<Fxaa>();
             }
         }
-        let wanted_msaa = if e3d { Msaa::Off } else { Msaa::Sample4 };
+        let wanted_msaa = if use_post { Msaa::Off } else { Msaa::Sample4 };
         if *msaa != wanted_msaa {
             *msaa = wanted_msaa;
         }
-        let wanted = if e3d {
+        let wanted = if use_post {
             // E3D 3.1 每帧按场景深度范围算模糊锐度；算不出（空场景）沿用上一帧。
             let sharpness = scene_aabb
                 .and_then(|(min, max)| scene_depth_range(min, max, transform, projection))
@@ -2285,7 +2221,7 @@ fn sync_camera_look(
                 .with_motion(view.motion_level, *debug_view)
                 .with_background(
                     view.theme_background
-                        .unwrap_or_else(|| e3d_look::presets::e3d_background(look.gradient)),
+                        .unwrap_or_else(|| e3d_look::presets::engineering_background(look.gradient)),
                 )
                 .with_debug(*debug_view)
         } else {
@@ -2297,11 +2233,10 @@ fn sync_camera_look(
     }
 }
 
-/// 离屏图的超采样倍数：E3D 外观 + 「2×2 超采样」= 2，其余（PBR 外观 / FXAA / 关）= 1。SSAA 只服务 E3D 外观，
-/// PBR 外观维持今天的 MSAA 4×；设备跑不了后处理时 E3D 外观也留着 MSAA，不超采样。
+/// 设备支持后处理且启用 SSAA 时，离屏图的宽高各扩大一倍。
 fn render_scale_for(look: ViewportLook, post_effects_supported: bool) -> u32 {
-    match (look.mode, look.aa) {
-        (LookMode::E3d, AntiAlias::Ssaa2x2) if post_effects_supported => 2,
+    match look.aa {
+        AntiAlias::Ssaa2x2 if post_effects_supported => 2,
         _ => 1,
     }
 }
@@ -2399,9 +2334,34 @@ fn project_dimension_labels(
         .collect()
 }
 
+/// 只有偏离原类型色的角色需要额外标记。不能仅凭专业名把未知件染黄。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineeringRole {
+    Inherit,
+    Pipe,
+    InlineAccent,
+    Tray,
+}
+
+impl EngineeringRole {
+    fn rgb(self, original: u32) -> u32 {
+        match self {
+            Self::Inherit => original,
+            Self::Pipe => 0xbdbdbd,
+            Self::InlineAccent => 0xe6b942,
+            Self::Tray => 0x00bc00,
+        }
+    }
+}
+
+#[cfg(test)]
+fn type_color(generic: &str) -> Color {
+    model_colours(generic).0
+}
+
 /// 模型记录给出的是叶子类型（如 PCLA、HROD），其中有些不在 PdmsGenericType 里。
 /// 与网页端 E3D 专业色共用 PDMS 色值。状态色和房间透明度由 LookMaterials 处理。
-fn type_color(generic: &str) -> Color {
+fn model_colours(generic: &str) -> (Color, EngineeringRole) {
     let noun = generic.trim();
     // 规范记录已经大写，直接匹配，避免每个实例都分配字符串。
     let uppercase = noun
@@ -2409,20 +2369,27 @@ fn type_color(generic: &str) -> Color {
         .any(|b| b.is_ascii_lowercase())
         .then(|| noun.to_ascii_uppercase());
     let noun = uppercase.as_deref().unwrap_or(noun);
-    match noun {
+    let original_green = Color::srgb_u8(0, 188, 0);
+    let other = Color::srgb_u8(213, 191, 169);
+    let colour = match noun {
         "PIPE" | "BRAN" | "TUBI" | "ELBO" | "BEND" | "TEE" | "CROS" | "REDU" | "CAP" | "COUP"
-        | "OLET" | "WELD" | "PCOM" | "FTUB" | "CTRAY" | "TRAY" => Color::srgb_u8(0, 188, 0),
-        "SCTN" | "GENSEC" | "SUPPO" | "SUPP" => Color::srgb_u8(188, 141, 125),
+        | "OLET" | "WELD" | "PCOM" | "FTUB" => return (original_green, EngineeringRole::Pipe),
+        "TEES" | "FLAN" | "GASK" | "VALV" => return (other, EngineeringRole::Pipe),
+        "CTRAY" | "TRAY" => return (original_green, EngineeringRole::Tray),
+        "CTSTRA" => return (other, EngineeringRole::Tray),
+        // noun_full_names.json 将 INST 定义为 INSTRUMENT，实模记录确有该叶类型。
+        "INST" => return (other, EngineeringRole::InlineAccent),
+        "SCTN" | "GENSEC" | "SUPPO" | "SUPP" | "PCLA" => Color::srgb_u8(188, 141, 125),
         "HROD" | "HELE" => Color::srgb_u8(0, 62, 255),
-        "PCLA" => Color::srgb_u8(188, 0, 188),
         "PANE" | "PANEL" => Color::srgb_u8(170, 211, 255),
         "HANG" | "PFIT" => Color::srgb_u8(255, 126, 0),
         "STRU" => Color::srgb_u8(25, 184, 241),
         "EQUI" => Color::srgb_u8(255, 190, 0),
         "CE" => Color::srgba_u8(44, 84, 220, 200),
         "WALL" | "STWALL" | "GWALL" => Color::srgb_u8(150, 150, 150),
-        _ => Color::srgb_u8(213, 191, 169),
-    }
+        _ => other,
+    };
+    (colour, EngineeringRole::Inherit)
 }
 
 /// 房间壳：房间与它的面板（`ROOM` / `PANE`）。在册房间的面板就是 PANE，一块往往就是整间房的体积。
@@ -2433,9 +2400,8 @@ fn is_room_shell(generic: &str) -> bool {
     )
 }
 
-/// 一个类型的 PBR 材质。双面 + 关背面剔除保留原壳
-/// 「管壁两面都画」的行为——PDMS 网格法线不保证朝外，剔一面会漏。
-fn model_material(color: Color) -> StandardMaterial {
+/// 辅助线不参与实体光照与法线预处理。
+fn fallback_line_material(color: Color) -> StandardMaterial {
     StandardMaterial {
         base_color: color,
         alpha_mode: if color.alpha() < 1.0 {
@@ -2443,18 +2409,10 @@ fn model_material(color: Color) -> StandardMaterial {
         } else {
             AlphaMode::Opaque
         },
-        metallic: MODEL_METALLIC,
-        perceptual_roughness: MODEL_ROUGHNESS,
+        unlit: true,
         double_sided: true,
         cull_mode: None,
         ..default()
-    }
-}
-
-fn fallback_line_material(color: Color) -> StandardMaterial {
-    StandardMaterial {
-        unlit: true,
-        ..model_material(color)
     }
 }
 
@@ -2527,9 +2485,8 @@ fn xray_material() -> StandardMaterial {
     }
 }
 
-/// 一块网格此刻的显示状态。E3D 外观下六态六色（常态 / 悬停预选橙 / highlight 白 / CE 黄 / X-Ray 蓝 /
-/// X-Ray 叠选中黄），PBR 外观四色：常态类型色、悬停预选橙（实体另带一点自发光）、CE 与 Highlight 同一个
-/// 选中色、X-Ray 两态同一枚半透明蓝（都由 `LookMaterials` 裁决）。
+/// 实体与辅助线共用的显示状态。
+/// X-Ray 叠选中仍保留穿透透明度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum MaterialState {
     Base,
@@ -2680,6 +2637,9 @@ fn load_models(
     view.geometry_epoch = view.geometry_epoch.wrapping_add(1);
     let replace = batch.clears_scene();
     let stale = batch.take_stale();
+    if replace || !stale.is_empty(){
+        view.reset_colour_requests();
+    }
     if !stale.is_empty() {
         let mut removed = HashSet::new();
         for (entity, root) in &scene_models {
@@ -2864,7 +2824,7 @@ fn load_models(
     commands.entity(scene).with_children(|scene| {
         for (position, record) in models.into_iter().enumerate() {
             let candidate = track_occluders && occlusion::is_candidate(&record);
-            let ModelRecord { model, tube } = record;
+            let ModelRecord { model, tube, colour_facts } = record;
             let refno = model.refno.refno();
             let owner = model.owner.refno();
             let hint = if use_priority {
@@ -2879,8 +2839,10 @@ fn load_models(
             } else {
                 None
             };
-            let colour = type_color(&model.generic).to_srgba().to_u8_array();
-            let room_shell = is_room_shell(&model.generic);
+            let (original, engineering) = model_colours(&model.generic);
+            let colour = original.to_srgba().to_u8_array();
+            let room_shell = colour_facts.as_ref().and_then(|f| f.room_shell).unwrap_or_else(||is_room_shell(&model.generic));
+            let colour_input = colour_runtime::Input::new(&model.generic,colour,engineering,colour_facts);
             let visible = initial_model_visibility(desired_visibility, refno, owner);
             let visibility = if visible {
                 Visibility::Visible
@@ -2932,13 +2894,16 @@ fn load_models(
                             Mesh3d(mesh),
                             inst.transform,
                             ModelMesh {
+                                edges: true,
                                 refno,
                                 owner,
+                                engineering,
                                 colour,
                                 line: true,
                                 room_shell,
                             },
                             pick.clone(),
+                            colour_input.clone(),
                             NotShadowCaster,
                             NotShadowReceiver,
                             tube,
@@ -2985,13 +2950,16 @@ fn load_models(
                             Mesh3d(handle),
                             inst.transform,
                             ModelMesh {
+                                edges: true,
                                 refno,
                                 owner,
+                                engineering,
                                 colour,
                                 line: false,
                                 room_shell,
                             },
                             pick.clone(),
+                            colour_input.clone(),
                         ));
                         if candidate {
                             mesh_entity.insert(occlusion::Occluder);
@@ -3432,9 +3400,9 @@ fn apply_commands(
             }
             ViewCommand::Look(look) => {
                 if view.look != look {
+                    view.material_dirty |= look.preset != view.look.preset
+                        || look.colour_scheme != view.look.colour_scheme;
                     view.look = look;
-                    // 材质按外观全场重挑（`apply_materials`）；`LookMaterials` 见外观变了自己清表。
-                    view.material_dirty = true;
                     // 超采样倍数变了由 `apply_resize` 重建离屏图；prepass / Msaa / FXAA 由 `sync_camera_look` 挂摘。
                     view.render_scale = effective_render_scale(
                         look,
@@ -3857,7 +3825,7 @@ fn orbit_camera(camera: &mut Transform, focus: Vec3, x: f32, y: f32) {
 
 /// 全场材质刷新：选择集 / X-Ray / 外观变了，或有新的 `ModelMesh` 出生（装模型、房间截断补的兄弟段），
 /// 就按 `material_state` 各态从 [`LookMaterials`] 取句柄挂上。模型网格出生时不带材质，材质只在
-/// 这里给——一个出处，两种外观才不会各漏一处。选中描边要的遮罩层（`selection_outline`）也跟着状态在这里
+/// 这里统一确定。选中描边要的遮罩层（`selection_outline`）也跟着状态在这里
 /// 挂 / 摘：选中的挂，其余摘。
 ///
 /// 悬停是例外：它一帧能换好几件，而「指着谁」只影响被指的那一两个实体，全场遍历没必要。所以悬停
@@ -3872,7 +3840,7 @@ fn apply_materials(
     mut sgl: ResMut<Assets<SglLookMaterial>>,
     env: Res<SglEnvCube>,
     xray: Res<XRayMaterial>,
-    born: Query<(Entity, &ModelMesh), Added<ModelMesh>>,
+    born: Query<(Entity, Ref<ModelMesh>), Changed<ModelMesh>>,
     mut retired: RemovedComponents<ModelMesh>,
     mut meshes: Query<(
         Entity,
@@ -3894,7 +3862,7 @@ fn apply_materials(
             index.remove(entity);
         }
         for (entity, mesh) in &born {
-            index.insert(entity, [mesh.refno, mesh.owner]);
+            if mesh.is_added(){index.insert(entity, [mesh.refno, mesh.owner]);}
             changed.insert(entity);
         }
         let mut add = |id: &RefU64| {
@@ -3927,6 +3895,7 @@ fn apply_materials(
     }
     if full {
         look_materials.set_selection_style(view.selection_appearance.style);
+        look_materials.set_profile_states(view.colours.states());
     }
     view.selection_dirty = false;
     view.material_dirty = false;
@@ -3941,7 +3910,7 @@ fn apply_materials(
     };
     let mut update = |entity: Entity,
                       mesh: &ModelMesh,
-                      pbr: Option<Mut<MeshMaterial3d<StandardMaterial>>>,
+                      line: Option<Mut<MeshMaterial3d<StandardMaterial>>>,
                       sgl_material: Option<Mut<MeshMaterial3d<SglLookMaterial>>>,
                       masked: bool, through: bool| {
         let state = material_state(
@@ -3959,13 +3928,15 @@ fn apply_materials(
         {
             tinted = mesh.clone();
             tinted.colour = colour;
+            tinted.engineering = EngineeringRole::Inherit;
+            tinted.edges = true;
             &tinted
         } else {
             mesh
         };
         look_materials
             .resolve(look, mesh, state, &mut assets)
-            .attach(entity, pbr, sgl_material, &mut commands);
+            .attach(entity, line, sgl_material, &mut commands);
         // 选中描边：选中件多挂一层给遮罩相机看，不再选中就摘掉。只在要变时动，免得白触发变更检测。
         let outlined = state.outlined();
         let needs_through = outlined
@@ -3995,13 +3966,13 @@ fn apply_materials(
         }
     };
     if full {
-        for (id, mesh, pbr, sgl, masked, through) in &mut meshes {
-            update(id, mesh, pbr, sgl, masked, through);
+        for (id, mesh, line, sgl, masked, through) in &mut meshes {
+            update(id, mesh, line, sgl, masked, through);
         }
     } else {
         for entity in changed {
-            if let Ok((id, mesh, pbr, sgl, masked, through)) = meshes.get_mut(entity) {
-                update(id, mesh, pbr, sgl, masked, through);
+            if let Ok((id, mesh, line, sgl, masked, through)) = meshes.get_mut(entity) {
+                update(id, mesh, line, sgl, masked, through);
             }
         }
     }
@@ -4331,6 +4302,7 @@ pub(crate) fn blank_view() -> View3d {
         xray: HashSet::new(),
         clearance_targets: HashMap::new(),
         material_dirty: false,
+        colours: Default::default(),
         bounds: HashMap::new(),
         scene_aabb: None,
         bounds_dirty: false,
@@ -4352,6 +4324,7 @@ pub(crate) fn blank_view() -> View3d {
         pixels_per_point: 1.0,
         selection_appearance: plant_ui::settings::SelectionAppearance {
             style: plant_ui::settings::SelectionStyle::Classic,
+            weight: plant_ui::settings::OutlineWeight::Regular,
             ..default()
         },
         stats_enabled: false,
@@ -4920,17 +4893,10 @@ mod tests {
         assert_eq!(render_scale_for(look, true), 1);
         look.aa = AntiAlias::Off;
         assert_eq!(render_scale_for(look, true), 1);
-        look.aa = AntiAlias::Ssaa2x2;
-        look.mode = LookMode::Pbr;
-        assert_eq!(
-            render_scale_for(look, true),
-            1,
-            "PBR 外观维持 MSAA，不超采样"
-        );
     }
 
     /// 没有选中件时，只在 E3D 外观且边线 / 伪阴影至少开一样时挂 prepass。两样都关时合成照跑。
-    /// PBR 摘掉、MSAA 回 4×、后处理不提取。合成的超采样倍数跟相机此刻正画的图（`rendering_scale`），不跟目标值。
+    /// 设备不支持后处理时恢复 MSAA 4×。
     #[test]
     fn the_prepass_follows_the_effect_toggles_and_the_post_follows_the_rendering_scale() {
         let mut app = App::new();
@@ -4993,15 +4959,14 @@ mod tests {
             "只开一样也要挂回来"
         );
 
-        look.mode = LookMode::Pbr;
-        app.world_mut().resource_mut::<View3d>().look = look;
+        app.world_mut().resource_mut::<View3d>().post_effects_supported = false;
         app.update();
         let entity = app.world().entity(camera);
         assert!(!entity.contains::<NormalPrepass>());
         assert_eq!(*entity.get::<Msaa>().unwrap(), Msaa::Sample4);
         assert!(
             !entity.get::<SglLookPost>().unwrap().active(),
-            "PBR 不提取，节点不跑"
+            "无浮点附件时关闭合成"
         );
     }
 
@@ -5176,14 +5141,14 @@ mod tests {
         assert!(post_of(&app, camera).ao_on(), "恢复后伪阴影回来");
     }
 
-    /// 滚轮也算交互；外观本来就是 1× 的（PBR、FXAA）不受影响，恢复后也还是 1。
+    /// 选择 FXAA 或关闭抗锯齿时，交互结束也保持 1×。
     #[test]
     fn looks_without_supersampling_are_unaffected() {
         let mut fxaa = ViewportLook::default();
         fxaa.aa = AntiAlias::Fxaa;
-        let mut pbr = ViewportLook::default();
-        pbr.mode = LookMode::Pbr;
-        for look in [fxaa, pbr] {
+        let mut off = ViewportLook::default();
+        off.aa = AntiAlias::Off;
+        for look in [fxaa, off] {
             let (mut app, _) = interaction_app(look);
             gesture(
                 &mut app,
@@ -5846,8 +5811,10 @@ mod tests {
             .world_mut()
             .spawn((
                 ModelMesh {
+                    edges: true,
                     refno: id,
                     owner: id,
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [255; 4],
                     line: false,
                     room_shell: false,
@@ -6317,7 +6284,6 @@ mod tests {
         let mut view = test_view();
         view.size = UVec2::splat(800);
         view.pixels_per_point = 1.;
-        view.look.mode = LookMode::E3d;
         view.clip_from_world = bevy::math::proj::orthographic(-90., 90., -90., 90., 100., 0.01);
         let mut app = load_models_app(view);
         app.init_resource::<room_clip::RoomClip>()
@@ -7148,9 +7114,9 @@ mod tests {
         app
     }
 
-    fn pbr_view() -> View3d {
+    fn type_colour_view() -> View3d {
         let mut view = test_view();
-        view.look.mode = plant_ui::LookMode::Pbr;
+        view.look.colour_scheme = plant_ui::ColourScheme::ByType;
         view
     }
 
@@ -7158,22 +7124,15 @@ mod tests {
     fn spawn_model_mesh(app: &mut App, refno: RefU64, owner: RefU64, generic: &str) -> Entity {
         app.world_mut()
             .spawn(ModelMesh {
+                edges: true,
                 refno,
                 owner,
+                engineering: crate::model_colours(generic).1,
                 colour: type_color(generic).to_srgba().to_u8_array(),
                 line: false,
                 room_shell: is_room_shell(generic),
             })
             .id()
-    }
-
-    fn standard_material_of(app: &App, entity: Entity) -> Handle<StandardMaterial> {
-        app.world()
-            .entity(entity)
-            .get::<MeshMaterial3d<StandardMaterial>>()
-            .expect("该挂 StandardMaterial")
-            .0
-            .clone()
     }
 
     fn sgl_material_of(app: &App, entity: Entity) -> Handle<SglLookMaterial> {
@@ -7185,16 +7144,11 @@ mod tests {
             .clone()
     }
 
-    fn base_colour_of(app: &App, handle: &Handle<StandardMaterial>) -> [u8; 4] {
-        app.world()
-            .resource::<Assets<StandardMaterial>>()
-            .get(handle)
-            .unwrap()
-            .base_color
-            .to_srgba()
-            .to_u8_array()
+    fn sgl_rgba(app: &App, handle: &Handle<SglLookMaterial>) -> [u8; 4] {
+        let [r, g, b] = sgl_colour_of(app, handle);
+        let alpha = (sgl_material_value(app, handle).opacity() * 255.).round() as u8;
+        [r, g, b, alpha]
     }
-
     fn sgl_colour_of(app: &App, handle: &Handle<SglLookMaterial>) -> [u8; 3] {
         let colour = app
             .world()
@@ -7220,7 +7174,7 @@ mod tests {
             .unwrap()
     }
 
-    /// PBR 外观：选中换成橙红填色并挂上遮罩层（选中描边），取消回到同一枚类型色材质、摘掉遮罩层。
+    /// 线和半透明件缺少实体预处理信息，应保留完整轮廓。
     /// 网格出生不带材质，第一帧靠 `Added<ModelMesh>` 补上。
     #[test]
     fn only_selected_meshes_missing_from_the_prepass_force_full_outlines() {
@@ -7252,14 +7206,53 @@ mod tests {
     }
 
     #[test]
+    fn engineering_selection_changes_only_target_and_restores_current_colour() {
+        use plant_ui::settings::SelectionAppearance;
+        let mut app = materials_app(test_view());
+        let a = RefU64(10);
+        let b = RefU64(11);
+        let clamp = spawn_model_mesh(&mut app, a, RefU64(1), "PCLA");
+        let twin = spawn_model_mesh(&mut app, b, RefU64(2), "PCLA");
+        let support = spawn_model_mesh(&mut app, RefU64(12), RefU64(3), "SUPPO");
+        let pipe = spawn_model_mesh(&mut app, RefU64(13), RefU64(4), "TUBI");
+        app.world_mut().resource_mut::<View3d>().set_selection_appearance(SelectionAppearance::default());
+        app.update();
+        let rgb = |app: &App, e| sgl_colour_of(app, &sgl_material_of(app, e));
+        let original = sgl_material_of(&app, clamp);
+        assert_eq!(original, sgl_material_of(&app, twin));
+        assert_eq!(rgb(&app, clamp), rgb(&app, support));
+        assert_eq!(rgb(&app, pipe), [189; 3]);
+        let select = |app: &mut App, ids, primary| {
+            app.world_mut().resource_mut::<View3d>().set_selection(ids, primary);
+            app.update();
+        };
+        select(&mut app, vec![a], Some(a));
+        assert_eq!(rgb(&app, clamp), [255, 80, 255]);
+        assert_eq!(sgl_material_of(&app, twin), original);
+        assert_eq!(rgb(&app, support), [188, 141, 125]);
+        select(&mut app, vec![a, b], Some(b));
+        assert_eq!(rgb(&app, clamp), [76, 127, 203]);
+        assert_eq!(rgb(&app, twin), [255, 80, 255]);
+        select(&mut app, vec![b], Some(b));
+        assert_eq!(sgl_material_of(&app, clamp), original);
+        {
+            let mut view = app.world_mut().resource_mut::<View3d>();
+            view.look.colour_scheme = plant_ui::ColourScheme::E3dFactory;
+            view.material_dirty = true;
+        }
+        select(&mut app, vec![], None);
+        assert_eq!(rgb(&app, twin), [189; 3]);
+        assert!(!app.world().entity(twin).contains::<RenderLayers>());
+    }
+
+    #[test]
     fn model_record_types_match_the_pdms_palette() {
         use crate::e3d_look::colour_table::{pdms_colour_hex, rgb_bytes};
 
         for (colour, types) in [
             ("green", "PIPE BRAN TUBI ELBO BEND TEE CROS REDU CAP COUP OLET WELD PCOM FTUB CTRAY TRAY"),
-            ("tan", "SCTN GENSEC SUPPO SUPP"),
+            ("tan", "SCTN GENSEC SUPPO SUPP PCLA"),
             ("royalblue", "HELE HROD"),
-            ("229", "PCLA"),
             ("lightblue", "PANE PANEL"),
             ("orangered", "HANG PFIT"),
         ] {
@@ -7269,7 +7262,7 @@ mod tests {
                 assert_eq!(rgba, [r, g, b, 255], "{noun}");
             }
         }
-        assert_eq!(type_color(" pCla "), type_color("PCLA"));
+        assert_eq!(type_color(" pCla "), type_color("SUPPO"));
         assert_eq!(type_color("STRU").to_srgba().to_u8_array(), [25, 184, 241, 255]);
         assert_eq!(type_color("ROOM"), type_color("UNKNOWN"));
         assert_ne!(type_color("ROOM"), type_color("PANE"));
@@ -7280,21 +7273,21 @@ mod tests {
         let refno = RefU64::from(42);
         let owner = RefU64::from(7);
         assert_eq!(type_color("CE").to_srgba().to_u8_array()[3], 200);
-        let mut app = materials_app(pbr_view());
+        let mut app = materials_app(type_colour_view());
         let entity = spawn_model_mesh(&mut app, refno, owner, "PIPE");
 
         app.update();
-        let base = standard_material_of(&app, entity);
+        let base = sgl_material_of(&app, entity);
         assert_eq!(
-            base_colour_of(&app, &base),
+            sgl_rgba(&app, &base),
             type_color("PIPE").to_srgba().to_u8_array()
         );
         assert!(
             app.world()
                 .entity(entity)
-                .get::<MeshMaterial3d<SglLookMaterial>>()
+                .get::<MeshMaterial3d<StandardMaterial>>()
                 .is_none(),
-            "PBR 外观下没有 SGL 组件"
+            "实体只挂 SGL 材质"
         );
         assert!(
             app.world().entity(entity).get::<RenderLayers>().is_none(),
@@ -7305,11 +7298,11 @@ mod tests {
             .resource_mut::<View3d>()
             .set_selection(vec![owner], Some(owner));
         app.update();
-        let highlight = standard_material_of(&app, entity);
+        let highlight = sgl_material_of(&app, entity);
         assert_ne!(highlight, base);
         assert_eq!(
-            base_colour_of(&app, &highlight),
-            SELECT_COLOR.to_srgba().to_u8_array()
+            sgl_rgba(&app, &highlight),
+            [255, 255, 0, 255]
         );
         assert_eq!(
             app.world().entity(entity).get::<RenderLayers>(),
@@ -7322,7 +7315,7 @@ mod tests {
             .set_selection(Vec::new(), None);
         app.update();
         assert_eq!(
-            standard_material_of(&app, entity),
+            sgl_material_of(&app, entity),
             base,
             "取消选中回到同一枚常态材质，不新建"
         );
@@ -7333,13 +7326,15 @@ mod tests {
     }
 
     /// E3D 外观：实体挂 `SglLookMaterial`、出厂配色一色 lightgrey；主选中 CE 黄、其它选中 highlight 白；
-    /// 换「按类型」配色回到类型色；切回 PBR 整场换回 StandardMaterial。
+    /// 换成按类型配色后仍使用相同的 SGL 管线。
     #[test]
-    fn e3d_look_paints_lightgrey_ce_yellow_highlight_white_and_swaps_back_to_pbr() {
+    fn e3d_paints_lightgrey_ce_yellow_highlight_white_and_type_colours() {
         let a = RefU64::from(1);
         let b = RefU64::from(2);
         let owner = RefU64::from(7);
-        let mut app = materials_app(test_view());
+        let mut view = test_view();
+        view.look = ViewportLook::for_preset(plant_ui::LookPreset::E3d31Factory);
+        let mut app = materials_app(view);
         assert_eq!(
             app.world().resource::<View3d>().look.mode,
             plant_ui::LookMode::E3d
@@ -7413,23 +7408,9 @@ mod tests {
             "按类型：EQUI 橙"
         );
 
-        {
-            let mut view = app.world_mut().resource_mut::<View3d>();
-            view.look.mode = plant_ui::LookMode::Pbr;
-            view.material_dirty = true;
+        for id in [ea, eb] {
+            assert!(!app.world().entity(id).contains::<MeshMaterial3d<StandardMaterial>>());
         }
-        app.update();
-        assert!(
-            app.world()
-                .entity(ea)
-                .get::<MeshMaterial3d<SglLookMaterial>>()
-                .is_none(),
-            "切回 PBR 摘掉 SGL 组件"
-        );
-        assert_eq!(
-            base_colour_of(&app, &standard_material_of(&app, ea)),
-            type_color("PIPE").to_srgba().to_u8_array()
-        );
     }
 
     /// 悬停是连续动作（一次拖动掠过几十上百个构件）：换目标只重挑「旧目标 + 新目标」命中的实体，
@@ -7440,7 +7421,9 @@ mod tests {
         let a = RefU64::from(1);
         let b = RefU64::from(2);
         let c = RefU64::from(3);
-        let mut app = materials_app(test_view());
+        let mut view = test_view();
+        view.look = ViewportLook::for_preset(plant_ui::LookPreset::E3d31Factory);
+        let mut app = materials_app(view);
         let ea = spawn_model_mesh(&mut app, a, RefU64::from(70), "PIPE");
         let eb = spawn_model_mesh(&mut app, b, RefU64::from(71), "EQUI");
         let ec = spawn_model_mesh(&mut app, c, RefU64::from(72), "CYLN");
@@ -7513,19 +7496,19 @@ mod tests {
         assert_eq!(sgl_material_of(&app, ec), base, "离开视口撤掉悬停色");
     }
 
-    /// PBR 外观同样有悬停预选：被指的未选中件换成悬停橙（半透明件的透明度不变）、不描边，指针移开回到
+    /// 悬停只给未选中件染色，保留透明度，移开后回到
     /// 同一枚类型色材质；已选中件不被悬停色覆盖。
     #[test]
-    fn pbr_look_tints_the_hovered_element_and_keeps_its_translucency() {
+    fn hover_keeps_translucency_and_does_not_override_selection() {
         let pipe = RefU64::from(1);
         let room = RefU64::from(2);
-        let mut app = materials_app(pbr_view());
+        let mut app = materials_app(type_colour_view());
         let ep = spawn_model_mesh(&mut app, pipe, RefU64::from(70), "PIPE");
         let er = spawn_model_mesh(&mut app, room, RefU64::from(71), "CE");
         app.update();
-        let pipe_base = standard_material_of(&app, ep);
-        let room_base = standard_material_of(&app, er);
-        assert_eq!(base_colour_of(&app, &room_base)[3], 200);
+        let pipe_base = sgl_material_of(&app, ep);
+        let room_base = sgl_material_of(&app, er);
+        assert_eq!(sgl_rgba(&app, &room_base)[3], 200);
 
         {
             let mut view = app.world_mut().resource_mut::<View3d>();
@@ -7534,7 +7517,7 @@ mod tests {
         }
         app.update();
         assert_eq!(
-            base_colour_of(&app, &standard_material_of(&app, er)),
+            sgl_rgba(&app, &sgl_material_of(&app, er)),
             [255, 190, 0, 200],
             "悬停橙，透明度还是元素自己的"
         );
@@ -7543,7 +7526,7 @@ mod tests {
             "悬停只换颜色，不描边"
         );
         assert_eq!(
-            standard_material_of(&app, ep),
+            sgl_material_of(&app, ep),
             pipe_base,
             "没被指的那一个句柄不动"
         );
@@ -7554,7 +7537,7 @@ mod tests {
             .set_selection(vec![pipe], Some(pipe));
         app.update();
         assert_eq!(
-            base_colour_of(&app, &standard_material_of(&app, er)),
+            sgl_rgba(&app, &sgl_material_of(&app, er)),
             [255, 190, 0, 200],
             "选中别的件不撤悬停"
         );
@@ -7567,8 +7550,8 @@ mod tests {
         }
         app.update();
         assert_eq!(
-            base_colour_of(&app, &standard_material_of(&app, ep)),
-            SELECT_COLOR.to_srgba().to_u8_array(),
+            sgl_rgba(&app, &sgl_material_of(&app, ep)),
+            [255, 255, 0, 255],
             "选中件不被悬停色覆盖"
         );
         assert_eq!(
@@ -7577,7 +7560,7 @@ mod tests {
             "选中件照旧描边"
         );
         assert_eq!(
-            standard_material_of(&app, er),
+            sgl_material_of(&app, er),
             room_base,
             "指针移走回到同一枚类型色材质，不新建"
         );
@@ -7607,28 +7590,28 @@ mod tests {
         let wall = RefU64::from(42);
         let slab = RefU64::from(43);
         let pipe = RefU64::from(44);
-        let mut view = pbr_view();
+        let mut view = type_colour_view();
         view.xray.insert(RefU64::from(90));
         let mut app = materials_app(view);
         let a = spawn_model_mesh(&mut app, wall, wall, "WALL");
         let b = spawn_model_mesh(&mut app, slab, slab, "FLOOR");
         let c = spawn_model_mesh(&mut app, pipe, pipe, "PIPE");
         app.update();
-        let original = [a, b, c].map(|e| standard_material_of(&app, e));
+        let original = [a, b, c].map(|e| sgl_material_of(&app, e));
         app.world_mut().resource_mut::<View3d>().set_clearance_targets(HashMap::from([
             (wall, [48, 132, 194, 49]), (slab, [130, 153, 171, 23]),
         ]));
         app.update();
-        assert_ne!(standard_material_of(&app, a), original[0]);
-        assert_ne!(standard_material_of(&app, b), original[1]);
-        assert_eq!(standard_material_of(&app, c), original[2]);
+        assert_ne!(sgl_material_of(&app, a), original[0]);
+        assert_ne!(sgl_material_of(&app, b), original[1]);
+        assert_eq!(sgl_material_of(&app, c), original[2]);
         app.world_mut().resource_mut::<View3d>().set_clearance_targets(HashMap::new());
         app.update();
-        assert_eq!([a, b, c].map(|e| standard_material_of(&app, e)), original);
+        assert_eq!([a, b, c].map(|e| sgl_material_of(&app, e)), original);
         assert!(app.world().resource::<View3d>().xray.contains(&RefU64::from(90)));
     }
 
-    /// 房间 X-Ray 压过选中：PBR 外观下换成 `XRayMaterial` 那枚；撤掉 X-Ray 回到高亮，再取消回常态。
+    /// X-Ray 叠选中保留穿透和描边，退出后恢复主选中和原色。
     #[test]
     fn room_xray_overrides_selection_and_restores_the_highlight() {
         let refno = RefU64::from(42);
@@ -7642,23 +7625,20 @@ mod tests {
         assert!(xray_material_value.unlit);
         assert!(xray_material_value.double_sided);
         assert_eq!(xray_material_value.cull_mode, None);
-        let mut view = pbr_view();
+        let mut view = type_colour_view();
         view.set_selection(vec![owner], Some(owner));
         view.xray.insert(refno);
         let mut app = materials_app(view);
-        let xray = app
-            .world_mut()
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(xray_material_value);
-        app.insert_resource(XRayMaterial(xray.clone()));
         let entity = spawn_model_mesh(&mut app, refno, owner, "PIPE");
 
         app.update();
-        assert_eq!(standard_material_of(&app, entity), xray);
+        let xray = sgl_material_of(&app, entity);
+        assert_eq!(sgl_rgba(&app, &xray), [255, 255, 0, 160]);
+        assert_eq!(sgl_material_value(&app, &xray).params.flags.z, e3d_look::material::SHADING_FLAT);
         assert_eq!(
             app.world().entity(entity).get::<RenderLayers>(),
             Some(&selection_outline::selected_layers()),
-            "X-Ray 命中且选中：材质还是那枚半透明蓝，描边照有"
+            "穿透叠选中时保留描边"
         );
 
         {
@@ -7667,71 +7647,23 @@ mod tests {
             view.material_dirty = true;
         }
         app.update();
-        let highlight = standard_material_of(&app, entity);
+        let highlight = sgl_material_of(&app, entity);
         assert_ne!(highlight, xray);
         assert_eq!(
-            base_colour_of(&app, &highlight),
-            SELECT_COLOR.to_srgba().to_u8_array()
+            sgl_rgba(&app, &highlight),
+            [255, 255, 0, 255]
         );
 
         app.world_mut()
             .resource_mut::<View3d>()
             .set_selection(Vec::new(), None);
         app.update();
-        let base = standard_material_of(&app, entity);
+        let base = sgl_material_of(&app, entity);
         assert_ne!(base, highlight);
         assert!(app.world().entity(entity).get::<RenderLayers>().is_none());
         assert_eq!(
-            base_colour_of(&app, &base),
+            sgl_rgba(&app, &base),
             type_color("PIPE").to_srgba().to_u8_array()
-        );
-    }
-
-    #[test]
-    fn headlight_turns_with_the_camera_and_keeps_the_reference_illuminance() {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins).add_systems(
-            PostUpdate,
-            aim_headlight.before(TransformSystems::Propagate),
-        );
-        let camera = app
-            .world_mut()
-            .spawn((
-                ViewCamera,
-                Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
-            ))
-            .id();
-        let light = app
-            .world_mut()
-            .spawn((
-                DirectionalLight {
-                    illuminance: 1_600.0,
-                    ..default()
-                },
-                Transform::default(),
-                Headlight,
-            ))
-            .id();
-
-        app.update();
-        let before = app
-            .world()
-            .entity(light)
-            .get::<Transform>()
-            .unwrap()
-            .rotation;
-        app.world_mut()
-            .entity_mut(camera)
-            .insert(Transform::from_xyz(5.0, 0.0, 0.0).looking_at(Vec3::ZERO, Vec3::Y));
-        app.update();
-
-        let light = app.world().entity(light);
-        let after = light.get::<Transform>().unwrap();
-        assert!(before.angle_between(after.rotation) > 0.5);
-        assert!(after.forward().y < 0.0);
-        assert_eq!(
-            light.get::<DirectionalLight>().unwrap().illuminance,
-            1_600.0
         );
     }
 
@@ -7812,7 +7744,7 @@ mod tests {
         let mut view = blank_view();
         assert_eq!(view.look(), ViewportLook::default());
         let mut look = ViewportLook::default();
-        look.mode = plant_ui::LookMode::Pbr;
+        look.apply_preset(plant_ui::LookPreset::SglMachine);
         view.set_look(look);
         assert!(matches!(view.commands.back(), Some(ViewCommand::Look(l)) if *l == look));
     }

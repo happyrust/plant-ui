@@ -42,8 +42,10 @@ fn scene() -> (App, [Entity; 2], Handle<Mesh>, Handle<Mesh>) {
         app.world_mut()
             .spawn((
                 ModelMesh {
+                    edges: true,
                     refno,
                     owner: OWNER,
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [255; 4],
                     line: false,
                     room_shell: false,

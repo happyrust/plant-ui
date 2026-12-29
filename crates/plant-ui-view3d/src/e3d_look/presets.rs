@@ -91,6 +91,16 @@ pub const fn preset_light(preset: LookPreset) -> SglLight {
     }
 }
 
+/// 参考图可见区域的端色，不再套用原厂的渐变偏移。
+pub fn engineering_background(gradient: bool) -> (Color, Color) {
+    let grey = |level| Color::srgb_u8(level, level, level);
+    if gradient {
+        (grey(60), grey(229))
+    } else {
+        (grey(145), grey(145))
+    }
+}
+
 /// E3D 外观的背景面片上下两色（两套预设背景都是 grey #828282）：渐变开 = 在字节域里按 E3D 的
 /// t 区间把 grey 往白插值（顶 ≈ #9f9f9f、底 ≈ #f2f2f2，即 plant3d-web §5.3 量到的 159 / 242）；
 /// 渐变关 = 上下都是纯 grey。颜色以 sRGB 字节给 Bevy，经顶点色 → sRGB 目标输出后屏幕上就是这几个字节。

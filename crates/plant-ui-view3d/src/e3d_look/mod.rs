@@ -10,7 +10,7 @@
 //!
 //! - [`post`]：边线（HLR）与伪阴影（HBAO）的后处理链（阶段二）。
 //!
-//! 模型材质怎么按外观挑在 `crate::look_materials`（两种外观共用）。
+//! 模型材质怎么按外观挑在 `crate::look_materials`。
 
 pub mod colour_table;
 #[cfg(any(debug_assertions, feature = "look-demo"))]

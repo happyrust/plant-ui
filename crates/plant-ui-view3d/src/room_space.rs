@@ -632,8 +632,10 @@ mod tests {
                 .id();
             w.spawn((
                 ModelMesh {
+                    edges: true,
                     refno,
                     owner: room,
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [255; 4],
                     line: false,
                     room_shell: true,

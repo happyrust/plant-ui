@@ -9,10 +9,18 @@
 //! 一行都不落盘，所以每次启动实际总是环境变量赢。从现在起才真按那条优先级走——
 //! 启动脚本里的 `PLANT_MODEL_API_URL` 会被上一次在界面里存下的地址顶掉。
 
+mod protection;
+use protection::REVISION;
 use std::ffi::OsString;
+
+pub fn storage_warning() -> Option<String> {
+    REVISION.lock().ok().filter(|r| r.damaged).map(|_| protection::DAMAGED.to_owned())
+}
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+#[cfg(target_arch = "wasm32")]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use plant_ui::settings::{ReadFaceKind, Settings, TreeSourceKind};
 
 const DIR_NAME: &str = "config";
@@ -59,27 +67,56 @@ pub fn path() -> Result<PathBuf> {
 /// 界面找半天。
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn load() -> Result<Option<Settings>> {
-    let path = path()?;
-    if !path.is_file() {
-        return Ok(None);
+    let mut rev = REVISION.lock().map_err(|_| anyhow::anyhow!("设置读取状态异常"))?;
+    protection::load_file(&path()?, &mut rev)
+}
+
+// RON 老版直接保存 true/false，不是 Option 的 Some(true)。缺失不等于 false。
+fn decode_settings(text: &str) -> Result<Settings> {
+    #[derive(serde::Deserialize)]
+    struct Legacy {
+        #[serde(default, deserialize_with = "present")]
+        e3d_background: Option<bool>,
+        #[serde(default, deserialize_with = "present")]
+        viewport_background: Option<plant_ui::ViewportBackground>,
     }
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("读取设置失败：{}", path.display()))?;
-    let settings = ron::from_str::<Settings>(&text)
-        .with_context(|| format!("设置文件解析失败：{}", path.display()))?;
-    Ok(Some(settings))
+    fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<T>, D::Error> {
+        T::deserialize(d).map(Some)
+    }
+    let mut s: Settings = ron::from_str(text)?;
+    s.profiles.validate().map_err(anyhow::Error::msg)?;
+    if text.contains("e3d_background") {
+        let legacy: Legacy = ron::from_str(text)?;
+        if legacy.viewport_background.is_none() && let Some(old) = legacy.e3d_background {
+            s.viewport_background = plant_ui::ViewportBackground::legacy(old);
+        }
+    }
+    Ok(s)
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn save(settings: &Settings) -> Result<()> {
-    let path = path()?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("创建设置目录失败：{}", dir.display()))?;
+    let mut rev = REVISION.lock().map_err(|_| anyhow::anyhow!("设置写入状态异常"))?;
+    protection::save_file(&path()?, settings, &mut rev)
+}
+
+fn save_pre_engineering_copy(path: &Path, previous: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let copy = path.with_extension("pre-engineering.ron");
+    match std::fs::File::create_new(&copy) {
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(previous).and_then(|_| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(&copy);
+                return Err(err.into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && copy.is_file() => {}
+        Err(e) => return Err(e.into()),
     }
-    let text = ron::ser::to_string_pretty(settings, ron::ser::PrettyConfig::default())
-        .context("设置序列化失败")?;
-    std::fs::write(&path, text).with_context(|| format!("写入设置失败：{}", path.display()))
+    Ok(())
 }
 
 /// 解出这次启动实际要用的网格目录。
@@ -266,17 +303,57 @@ pub fn startup() -> Option<&'static Startup> {
     STARTUP.get()
 }
 
-/// 浏览器端的三维外观：站点 `config.json` 的 `look` 段打底、地址栏 `?look=…` 压一层，由 wasm 的 `start()`
-/// 算好交底；那一侧没有 `settings.ron`，`App::new` 拿它代替出厂位。原生端没人调它。
-static BROWSER_LOOK: std::sync::OnceLock<plant_ui::ViewportLook> = std::sync::OnceLock::new();
+// 保留来源层次，不把 URL 的临时值当成用户偏好保存。
+#[cfg(any(target_arch = "wasm32", test))]
+use plant_ui::ViewportLookOverrides as LookOverrides;
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub fn set_browser_look(look: plant_ui::ViewportLook) {
-    let _ = BROWSER_LOOK.set(look);
+#[cfg(target_arch = "wasm32")]
+static BROWSER_LOOK: std::sync::OnceLock<(LookOverrides, LookOverrides)> = std::sync::OnceLock::new();
+
+#[cfg(target_arch = "wasm32")]
+pub fn set_browser_look(site: LookOverrides, query: LookOverrides) {
+    let _ = BROWSER_LOOK.set((site, query));
 }
 
-pub fn browser_look() -> Option<plant_ui::ViewportLook> {
-    BROWSER_LOOK.get().copied()
+#[cfg(any(target_arch = "wasm32", test))]
+fn resolve_browser_look(
+    s: &mut Settings,
+    site: LookOverrides,
+    personal: LookOverrides,
+    query: LookOverrides,
+) {
+    let resolved = site.then(personal).then(query);
+    s.look = resolved.apply(plant_ui::ViewportLook::default());
+    // A URL is a one-page display override. Keep the personal profile stored.
+    if let Some(id)=s.profiles.active && let Some(p)=s.profiles.items.iter().find(|p|p.id==id)
+        && query.colour_scheme.is_none() {s.look.colour_scheme=p.base;}
+    s.viewport_background = resolved.background.unwrap_or_default();
+}
+
+/// 只记录用户确实改变的字段。统一采用工程默认时记录整套，但不接管远景 LOD。
+#[cfg(any(target_arch = "wasm32", test))]
+pub fn record_browser_look(
+    personal: &mut LookOverrides,
+    before: (plant_ui::ViewportLook, plant_ui::ViewportBackground),
+    saved: &Settings,
+    adopt: bool,
+) {
+    let (look, background) = before;
+    if adopt || look.colour_scheme != saved.look.colour_scheme {
+        personal.colour_scheme = Some(saved.look.colour_scheme);
+    }
+    if adopt || background != saved.viewport_background {
+        personal.background = Some(saved.viewport_background);
+    }
+    // 未采用整套方案时，其余渲染参数仍按原有的会话规则处理。
+    if adopt {
+        personal.mode = Some(saved.look.mode);
+        personal.preset = Some(saved.look.preset);
+        personal.hlr = Some(saved.look.hlr);
+        personal.ao = Some(saved.look.ao);
+        personal.gradient = Some(saved.look.gradient);
+        personal.aa = Some(saved.look.aa);
+    }
 }
 
 // Never put endpoint overrides, local paths or credentials into localStorage.
@@ -284,12 +361,16 @@ pub fn browser_look() -> Option<plant_ui::ViewportLook> {
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct BrowserPreferences {
     #[serde(default)]
+    profiles: plant_ui::colours::Profiles,
+    #[serde(default)]
     room_appearance: plant_ui::room_space::RoomAppearance,
     #[serde(default)]
     shortcuts: plant_ui::settings::shortcuts::Bindings,
     theme: plant_ui::settings::Theme,
-    #[serde(default)]
-    e3d_background: bool,
+    #[serde(default, skip_serializing)]
+    e3d_background: Option<bool>,
+    #[serde(default, skip_serializing_if = "LookOverrides::is_empty")]
+    look: LookOverrides,
     #[serde(default)]
     selection_appearance: plant_ui::settings::SelectionAppearance,
     density: plant_ui::style::tokens::Density,
@@ -310,10 +391,12 @@ fn default_tree_follow() -> bool { Settings::default().follow_selection }
 impl From<&Settings> for BrowserPreferences {
     fn from(s: &Settings) -> Self {
         Self {
+            profiles: s.profiles.clone(),
             shortcuts: s.shortcuts.clone(),
             room_appearance: s.room_appearance.restored(),
             theme: s.theme,
-            e3d_background: s.e3d_background,
+            e3d_background: None,
+            look: LookOverrides::default(),
             selection_appearance: s.selection_appearance,
             density: s.density,
             tree_full_names: s.tree_full_names,
@@ -327,21 +410,33 @@ impl From<&Settings> for BrowserPreferences {
 #[cfg(target_arch = "wasm32")]
 const APPEARANCE: &str = "plant-ui.appearance.v1";
 
+#[cfg(target_arch="wasm32")]
+pub fn query_scheme()->Option<plant_ui::ColourScheme>{
+    BROWSER_LOOK.get().and_then(|(_,q)|q.colour_scheme)
+}
+#[cfg(target_arch="wasm32")]
+pub fn site_scheme()->plant_ui::ColourScheme{
+    BROWSER_LOOK.get().and_then(|(s,_)|s.colour_scheme).unwrap_or(plant_ui::ColourScheme::Engineering)
+}
+
 #[cfg(target_arch = "wasm32")]
 fn browser_store() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn restore_browser_preferences(s: &mut Settings) {
+pub fn restore_browser_preferences(s: &mut Settings) -> LookOverrides {
+    let mut personal = LookOverrides::default();
     if let Some(store) = browser_store()
-        && let Ok(Some(text)) = store.get_item(APPEARANCE)
-        && let Ok(prefs) = serde_json::from_str::<BrowserPreferences>(&text)
+        && let Ok(raw) = store.get_item(APPEARANCE)
+        && let Ok(mut rev) = REVISION.lock()
+        && let Ok(Some(prefs)) = rev.restore(raw, protection::decode_web, protection::recover_web)
     {
+        personal = prefs.personal_look();
+        s.profiles = prefs.profiles;
         s.shortcuts = prefs.shortcuts;
         s.room_appearance = prefs.room_appearance.restored();
         s.theme = prefs.theme;
-        s.e3d_background = prefs.e3d_background;
         s.selection_appearance = prefs.selection_appearance;
         s.density = prefs.density;
         s.tree_full_names = prefs.tree_full_names;
@@ -349,14 +444,42 @@ pub fn restore_browser_preferences(s: &mut Settings) {
         s.follow_selection = prefs.follow_selection;
         s.tools = prefs.tools;
     }
+    let (site, query) = BROWSER_LOOK.get().copied().unwrap_or_default();
+    resolve_browser_look(s, site, personal, query);
+
+    personal
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl BrowserPreferences {
+    fn personal_look(&self) -> LookOverrides {
+        let mut look = self.look;
+        if look.background.is_none() {
+            look.background = self.e3d_background.map(plant_ui::ViewportBackground::legacy);
+        }
+        look
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn save_browser_preferences(s: &Settings) -> bool {
-    browser_store().is_some_and(|store| {
-        serde_json::to_string(&BrowserPreferences::from(s))
-            .is_ok_and(|value| store.set_item(APPEARANCE, &value).is_ok())
-    })
+pub fn save_browser_preferences(s: &Settings, personal: LookOverrides) -> Result<()> {
+    let mut rev = REVISION.lock().map_err(|_| anyhow::anyhow!("设置写入状态异常"))?;
+    let store = browser_store().context("浏览器存储不可用")?;
+    let current = store.get_item(APPEARANCE).map_err(|_| anyhow::anyhow!("浏览器禁止读取偏好"))?;
+    rev.check(current.as_deref())?;
+    let mut prefs = BrowserPreferences { look: personal, ..BrowserPreferences::from(s) };
+    if query_scheme().is_some() {
+        let old = current.as_deref().map(protection::decode_web).transpose()?;
+        prefs.look.colour_scheme = old.as_ref().and_then(|p| p.look.colour_scheme);
+        prefs.profiles = old.map(|p| p.profiles).unwrap_or_default();
+    }
+    let text = serde_json::to_string(&prefs)?;
+    protection::decode_web(&text)?;
+    rev.check(store.get_item(APPEARANCE).map_err(|_| anyhow::anyhow!("浏览器禁止读取偏好"))?.as_deref())?;
+    store.set_item(APPEARANCE, &text)
+        .map_err(|_| anyhow::anyhow!("浏览器存储空间不足或禁止保存，请检查后点击应用重试"))?;
+    rev.written(text);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -383,6 +506,66 @@ mod tests {
             resolve_mesh_dir("", None, asset_root),
             asset_root.join("meshes")
         );
+    }
+
+    #[test]
+    fn old_background_is_optional_and_new_background_wins() {
+        use plant_ui::ViewportBackground::*;
+        for (ron, expected) in [
+            ("()", EngineeringGrey),
+            ("(e3d_background: false)", Theme),
+            ("(e3d_background: true)", E3dGrey),
+            ("(viewport_background: engineering_grey, e3d_background: false)", EngineeringGrey),
+            ("(e3d_background: true, viewport_background: theme)", Theme),
+        ] {
+            let settings = decode_settings(ron).unwrap();
+            assert_eq!(settings.viewport_background, expected, "{ron}");
+            let text = ron::ser::to_string(&settings).unwrap();
+            assert!(!text.contains("e3d_background:"));
+            assert_eq!(decode_settings(&text).unwrap(), settings);
+        }
+        let text = ron::ser::to_string(&Settings::default()).unwrap()
+            .replace("viewport_background:engineering_grey", "e3d_background:false");
+        assert_eq!(decode_settings(&text).unwrap().viewport_background, Theme);
+    }
+
+    #[test]
+    fn browser_look_layers_do_not_save_site_or_query_as_personal_choices() {
+        use plant_ui::{ColourScheme, ViewportBackground};
+        let mut map = serde_json::to_value(BrowserPreferences::from(&Settings::default())).unwrap();
+        map["e3d_background"] = serde_json::json!(false);
+        let old: BrowserPreferences = serde_json::from_value(map.clone()).unwrap();
+        assert_eq!(old.personal_look().background, Some(ViewportBackground::Theme));
+        map["look"] = serde_json::json!({"colour_scheme":"by_type","background":"e3d_grey"});
+        let migrated: BrowserPreferences = serde_json::from_value(map).unwrap();
+        let mut personal = migrated.personal_look();
+        let site = serde_json::from_str(r#"{"colour_scheme":"e3d_factory","background":"theme","ao":false}"#).unwrap();
+        let query = LookOverrides::from_query("?look_colors=engineering&look_background=engineering_grey&look_ao=1");
+        let mut s = Settings::default();
+        resolve_browser_look(&mut s, site, personal, query);
+        assert_eq!(s.viewport_background, ViewportBackground::EngineeringGrey);
+        assert_eq!(s.look.colour_scheme, ColourScheme::Engineering);
+        assert!(s.look.ao);
+        record_browser_look(&mut personal, (s.look, s.viewport_background), &s, false);
+        assert_eq!(personal, migrated.personal_look());
+        resolve_browser_look(&mut s, site, personal, LookOverrides::default());
+        assert_eq!(s.viewport_background, ViewportBackground::E3dGrey);
+        assert_eq!(s.look.colour_scheme, ColourScheme::ByType);
+        assert!(!s.look.ao);
+        let before = (s.look, s.viewport_background);
+        s = Settings::default();
+        record_browser_look(&mut personal, before, &s, true);
+        assert_eq!(personal.mesh_lod, None);
+        let text = serde_json::to_string(&BrowserPreferences {
+            look: personal, ..BrowserPreferences::from(&s)
+        }).unwrap();
+        assert!(!text.contains("e3d_background"));
+        let saved: BrowserPreferences = serde_json::from_str(&text).unwrap();
+        resolve_browser_look(&mut s, site, saved.personal_look(), LookOverrides::default());
+        assert_eq!(s.look, plant_ui::ViewportLook::default());
+        assert_eq!(s.viewport_background, ViewportBackground::EngineeringGrey);
+        let unknown: LookOverrides = serde_json::from_str(r#"{"background":"other","colour_scheme":"old","hlr":false}"#).unwrap();
+        assert_eq!((unknown.background, unknown.colour_scheme, unknown.hlr), (None,None,Some(false)));
     }
 
     #[test]
@@ -465,6 +648,7 @@ mod tests {
     #[test]
     fn settings_survive_a_round_trip_through_ron() {
         let settings = Settings {
+            profiles: Default::default(),
             theme: plant_ui::settings::Theme::Dark,
             density: plant_ui::style::tokens::Density::Compact,
             model_api_url: "http://10.0.0.9:8021".into(),
@@ -477,7 +661,7 @@ mod tests {
             follow_selection: true,
             tree_full_names: true,
             generate_on_display: false,
-            e3d_background: true,
+            viewport_background: plant_ui::ViewportBackground::E3dGrey,
             selection_appearance: plant_ui::settings::SelectionAppearance {
                 style: plant_ui::settings::SelectionStyle::OutlineOnly,
                 weight: plant_ui::settings::OutlineWeight::Bold,
@@ -508,6 +692,12 @@ mod tests {
         assert!(text.contains("aa: fxaa"), "{text}");
         assert!(text.contains("viewport_stats: true"), "{text}");
         assert_eq!(ron::from_str::<Settings>(&text).unwrap(), settings);
+        let legacy = text.replace("mode: e3d", "mode: pbr");
+        assert_ne!(legacy, text);
+        let upgraded: Settings = ron::from_str(&legacy).unwrap();
+        assert_eq!(upgraded, settings, "迁移不得重置配色和其他偏好");
+        let saved = ron::ser::to_string(&upgraded).unwrap();
+        assert!(saved.contains("mode:e3d") && !saved.contains("mode:pbr"));
     }
 
     /// 环境变量在场且认得出 → 用它并说明被压过；认不出 → 出声、按设置；不在场 → 设置。
@@ -667,5 +857,30 @@ mod tests {
         assert_eq!(invalid.kind, TreeSourceKind::Db);
         assert!(!invalid.overridden);
         assert!(invalid.warning.is_some());
+    }
+}
+
+#[cfg(test)]
+mod palette_contract {
+    use super::*;
+    use plant_ui::{colours::*,ColourScheme,ViewportLookOverrides};
+    #[test]
+    fn personal_des_persists_with_nondefault_properties(){
+        let mut s=Settings::default();
+        s.look.colour_scheme=ColourScheme::E3dDesign;
+        let mut p=Profile::builtin(s.look.colour_scheme);
+        let mut r=p.rules()[8].clone();
+        r.colour="#0F1E2D".into();
+        r.translucency=33;
+        p.put(r);s.profiles.insert(p);
+        let t=ron::ser::to_string_pretty(&s,ron::ser::PrettyConfig::default()).unwrap();
+        assert_eq!(decode_settings(&t).unwrap(),s);
+        let mut pref=BrowserPreferences::from(&s);
+        pref.look.colour_scheme=Some(s.look.colour_scheme);
+        let mut restored:Settings=Default::default();
+        let pref:BrowserPreferences=serde_json::from_str(&serde_json::to_string(&pref).unwrap()).unwrap();
+        resolve_browser_look(&mut restored,Default::default(),pref.personal_look(),ViewportLookOverrides::from_query("look_colours=engineering"));
+        assert_eq!(restored.look.colour_scheme,ColourScheme::Engineering);
+        assert_eq!(pref.profiles,s.profiles);
     }
 }

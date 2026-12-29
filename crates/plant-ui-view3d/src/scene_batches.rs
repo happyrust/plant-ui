@@ -18,6 +18,7 @@ pub(super) struct SpatialBatches {
     replaced: HashSet<Entity>,
     selection: HashSet<RefU64>,
     look: Option<ViewportLook>,
+    colour_revision: u64,
     hover: Option<RefU64>,
     active: bool,
     last: Option<Mat4>,
@@ -282,6 +283,7 @@ pub(super) fn prepare(
         || cache.viewport != Some(viewport)
         || modified
         || cache.selection != view.selected
+        || cache.colour_revision != view.colours.revision
         || cache.look != Some(view.look)
         || cache.hover != view.hovered;
     if reset && cache.active {
@@ -317,6 +319,7 @@ pub(super) fn prepare(
     cache.viewport = Some(viewport);
     cache.selection.clone_from(&view.selected);
     cache.look = Some(view.look);
+    cache.colour_revision=view.colours.revision;
     cache.hover = view.hovered;
     let height = view.size.y as f32 / view.pixels_per_point.max(1.);
     let projection = ProjectionTest::new(view.clip_from_world, height);
@@ -331,7 +334,7 @@ pub(super) fn prepare(
     let mut groups = HashMap::new();
     let mut staged_bytes = 0usize;
     let mut frequencies = HashMap::<AssetId<Mesh>, usize>::new();
-    if batches && first && view.look.mode == LookMode::E3d {
+    if batches && first {
         for (_, _, _, _, mesh, ..) in &parts {
             *frequencies.entry(mesh.0.id()).or_default() += 1;
         }
@@ -532,7 +535,6 @@ mod tests {
         let mut view = blank_view();
         view.load_tracker.static_batch = true;
         view.load_tracker.interaction_cull = false;
-        view.look.mode = LookMode::E3d;
         view.interacting_until = Some(Instant::now() + Duration::from_secs(5));
         let mut meshes = Assets::<Mesh>::default();
         let mut parts = vec![];
@@ -542,8 +544,10 @@ mod tests {
                 app.world_mut()
                     .spawn((
                         ModelMesh {
+                            edges: true,
                             refno: id,
                             owner: id,
+                            engineering: crate::EngineeringRole::Inherit,
                             colour: [255; 4],
                             line: false,
                             room_shell: false,
@@ -682,8 +686,10 @@ mod tests {
                 app.world_mut()
                     .spawn((
                         ModelMesh {
+                            edges: true,
                             refno: id,
                             owner,
+                            engineering: crate::EngineeringRole::Inherit,
                             colour: [255; 4],
                             line: false,
                             room_shell: false,

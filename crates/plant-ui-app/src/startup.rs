@@ -575,7 +575,7 @@ mod tests {
             "look": { "mode": "pbr" },
         });
         let legacy = browser_runtime_config(&legacy.to_string()).unwrap();
-        assert_eq!(legacy.look.mode, Some(plant_ui::LookMode::Pbr));
+        assert_eq!(legacy.look.mode, Some(plant_ui::LookMode::E3d));
         assert_eq!(legacy.look.aa, None);
 
         let current = serde_json::json!({

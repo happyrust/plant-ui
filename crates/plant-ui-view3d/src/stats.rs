@@ -491,8 +491,10 @@ mod tests {
             .spawn((
                 Mesh3d(mesh),
                 ModelMesh {
+                    edges: true,
                     refno: RefU64(1),
                     owner: RefU64(1),
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [0; 4],
                     line: false,
                     room_shell: false,

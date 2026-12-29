@@ -82,6 +82,8 @@ def check_mesh_requests(folder, info, count):
 
 
 def checked(d, opts, info, *, stock=False):
+    if opts.get("look", "e3d") != "e3d":
+        raise ValueError("Only E3D captures are supported")
     if d.get("error") or d.get("errors"):
         raise RuntimeError(d.get("error") or d["errors"])
     if (
@@ -264,6 +266,8 @@ def checked(d, opts, info, *, stock=False):
 
 
 def measure(site, build, folder, options, timeout=185, *, stock=False):
+    if options.get("look", "e3d") != "e3d":
+        raise ValueError("Only E3D captures are supported")
     site = data_path(site)
     info = verify_snapshot(site, options["scene"])
     binary = deploy(build, site, options["backend"])
@@ -306,7 +310,7 @@ if __name__ == "__main__":
         par.add_argument(field, type=Path)
     par.add_argument("--backend", choices=["webgpu", "webgl2"], default="webgpu")
     par.add_argument("--scene", required=True)
-    par.add_argument("--look", choices=["e3d", "pbr"], default="e3d")
+    par.add_argument("--look", choices=["e3d"], default="e3d")
     par.add_argument("--warm", type=int, default=480)
     par.add_argument("--count", type=int, default=240)
     par.add_argument("--audit", type=int, choices=[0, 1], default=1)

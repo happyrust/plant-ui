@@ -1,23 +1,21 @@
 //! 「这一刻该用哪枚材质」的唯一出处（E3D 外观移植计划 §决策「实体着色」「选中」）。
 //!
-//! 两种外观是两种组件类型：PBR 外观 = `MeshMaterial3d<StandardMaterial>`（改动前的画面，逐像素不变），
-//! E3D 外观 = `MeshMaterial3d<SglLookMaterial>`；切外观是一次全场换组件，不是改 uniform。句柄按
-//! 外观 × 颜色 × 画法 × 状态缓存——同类构件成千上万，逐网格建材质既费显存也断批。
+//! 实体使用 SGL 着色，退化管段的辅助线使用无光照材质。
+//! 句柄按最终配色与显示状态缓存，供实例共享。
 //!
 //! 模型网格出生时**不带材质**：`load_models`、房间截断补出来的兄弟段都只挂 `ModelMesh`，材质由
 //! `apply_materials` 同帧按 `Added<ModelMesh>` 补上；虚拟孔洞的 `apply_hole_materials` 也从这里取。
-//! 一个出处，两种外观才不会各漏一处。
 //!
 //! 选中配色（填色 + 描边色）也在这儿定：[`SelectionPalette`]。选中 / 悬停**只换颜色**——明暗照算、透明度还是元素
-//! 自己的，「选了谁」由选中描边（`selection_outline`）交代（ADR-0032 修订 2026-11-18）。只有 PBR 外观的悬停在
-//! 换色之外再加一点自发光（[`PBR_HOVER_GLOW`]）：那里的常态是类型色，换成悬停色不一定看得出来。
+//! 自己的，选中轮廓由 selection_outline 绘制。
 //! 房间壳例外：它的类型色不透明，选中 / 悬停时压到 [`ROOM_SHELL_SELECTED_ALPHA`]（ADR-0032 修订 2026-11-19）。
 
 use std::collections::HashMap;
 
 use bevy::color::ColorToPacked;
 use bevy::prelude::*;
-use plant_ui::{ColourScheme, LookMode, ViewportLook};
+use plant_ui::settings::engineering_selection as engineering;
+use plant_ui::{ColourScheme, ViewportLook};
 
 use crate::e3d_look::colour_table::{
     E3D_ACTIVE_COLOUR, E3D_CE_COLOUR, E3D_DEFAULT_ELEMENT_COLOUR, E3D_HIGHLIGHT_COLOUR, rgb_bytes,
@@ -25,7 +23,7 @@ use crate::e3d_look::colour_table::{
 use crate::e3d_look::material::{EFFECT_ALL, SglLookMaterial};
 use crate::e3d_look::presets::preset_light;
 use crate::{
-    MaterialState, ModelMesh, SELECT_COLOR, XRAY_COLOR, fallback_line_material, model_material,
+    MaterialState, ModelMesh, SELECT_COLOR, XRAY_COLOR, fallback_line_material,
 };
 
 /// `XraySelected` 的 alpha 字节：比房间 X-Ray 的 64 实得多（穿透还看得见，但一眼能认出点中了谁），
@@ -38,22 +36,17 @@ const XRAY_SELECTED_ALPHA: u8 = 160;
 /// 也不会反而变实。比房间 X-Ray 的 64 实一点；「点中了谁」由选中色与选中描边交代，不靠不透明度。
 const ROOM_SHELL_SELECTED_ALPHA: u8 = 96;
 
-/// PBR 外观悬停实体的自发光，占悬停色（线性空间）的比例。只换颜色不够：设备的类型色与缺省悬停橙是同一个
-/// `#ffbe00`，换了画面不变；背光面本来就暗，乘出来的颜色也看不出换没换。自发光是加上去的，这两种情况都
-/// 亮得起来，又没亮到把明暗抹平。半透明件的自发光被着色器按透明度再压一遍，几乎不显——它们靠换色。
-const PBR_HOVER_GLOW: f32 = 0.3;
-
 /// plant3d-web 默认外观的选中色（`ViewerPanel.vue` 的 `WEB_SELECTION_COLOR` / `WEB_HOVER_COLOR` 与
 /// `outlineStyle.edgeColor`）：品红填色、橙色悬停、粉色描边。只在 [`SelectionPalette::Web`] 下用。
 const WEB_SELECTION_COLOUR: u32 = 0xff4fd8;
 const WEB_HOVER_COLOUR: u32 = 0xffaa44;
 const WEB_OUTLINE_COLOUR: u32 = 0xff9ae8;
 
-/// 选中配色：填色与描边色在这一处定，两种外观各取一列（ADR-0032 修订 2026-11-18）。
+/// 选中配色统一控制实体填色和描边色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) enum SelectionPalette {
-    /// 经典配色：E3D 外观主选中 CE 黄、其它选中白，PBR 外观选中橙红；
-    /// 悬停两种外观都是橙，描边都是橙红。
+    Engineering,
+    /// 经典配色：主选 CE 黄，其它选中白，悬停橙，描边橙红。
     #[default]
     Native,
     /// plant3d-web 的口径（`PLANT_UI_SELECTION_PALETTE=web`）：主选中与其它选中都是品红、悬停橙、描边粉。
@@ -84,6 +77,7 @@ impl SelectionPalette {
     /// E3D 外观：主选中（CE）的填色，PDMS `0xRRGGBB`。
     fn e3d_ce(self) -> u32 {
         match self {
+            Self::Engineering => engineering::PRIMARY,
             Self::Native => E3D_CE_COLOUR,
             Self::Web => WEB_SELECTION_COLOUR,
             Self::Blue | Self::OutlineOnly => 0x6eaaeb,
@@ -93,40 +87,35 @@ impl SelectionPalette {
     /// E3D 外观：其它选中的填色。
     fn e3d_highlight(self) -> u32 {
         match self {
+            Self::Engineering => engineering::SECONDARY,
             Self::Native => E3D_HIGHLIGHT_COLOUR,
             Self::Web => WEB_SELECTION_COLOUR,
             Self::Blue | Self::OutlineOnly => 0x4c7fcb,
         }
     }
 
-    /// 悬停预选的填色，两种外观同一个：缺省是 E3D 的 active 橙，plant3d-web 口径是它自己的悬停橙。
+    /// 悬停预选的填色，缺省是 E3D 的 active 橙，plant3d-web 口径是它自己的悬停橙。
     fn hover(self) -> u32 {
         match self {
+            Self::Engineering => engineering::HOVER,
             Self::Native => E3D_ACTIVE_COLOUR,
             Self::Web => WEB_HOVER_COLOUR,
             Self::Blue | Self::OutlineOnly => 0xff9029,
         }
     }
 
-    /// PBR 主选中的填色。蓝色方案为追加选择单独取色。
-    fn pbr_selected(self) -> Color {
-        match self {
-            Self::Native => SELECT_COLOR,
-            Self::Web => rgb_colour(WEB_SELECTION_COLOUR),
-            Self::Blue | Self::OutlineOnly => rgb_colour(self.e3d_ce()),
-        }
-    }
-
     /// 蓝色主线的浅色外沿。经典和 Web 方案只绘制主线。
     pub(crate) fn rim(self) -> Color {
         match self {
-            Self::Blue | Self::OutlineOnly => rgb_colour(0x7fbfff),
+            Self::Engineering => rgb_colour(engineering::RIM),
+            Self::Blue | Self::OutlineOnly => rgb_colour(engineering::BLUE_RIM),
             Self::Web | Self::Native => Color::NONE,
         }
     }
 
     pub(crate) fn outline(self) -> Color {
         match self {
+            Self::Engineering => rgb_colour(engineering::OUTLINE),
             Self::Native => SELECT_COLOR,
             Self::Web => rgb_colour(WEB_OUTLINE_COLOUR),
             Self::Blue | Self::OutlineOnly => rgb_colour(0x007fff),
@@ -137,28 +126,28 @@ impl SelectionPalette {
 /// 一枚挑好的模型材质。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModelMaterial {
-    Pbr(Handle<StandardMaterial>),
+    Line(Handle<StandardMaterial>),
     Sgl(Handle<SglLookMaterial>),
 }
 
 impl ModelMaterial {
     /// 挂到实体上：同类组件就地改句柄（没变就不碰，免得白触发变更检测与重提取），
-    /// 异类则摘掉另一种外观的组件再挂新的。
+    /// 辅助线和实体使用互斥的材质组件。
     pub(crate) fn attach(
         self,
         entity: Entity,
-        pbr: Option<Mut<'_, MeshMaterial3d<StandardMaterial>>>,
+        line: Option<Mut<'_, MeshMaterial3d<StandardMaterial>>>,
         sgl: Option<Mut<'_, MeshMaterial3d<SglLookMaterial>>>,
         commands: &mut Commands,
     ) {
         match self {
-            Self::Pbr(handle) => {
+            Self::Line(handle) => {
                 if sgl.is_some() {
                     commands
                         .entity(entity)
                         .remove::<MeshMaterial3d<SglLookMaterial>>();
                 }
-                match pbr {
+                match line {
                     Some(mut current) => {
                         if current.0 != handle {
                             current.0 = handle;
@@ -170,7 +159,7 @@ impl ModelMaterial {
                 }
             }
             Self::Sgl(handle) => {
-                if pbr.is_some() {
+                if line.is_some() {
                     commands
                         .entity(entity)
                         .remove::<MeshMaterial3d<StandardMaterial>>();
@@ -196,7 +185,7 @@ pub(crate) struct MaterialAssets<'a> {
     pub(crate) sgl: &'a mut Assets<SglLookMaterial>,
     /// 环境立方体贴图；`None` 走天地两段灰度兜底。
     pub(crate) env: Option<Handle<Image>>,
-    /// 房间 X-Ray 共用的那枚半透明 `StandardMaterial`：PBR 外观与无光照线的 X-Ray 态都用它。
+    /// 仅供辅助线穿透显示。
     pub(crate) xray: Handle<StandardMaterial>,
 }
 
@@ -204,8 +193,8 @@ pub(crate) struct MaterialAssets<'a> {
 /// E3D 出厂配色下所有类型都是 lightgrey，一色就该一枚，几千个构件才合得成一批。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct MaterialKey {
+    edges: bool,
     colour: [u8; 4],
-    line: bool,
     state: MaterialState,
 }
 
@@ -217,23 +206,13 @@ pub(crate) struct LookMaterials {
     look: Option<ViewportLook>,
     /// 选中配色可以随偏好修改。缓存键包含最终颜色与材质状态，切换时沿用缓存。
     palette: SelectionPalette,
+    states: [Option<u32>;3],
     standard: HashMap<MaterialKey, Handle<StandardMaterial>>,
     // 仅描边时可见颜色和基础材质一样，prepass 仍须区分是否选中。
     sgl: HashMap<(MaterialKey, bool), Handle<SglLookMaterial>>,
 }
 
 impl LookMaterials {
-    pub(crate) fn depth_ids(
-        &self,
-        ids: &mut std::collections::HashSet<bevy::asset::UntypedAssetId>,
-    ) {
-        ids.extend(
-            self.standard
-                .iter()
-                .filter(|(k, _)| !k.line && k.colour[3] == 255)
-                .map(|(_, handle)| handle.id().untyped()),
-        );
-    }
     pub(crate) fn enable_reuse(mut self, enabled: bool) -> Self {
         self.merge_equivalent = enabled;
         self
@@ -245,12 +224,12 @@ impl LookMaterials {
         let standard = self
             .standard
             .keys()
-            .map(|k| (k.colour, k.line, !k.line && k.state == MaterialState::Hover))
+            .map(|k| k.colour)
             .collect::<std::collections::HashSet<_>>();
         let sgl = self
             .sgl
             .keys()
-            .map(|(k, sel)| (k.colour, *sel, Self::sgl_state(k.state)))
+            .map(|(k, sel)| (k.colour, k.edges, *sel, Self::sgl_state(k.state)))
             .collect::<std::collections::HashSet<_>>();
         self.len() - standard.len() - sgl.len()
     }
@@ -275,11 +254,16 @@ impl LookMaterials {
         // 显式指定的 Web 对照色板优先。材质缓存按最终 RGBA 和状态寻址。
         if self.palette != SelectionPalette::Web {
             self.palette = match style {
+                SelectionStyle::Engineering => SelectionPalette::Engineering,
                 SelectionStyle::Blue => SelectionPalette::Blue,
                 SelectionStyle::OutlineOnly => SelectionPalette::OutlineOnly,
                 SelectionStyle::Classic => SelectionPalette::Native,
             };
         }
+    }
+
+    pub(crate) fn set_profile_states(&mut self,states:[Option<u32>;3]) {
+        self.states=if self.palette==SelectionPalette::Engineering {states}else{[None;3]};
     }
 
     pub(crate) fn palette(&self) -> SelectionPalette {
@@ -294,7 +278,9 @@ impl LookMaterials {
         state: MaterialState,
         assets: &mut MaterialAssets<'_>,
     ) -> ModelMaterial {
-        if self.look != Some(look) {
+        if self.sgl.len()+self.standard.len()>2048 || self.look.is_none_or(|old| {
+            old.preset != look.preset || old.colour_scheme != look.colour_scheme
+        }) {
             self.standard.clear();
             self.sgl.clear();
             self.look = Some(look);
@@ -310,91 +296,33 @@ impl LookMaterials {
         } else {
             state
         };
-        match look.mode {
-            // PBR 外观：常态按类型色（含半透明），主选中与其它选中按配色取色，
-            // 悬停预选是悬停橙加一点自发光。X-Ray 命中且选中时仍是那枚共享的 X-Ray 材质——PBR 外观不改
-            // X-Ray 的观感（只有 E3D 外观叠黄）。
-            LookMode::Pbr => {
-                let colour = match state {
-                    MaterialState::Base => bytes_colour(mesh.colour),
-                    // 选中只换颜色，透明度还是元素自己的（与 plant3d-web 同口径）：半透明的房间体被选中后
-                    // 不再变成一整块不透明色把里面挡死。
-                    MaterialState::Ce | MaterialState::Highlight => {
-                        let fill = match (self.palette, state) {
-                            (SelectionPalette::OutlineOnly, _) => bytes_colour(mesh.colour),
-                            (SelectionPalette::Blue, MaterialState::Highlight) => {
-                                rgb_colour(self.palette.e3d_highlight())
-                            }
-                            _ => self.palette.pbr_selected(),
-                        };
-                        fill.with_alpha(selected_alpha(mesh) as f32 / 255.0)
-                    }
-                    // 悬停预选的颜色同样不动透明度：鼠标掠过半透明的房间体时，里面的构件还得看得见。
-                    // 实体另加的那点自发光在 `standard` 里。
-                    MaterialState::Hover => rgb_colour(self.palette.hover())
-                        .with_alpha(selected_alpha(mesh) as f32 / 255.0),
-                    MaterialState::XRay | MaterialState::XraySelected => XRAY_COLOR,
-                };
-                ModelMaterial::Pbr(self.standard(colour, mesh.line, state, assets))
-            }
-            LookMode::E3d => {
-                let (rgb, alpha) = e3d_colour(look, self.palette, mesh, state);
-                if mesh.line {
-                    // 无效 TUBI 的 LineList 兜底线在 E3D 外观下仍是无光照 StandardMaterial（它是
-                    // handles / aids 一类的辅助画法，不是实体），只换成 E3D 的配色。
-                    let [r, g, b] = rgb_bytes(rgb);
-                    let colour = Color::srgba_u8(r, g, b, alpha);
-                    ModelMaterial::Pbr(self.standard(colour, true, state, assets))
-                } else {
-                    ModelMaterial::Sgl(self.sgl(
-                        look,
-                        rgb,
-                        alpha,
-                        state,
-                        outlined && alpha == 255,
-                        assets,
-                    ))
-                }
-            }
+        let (base_rgb, alpha) = e3d_colour(look, self.palette, mesh, state);
+        let rgb = match state {
+            MaterialState::Ce | MaterialState::XraySelected => self.states[0],
+            MaterialState::Highlight => self.states[1],
+            MaterialState::Hover => self.states[2],
+            _ => None,
+        }.unwrap_or(base_rgb);
+        if !mesh.line {
+            return ModelMaterial::Sgl(self.sgl(
+                look, rgb, alpha, state, outlined && alpha == 255, mesh.edges, assets,
+            ));
         }
-    }
-
-    /// `StandardMaterial` 那一半：PBR 外观的实体与两种外观下的无光照线。X-Ray 共用 `XRayMaterial`；
-    /// PBR 外观的悬停实体带自发光（[`hover_material`]），线不带——无光照材质不吃自发光。
-    fn standard(
-        &mut self,
-        colour: Color,
-        line: bool,
-        state: MaterialState,
-        assets: &mut MaterialAssets<'_>,
-    ) -> Handle<StandardMaterial> {
-        // PBR 外观不区分「X-Ray 命中且选中」：两态都落那枚共享的半透明蓝，画面与改动前一致。
+        // 无效管段必须使用 LineList，不能进入实体法线预处理。
         if matches!(state, MaterialState::XRay | MaterialState::XraySelected) {
-            return assets.xray.clone();
+            return ModelMaterial::Line(assets.xray.clone());
         }
+        let [r, g, b] = rgb_bytes(rgb);
         let key = MaterialKey {
-            colour: colour.to_srgba().to_u8_array(),
-            line,
-            state: if self.merge_equivalent && (line || state != MaterialState::Hover) {
-                MaterialState::Base
-            } else {
-                state
-            },
+            edges: false,
+            colour: [r, g, b, alpha],
+            state: if self.merge_equivalent { MaterialState::Base } else { state },
         };
-        self.standard
-            .entry(key)
-            .or_insert_with(|| {
-                assets.standard.add(if line {
-                    fallback_line_material(colour)
-                } else if state == MaterialState::Hover {
-                    hover_material(colour)
-                } else {
-                    model_material(colour)
-                })
-            })
-            .clone()
+        let handle = self.standard.entry(key).or_insert_with(|| {
+            assets.standard.add(fallback_line_material(Color::srgba_u8(r, g, b, alpha)))
+        });
+        ModelMaterial::Line(handle.clone())
     }
-
     /// `SglLookMaterial` 那一半：E3D 外观的实体。
     fn sgl(
         &mut self,
@@ -403,12 +331,13 @@ impl LookMaterials {
         alpha: u8,
         state: MaterialState,
         selected: bool,
+        edges: bool,
         assets: &mut MaterialAssets<'_>,
     ) -> Handle<SglLookMaterial> {
         let [r, g, b] = rgb_bytes(rgb);
         let key = MaterialKey {
+            edges,
             colour: [r, g, b, alpha],
-            line: false,
             state: if self.merge_equivalent {
                 Self::sgl_state(state)
             } else {
@@ -423,7 +352,7 @@ impl LookMaterials {
                     alpha as f32 / 255.0,
                     &preset_light(look.preset),
                     assets.env.clone(),
-                    EFFECT_ALL,
+                    if edges {EFFECT_ALL} else {crate::e3d_look::material::EFFECT_SHADOWS},
                 );
                 material.params.flags.w = u32::from(selected);
                 let material = match state {
@@ -444,8 +373,8 @@ impl LookMaterials {
 }
 
 /// E3D 外观下一个状态的颜色（PDMS `0xRRGGBB`）与 alpha 字节：X-Ray 用房间 X-Ray 的半透明蓝；
-/// 选中 / 悬停取 [`SelectionPalette`]（缺省 CE 黄、其它选中白、悬停橙，`E3D_GRAPHICS_COLOUR_DEFAULTS`）；
-/// 常态按配色方案——E3D 出厂一色 lightgrey，按类型沿用类型色。
+/// 选中 / 悬停取 [`SelectionPalette`]（工程紫主选、蓝色次选、橙色悬停；经典方案保留黄、白、橙）；
+/// 常态按工程角色、原厂单灰或旧类型配色。
 ///
 /// 半透明跟着元素自己，**选中 / 悬停也一样**：半透明是显示属性，选中只换颜色（plant3d-web 的选中覆盖色
 /// 也只换 RGB）。2026-10-29 曾把选中态一律归一成不透明，为的是半透明件「选了像没选」；代价是房间体
@@ -459,12 +388,13 @@ fn e3d_colour(
 ) -> (u32, u8) {
     let [r, g, b, a] = mesh.colour;
     let selected = selected_alpha(mesh);
+    let base = || match look.colour_scheme {
+        ColourScheme::Engineering => mesh.engineering.rgb(pack_rgb(r, g, b)),
+        ColourScheme::E3dFactory => E3D_DEFAULT_ELEMENT_COLOUR,
+        ColourScheme::ByType | ColourScheme::E3dDesign => pack_rgb(r, g, b),
+    };
     if state.outlined() && palette == SelectionPalette::OutlineOnly && mesh.room_shell {
-        let base = match look.colour_scheme {
-            ColourScheme::E3dFactory => E3D_DEFAULT_ELEMENT_COLOUR,
-            ColourScheme::ByType => pack_rgb(r, g, b),
-        };
-        return (base, selected);
+        return (base(), selected);
     }
     match state {
         MaterialState::XRay => {
@@ -480,10 +410,7 @@ fn e3d_colour(
         // X-Ray 时的选中同一档。
         MaterialState::XraySelected if mesh.room_shell => (palette.e3d_ce(), selected),
         MaterialState::XraySelected => (palette.e3d_ce(), XRAY_SELECTED_ALPHA),
-        MaterialState::Base => match look.colour_scheme {
-            ColourScheme::E3dFactory => (E3D_DEFAULT_ELEMENT_COLOUR, a),
-            ColourScheme::ByType => (pack_rgb(r, g, b), a),
-        },
+        MaterialState::Base => (base(), a),
     }
 }
 
@@ -498,20 +425,8 @@ fn selected_alpha(mesh: &ModelMesh) -> u8 {
     }
 }
 
-/// PBR 外观悬停实体的材质：悬停色打底、照常打光，再加 [`PBR_HOVER_GLOW`] 的自发光。
-fn hover_material(colour: Color) -> StandardMaterial {
-    StandardMaterial {
-        emissive: colour.to_linear() * PBR_HOVER_GLOW,
-        ..model_material(colour)
-    }
-}
-
 fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) << 16 | (g as u32) << 8 | b as u32
-}
-
-fn bytes_colour([r, g, b, a]: [u8; 4]) -> Color {
-    Color::srgba_u8(r, g, b, a)
 }
 
 fn rgb_colour(rgb: u32) -> Color {
@@ -562,7 +477,7 @@ mod tests {
         }
 
         fn standard_material(&self, material: &ModelMaterial) -> &StandardMaterial {
-            let ModelMaterial::Pbr(handle) = material else {
+            let ModelMaterial::Line(handle) = material else {
                 panic!("期望 StandardMaterial，拿到 {material:?}");
             };
             self.standard.get(handle).unwrap()
@@ -594,21 +509,16 @@ mod tests {
 
     fn mesh(generic: &str, line: bool) -> ModelMesh {
         ModelMesh {
+            edges: true,
             refno: aios_core::RefU64(1),
             owner: aios_core::RefU64(1),
+            engineering: crate::model_colours(generic).1,
             colour: type_color(generic).to_srgba().to_u8_array(),
             line,
             room_shell: is_room_shell(generic),
         }
     }
 
-    fn pbr_look() -> ViewportLook {
-        let mut look = ViewportLook::default();
-        look.mode = LookMode::Pbr;
-        look
-    }
-
-    /// PBR 外观：类型色常态、橙红选中（CE 与其它选中不分，透明度跟元素自己）、X-Ray 共用那枚；同键同句柄。
     #[test]
     fn outline_only_marks_visible_opaque_faces_without_changing_their_colour() {
         let mut bench = Bench::new();
@@ -643,20 +553,16 @@ mod tests {
         let mut bench = Bench::new();
         let mut part = mesh("PIPE", false);
         part.colour = [63, 105, 157, 128];
-        for look in [pbr_look(), ViewportLook::default()] {
+        for look in [ViewportLook::default(), ViewportLook::for_preset(LookPreset::SglMachine)] {
             let base = bench.resolve(look, &part, MaterialState::Base);
             bench.table.set_selection_style(SelectionStyle::Blue);
             let main = bench.resolve(look, &part, MaterialState::Ce);
             let other = bench.resolve(look, &part, MaterialState::Highlight);
             assert_ne!(base, main);
             assert_ne!(main, other);
-            if look.mode == LookMode::Pbr {
-                assert_eq!(bench.standard_colour(&main), [110, 170, 235, 128]);
-                assert_eq!(bench.standard_colour(&other), [76, 127, 203, 128]);
-            } else {
-                assert_eq!(bench.sgl_colour(&main).0, [110, 170, 235]);
-                assert!((bench.sgl_colour(&main).1 - 128. / 255.).abs() < 0.001);
-            }
+            assert_eq!(bench.sgl_colour(&main).0, [110, 170, 235]);
+            assert_eq!(bench.sgl_colour(&other).0, [76, 127, 203]);
+            assert!((bench.sgl_colour(&main).1 - 128. / 255.).abs() < 0.001);
             bench.table.set_selection_style(SelectionStyle::OutlineOnly);
             assert_eq!(base, bench.resolve(look, &part, MaterialState::Ce));
             assert_eq!(base, bench.resolve(look, &part, MaterialState::Highlight));
@@ -667,10 +573,7 @@ mod tests {
             );
             let room = mesh("PANE", false);
             let selected_room = bench.resolve(look, &room, MaterialState::Ce);
-            match look.mode {
-                LookMode::Pbr => assert!(bench.standard_colour(&selected_room)[3] <= 96),
-                LookMode::E3d => assert!(bench.sgl_colour(&selected_room).1 <= 96. / 255. + 0.001),
-            }
+            assert!(bench.sgl_colour(&selected_room).1 <= 96. / 255. + 0.001);
             bench.table.set_selection_style(SelectionStyle::Classic);
             assert_eq!(bench.table.palette(), SelectionPalette::Native);
         }
@@ -680,110 +583,23 @@ mod tests {
     }
 
     #[test]
-    fn pbr_look_keeps_todays_colours_and_shares_handles() {
+    fn solid_states_never_allocate_line_materials() {
         let mut bench = Bench::new();
+        let look = ViewportLook::default();
         let pipe = mesh("PIPE", false);
-        let base = bench.resolve(pbr_look(), &pipe, MaterialState::Base);
-        assert_eq!(
-            bench.standard_colour(&base),
-            type_color("PIPE").to_srgba().to_u8_array()
-        );
-        assert_eq!(
-            bench.resolve(pbr_look(), &pipe, MaterialState::Base),
-            base,
-            "同一键不新建"
-        );
-        let ce = bench.resolve(pbr_look(), &pipe, MaterialState::Ce);
-        let highlight = bench.resolve(pbr_look(), &pipe, MaterialState::Highlight);
-        assert_eq!(
-            bench.standard_colour(&ce),
-            SELECT_COLOR.to_srgba().to_u8_array()
-        );
-        assert_eq!(
-            bench.standard_colour(&highlight),
-            SELECT_COLOR.to_srgba().to_u8_array()
-        );
-        assert_eq!(
-            bench.resolve(pbr_look(), &pipe, MaterialState::XRay),
-            ModelMaterial::Pbr(bench.xray.clone())
-        );
-        // PBR 外观不区分「X-Ray 命中且选中」：两态同落那枚共享的半透明蓝，画面与改动前一致。
-        assert_eq!(
-            bench.resolve(pbr_look(), &pipe, MaterialState::XraySelected),
-            ModelMaterial::Pbr(bench.xray.clone())
-        );
-        let material = bench.standard.get(match &base {
-            ModelMaterial::Pbr(handle) => handle,
-            _ => unreachable!(),
-        });
-        let material = material.unwrap();
-        assert!(!material.unlit);
-        assert_eq!(material.cull_mode, None);
-        assert!(material.double_sided);
-
-        // 半透明元素（类型色 alpha 200）选中：只换颜色，alpha 还是元素自己的，材质仍是 Blend。
-        let ce_type = mesh("CE", false);
-        let selected = bench.resolve(pbr_look(), &ce_type, MaterialState::Ce);
-        let [r, g, b, _] = SELECT_COLOR.to_srgba().to_u8_array();
-        assert_eq!(bench.standard_colour(&selected), [r, g, b, 200]);
-        let ModelMaterial::Pbr(handle) = &selected else {
-            unreachable!()
-        };
-        assert_eq!(
-            bench.standard.get(handle).unwrap().alpha_mode,
-            AlphaMode::Blend
-        );
-    }
-
-    /// PBR 外观的悬停预选：悬停橙打底、照常打光、透明度跟元素自己，实体再加一点自发光；常态与选中不发光。
-    #[test]
-    fn pbr_look_hover_is_the_hover_colour_with_a_glow() {
-        let mut bench = Bench::new();
-        let pipe = mesh("PIPE", false);
-        let base = bench.resolve(pbr_look(), &pipe, MaterialState::Base);
-        let hover = bench.resolve(pbr_look(), &pipe, MaterialState::Hover);
-        assert_eq!(bench.standard_colour(&hover), [255, 190, 0, 255]);
-        assert_ne!(hover, base, "悬停不是类型色");
-        let material = bench.standard_material(&hover);
-        assert!(!material.unlit, "悬停件照常打光");
-        assert_eq!(
-            material.emissive,
-            Color::srgb_u8(255, 190, 0).to_linear() * PBR_HOVER_GLOW
-        );
+        let initial = bench.standard.len();
         for state in [
-            MaterialState::Base,
-            MaterialState::Ce,
-            MaterialState::Highlight,
+            MaterialState::Base, MaterialState::Hover, MaterialState::Ce,
+            MaterialState::Highlight, MaterialState::XRay, MaterialState::XraySelected,
         ] {
-            let material = bench.resolve(pbr_look(), &pipe, state);
-            assert_eq!(
-                bench.standard_material(&material).emissive,
-                LinearRgba::BLACK,
-                "{state:?} 不发光"
-            );
+            let value = bench.resolve(look, &pipe, state);
+            assert!(matches!(value, ModelMaterial::Sgl(_)));
+            assert_eq!(value, bench.resolve(look, &pipe, state));
         }
-
-        // 类型色碰巧就是悬停橙的件（今天的设备）：颜色换了等于没换，认得出悬停靠的是那点自发光。
-        let orange = ModelMesh {
-            colour: [255, 190, 0, 255],
-            ..mesh("EQUI", false)
-        };
-        let base = bench.resolve(pbr_look(), &orange, MaterialState::Base);
-        let hover = bench.resolve(pbr_look(), &orange, MaterialState::Hover);
-        assert_eq!(bench.standard_colour(&hover), bench.standard_colour(&base));
-        assert_ne!(hover, base, "同色也不是同一枚材质");
-        let glow = bench.standard_material(&hover).emissive;
-        assert_ne!(glow, LinearRgba::BLACK);
-
-        // 半透明元素（类型色 alpha 200）：透明度不变，材质仍是 Blend。
-        let hover = bench.resolve(pbr_look(), &mesh("CE", false), MaterialState::Hover);
-        assert_eq!(bench.standard_colour(&hover), [255, 190, 0, 200]);
-        let material = bench.standard_material(&hover);
-        assert_eq!(material.alpha_mode, AlphaMode::Blend);
+        assert_eq!(bench.standard.len(), initial);
     }
-
     /// 选中配色：缺省是本项目口径；`PLANT_UI_SELECTION_PALETTE=web` 换成 plant3d-web 的品红 / 橙 / 粉，
-    /// 别的值都当没写。两种外观的填色与描边色一起换。
+    /// 别的值都当没写。填色与描边色一起换。
     #[test]
     fn the_selection_palette_switches_fill_and_outline_together() {
         assert_eq!(SelectionPalette::parse(None), SelectionPalette::Native);
@@ -818,17 +634,9 @@ mod tests {
                 ([0xff, 0x4f, 0xd8], 1.0),
                 "{state:?}"
             );
-            let material = bench.resolve(pbr_look(), &pipe, state);
-            assert_eq!(
-                bench.standard_colour(&material),
-                [0xff, 0x4f, 0xd8, 0xff],
-                "{state:?}"
-            );
         }
         let hover = bench.resolve(look, &pipe, MaterialState::Hover);
         assert_eq!(bench.sgl_colour(&hover), ([0xff, 0xaa, 0x44], 1.0));
-        let hover = bench.resolve(pbr_look(), &pipe, MaterialState::Hover);
-        assert_eq!(bench.standard_colour(&hover), [0xff, 0xaa, 0x44, 0xff]);
         // X-Ray 叠选中跟着主选中色走。
         let xray_selected = bench.resolve(look, &pipe, MaterialState::XraySelected);
         assert_eq!(bench.sgl_colour(&xray_selected).0, [0xff, 0x4f, 0xd8]);
@@ -837,10 +645,66 @@ mod tests {
     /// E3D 外观：实体是 `SglLookMaterial`，出厂配色一色 lightgrey（不同类型共用一枚）、CE 黄、其它选中白；
     /// 半透明跟着元素自己（选中 / 悬停也一样），选中 / 悬停是染色、X-Ray 是直出；按类型配色才回到类型色。
     #[test]
+    fn engineering_hover_selection_and_xray_leave_non_selected_colours_intact() {
+        use plant_ui::settings::SelectionStyle;
+        let mut bench = Bench::new();
+        bench.table.set_selection_style(SelectionStyle::Engineering);
+        let look = ViewportLook::default();
+        for (noun, base) in [("PCLA", [188, 141, 125]), ("CTSTRA", [0, 188, 0]), ("TUBI", [189; 3])] {
+            let part = mesh(noun, false);
+            let original = bench.resolve(look, &part, MaterialState::Base);
+            for (state, expected) in [
+                (MaterialState::Base, base),
+                (MaterialState::Hover, [255, 144, 41]),
+                (MaterialState::Ce, [255, 80, 255]),
+                (MaterialState::Highlight, [76, 127, 203]),
+                (MaterialState::XraySelected, [255, 80, 255]),
+            ] {
+                let handle = bench.resolve(look, &part, state);
+                let (rgb, alpha) = bench.sgl_colour(&handle);
+                assert_eq!(rgb, expected, "{noun} {state:?}");
+                let byte = if state == MaterialState::XraySelected { 160 } else { 255 };
+                assert!((alpha * 255.0 - byte as f32).abs() < 0.001);
+            }
+            assert_eq!(bench.sgl_colour(&original).0, base);
+            assert_eq!(bench.resolve(look, &part, MaterialState::Base), original);
+        }
+        let mut look2 = look;
+        let part = mesh("PCLA", false);
+        let before = bench.resolve(look, &part, MaterialState::Base);
+        look2.gradient = false;
+        assert_eq!(bench.resolve(look2, &part, MaterialState::Base), before);
+    }
+
+    #[test]
+    fn engineering_pipes_are_silver_and_clamps_share_support_colour() {
+        let look = ViewportLook::default();
+        let base = |generic: &str| {
+            e3d_colour(look, SelectionPalette::Native, &mesh(generic, false), MaterialState::Base)
+        };
+        for noun in "PIPE BRAN TUBI FTUB ELBO BEND TEE TEES CROS REDU CAP COUP OLET WELD PCOM VALV FLAN GASK".split_whitespace() {
+            assert_eq!(base(noun), (0xbdbdbd, 255), "{noun}");
+        }
+        for noun in ["CTRAY", "TRAY", " ctstra "] {
+            assert_eq!(base(noun), (0x00bc00, 255));
+        }
+        for noun in [" pCla ", "SUPPO", "SUPP", "GENSEC", "SCTN"] {
+            assert_eq!(base(noun), (0xbc8d7d, 255));
+        }
+        assert_eq!(base(" inst "), (0xe6b942, 255));
+        for noun in ["STRT", "ATTA", "INSTR", "UNKNOWN", "PANE", "CE", "HROD"] {
+            let [r, g, b, a] = mesh(noun, false).colour;
+            assert_eq!(base(noun), (pack_rgb(r, g, b), a));
+        }
+        let mut pipe = mesh(" flan ", false);
+        pipe.colour[3] = 97;
+        assert_eq!(e3d_colour(look, SelectionPalette::Native, &pipe, MaterialState::Base), (0xbdbdbd, 97));
+    }
+
+    #[test]
     fn e3d_look_paints_lightgrey_ce_yellow_highlight_white() {
         let mut bench = Bench::new();
-        let look = ViewportLook::default();
-        assert_eq!(look.mode, LookMode::E3d);
+        let look = ViewportLook::for_preset(LookPreset::E3d31Factory);
         assert_eq!(look.colour_scheme, ColourScheme::E3dFactory);
         let pipe = mesh("PIPE", false);
         let equi = mesh("EQUI", false);
@@ -925,7 +789,7 @@ mod tests {
     }
 
     /// 房间壳（PANE / ROOM）的类型色不透明：常态照旧，选中 / 悬停（E3D 外观连 X-Ray 叠选中）压到
-    /// `ROOM_SHELL_SELECTED_ALPHA`、PBR 外观落进 Blend；本来就比这一档更透的房间体（演示厂的 alpha 64）
+    /// ROOM_SHELL_SELECTED_ALPHA。原来更透明的房间体（alpha 64）
     /// 选中后不变实。别的构件不受影响，见 `e3d_look_paints_lightgrey_ce_yellow_highlight_white`。
     #[test]
     fn room_shells_turn_see_through_when_selected_or_hovered() {
@@ -951,24 +815,6 @@ mod tests {
                     "{generic} {state:?}"
                 );
             }
-            let base = bench.resolve(pbr_look(), &shell, MaterialState::Base);
-            assert_eq!(bench.standard_material(&base).alpha_mode, AlphaMode::Opaque);
-            for state in [
-                MaterialState::Ce,
-                MaterialState::Highlight,
-                MaterialState::Hover,
-            ] {
-                let material = bench.resolve(pbr_look(), &shell, state);
-                assert_eq!(
-                    bench.standard_colour(&material)[3],
-                    ROOM_SHELL_SELECTED_ALPHA,
-                    "{generic} {state:?}"
-                );
-                assert_eq!(
-                    bench.standard_material(&material).alpha_mode,
-                    AlphaMode::Blend
-                );
-            }
         }
 
         assert!(!mesh("PIPE", false).room_shell && !mesh("CE", false).room_shell);
@@ -982,35 +828,33 @@ mod tests {
         assert!((opacity - 64.0 / 255.0).abs() < 1e-6, "更透的不变实");
     }
 
-    /// 无效 TUBI 的兜底线两种外观下都是无光照 StandardMaterial，只换配色。
+    /// 无效管段使用无光照线材质，按当前 E3D 色板填色。
     #[test]
-    fn lines_stay_unlit_standard_materials_in_both_looks() {
+    fn lines_stay_unlit_in_base_hover_selection_and_xray() {
         let mut bench = Bench::new();
         let line = mesh("TUBI", true);
-        let pbr = bench.resolve(pbr_look(), &line, MaterialState::Base);
-        assert_eq!(
-            bench.standard_colour(&pbr),
-            type_color("TUBI").to_srgba().to_u8_array()
-        );
+        let by_type = ViewportLook { colour_scheme: ColourScheme::ByType, ..default() };
+        let typed = bench.resolve(by_type, &line, MaterialState::Base);
+        assert_eq!(bench.standard_colour(&typed), type_color("TUBI").to_srgba().to_u8_array());
         let e3d = bench.resolve(ViewportLook::default(), &line, MaterialState::Base);
         assert_eq!(bench.standard_colour(&e3d), [189, 189, 189, 255]);
         let ce = bench.resolve(ViewportLook::default(), &line, MaterialState::Ce);
         assert_eq!(bench.standard_colour(&ce), [255, 255, 0, 255]);
-        let hover = bench.resolve(pbr_look(), &line, MaterialState::Hover);
+        let hover = bench.resolve(ViewportLook::default(), &line, MaterialState::Hover);
         assert_eq!(bench.standard_colour(&hover), [255, 190, 0, 255]);
-        for material in [&pbr, &e3d, &ce, &hover] {
-            let ModelMaterial::Pbr(handle) = material else {
+        for material in [&typed, &e3d, &ce, &hover] {
+            let ModelMaterial::Line(handle) = material else {
                 unreachable!()
             };
             assert!(bench.standard.get(handle).unwrap().unlit);
         }
         assert_eq!(
             bench.resolve(ViewportLook::default(), &line, MaterialState::XRay),
-            ModelMaterial::Pbr(bench.xray.clone())
+            ModelMaterial::Line(bench.xray.clone())
         );
         assert_eq!(
             bench.resolve(ViewportLook::default(), &line, MaterialState::XraySelected),
-            ModelMaterial::Pbr(bench.xray.clone())
+            ModelMaterial::Line(bench.xray.clone())
         );
     }
 
