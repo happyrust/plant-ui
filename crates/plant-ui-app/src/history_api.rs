@@ -33,6 +33,7 @@ pub struct Client {
 }
 #[derive(Debug, Clone)]
 pub struct Target {
+    pub anchors: Arc<BTreeMap<u32, u32>>,
     pub root: Id,
     pub db: u32,
     pub scope: Scope,
@@ -40,9 +41,23 @@ pub struct Target {
 impl From<&Timeline> for Target {
     fn from(t: &Timeline) -> Self {
         Self {
+            anchors: Arc::new(t.saves.iter().filter_map(|r|
+                r.archive_sesno.map(|at| (r.sesno, at))).collect()),
             root: t.root,
             db: t.db,
             scope: t.scope,
+        }
+    }
+}
+impl Target {
+    fn anchor(&self, at: u32) -> Option<u32> {
+        self.anchors.get(&at).copied()
+    }
+    fn append_anchors(&self, path: &mut String, params: &[(&str, u32)]) {
+        for (name, session) in params {
+            if let Some(at) = self.anchor(*session) {
+                path.push_str(&format!("&{name}={at}"));
+            }
         }
     }
 }
@@ -82,7 +97,7 @@ pub enum Query {
     Frame(Load),
     Summary(Target, u32, u32),
     Properties(Id, Pin),
-    Diff(Id, Pin, u32),
+    Diff(Id, Pin, u32, Option<u32>),
     Time(Target, String),
     Tree(Arc<Manifest>, Option<Id>),
 }
@@ -150,6 +165,7 @@ struct TreePage {
     refno: Id,
     sesno: u32,
     previous: Option<u32>,
+    archive_previous: Option<u32>,
     revision: String,
     nodes: Vec<Node>,
     changes: Vec<Change>,
@@ -426,9 +442,10 @@ impl Client {
                 .and_then(|v| v.as_str())
                 .unwrap_or("读取历史数据失败");
             match code {
-                "SOURCE_CHANGED" if self.archive.as_ref().is_some_and(|pin|pin.on_demand) => bail!("工程源已变化，请刷新历史目录后重新打开"),
-                "SOURCE_CHANGED" if self.archive.is_some() => bail!("归档已更新，请切换归档并刷新目录后重试"),
+                "SOURCE_CHANGED" if self.archive.as_ref().is_some_and(|pin|pin.on_demand) => bail!("工程源已变化，请刷新历史目录后重新打开（SOURCE_CHANGED）"),
+                "SOURCE_CHANGED" if self.archive.is_some() => bail!("归档已更新，请切换归档并刷新目录后重试（SOURCE_CHANGED）"),
                 "SOURCE_CHANGED" => bail!("项目历史已更新，请重新查询（SOURCE_CHANGED）"),
+                "HISTORY_RESOURCE_EXHAUSTED" => bail!("历史服务资源不足，请稍后手动重试（HISTORY_RESOURCE_EXHAUSTED）"),
                 "HISTORY_INCOMPLETE" => bail!("历史数据不完整，{message}"),
                 "HISTORY_BUSY" if attempt < 3 => {
                     let secs = raw
@@ -614,6 +631,10 @@ impl Client {
                         attribute_only: true,
                         ..Default::default()
                     });
+                    if let (Some(a),Some(b)) = (save.archive_sesno,row.archive_sesno) {
+                        ensure!(a == b, "属性与模型版本来自不同归档主链帧");
+                    }
+                    save.archive_sesno = save.archive_sesno.or(row.archive_sesno);
                     save.delta = row.delta;
                     save.user = row.user;
                     save.comment = row.comment;
@@ -637,9 +658,10 @@ impl Client {
     async fn manifest(&self, load: &Load) -> Result<Arc<Manifest>> {
         let Target { root, db, .. } = load.target;
         let at = load.sesno;
+        let anchor = load.target.anchor(at);
         if let Some(m) = &load.prepared {
             ensure!(
-                m.pin.sesno == at && m.pin.dbnum == db && m.root == root,
+                m.pin.sesno == at && m.pin.dbnum == db && m.root == root && m.pin.archive_sesno == anchor,
                 "失效的历史清单"
             );
             return Ok(m.clone());
@@ -664,7 +686,9 @@ impl Client {
                 load.target.scope.as_str(),
                 units.len()
             );
+            load.target.append_anchors(&mut url, &[("archive_sesno", at)]);
             if let Some(v) = base {
+                load.target.append_anchors(&mut url, &[("archive_base_sesno", v)]);
                 url.push_str(&format!("&base_sesno={v}"))
             }
             if let Some(r) = &revision {
@@ -685,6 +709,8 @@ impl Client {
                 "历史单元清单不完整或来源已改变"
             );
             check_sources(&page.sources)?;
+            ensure!(page.sources.values().all(|pin| pin.archive_sesno.is_none_or(|n| n == anchor.unwrap_or(at))),
+                "历史清单外库主链锚点不一致");
             let identity = (
                 page.total,
                 page.scope.clone(),
@@ -719,6 +745,7 @@ impl Client {
             return Ok(Arc::new(Manifest {
                 root,
                 pin: Pin {
+                    archive_sesno: anchor,
                     dbnum: db,
                     sesno: at,
                     revision: page.revision,
@@ -756,9 +783,13 @@ impl Client {
             if let Some(id) = parent {
                 url.push_str(&format!("&parent_refno={}", id.wire()))
             }
+            url.push_str(&Self::archive_anchor(&m.pin));
             let page: TreePage = self.get(&url).await?;
             scope_matches(page.scope.as_deref(), scope)?;
             let (total, count) = verify_page(&page, m, parent, offset)?;
+            ensure!(page.sources.values().all(|v| v.archive_sesno.is_none_or(|n| n == m.pin.archive_sesno.unwrap_or(m.pin.sesno)))
+                && page.previous_sources.values().all(|v| v.archive_sesno.is_none_or(|n| Some(n) == page.archive_previous.or(page.previous))),
+                "历史树外库主链锚点不一致");
             ensure!(
                 *expected.get_or_insert((total, count, page.scope.clone()))
                     == (total, count, page.scope.clone()),
@@ -830,6 +861,9 @@ impl Client {
         }
         Ok(tree)
     }
+    fn archive_anchor(pin: &Pin) -> String {
+        pin.archive_sesno.map(|at| format!("&archive_sesno={at}")).unwrap_or_default()
+    }
     async fn geometry(
         &self,
         pin: &Pin,
@@ -837,11 +871,12 @@ impl Client {
         previous: Option<&Arc<Unit>>,
     ) -> Result<(Arc<Unit>, bool)> {
         let path = format!(
-            "model/history/geometry?dbnum={}&unit_refno={}&sesno={}&manifest_revision={}",
+            "model/history/geometry?dbnum={}&unit_refno={}&sesno={}&manifest_revision={}{}",
             pin.dbnum,
             id.wire(),
             pin.sesno,
-            urlencode(&pin.revision)
+            urlencode(&pin.revision),
+            Self::archive_anchor(pin)
         );
         let r = self
             .response(&path, previous.map(|p| p.key.as_str()))
@@ -1027,7 +1062,10 @@ impl Client {
             Query::Frame(load) => return self.frame(load).await,
             Query::Summary(t, a, b) => {
                 ensure!(a < b, "请选择两个不同的会话");
-                let r:Summary=self.get(&format!("node/diff-summary?dbnum={}&refno={}&scope={}&a={a}&b={b}&include_attributes=true",t.db,t.root.wire(),t.scope.as_str())).await?;
+                let mut path = format!("node/diff-summary?dbnum={}&refno={}&scope={}&a={a}&b={b}&include_attributes=true",
+                    t.db, t.root.wire(), t.scope.as_str());
+                t.append_anchors(&mut path, &[("archive_a",a),("archive_b",b)]);
+                let r: Summary = self.get(&path).await?;
                 ensure!(
                     r.dbnum == t.db
                         && r.refno == t.root
@@ -1036,9 +1074,13 @@ impl Client {
                         && r.scope == t.scope.as_str(),
                     "差异摘要与所选版本不匹配"
                 );
+                let candidates = r.changed_units();
+                ensure!(r.units.changed <= r.units.total && candidates.len() == r.units.changed
+                    && candidates.iter().collect::<HashSet<_>>().len() == candidates.len(),
+                    "历史摘要单元计数或候选清单不一致");
                 Reply::Summary(r)
             }
-            Query::Diff(id, pin, a) => {
+            Query::Diff(id, pin, a, archive_a) => {
                 #[derive(Deserialize)]
                 struct Report {
                     refno: Id,
@@ -1057,6 +1099,11 @@ impl Client {
                 if !pin.revision.is_empty() {
                     path.push_str(&format!("&manifest_revision={}", urlencode(&pin.revision)))
                 }
+                if let Some(b) = pin.archive_sesno {
+                    let a = archive_a.context("缺少前次归档主链保存号")?;
+                    ensure!(a < b, "两侧主库保存号顺序无效");
+                    path.push_str(&format!("&archive_a={a}&archive_b={b}"));
+                }
                 let r: Report = self.get(&path).await?;
                 ensure!(
                     r.refno == id && r.dbnum == pin.dbnum && r.a == a && r.b == pin.sesno,
@@ -1067,11 +1114,12 @@ impl Client {
             Query::Properties(id, pin) => {
                 let r: Properties = self
                     .get(&format!(
-                        "element/attributes-at?dbnum={}&refno={}&sesno={}&manifest_revision={}",
+                        "element/attributes-at?dbnum={}&refno={}&sesno={}&manifest_revision={}{}",
                         pin.dbnum,
                         id.wire(),
                         pin.sesno,
-                        urlencode(&pin.revision)
+                        urlencode(&pin.revision),
+                        Self::archive_anchor(&pin)
                     ))
                     .await?;
                 ensure!(
@@ -1117,11 +1165,46 @@ async fn wait_retry(secs: u64) {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
+/// Standalone acceptance must use the catalog pin, not a live ref0 index.
+/// The default live-service checks retain their original discovery path.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn test_archive_pin() -> Option<ArchivePin> {
+    std::env::var_os("PLANT_HISTORY_TEST_ARCHIVE").map(|_| ArchivePin {
+        generation: std::env::var("PLANT_HISTORY_TEST_GENERATION").expect("catalog generation"),
+        revision: std::env::var("PLANT_HISTORY_TEST_REVISION").expect("catalog revision"),
+        dbnum: 8000,
+        on_demand: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 #[test]
+    fn foreign_archive_pin_carries_the_primary_save_only_when_provided() {
+        let mut pin: Pin = serde_json::from_value(serde_json::json!({
+            "dbnum":7998,"sesno":25,"revision":"generation:2:726","archive_sesno":724
+        })).unwrap();
+        assert_eq!(Client::archive_anchor(&pin), "&archive_sesno=724");
+        pin.archive_sesno = None;
+        assert_eq!(Client::archive_anchor(&pin), "");
+    }
+
+    #[test]
+    fn drilled_timeline_binds_both_ends_of_a_foreign_pair() {
+        let mut t = Target {
+            root: Id(1), db: 7998, scope: Scope::Subtree, anchors: Default::default()
+        };
+        let mut path = String::new();
+        t.append_anchors(&mut path, &[("archive_sesno", 25)]);
+        assert!(path.is_empty());
+        t.anchors = Arc::new(BTreeMap::from([(25,724),(26,726)]));
+        t.append_anchors(&mut path, &[("archive_a",25),("archive_b",26)]);
+        assert_eq!(path, "&archive_a=724&archive_b=726");
+    }
+
+    #[test]
     fn own_scope_uses_pinned_owner_and_never_selects_a_descendant() {
         let mut m = manifest();
         let child = Id(42);
@@ -1163,6 +1246,7 @@ mod tests {
         Manifest {
             root: Id::parse("24384_22399").unwrap(),
             pin: Pin {
+                archive_sesno: None,
                 dbnum: 8000,
                 sesno: 15,
                 revision: "rev".into(),
@@ -1195,6 +1279,7 @@ mod tests {
         m.sources.insert(
             7998,
             Pin {
+                archive_sesno: None,
                 dbnum: 7998,
                 sesno: 645,
                 revision: "other".into(),
@@ -1236,7 +1321,7 @@ mod tests {
         let base = std::env::var("PLANT_HISTORY_TEST_URL").unwrap();
         assert!(base.starts_with("http://127.0.0.1:"));
         let api = Client {
-            archive: None,
+            archive: crate::history_api::test_archive_pin(),
             base,
             project: "AvevaMarineSample".into(),
             mdb: "/ALL".into(),
@@ -1248,7 +1333,7 @@ mod tests {
             let child = Id::parse("24384_22403").unwrap();
             let pipe = Id::parse("24384_22401").unwrap();
             for (root, kind) in [(first, "left"), (second, "entered"), (pipe, "reparented")] {
-                let t = Target {
+                let t = Target { anchors: Default::default(),
                     root,
                     db: 8000,
                     scope: Scope::Subtree,
@@ -1302,7 +1387,7 @@ mod tests {
             }
             let root = Id::parse("24384_22399").unwrap();
             let deleted = Id::parse("24384_26496").unwrap();
-            let t = Target {
+            let t = Target { anchors: Default::default(),
                 root,
                 db: 8000,
                 scope: Scope::Subtree,
@@ -1332,6 +1417,7 @@ mod tests {
                 .run(Query::Properties(
                     child,
                     Pin {
+                        archive_sesno: None,
                         dbnum: 8000,
                         sesno: 222,
                         revision: "stale".into(),
@@ -1375,6 +1461,7 @@ mod tests {
                 }
             }
             let pin = Pin {
+                archive_sesno: None,
                 dbnum: db,
                 sesno: at,
                 revision: "fixture".into(),
@@ -1412,7 +1499,7 @@ mod tests {
                 let root = Id::parse(id).unwrap();
                 let load = Load {
                     progress: Default::default(),
-                    target: Target {
+                    target: Target { anchors: Default::default(),
                         db,
                         root,
                         scope: Scope::Subtree,
@@ -1460,7 +1547,7 @@ mod tests {
         let base = std::env::var("PLANT_HISTORY_TEST_URL").expect("PLANT_HISTORY_TEST_URL");
         assert!(base.starts_with("http://127.0.0.1:"));
         let api = Client {
-            archive: None,
+            archive: crate::history_api::test_archive_pin(),
             base,
             project: "AvevaMarineSample".into(),
             mdb: "/ALL".into(),
@@ -1497,7 +1584,7 @@ mod tests {
                 if at==15{
                     let id=Id::parse("24384_24776").unwrap();
                     let pin=frame.pin_for(id).unwrap().clone();
-                    let Reply::Diff(_,delta)=api.run(Query::Diff(id,pin.clone(),frame.tree.previous.unwrap())).await.unwrap()else{panic!()};
+                    let Reply::Diff(_,delta)=api.run(Query::Diff(id,pin.clone(),frame.tree.previous.unwrap(),None)).await.unwrap()else{panic!()};
                     assert!(delta.changes.iter().any(|v|v.after.as_deref()==Some("JS")));
                     let Reply::Properties(props)=api.run(Query::Properties(id,pin)).await.unwrap()else{panic!()};
                     assert!(props.exists);
@@ -1509,7 +1596,7 @@ mod tests {
             }
             println!("total={total} requests={requests} reused={reused}");
             if full&&timeline.saves.len()==499{assert_eq!(total,261799);}
-            let summary=api.run(Query::Summary(Target{db:8000,root:Id::parse("24384_22401").unwrap(),scope:Scope::Subtree},221,222)).await.unwrap();
+            let summary=api.run(Query::Summary(Target { anchors: Default::default(),db:8000,root:Id::parse("24384_22401").unwrap(),scope:Scope::Subtree},221,222)).await.unwrap();
             assert!(matches!(summary,Reply::Summary(r) if r.changed_units().len()>=2));
         });
     }

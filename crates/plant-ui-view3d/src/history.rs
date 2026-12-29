@@ -811,6 +811,7 @@ mod tests {
             manifest: Arc::new(Manifest {
                 root: id,
                 pin: Pin {
+                    archive_sesno: None,
                     dbnum: 8000,
                     sesno,
                     revision: "local".into(),

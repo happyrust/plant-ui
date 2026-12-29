@@ -1,5 +1,7 @@
 //! Owns one read-only history workspace. Every read and every scene swap has a generation.
 mod movie;
+mod scene_transfer;
+use scene_transfer::SceneTransfer;
 use crate::{
     data::{Bridge, Req},
     history_api::{Client, Job, Load, Query, Reply, Target},
@@ -72,10 +74,9 @@ pub struct History {
     restoring_movie: bool,
     deferred: Option<Load>,
     pending_selection: Option<Id>,
-    staged_retry: Option<Arc<Scene>>,
     initial_cursor: Option<u32>,
     direction: i32,
-    stage: Option<(Arc<Scene>, Instant)>,
+    transfer: SceneTransfer,
 
     reset_environment: bool,
 }
@@ -245,8 +246,7 @@ impl History {
         ] {
             self.cancel(lane)
         }
-        self.stage = None;
-        self.staged_retry = None;
+        self.transfer = SceneTransfer::Idle;
         self.deferred = None;
         self.prefetched = None;
         self.adjacent = None;
@@ -396,8 +396,7 @@ impl History {
         self.pending_selection = None;
         self.pair = None;
         self.restoring_movie = false;
-        self.stage = None;
-        self.staged_retry = None;
+        self.transfer = SceneTransfer::Idle;
         self.returning = None;
         self.approval = None;
         let s = self.studio.as_mut().unwrap();
@@ -465,13 +464,11 @@ impl History {
     }
     fn stage(&mut self, a: Option<Arc<Frame>>, b: Arc<Frame>) {
         let scene = Arc::new(Scene::new(self.next_id(), a, b));
-        self.staged_retry = None;
-        self.stage = Some((scene.clone(), Instant::now()));
         if let Some(s) = self.studio.as_mut() {
             if s.presentation.enabled && s.playback.intro() {
                 s.preview = Some(scene.b.clone());
             }
-            s.playback.stage(scene.id, scene.b.sesno());
+            self.transfer.begin(scene, &mut s.playback);
             s.view.progress = (0, 0);
         }
     }
@@ -505,8 +502,7 @@ impl History {
     }
     fn prefetch(&mut self, bridge: &Bridge) {
         let Some(s) = &self.studio else { return };
-        if self.archive_client.as_ref().and_then(|c| c.archive.as_ref()).is_some_and(|pin| pin.on_demand)
-            && !s.playback.playing() {
+        if !s.playback.playing() || s.confirm.is_some() || s.error.is_some() {
             return;
         }
         if s.scene.as_ref().is_none_or(|s| s.a.is_some()) || s.playback.loading() || !s.pos.replay {
@@ -575,7 +571,10 @@ impl History {
         }
         let Some(t) = s.timeline.as_ref() else { return };
         let mut from = s.pair().map(|v| v.0);
+        let anchor = |sesno| t.saves.iter().find(|r| r.sesno == sesno).and_then(|r| r.archive_sesno);
+        let mut archive_a = from.and_then(anchor).or(from);
         let mut to = s.pair().map(|v| Pin {
+            archive_sesno: anchor(v.1),
             dbnum: t.db,
             sesno: v.1,
             revision: String::new(),
@@ -583,6 +582,8 @@ impl History {
         if let Some(sc) = &s.scene {
             let frame = sc.frame(s.view.side);
             if single {
+                archive_a = frame.tree.previous_sources.get(&t.db)
+                    .and_then(|p| p.archive_sesno).or(frame.tree.previous);
                 to = frame.pin_for(id).cloned();
                 from = to.as_ref().and_then(|p| {
                     if p.dbnum == t.db {
@@ -602,12 +603,13 @@ impl History {
                     s.detail_error = Some("两侧属性来源不一致，请分别查看两侧属性。".into());
                     return;
                 }
+                archive_a = first.and_then(|pin| pin.archive_sesno).or(archive_a);
                 from = first.map(|p| p.sesno);
             }
         }
         match (from, to) {
             (Some(a), Some(b)) if a < b.sesno => {
-                self.send(Lane::Details, Query::Diff(id, b, a), bridge)
+                self.send(Lane::Details, Query::Diff(id, b, a, archive_a), bridge)
             }
             _ => {
                 s.detail_error = Some("没有可用的前次保存，显示该会话属性".into());
@@ -638,6 +640,7 @@ impl History {
             return;
         }
         if lane == Lane::Prefetch {
+            if !s.playback.playing() { return; }
             match result.map(|r| *r) {
                 Ok(Reply::Frame(f)) => self.prefetched = Some(Arc::new(f)),
                 Ok(Reply::Confirm(m, _)) => {
@@ -975,7 +978,10 @@ impl History {
                     self.seek(at, false, bridge)
                 }
             }
-            Action::Stop => s.playback.pause(),
+            Action::Stop => {
+                s.playback.pause();
+                self.cancel(Lane::Prefetch);
+            }
             Action::Play if s.presentation.enabled => {
                 if s.playback.ended()
                     || (!s.playback.loading()
@@ -1097,7 +1103,7 @@ impl History {
                         Some(units)
                     };
                     if units.is_none() {
-                        s.notice = "该范围没有发生几何变化的交付单元。".into();
+                        s.notice = "摘要没有列出待核对的交付单元。".into();
                         return;
                     }
                     let units = if s
@@ -1153,7 +1159,7 @@ impl History {
                 if s.presentation.enabled {
                     s.playback.retry();
                 }
-                if let Some(sc) = self.staged_retry.take() {
+                if let Some(sc) = self.transfer.retry() {
                     s.error = None;
                     self.stage(sc.a.clone(), sc.b.clone())
                 } else if let Some(q) = self.retry.clone() {
@@ -1420,9 +1426,8 @@ impl History {
             return;
         };
         if let Some((id, err)) = render.failed.take()
-            && self.stage.as_ref().is_some_and(|p| p.0.id == id)
+            && self.transfer.fail(id)
         {
-            self.staged_retry = self.stage.take().map(|p| p.0);
             self.fail(err);
             if let Some(studio) = self.studio.as_mut() {
                 render.submit(studio.scene.clone(), &mut studio.view, false);
@@ -1435,15 +1440,8 @@ impl History {
         {
             self.action(Action::Select(side, hit), bridge);
         }
-        if let Some((pending, _)) = &self.stage
-            && let Some(s) = &mut self.studio
-            && s.playback.commit(
-                pending.id,
-                pending.b.sesno(),
-                render.displayed,
-                Instant::now(),
-            )
-            && let Some((scene, start)) = self.stage.take()
+        if let Some(s) = &mut self.studio
+            && let Some((scene, start)) = self.transfer.acknowledge(&mut s.playback, render.displayed)
         {
             s.view.status = render.movie_status().clone();
             s.view.progress = (0, 0);
@@ -1535,11 +1533,7 @@ impl History {
             ctx.request_repaint();
         }
         let s = self.studio.as_mut().unwrap();
-        let scene = self
-            .stage
-            .as_ref()
-            .map(|p| p.0.clone())
-            .or_else(|| s.scene.clone());
+        let scene = self.transfer.pending().cloned().or_else(|| s.scene.clone());
         let cine = &s.presentation;
         s.view.motion = s.playback.motion(
             cine.enabled || self.restoring_movie,
@@ -1693,6 +1687,24 @@ mod tests {
         (host, bridge, rx)
     }
     #[test]
+    fn failed_scene_can_only_be_retried_once_and_stale_receipts_never_commit() {
+        let frame = frame_with_save(Id(1), 645, 1);
+        let mut transfer = SceneTransfer::default();
+        let mut playback = PlaybackState::default();
+        transfer.begin(Arc::new(Scene::new(10, None, frame.clone())), &mut playback);
+        assert!(!transfer.fail(9));
+        assert!(transfer.acknowledge(&mut playback, Some(9)).is_none());
+        assert!(transfer.fail(10));
+        assert!(transfer.acknowledge(&mut playback, Some(10)).is_none());
+        assert_eq!(transfer.retry().unwrap().b.sesno(), 645);
+        assert!(transfer.retry().is_none());
+        transfer.begin(Arc::new(Scene::new(11, None, frame)), &mut playback);
+        assert!(transfer.acknowledge(&mut playback, Some(10)).is_none());
+        assert_eq!(transfer.acknowledge(&mut playback, Some(11)).unwrap().0.id, 11);
+        assert!(transfer.acknowledge(&mut playback, Some(11)).is_none());
+    }
+
+    #[test]
     fn out_of_order_reads_do_not_overwrite_the_new_selection_or_reopen_a_closed_tool() {
         let (mut h, b, rx) = setup();
         let first = Id::parse("24384_22399").unwrap();
@@ -1720,7 +1732,7 @@ mod tests {
         assert!(h.studio.as_ref().unwrap().error.is_none());
         h.close();
         h.receive(new.token, Err(anyhow::anyhow!("obsolete")), &b);
-        assert!(h.studio.is_none() && h.stage.is_none() && h.pending.is_empty());
+        assert!(h.studio.is_none() && h.transfer.pending().is_none() && h.pending.is_empty());
     }
 
     #[test]
@@ -1736,6 +1748,7 @@ mod tests {
             manifest: Arc::new(Manifest {
                 root,
                 pin: Pin {
+                    archive_sesno: None,
                     dbnum: 8000,
                     sesno: 10,
                     revision: "r".into(),
@@ -1834,7 +1847,7 @@ mod tests {
         let (b, rx) = bridge();
         host.connected(
             Client {
-                archive: None,
+                archive: crate::history_api::test_archive_pin(),
                 base,
                 project: "AvevaMarineSample".into(),
                 mdb: "/ALL".into(),
@@ -1942,6 +1955,7 @@ mod tests {
                 manifest: Arc::new(Manifest {
                     root,
                     pin: Pin {
+                        archive_sesno: None,
                         dbnum: 8000,
                         sesno,
                         revision: "rev".into(),
@@ -2022,6 +2036,7 @@ mod tests {
         let m = Arc::new(Manifest {
             root,
             pin: Pin {
+                archive_sesno: None,
                 dbnum: 8000,
                 sesno: 10,
                 revision: "r".into(),
@@ -2084,6 +2099,7 @@ mod tests {
             manifest: Arc::new(Manifest {
                 root,
                 pin: Pin {
+                    archive_sesno: None,
                     dbnum: 8000,
                     sesno: at,
                     revision: "r".into(),
@@ -2280,6 +2296,7 @@ mod tests {
                 manifest: Arc::new(Manifest {
                     root,
                     pin: Pin {
+                        archive_sesno: None,
                         dbnum: 8000,
                         sesno: at,
                         revision: "sample".into(),
@@ -2371,11 +2388,13 @@ mod tests {
             Query::Diff(
                 id,
                 Pin {
+                    archive_sesno: None,
                     dbnum: 8000,
                     sesno: 15,
                     revision: "r".into(),
                 },
                 14,
+                None,
             ),
             &bridge,
         );
@@ -2638,7 +2657,7 @@ mod tests {
         let (bridge, rx) = bridge();
         host.connected(
             Client {
-                archive: None,
+                archive: crate::history_api::test_archive_pin(),
                 base,
                 project: "AvevaMarineSample".into(),
                 mdb: "/ALL".into(),

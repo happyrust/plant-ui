@@ -59,6 +59,7 @@ fn fixture(ids: &[(u64, u64, f32)]) -> Frame {
         manifest: Arc::new(Manifest {
             root: Id(1),
             pin: Pin {
+                archive_sesno: None,
                 dbnum: 8000,
                 sesno: 15,
                 revision: "rev".into(),
@@ -592,6 +593,7 @@ fn previous_geometry_requires_matching_scope_revision_membership_and_source() {
         OutlineState::Unavailable
     ));
     let pin = Pin {
+        archive_sesno: None,
         dbnum: 7998,
         sesno: 647,
         revision: "foreign".into(),
@@ -753,4 +755,34 @@ fn paged_manifest_already_proves_delivery_root_presence() {
     });
     assert!(!later.needs_membership_from(&first));
     assert_eq!(differences(&first, &later)[&Id(42)], Difference::Modified);
+}
+
+#[test]
+fn review_counts_checked_units_not_estimates_or_primitives() {
+    let mut a = fixture(&[(2, 7, 0.), (2, 8, 0.), (4, 9, 1.)]);
+    let mut b = fixture(&[(2, 7, 0.), (2, 8, 0.), (4, 9, 1.)]);
+    Arc::make_mut(&mut a.manifest).pin.sesno = 10;
+    let mut summary = Summary {
+        dbnum: 8000, refno: Id(1), a: 10, b: 15, scope: "subtree".into(),
+        units: UnitCount { total: 2, changed: 2, complete: true },
+        needs_confirm: false, stats: Default::default(), warnings: vec![], groups: vec![],
+    };
+    for id in [Id(2), Id(4)] {
+        summary.groups.push(Group {
+            unit_root: Some(id), unit_name: None, unit_noun: None, geometry_changed: true,
+            rows: vec![], rows_truncated: 0, counts: Default::default(),
+        });
+        for f in [&mut a, &mut b] {
+            Arc::make_mut(&mut f.manifest).units.push(Member {
+                unit_refno: id, owner: None, noun: "EQUI".into(), reuse_base: false, source_dbnum: None,
+            });
+        }
+    }
+    let pair = |x: &Frame, y: &Frame| Scene::new(1, Some(Arc::new(x.clone())), Arc::new(y.clone()));
+    assert_eq!(summary.review(&pair(&a,&b)), Some(GeometryReview { checked:2, changed:0, remaining:0 }));
+    Arc::make_mut(b.units.get_mut(&Id(2)).unwrap()).primitives[0].world[12] = 5.;
+    b.units.remove(&Id(4));
+    assert_eq!(summary.review(&pair(&a,&b)), Some(GeometryReview { checked:1, changed:1, remaining:1 }));
+    Arc::make_mut(&mut b.manifest).pin.revision = "other".into();
+    assert!(summary.review(&pair(&a,&b)).is_none());
 }

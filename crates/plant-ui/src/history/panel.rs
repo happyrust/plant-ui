@@ -412,9 +412,21 @@ fn compare_details(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
             if s.tab == Tab::Model {
                 if let Some(summary) = &s.summary {
                     ui.strong(format!(
-                        "A {} → B {} · 变化单元 {}/{}",
+                        "A {} → B {} · 待核对单元 {}/{}",
                         summary.a, summary.b, summary.units.changed, summary.units.total
                     ));
+                    if let Some(result) = s.scene.as_deref().and_then(|scene| summary.review(scene)) {
+                        ui.strong(format!("实际三维变化 {} / 已核对 {} 个单元", result.changed, result.checked));
+                        if result.remaining > 0 {
+                            ui.label(format!("还有 {} 个单元未核对", result.remaining));
+                        }
+                    }
+                    if summary.stats.attribute_only_units > 0 {
+                        ui.label(format!("仅属性变化 {} 个单元", summary.stats.attribute_only_units));
+                    }
+                    if summary.stats.unknown_inputs > 0 {
+                        ui.label(format!("{} 条记录缺少模型输入证据", summary.stats.unknown_inputs));
+                    }
                     for message in &summary.warnings {
                         ui.label(message);
                     }
@@ -423,8 +435,8 @@ fn compare_details(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                     }
                     let changed = summary.changed_units();
                     if changed.is_empty() && s.timeline.as_ref().is_none_or(|t| t.unit.is_none()) {
-                        ui.weak("此范围没有可对比的几何变化，可展开下方构件查看属性。");
-                    } else if ui.button("三维对比全部变化单元").clicked() {
+                        ui.weak("摘要没有列出待核对单元，可展开查看属性。");
+                    } else if ui.button("核对全部候选单元").clicked() {
                         out.push(Action::Render(changed))
                     }
                     for (i, g) in summary.groups.iter().enumerate() {
@@ -436,8 +448,8 @@ fn compare_details(ui: &mut Ui, s: &mut Studio, out: &mut Vec<Action>) {
                                 .unwrap_or_else(|| "无交付单元".into());
                             ui.horizontal_wrapped(|ui| {
                                 ui.strong(format!(
-                                    "{name}  +{}  −{}  修改 {}",
-                                    g.counts.added, g.counts.deleted, g.counts.modified
+                                    "{name}  +{}  −{}  修改 {}  属性 {}",
+                                    g.counts.added, g.counts.deleted, g.counts.modified, g.counts.noop
                                 ));
                                 if let Some(id) = g.unit_root
                                     && g.geometry_changed
@@ -535,6 +547,9 @@ fn id_text(id: Option<Id>) -> String {
     id.map_or_else(|| "—".into(), |id| id.to_string())
 }
 fn delta(ui: &mut Ui, d: &Delta) {
+    if d.complete == Some(false) {
+        ui.label("属性不完整，仅展示两侧可读项的差异。");
+    }
     if let Some(msg) = &d.attributes_unavailable {
         ui.label(msg);
     }
@@ -553,7 +568,7 @@ fn delta(ui: &mut Ui, d: &Delta) {
         }
     }
     if d.changes.is_empty() {
-        ui.weak("无标量属性变化");
+        ui.weak(if d.complete == Some(true) { "无标量属性变化" } else { "未发现可读的标量属性变化" });
     }
     for f in &d.changes {
         ui.strong(&f.name);
@@ -624,6 +639,7 @@ mod history_tree_title_tests {
             manifest: Arc::new(Manifest {
                 root: Id::parse("24384_46").unwrap(),
                 pin: Pin {
+                    archive_sesno: None,
                     dbnum: 8000,
                     sesno,
                     revision: "test".into(),
