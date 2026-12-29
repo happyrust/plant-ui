@@ -447,7 +447,7 @@ pub(super) fn select(
     owners: Query<&super::ModelMesh>,
 ) {
     let removed = removed.read().count() > 0;
-    let adaptive = cache.mode == Mode::Adaptive && view.look.mode == plant_ui::LookMode::E3d;
+    let adaptive = cache.mode == Mode::Adaptive;
     let enabled = allow_preview(Some(&cache), &view);
     let unchanged = (adaptive || (cache.last.is_some() && enabled)) && access.p0().is_empty();
     let mut models = access.p1();
@@ -790,12 +790,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adaptive_follows_current_visible_instances_and_look() {
+    fn adaptive_follows_visibility_replacement_and_explicit_off() {
         #[cfg(not(target_arch = "wasm32"))]
         let _root = crate::mesh_source::tests::root_guard();
         let (mut app, first, fine, _) = scene();
         app.world_mut().resource_mut::<DisplayMeshes>().mode = Mode::Adaptive;
-        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::E3d;
         let bounds = *app.world().get::<Aabb>(first).unwrap();
         let spawn = |app: &mut App| {
             app.world_mut()
@@ -844,14 +843,14 @@ mod tests {
         app.update();
         assert_eq!(shown(&app, first), fine.id());
         assert!(app.world().get::<SimplifiedMesh>(first).is_none());
-        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::Pbr;
+        app.world_mut().resource_mut::<DisplayMeshes>().mode = Mode::Fixed(Level::Full);
         app.world_mut()
             .entity_mut(last)
             .insert(InheritedVisibility::VISIBLE);
         app.update();
         assert_eq!(shown(&app, first), fine.id());
         assert!(!app.world().resource::<DisplayMeshes>().busy());
-        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::E3d;
+        app.world_mut().resource_mut::<DisplayMeshes>().mode = Mode::Adaptive;
         app.update();
         assert_ne!(shown(&app, first), fine.id());
         app.world_mut().resource_mut::<View3d>().set_measuring(true);
@@ -1088,8 +1087,10 @@ mod tests {
         app.world_mut().resource_mut::<View3d>().look.mesh_lod = false;
         let owner = plant_ui::RefU64(77);
         app.world_mut().entity_mut(entity).insert(crate::ModelMesh {
+            edges: true,
             refno: plant_ui::RefU64(12),
             owner,
+            engineering: crate::EngineeringRole::Inherit,
             colour: [255; 4],
             line: false,
             room_shell: false,

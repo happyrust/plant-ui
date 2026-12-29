@@ -184,7 +184,7 @@ def main():
     for arg in ("site", "build", "out"):
         p.add_argument(arg, type=Path)
     p.add_argument("--scene", default="dense")
-    p.add_argument("--look", default="e3d", choices=["e3d", "pbr"])
+    p.add_argument("--look", default="e3d", choices=["e3d"])
     p.add_argument("--kind", default="cpu", choices=["cpu", "clean", "gpu"])
     p.add_argument("--rounds", type=int, default=6)
     p.add_argument("--control", action="store_true")

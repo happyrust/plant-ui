@@ -34,7 +34,7 @@ class Quality(unittest.TestCase):
                 metrics(image, image, "e3d")
 
     def test_adaptive_cold_start_uses_the_expected_reference(self):
-        for count, look in [(8191, "e3d"), (8192, "pbr"), (25344, "pbr")]:
+        for count, look in [(8191, "e3d"), (7168, "e3d"), (22, "e3d")]:
             self.assertTrue(
                 validate_policy("adaptive", look, count, [[count, 0, 0, 1]])
             )

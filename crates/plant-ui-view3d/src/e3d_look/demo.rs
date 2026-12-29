@@ -21,7 +21,7 @@ use super::colour_table::{E3D_AIDS_COLOUR, rgb_bytes};
 use crate::{
     ModelMesh, ModelPickTarget, ModelRoot, OrbitCamera, SceneRoot, View3d, ViewCamera, diag,
     fallback_line_material, frame_bounds, is_room_shell, scene_bounds_from_mm, scene_transform,
-    type_color,
+    model_colours,
 };
 
 /// 帧时间汇总的窗口。
@@ -278,7 +278,8 @@ fn spawn_part(
     if let Some((min, max)) = world_bounds {
         view.extend_model_bounds(refno, min, max);
     }
-    let mut colour = type_color(part.generic).to_srgba().to_u8_array();
+    let (original, engineering) = model_colours(part.generic);
+    let mut colour = original.to_srgba().to_u8_array();
     colour[3] = part.alpha;
     let mesh = meshes.add(mesh);
     commands
@@ -296,12 +297,15 @@ fn spawn_part(
                 Mesh3d(mesh),
                 Transform::IDENTITY,
                 ModelMesh {
+                    edges: true,
                     refno,
                     owner: refno,
+                    engineering,
                     colour,
                     line: false,
                     room_shell: is_room_shell(part.generic),
                 },
+                crate::colour_runtime::Input::new(part.generic,colour,engineering,None),
                 ModelPickTarget {
                     segment: None,
                     refno,

@@ -3,7 +3,7 @@
 //! 按 `(scope, LineKind)` 合批生成单个 `PrimitiveTopology::LineList` `Mesh`，挂在世界原点经
 //! `scene_transform()`（0.01 缩放 + Z-up → Y-up）与实体几何严格对齐：
 //! - 31,618 条轴网线仅 1 个 Draw Call；
-//! - 复用无光照 `StandardMaterial`（PBR 与 E3D 外观一致），`NotShadowCaster` + `NotShadowReceiver`；
+//! - 复用无光照 `StandardMaterial`，`NotShadowCaster` + `NotShadowReceiver`；
 //! - 不挂 `ModelPickTarget`（天然不参与射线拾取、框选或高亮）；
 //! - 显隐由 `LineLayerVisibility.is_visible(kind) && !hidden_scopes.contains(&scope)` 决定，
 //!   与模型树眼睛与清理生命周期同步。

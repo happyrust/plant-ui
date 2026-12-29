@@ -144,8 +144,7 @@ pub(super) fn install(app: &mut App) {
 }
 
 fn ready(view: &View3d) -> bool {
-    view.look.mode == LookMode::E3d
-        && view.drag_downgrade
+    view.drag_downgrade
         && !view.has_pending_scene()
         && view.failed_meshes.is_empty()
         && view.retrying_meshes.is_empty()
@@ -871,7 +870,6 @@ mod tests {
     fn app() -> App {
         let mut app = App::new();
         let mut view = blank_view();
-        view.look.mode = LookMode::E3d;
         view.drag_downgrade = true;
         view.look.mesh_lod = false;
         view.size = UVec2::new(900, 600);
@@ -893,10 +891,12 @@ mod tests {
             .world_mut()
             .spawn((
                 ModelMesh {
+                    edges: true,
                     refno: RefU64(7),
                     owner: RefU64(19),
                     line: false,
                     room_shell: false,
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [255; 4],
                 },
                 Mesh3d::default(),
@@ -906,10 +906,12 @@ mod tests {
             .world_mut()
             .spawn((
                 ModelMesh {
+                    edges: true,
                     refno: RefU64(11),
                     owner: RefU64(13),
                     line: false,
                     room_shell: false,
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [255; 4],
                 },
                 Disabled,
@@ -919,10 +921,12 @@ mod tests {
             .world_mut()
             .spawn((
                 ModelMesh {
+                    edges: true,
                     refno: RefU64(12),
                     owner: RefU64(13),
                     line: false,
                     room_shell: false,
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [255; 4],
                 },
                 Disabled,

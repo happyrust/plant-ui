@@ -12,7 +12,7 @@
 //!
 //! 单盏「头灯」（眼空间 (0,0,1)），无衰减、无阴影、无 gamma / tonemap。颜色按 **sRGB 字节**直算，
 //! 着色器输出前做 sRGB→linear 抵消 sRGB 目标的编码，屏幕上的字节才等于 E3D 的字节（lightgrey 在 Ka = 1
-//! 下读回 189 而不是 130）。不读 Bevy 的光源——`DirectionalLight` / `AmbientLight` 留给 PBR 外观。
+//! 下读回 189 而不是 130）。SGL 光照由材质参数控制。
 //!
 //! prepass 片元把「参与标记」（bit0 边线、bit1 伪阴影）写进法线纹理的 alpha（`Rgb10a2Unorm` 的 2 bit），
 //! 阶段二的边线 / 伪阴影通道读它。
@@ -187,7 +187,7 @@ impl Material for SglLookMaterial {
         _layout: &MeshVertexBufferLayoutRef,
         _key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        // PDMS 网格法线不保证朝外：不剔面（同 `model_material` 的 `cull_mode: None`），
+        // PDMS 网格法线不保证朝外：不剔面（双面绘制），
         // 片元里按 front_facing 翻法线。
         descriptor.primitive.cull_mode = None;
         Ok(())

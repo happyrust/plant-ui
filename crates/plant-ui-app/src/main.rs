@@ -27,6 +27,7 @@ mod logs;
 mod mbd_api;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod mesh_batch;
+mod colour_fetch;
 mod model_update_api;
 mod model_update_ws;
 mod monitor_pref;
@@ -212,11 +213,7 @@ pub fn start(canvas: String, config_json: String) -> Result<(), wasm_bindgen::Js
     let query = web_sys::window()
         .and_then(|window| window.location().search().ok())
         .unwrap_or_default();
-    let look = config
-        .look
-        .then(plant_ui::ViewportLookOverrides::from_query(&query))
-        .apply(plant_ui::ViewportLook::default());
-    settings_store::set_browser_look(look);
+    settings_store::set_browser_look(config.look, plant_ui::ViewportLookOverrides::from_query(&query));
     let assets_url = config.assets_url.unwrap_or_else(|| "assets".into());
     queue_schedule::listen();
     run(&canvas, assets_url, renderer);
@@ -573,7 +570,7 @@ fn run(
                 ..Default::default()
             })
             // E3D 外观（阶段二）：`StandardMaterial` 的辅助几何（网格 / 三轴 / 断口 / 标注线）不进 prepass，
-            // 在边线 / 伪阴影里等于 E3D 的 handles 全关；PBR 外观本来就不跑 prepass，不受影响。
+            // 让辅助几何不参与 E3D 边线和伪阴影。
             // Bevy 0.20.1 的 `PbrPlugin` 不再读这个字段（上游遗漏），眼下真正把它们挡在外面的是 view3d 的
             // `keep_standard_materials_out_of_prepass`；这里的设置留着，上游接回去之后那个系统就可以删。
             .set(bevy::pbr::PbrPlugin {
@@ -1018,11 +1015,7 @@ fn show_app(
             })
             .collect(),
         // 视口底色跟着视口此刻生效的外观走（E3D 外观移植计划）：纹理空白处透明，底色由绘制层画。
-        background: if app.settings_state.preview().e3d_background {
-            look_background(view3d.look())
-        } else {
-            None
-        },
+        background: Some(look_background(app.settings_state.preview())),
         line_layers: app.line_layers,
         // 渲染统计：关着时视口不量，这里是 `None`，绘制层就不画那块读数。
         stats: view3d.stats().cloned(),
@@ -1038,12 +1031,29 @@ fn show_app(
             ui.set_max_size(size);
             app.ui(ui);
         });
-    // 主选中一并下发：E3D 外观把它染 CE 黄，其余选中染 highlight 白。
+    // 底图和着色器共用生效的端色；主选和次选使用当前选择样式。
+    let use_colour_service = app.read_face == settings::ReadFaceKind::Service && !sim::enabled();
+    let retry = std::mem::take(&mut app.settings_state.colour_retry);
+    if use_colour_service {
+        if retry {
+            view3d.retry_colour_requests();
+        }
+        app.colour_fetch.poll(&mut view3d, ctx, &tasks, [
+            &app.model_api_url, &app.vm.project, &app.mdb, &app.namespace,
+        ]);
+    }
+    app.settings_state.colour_retry_available = use_colour_service && app.colour_fetch.can_retry(&app.model_api_url);
+    app.settings_state.colour_counts = view3d.colour_counts(app.settings_state.open);
+    if app.settings_state.open {
+        app.settings_state.colour_hint=view3d.colour_hint().cloned();
+        app.settings_state.colour_notice=if app.read_face!=settings::ReadFaceKind::Service && view3d.has_pending_colours(){
+            Some("库直读缺少部分配色属性，未确认的对象使用回退色".into())
+        }else{app.colour_fetch.notice.clone()};
+    }
     let appearance = app.settings_state.preview();
-    view3d.set_theme_background((!appearance.e3d_background).then(|| {
-        let palette = appearance.theme.tokens();
-        (palette.viewport_top, palette.viewport_bottom)
-    }));
+    view3d.set_theme_background(Some(look_background(appearance)));
+    let selected_profile=if app.settings_state.scheme_lock {None}else{appearance.profiles.selected(appearance.look.colour_scheme)};
+    view3d.set_colour_profile(appearance.look.colour_scheme, selected_profile);
     view3d.set_selection_appearance(appearance.selection_appearance);
     view3d.set_selection(app.vm.selection.to_vec(), app.vm.selection.primary());
     view3d.set_measuring(app.vm.measurement.precise() || (app.vm.measuring && !app.vm.measurement.active()));
@@ -1775,6 +1785,8 @@ struct App {
     manual_data_publish_state: ManualDataPublishState,
     project_picker_state: ProjectPickerState,
     settings_state: SettingsState,
+    #[cfg(target_arch = "wasm32")]
+    browser_look: plant_ui::ViewportLookOverrides,
     help_state: plant_ui::help::State,
     model_api_url: String,
     data_api_url: String,
@@ -1992,11 +2004,12 @@ struct App {
     font_weights_pending: bool,
     /// 上一次发给三维视口的主题网格线色。网格在三维侧重建、主题只有绘制层认识，
     /// 主题一换就要把新颜色送下去；对着这份留底比对，别把同一个颜色每帧发一遍。
-    /// 视口底色不经三维侧：绘制层每帧按外观（`look_background`）画在视口纹理底下。
+    /// 视口底色与三维合成共用端色：绘制层每帧按外观（`look_background`）画在视口纹理底下。
     sent_viewport_grid: Option<egui::Color32>,
     /// 上一次发给三维视口的外观（E3D 外观移植计划）。与 `sent_viewport_grid` 同一条房规：对着已存设置比对，
     /// 变了才发一整份；设置的写入口不止设置窗一处（恢复默认值、将来的 URL 覆盖），这里只认结果。
     sent_look: Option<plant_ui::ViewportLook>,
+    colour_fetch: colour_fetch::ColourFetch,
 }
 
 const COMMAND_CAP: usize = 2000;
@@ -2049,21 +2062,25 @@ fn hole_target_verdict(
     HoleTargetVerdict::Waiting
 }
 
-/// E3D 外观的视口底色（grey→白，渐变关是纯 grey）；PBR 外观还是跟主题，给 `None`。
-/// 颜色由 view3d 的 `e3d_look::presets` 算（字节域，159 / 242），这里只换成 egui 的 `Color32`。
-fn look_background(look: plant_ui::ViewportLook) -> Option<(egui::Color32, egui::Color32)> {
+/// egui 底图与 SGL 合成均使用同一套可见 sRGB 端色。
+fn look_background(settings: &settings::Settings) -> (egui::Color32, egui::Color32) {
     use bevy::color::ColorToPacked;
-    match look.mode {
-        plant_ui::LookMode::Pbr => None,
-        plant_ui::LookMode::E3d => {
-            let (top, bottom) = plant_ui_view3d::e3d_look::presets::e3d_background(look.gradient);
-            let to_color32 = |colour: bevy::prelude::Color| {
-                let [r, g, b, _] = colour.to_srgba().to_u8_array();
-                egui::Color32::from_rgb(r, g, b)
-            };
-            Some((to_color32(top), to_color32(bottom)))
+    use plant_ui::ViewportBackground;
+    use plant_ui_view3d::e3d_look::presets::{e3d_background, engineering_background};
+    let look = settings.look;
+    let (top, bottom) = match settings.viewport_background {
+        ViewportBackground::Theme => {
+            let palette = settings.theme.tokens();
+            return (palette.viewport_top, palette.viewport_bottom);
         }
-    }
+        ViewportBackground::EngineeringGrey => engineering_background(look.gradient),
+        ViewportBackground::E3dGrey => e3d_background(look.gradient),
+    };
+    let as_color32 = |colour: bevy::prelude::Color| {
+        let [r, g, b, _] = colour.to_srgba().to_u8_array();
+        plant_ui::style::tokens::Tokens::viewport_rgb([r, g, b])
+    };
+    (as_color32(top), as_color32(bottom))
 }
 
 /// 子串有命中时留给前缀那一段的行数上限（ADR-0023 决定 7）。总行数仍是
@@ -2991,16 +3008,17 @@ impl App {
         let mut adopted = startup
             .map(|startup| startup.settings.clone())
             .unwrap_or_default();
+        #[cfg(target_arch = "wasm32")]
+        let mut browser_look = plant_ui::ViewportLookOverrides::default();
         if startup.is_none() {
             // 宿主没交底（浏览器端）：服务地址仍旧由 `base_url()` 那条链解出来；三维外观由 `start()` 按站点
             // 默认 + 地址栏覆盖算好交底，没交就是出厂位。
             #[cfg(target_arch = "wasm32")]
-            settings_store::restore_browser_preferences(&mut adopted);
+            {
+                browser_look = settings_store::restore_browser_preferences(&mut adopted);
+            }
             adopted.model_api_url = model_update_api::base_url();
             adopted.data_api_url = data_publish_api::base_url();
-            if let Some(look) = settings_store::browser_look() {
-                adopted.look = look;
-            }
             // 渲染统计同理没有落盘的地方：出厂收着，地址栏 `?stats=1` 让这一次打开就展开。
             #[cfg(target_arch = "wasm32")]
             if let Some(shown) = stats_requested() {
@@ -3034,6 +3052,12 @@ impl App {
         let tree_full_names = adopted.tree_full_names;
         let tools = adopted.tools.clone();
         settings_state.adopt(adopted);
+        settings_state.save_warning = settings_store::storage_warning();
+        #[cfg(target_arch="wasm32")]
+        {
+            settings_state.scheme_lock=settings_store::query_scheme().is_some();
+            settings_state.site_scheme=Some(settings_store::site_scheme());
+        }
         let initial_auth_user = data_publish_api::initial_user();
         let fallback_name = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
         let initial_user_profile = match initial_auth_user.as_ref() {
@@ -3099,6 +3123,8 @@ impl App {
             manual_data_publish_state: ManualDataPublishState::default(),
             project_picker_state: ProjectPickerState::new(Vec::new(), false),
             settings_state,
+            #[cfg(target_arch = "wasm32")]
+            browser_look,
             help_state: plant_ui::help::State::default(),
             model_api_url,
             data_api_url,
@@ -3204,6 +3230,7 @@ impl App {
             font_weights_pending: true,
             sent_viewport_grid: None,
             sent_look: None,
+            colour_fetch: Default::default(),
         };
         if app.archive.standalone {
             app.archive.load(&app.bridge, &app.model_api_url);
@@ -10625,6 +10652,38 @@ mod tests {
 
     /// 地址栏的 `look_demo` / `look_debug`：取第一个同名键的值；`1` 演示厂、`far` 连远景检验件，别的值当没写。
     #[test]
+    fn engineering_background_is_theme_independent_and_preserves_both_legacy_options() {
+        use crate::look_background;
+        use plant_ui::{ViewportBackground, settings};
+        let mut s = settings::Settings::default();
+        let shades = |s: &settings::Settings| {
+            let (top, bottom) = look_background(s);
+            let t = top.to_array();
+            let b = bottom.to_array();
+            assert_eq!(t, [t[0], t[0], t[0], 255]);
+            assert_eq!(b, [b[0], b[0], b[0], 255]);
+            [0, 1, 2, 3, 4].map(|i: u16| {
+                ((u16::from(t[0]) * (4 - i) + u16::from(b[0]) * i + 2) / 4) as u8
+            })
+        };
+        for theme in [settings::Theme::Light, settings::Theme::Dark] {
+            s.theme = theme;
+            s.look.gradient = true;
+            s.viewport_background = ViewportBackground::EngineeringGrey;
+            assert_eq!(shades(&s), [60, 102, 145, 187, 229]);
+            s.look.gradient = false;
+            assert_eq!(shades(&s), [145; 5]);
+            s.viewport_background = ViewportBackground::E3dGrey;
+            assert_eq!(shades(&s), [130; 5]);
+            s.look.gradient = true;
+            assert_eq!((shades(&s)[0], shades(&s)[4]), (159, 242));
+            s.viewport_background = ViewportBackground::Theme;
+            let t = theme.tokens();
+            assert_eq!(look_background(&s), (t.viewport_top, t.viewport_bottom));
+        }
+    }
+
+    #[test]
     fn look_demo_and_look_debug_come_from_the_query_string() {
         use plant_ui_view3d::e3d_look::post::SglLookDebugView;
 
@@ -14063,7 +14122,9 @@ impl App {
 
     /// 存盘，并把网格目录换过去。
     fn persist_settings(&mut self, saved: &settings::Settings) {
+        self.settings_state.save_warning=None;
         if let Err(error) = settings_store::save(saved) {
+            self.settings_state.save_warning = Some(format!("仅本次会话生效。{error}"));
             self.logs.warn(
                 &mut self.vm.logs,
                 format!("{error:#}；这次的改动只在本次会话里有效"),
@@ -14093,10 +14154,12 @@ impl App {
     fn browse_mesh_dir(&mut self) {}
     fn poll_mesh_dir_pick(&mut self, _ctx: &egui::Context) {}
     fn persist_settings(&mut self, saved: &settings::Settings) {
-        if !settings_store::save_browser_preferences(saved) {
+        self.settings_state.save_warning=None;
+        if let Err(error) = settings_store::save_browser_preferences(saved, self.browser_look) {
+            self.settings_state.save_warning = Some(format!("仅本页生效。{error}"));
             self.logs.warn(
                 &mut self.vm.logs,
-                "浏览器未允许保存偏好，本次设置仅在当前页面生效".to_owned(),
+                format!("本次设置仅在当前页面生效：{error}"),
             );
         }
     }
@@ -14203,12 +14266,26 @@ impl App {
         // 同理把三维外观送下去：首帧一次，之后只在已存设置变了时发（设置窗「保存」落到 saved 的那一帧）。
         let look = self.settings_state.preview().look;
         if self.sent_look != Some(look) {
-            // 首次启动说一句：默认已经不是老的 PBR 画面了，知道去哪切回。这台设备跑不了边线 / 伪阴影时不说有。
-            if self.sent_look.is_none() && look.mode == plant_ui::LookMode::E3d {
-                let message = if self.settings_state.post_effects_lock.is_some() {
-                    "三维外观已切为 E3D 出厂口径（lightgrey；边线 / 伪阴影 / 超采样在这台设备上不可用，原因见设置 → 渲染外观）；那里也可切回 web PBR"
-                } else {
-                    "三维外观已切为 E3D 出厂口径（lightgrey、边线、伪阴影、2×2 超采样）；设置 → 渲染外观 可切回 web PBR"
+            if self.sent_look.is_none() {
+                let appearance = self.settings_state.preview();
+                let message = {
+                    let colours = match look.colour_scheme {
+                        plant_ui::ColourScheme::Engineering => "工程银灰",
+                        plant_ui::ColourScheme::E3dDesign => "E3D 3.1 Design",
+                        plant_ui::ColourScheme::ByType => "按类型",
+                        plant_ui::ColourScheme::E3dFactory => "出厂单灰",
+                    };
+                    let background = match appearance.viewport_background {
+                        plant_ui::ViewportBackground::EngineeringGrey => "工程灰",
+                        plant_ui::ViewportBackground::E3dGrey => "出厂灰",
+                        plant_ui::ViewportBackground::Theme => "跟随主题",
+                    };
+                    let effects = if self.settings_state.post_effects_lock.is_some() {
+                        "边线、伪阴影和超采样不可用".to_owned()
+                    } else {
+                        format!("边线 {}，伪阴影 {}，抗锯齿 {:?}", look.hlr, look.ao, look.aa)
+                    };
+                    format!("三维外观：{}，{colours}，背景{background}，{effects}", look.preset.label())
                 };
                 self.logs.info(&mut self.vm.logs, message);
             }
@@ -14346,7 +14423,22 @@ impl App {
         ));
         self.refresh_mesh_dir_status();
         let prior_theme = self.settings_state.preview().theme;
+        #[cfg(target_arch = "wasm32")]
+        let old_view = (self.settings_state.saved.look, self.settings_state.saved.viewport_background);
+        #[cfg(target_arch = "wasm32")]
+        let previous_profile=self.settings_state.saved.profiles.active;
         let saved = settings::show(ui.ctx(), &t, d, &mut self.settings_state);
+        #[cfg(target_arch = "wasm32")]
+        if let Some(settings) = saved.as_ref() {
+            settings_store::record_browser_look(
+                &mut self.browser_look, old_view, settings,
+                self.settings_state.take_engineering_applied(),
+            );
+            if self.settings_state.take_follow_site(){self.browser_look.colour_scheme=None;}
+            else if (self.settings_state.take_palette_applied() || previous_profile!=settings.profiles.active) && !self.settings_state.scheme_lock{
+                self.browser_look.colour_scheme=Some(settings.look.colour_scheme);
+            }
+        }
         let preview = self.settings_state.preview();
         if prior_theme != preview.theme || d != preview.density {
             theme_tokens::apply(ui.ctx(), &preview.theme.tokens(), preview.density);

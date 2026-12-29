@@ -126,6 +126,10 @@ class Checks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "LOD geometry"):
             check_levels(before, after)
 
+    def test_foreign_look_cannot_be_relabelled_as_an_e3d_run(self):
+        with self.assertRaisesRegex(ValueError, "Only E3D"):
+            checked(sample(), dict(OPTIONS, look="unsupported"), INFO)
+
     def test_active_pass_and_loaded_model_do_not_prove_camera_coverage(self):
         opts = dict(OPTIONS, audit=0, gpu=0)
         valid = dict(
@@ -183,7 +187,7 @@ class Matrix(unittest.TestCase):
             out=self.out,
             variants="BA",
             scenes=["dense"],
-            looks=["pbr"],
+            looks=["e3d"],
             backend="webgpu",
             warm=20,
             count=32,
@@ -292,7 +296,9 @@ class Matrix(unittest.TestCase):
 
         self.assertEqual(adaptive_reference("e3d", 8191), "C")
         self.assertEqual(adaptive_reference("e3d", 8192), "D")
-        self.assertEqual(adaptive_reference("pbr", 25_344), "C")
+        self.assertEqual(adaptive_reference("e3d", 25_344), "D")
+        with self.assertRaises(ValueError):
+            adaptive_reference("unsupported", 25_344)
         original = self.browser.side_effect
 
         def emit(site, folder, query, timeout):
@@ -309,7 +315,7 @@ class Matrix(unittest.TestCase):
         self.browser.side_effect = emit
         self.assertEqual(run_matrix(**dict(self.options, variants="S")), 1)
         report = self.summary()
-        self.assertEqual(report["differences"], ["dense-pbr-S-0"])
+        self.assertEqual(report["differences"], ["dense-e3d-S-0"])
         self.assertEqual(report["checks"][-1]["reference"], "C")
 
     def test_single_variant_gets_its_missing_control(self):
@@ -319,7 +325,7 @@ class Matrix(unittest.TestCase):
     def test_reverse_order_and_one_byte_difference_still_fail(self):
         self.assertEqual(run_matrix(**self.options), 1)
         report = self.summary()
-        self.assertEqual(report["differences"], ["dense-pbr-B-0"])
+        self.assertEqual(report["differences"], ["dense-e3d-B-0"])
         case = next(x for x in report["checks"] if x["variant"] == "B")
         self.assertEqual(case["reference"], "A")
         self.assertEqual(len(case["diffs"]), 4)
@@ -379,7 +385,7 @@ class Matrix(unittest.TestCase):
 
     def test_changed_result_or_bindings_cannot_be_reused(self):
         self.assertEqual(run_matrix(**self.options), 1)
-        result = self.out / "dense-pbr-A-0" / "result.json"
+        result = self.out / "dense-e3d-A-0" / "result.json"
         original = result.read_bytes()
         result.write_bytes(original + b" ")
         with self.assertRaises(ValueError):
@@ -393,7 +399,8 @@ class Matrix(unittest.TestCase):
         for extra in (
             dict(scenes=[]),
             dict(looks=[]),
-            dict(looks=["pbr", "pbr"]),
+            dict(looks=["e3d", "e3d"]),
+            dict(looks=["unsupported"]),
             dict(scenes=["dense", "dense"]),
             dict(backend="invalid"),
             dict(timeout=0),

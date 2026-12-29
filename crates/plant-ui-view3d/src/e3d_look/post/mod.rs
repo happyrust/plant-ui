@@ -8,8 +8,8 @@
 //! 就超过 50 mm 的边线阈值（见 [`nd_texture_format`]）。
 //!
 //! 参数全部照搬 plant3d-web `sglLookPipeline.ts`（E3D 3.1 sglDx11 逆向），毫米换成世界单位（1 单位 = 100 mm）。
-//! 相机上的 [`SglLookPost`] 是开关与参数：PBR 外观时不提取到渲染世界，节点整个不跑；E3D 外观下两样效果
-//! 都关也照跑合成——背景渐变与超采样的字节域平均都在合成里做（那时相机不挂 prepass、中间纹理只是 1×1 占位，
+//! 相机上的 SglLookPost 控制合成与各项效果。设备不支持时不提取。
+//! 边线和伪阴影都关也照跑合成——背景渐变与超采样的字节域平均都在合成里做（那时相机不挂 prepass、中间纹理只是 1×1 占位，
 //! ND / HBAO / HLR 一段都不跑）。
 
 use std::any::TypeId;
@@ -113,7 +113,7 @@ pub fn eye_depth_range(min: Vec3, max: Vec3, view_from_world: &Mat4, near: f32) 
 }
 
 /// 挂在主相机上的后处理开关与参数（也是着色器 uniform，每字段 16 字节）。总在相机上，
-/// PBR 外观（[`Self::off`]）时 [`ExtractComponent`] 不提取——渲染世界里没有它，节点就不跑。
+/// 关闭合成时不提取到渲染世界。
 #[derive(Component, Debug, Clone, Copy, PartialEq, ShaderType)]
 pub struct SglLookPost {
     /// x = 边线开，y = 伪阴影开，z = 合成生效（E3D 外观），w = 超采样倍数（ND 像素 / 屏幕像素；
@@ -242,14 +242,14 @@ impl SglLookPost {
         self
     }
 
-    /// PBR 外观：不提取，节点不跑。
+    /// 跳过合成和效果。
     pub fn off() -> Self {
         let mut post = Self::new(false, false, fallback_blur_sharpness(), 1);
         post.toggles.z = 0;
         post
     }
 
-    /// E3D 外观的合成生效（PBR 外观为 false）。
+    /// 视口合成是否启用。
     pub fn active(&self) -> bool {
         self.toggles.z != 0
     }
@@ -351,19 +351,13 @@ fn standard_material_in_prepass(id: UntypedAssetId, material: &PreparedMaterial)
 /// `PrepareMeshes` 里）还没看到它的时候，把这一位关掉。材质一改就会重新准备出一份新的，所以每帧都看；没有要关的
 /// 就只读不写。上游把那个字段接回去之后，这个系统可以直接删。
 fn keep_standard_materials_out_of_prepass(
-    models: Option<Res<crate::occlusion::ModelDepthMaterials>>,
     mut materials: ResMut<ErasedRenderAssets<PreparedMaterial>>,
 ) {
-    let protected = models.as_deref().and_then(|v| v.0.read().ok());
-    let exclude = |id, material: &PreparedMaterial| {
-        standard_material_in_prepass(id, material)
-            && !protected.as_ref().is_some_and(|ids| ids.contains(&id))
-    };
-    if !materials.iter().any(|(id, material)| exclude(id, material)) {
+    if !materials.iter().any(|(id, material)| standard_material_in_prepass(id, material)) {
         return;
     }
     for (id, material) in materials.iter_mut() {
-        if !exclude(id, material) {
+        if !standard_material_in_prepass(id, material) {
             continue;
         }
         match Arc::get_mut(&mut material.properties) {
@@ -959,9 +953,9 @@ mod tests {
         assert_eq!(post.declutter.w, 12.0);
     }
 
-    /// `Blur_slot4`：16 / (范围 / 2)；范围太小不算。PBR 外观不提取；E3D 外观两样效果都关也照跑合成。
+    /// 两种效果都关闭时仍应合成背景。
     #[test]
-    fn blur_sharpness_follows_the_depth_range_and_only_pbr_skips_extraction() {
+    fn blur_sharpness_follows_depth_and_disabled_post_skips_extraction() {
         assert_eq!(blur_sharpness_for_depth_range(40.0), Some(16.0 / 20.0));
         assert_eq!(blur_sharpness_for_depth_range(0.0), None);
         assert_eq!(fallback_blur_sharpness(), 1.0, "0.01 /mm = 1 /单位");

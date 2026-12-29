@@ -23,6 +23,8 @@ pub mod route_settings;
 pub mod room_range;
 pub mod room_tree;
 pub mod room_space;
+pub mod colour_table;
+pub mod colours;
 pub mod settings;
 /// Spooling 面板的动作与纯计算。数据查询在 `plant_ui_data::spooling`，
 /// 状态在 `vm::SpoolingVm`。与模型树分开：spool 不挂在 SITE 下。
@@ -141,12 +143,14 @@ pub struct ModelRecord {
     #[serde(flatten)]
     pub model: aios_core::GeomInstQuery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour_facts: Option<colours::Facts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tube: Option<TubeSegment>,
 }
 
 impl From<aios_core::GeomInstQuery> for ModelRecord {
     fn from(model: aios_core::GeomInstQuery) -> Self {
-        Self { model, tube: None }
+        Self { model, tube: None, colour_facts: None }
     }
 }
 
@@ -216,15 +220,11 @@ pub enum NavStep {
     Jump(usize),
 }
 
-/// 三维视口的两套外观（E3D 外观移植计划）。
-///
-/// `Pbr` 是今天的 Bevy PBR 视口；`E3d` 复刻 AVEVA E3D 3.1 的 SGL 显示效果（前向头灯着色 +
-/// 环境立方体反射 + 边线 + 伪阴影 + 背景渐变）。它是**视口设置**：随 `settings.ron` 按机器落盘，
-/// 不进项目 bundle，不改模型数据、可见性台账与拾取。
+/// 视口只提供 E3D。兼容旧版落盘的模式名，序列化时统一写成 e3d。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LookMode {
-    Pbr,
+    #[serde(alias = "pbr", alias = "sgl")]
     E3d,
 }
 
@@ -268,10 +268,30 @@ impl LookPreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColourScheme {
+    /// Design 3.1 named and conditional colour rules.
+    E3dDesign,
+    /// 工程彩色：管道银灰，托盘绿，管夹与支吊架共用暖棕。
+    Engineering,
     /// E3D 出厂：所有元素一色 lightgrey #bdbdbd（Design 模块 autocolour 关、Add element colour = lightgrey）。
     E3dFactory,
-    /// 按模型类型配色，管线和托盘用绿色，支架型钢用暖棕色。
+    /// 旧按类型配色：管线和托盘用绿色，支架、管夹和型钢用暖棕色。
     ByType,
+}
+
+/// 普通视口的背景来源。切换外观不应丢失已选的 E3D 背景。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewportBackground {
+    #[default]
+    EngineeringGrey,
+    E3dGrey,
+    Theme,
+}
+
+impl ViewportBackground {
+    pub fn legacy(e3d: bool) -> Self {
+        if e3d { Self::E3dGrey } else { Self::Theme }
+    }
 }
 
 /// 抗锯齿。E3D 出厂是 4× MSAA；Bevy 的离屏视口在 WebGL2 上读不到多重采样的 prepass 纹理，
@@ -303,9 +323,12 @@ pub struct ViewportLook {
 }
 
 impl Default for ViewportLook {
-    /// 出厂就是 E3D 外观 + 出厂 E3D 3.1 预设（2026-10-22 拍板）。
+    /// 产品默认采用工程彩色，显式 for_preset 仍可取得原厂单灰。
     fn default() -> Self {
-        Self::for_preset(LookPreset::E3d31Factory)
+        Self {
+            colour_scheme: ColourScheme::Engineering,
+            ..Self::for_preset(LookPreset::E3d31Factory)
+        }
     }
 }
 
@@ -350,31 +373,44 @@ impl ViewportLook {
             || self.aa != factory.aa
     }
 
-    /// 后处理（边线 / 伪阴影）这一刻是否一样都不跑（sglDx11 的 `_legacy_mode`）。PBR 外观下恒 true。
+    /// 边线与伪阴影都关闭时可以省去常规预处理。
     pub fn effects_off(&self) -> bool {
-        self.mode == LookMode::Pbr || (!self.hlr && !self.ao)
+        !self.hlr && !self.ao
     }
 }
 
 /// 外观的局部覆盖：哪格给了就压哪格。浏览器端没有 `settings.ron`，站点在 `config.json` 的 `look` 段给默认
 ///（字段同 [`ViewportLook`]，可以只给一部分），地址栏 `?look=…` 再压一层、只活到刷新
 ///（照 plant3d-web `applyQueryOverrides`）；原生端不经过它。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ViewportLookOverrides {
+    #[serde(deserialize_with = "optional_look_value")]
+    pub background: Option<ViewportBackground>,
     pub mode: Option<LookMode>,
     pub preset: Option<LookPreset>,
     pub hlr: Option<bool>,
     pub ao: Option<bool>,
     pub gradient: Option<bool>,
     pub aa: Option<AntiAlias>,
+    #[serde(deserialize_with = "optional_look_value")]
     pub colour_scheme: Option<ColourScheme>,
     pub mesh_lod: Option<bool>,
 }
 
+// Web JSON 中未知枚举只忽略该项，不能连带丢失站点连接或其它偏好。
+fn optional_look_value<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 impl ViewportLookOverrides {
-    /// 地址栏查询串（带不带 `?` 都行）：`look=sgl|e3d|pbr`、`look_preset=factory|machine`、
-    /// `look_hlr=0|1`、`look_ao=0|1`、`look_gradient=0|1`、`look_aa=0|fxaa|ssaa`、`look_colours=e3d|type`。
+    /// 地址栏查询串支持 E3D 及旧版外观别名、look_preset=factory|machine、
+    /// `look_hlr=0|1`、`look_ao=0|1`、`look_gradient=0|1`、`look_aa=0|fxaa|ssaa`、`look_colours=engineering|design|e3d|type`。
     /// 认不出的键值当没写。
     pub fn from_query(query: &str) -> Self {
         let mut out = Self::default();
@@ -389,8 +425,7 @@ impl ViewportLookOverrides {
             match key.trim() {
                 "look" => {
                     out.mode = match value.as_str() {
-                        "sgl" | "e3d" => Some(LookMode::E3d),
-                        "pbr" => Some(LookMode::Pbr),
+                        "sgl" | "e3d" | "pbr" => Some(LookMode::E3d),
                         _ => None,
                     }
                 }
@@ -405,6 +440,14 @@ impl ViewportLookOverrides {
                 "mesh_lod" => out.mesh_lod = flag,
                 "look_ao" => out.ao = flag,
                 "look_gradient" => out.gradient = flag,
+                "look_background" => {
+                    out.background = match value.as_str() {
+                        "engineering_grey" => Some(ViewportBackground::EngineeringGrey),
+                        "e3d_grey" => Some(ViewportBackground::E3dGrey),
+                        "theme" => Some(ViewportBackground::Theme),
+                        _ => None,
+                    }
+                }
                 "look_aa" => {
                     out.aa = match value.as_str() {
                         "0" | "off" => Some(AntiAlias::Off),
@@ -417,6 +460,8 @@ impl ViewportLookOverrides {
                     out.colour_scheme = match value.as_str() {
                         "e3d" | "e3d_factory" => Some(ColourScheme::E3dFactory),
                         "type" | "by_type" => Some(ColourScheme::ByType),
+                        "engineering" => Some(ColourScheme::Engineering),
+                        "design" | "e3d_design" => Some(ColourScheme::E3dDesign),
                         _ => None,
                     }
                 }
@@ -433,6 +478,7 @@ impl ViewportLookOverrides {
     /// 两层叠：`over` 给了的格压过 `self` 的。
     pub fn then(self, over: Self) -> Self {
         Self {
+            background: over.background.or(self.background),
             mode: over.mode.or(self.mode),
             preset: over.preset.or(self.preset),
             hlr: over.hlr.or(self.hlr),
@@ -911,13 +957,10 @@ pub enum Cmd {
     ///
     /// 网格线是宿主（Bevy）侧重建的网格，而主题只有绘制层认识，所以切主题的当帧由 App 把颜色送下去；
     /// 宿主无状态，不认识「主题」，只认颜色。视口底色不经这里：它是绘制层画在视口纹理底下的渐变
-    /// （App 每帧经 `look_background()` 按外观填——PBR 外观用主题 tokens，E3D 外观用 E3D 的 grey→白），
+    /// （App 每帧通过 look_background() 生成 E3D 渐变或采用主题色），
     /// E3D 外观下后处理的合成段还会把同一份底色画进离屏图。
     SetViewportGrid(egui::Color32),
-    /// 设置下发的三维视口外观（E3D 外观移植计划）：外观 / 预设 / 四个子开关 / 元素配色一次整份送下去。
-    ///
-    /// 与 [`Self::SetViewportGrid`] 同理：宿主无状态，不认识「设置」，只认结果；首帧与每次设置变更由
-    /// App 发，视口照它换材质、挂 / 摘后处理。底色随外观走但不归宿主记：切回 PBR 是绘制层重新按主题画。
+    /// 首帧及设置变化时，整份下发 E3D 预设、配色和后处理选项。
     SetViewportLook(ViewportLook),
     /// ViewCube 触发的一次视角跳转。
     ///
@@ -1167,9 +1210,9 @@ mod tests {
         AntiAlias, ColourScheme, LookMode, LookPreset, ViewportLook, ViewportLookOverrides,
     };
 
-    /// 2026-10-22 拍板：默认就是 E3D 外观的出厂 E3D 3.1 预设，元素一色 lightgrey，2×2 超采样。
+    /// 工程彩色继承 E3D 3.1 的光照、边线、伪阴影与 2×2 超采样；原厂单灰可显式选择。
     #[test]
-    fn the_default_look_is_the_e3d_factory_preset() {
+    fn engineering_default_keeps_factory_lighting_and_explicit_factory_grey() {
         let look = ViewportLook::default();
         assert_eq!(look.mode, LookMode::E3d);
         assert_eq!(look.preset, LookPreset::E3d31Factory);
@@ -1179,7 +1222,10 @@ mod tests {
         assert!(on.apply(look).mesh_lod);
         assert!(!on.then(ViewportLookOverrides::from_query("?mesh_lod=0")).apply(look).mesh_lod);
         assert_eq!(look.aa, AntiAlias::Ssaa2x2);
-        assert_eq!(look.colour_scheme, ColourScheme::E3dFactory);
+        assert_eq!(look.colour_scheme, ColourScheme::Engineering);
+        let factory = ViewportLook::for_preset(LookPreset::E3d31Factory);
+        assert_eq!(factory.colour_scheme, ColourScheme::E3dFactory);
+        assert_eq!(ViewportLookOverrides::from_query("look_colors=engineering").apply(factory), look);
         assert!(!look.is_modified_from_preset());
         assert!(!look.effects_off());
     }
@@ -1201,12 +1247,14 @@ mod tests {
         assert!(look.effects_off());
     }
 
-    /// PBR 外观下后处理一律不跑，不管子开关怎么拨。
     #[test]
-    fn pbr_mode_never_runs_the_effects() {
-        let mut look = ViewportLook::default();
-        look.mode = LookMode::Pbr;
-        assert!(look.effects_off());
+    fn legacy_mode_only_changes_the_serialized_name() {
+        let input = r#"{"mode":"pbr","preset":"sgl_machine","mesh_lod":true,"hlr":false,"ao":true,"gradient":false,"aa":"fxaa","colour_scheme":"by_type"}"#;
+        let look = serde_json::from_str::<ViewportLook>(input).unwrap();
+        let mut expected = serde_json::from_str::<serde_json::Value>(input).unwrap();
+        expected["mode"] = "e3d".into();
+        assert_eq!(serde_json::to_value(look).unwrap(), expected);
+        assert!(!look.effects_off());
     }
 
     /// 落盘字面是 plant3d-web 预设 id 的下划线写法（`sgl_machine`，不是 `sgl-machine`）：宿主的
@@ -1221,7 +1269,7 @@ mod tests {
         assert!(text.contains("\"e3d\""), "{text}");
         assert_eq!(serde_json::from_str::<ViewportLook>(&text).unwrap(), look);
         let partial: ViewportLook = serde_json::from_str(r#"{"mode":"pbr"}"#).unwrap();
-        assert_eq!(partial.mode, LookMode::Pbr);
+        assert_eq!(partial.mode, LookMode::E3d);
         assert_eq!(partial.preset, LookPreset::E3d31Factory);
         assert_eq!(partial.aa, AntiAlias::Ssaa2x2);
     }
@@ -1236,11 +1284,11 @@ mod tests {
         assert_eq!(site.mode, None);
         let query =
             ViewportLookOverrides::from_query("?look_demo=1&look=pbr&look_hlr=0&look_aa=bogus");
-        assert_eq!(query.mode, Some(LookMode::Pbr));
+        assert_eq!(query.mode, Some(LookMode::E3d));
         assert_eq!(query.hlr, Some(false));
         assert_eq!(query.aa, None, "认不出的值当没写");
         let look = site.then(query).apply(ViewportLook::default());
-        assert_eq!(look.mode, LookMode::Pbr);
+        assert_eq!(look.mode, LookMode::E3d);
         assert!(!look.hlr);
         assert_eq!(look.aa, AntiAlias::Fxaa, "地址栏没给的格由站点默认顶上");
         assert_eq!(look.colour_scheme, ColourScheme::ByType);

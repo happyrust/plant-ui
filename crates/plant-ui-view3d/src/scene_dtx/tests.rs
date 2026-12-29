@@ -2,8 +2,10 @@ use super::*;
 
 fn model(n: u64) -> ModelMesh {
     ModelMesh {
+        edges: true,
         refno: RefU64(n),
         owner: RefU64(n + 1),
+        engineering: crate::EngineeringRole::Inherit,
         colour: [255; 4],
         line: false,
         room_shell: false,
@@ -126,7 +128,6 @@ fn staged_objects_fall_back_individually_and_only_modified_masks_upload() {
 fn app_with_parts() -> (App, Handle<SglLookMaterial>) {
     let mut app = App::new();
     let mut view = blank_view();
-    view.look.mode = LookMode::E3d;
     view.look.mesh_lod = false;
     let mut materials = Assets::<SglLookMaterial>::default();
     let mat = materials.add(SglLookMaterial::new(
@@ -531,7 +532,7 @@ fn fallback_retires_a_generation_once_and_keeps_the_originals() {
 }
 
 #[test]
-fn both_stores_suspend_for_clearance_and_measurement_and_retire_for_lod_or_pbr() {
+fn both_stores_suspend_for_exact_operations_and_retire_for_lod() {
     for use_buffer in [false, true] {
         let (mut app, mat) = if use_buffer {
             buffer_app()
@@ -560,20 +561,12 @@ fn both_stores_suspend_for_clearance_and_measurement_and_retire_for_lod_or_pbr()
             assert_eq!(cache.slots[&parts[0]].0, page);
             assert!(app.world().get::<Page>(page).unwrap().ready);
         }
-        for (mode, lod) in [
-            (LookMode::Pbr, false),
-            (LookMode::E3d, true),
-            (LookMode::E3d, false),
-        ] {
+        for lod in [true, false] {
             let mut v = app.world_mut().resource_mut::<View3d>();
-            v.look.mode = mode;
             v.look.mesh_lod = lod;
             settle(&mut app);
             let w = app.world();
-            assert_eq!(
-                w.resource::<Cache>().pages.len(),
-                usize::from(mode == LookMode::E3d && !lod)
-            );
+            assert_eq!(w.resource::<Cache>().pages.len(), usize::from(!lod));
             assert!(parts.iter().all(|&e| w.get::<Mesh3d>(e).is_some()));
             assert_eq!(
                 w.resource::<Selection>().active == Some(Storage::Buffer),

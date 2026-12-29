@@ -929,7 +929,7 @@ pub(crate) fn apply_hole_materials(
         env: env.0.clone(),
         xray: xray.0.clone(),
     };
-    for (entity, mesh, previewed, pbr, sgl_material) in &mut previewed {
+    for (entity, mesh, previewed, line, sgl_material) in &mut previewed {
         let selected_hit = view.selected.contains(&mesh.refno) || view.selected.contains(&mesh.owner);
         let state = if hole_xray.contains(&previewed.target) {
             // 孔洞 X-Ray 压在选中之上；但选中了还要看得出「点了谁」——同 `material_state` 的 X-Ray 叠选中口径。
@@ -950,7 +950,7 @@ pub(crate) fn apply_hole_materials(
         };
         look_materials
             .resolve(view.look, mesh, state, &mut assets)
-            .attach(entity, pbr, sgl_material, &mut commands);
+            .attach(entity, line, sgl_material, &mut commands);
     }
 }
 
@@ -1097,8 +1097,10 @@ mod tests {
                 MeshMaterial3d::<StandardMaterial>(Handle::default()),
                 Transform::IDENTITY,
                 ModelMesh {
+                    edges: true,
                     refno,
                     owner: refno,
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [0; 4],
                     line: false,
                     room_shell: false,
@@ -1442,16 +1444,10 @@ mod tests {
         assert!(holes.previews.is_empty());
     }
 
-    /// 孔洞 X-Ray 开关：预览目标的实体换成半透明材质（PBR 外观下就是房间 X-Ray 那枚）。
+    /// 孔洞预览开启穿透后使用 SGL 半透明直出，关闭后恢复原来的实体材质。
     #[test]
     fn hole_xray_swaps_previewed_material() {
         let (mut app, outbox) = test_app();
-        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::Pbr;
-        let xray = app
-            .world_mut()
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(crate::xray_material());
-        app.world_mut().resource_mut::<XRayMaterial>().0 = xray.clone();
         let original = add_mesh(&mut app, cube_mesh());
         let instance = spawn_instance(&mut app, target(), original);
         op(&mut app, VirtualHoleOp::Preview {
@@ -1475,19 +1471,19 @@ mod tests {
             error: None,
         });
         app.update();
+        let handle = |app: &App| {
+            app.world().get::<MeshMaterial3d<SglLookMaterial>>(instance).unwrap().0.clone()
+        };
+        let original = handle(&app);
         op(&mut app, VirtualHoleOp::SetXRay(true));
         app.update();
-        let material = app
-            .world()
-            .get::<MeshMaterial3d<StandardMaterial>>(instance)
-            .unwrap();
-        assert_eq!(material.0, xray);
+        let xray = handle(&app);
+        assert_ne!(xray, original);
+        let mat = app.world().resource::<Assets<SglLookMaterial>>().get(&xray).unwrap();
+        assert_eq!(mat.params.flags.z, crate::e3d_look::material::SHADING_FLAT);
+        assert!(mat.opacity() > 0. && mat.opacity() < 1.);
         op(&mut app, VirtualHoleOp::SetXRay(false));
         app.update();
-        let material = app
-            .world()
-            .get::<MeshMaterial3d<StandardMaterial>>(instance)
-            .unwrap();
-        assert_ne!(material.0, xray);
+        assert_eq!(handle(&app), original);
     }
 }

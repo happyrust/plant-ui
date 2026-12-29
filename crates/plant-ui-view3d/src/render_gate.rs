@@ -84,8 +84,7 @@ type EntityChanged = Or<(
     Changed<Mesh3d>,
     Changed<MeshMaterial3d<StandardMaterial>>,
     Changed<MeshMaterial3d<SglLookMaterial>>,
-    Changed<DirectionalLight>,
-    // 选中描边的遮罩层：PBR 外观下 X-Ray 与 X-Ray 叠选中是同一枚材质，选中 / 取消时只有这一层在变。
+    // 即使选中色不变，遮罩层变化也要触发重绘。
     Changed<RenderLayers>,
 )>;
 
@@ -107,7 +106,7 @@ pub(crate) struct SceneChanges<'w, 's> {
     entities: Query<'w, 's, (), EntityChanged>,
     cameras: Query<'w, 's, (), (With<ViewCamera>, CameraChanged)>,
     removed_meshes: RemovedComponents<'w, 's, Mesh3d>,
-    removed_pbr: RemovedComponents<'w, 's, MeshMaterial3d<StandardMaterial>>,
+    removed_standard: RemovedComponents<'w, 's, MeshMaterial3d<StandardMaterial>>,
     removed_sgl: RemovedComponents<'w, 's, MeshMaterial3d<SglLookMaterial>>,
     removed_layers: RemovedComponents<'w, 's, RenderLayers>,
     removed_prepass: RemovedComponents<'w, 's, NormalPrepass>,
@@ -116,7 +115,6 @@ pub(crate) struct SceneChanges<'w, 's> {
     standard_events: MessageReader<'w, 's, AssetEvent<StandardMaterial>>,
     sgl_events: MessageReader<'w, 's, AssetEvent<SglLookMaterial>>,
     image_events: MessageReader<'w, 's, AssetEvent<Image>>,
-    ambient: Option<Res<'w, GlobalAmbientLight>>,
     uploads: Option<Res<'w, crate::scene_upload::Uploads>>,
     batches: Option<Res<'w, crate::scene_batches::SpatialBatches>>,
 }
@@ -129,7 +127,7 @@ impl SceneChanges<'_, '_> {
         // 最后一帧交互可能早于降级期结束。强制重画以恢复暂缓的细小构件。
         changed |= self.batches.as_ref().is_some_and(|b| b.redraw);
         changed |= drain_removed(&mut self.removed_meshes);
-        changed |= drain_removed(&mut self.removed_pbr);
+        changed |= drain_removed(&mut self.removed_standard);
         changed |= drain_removed(&mut self.removed_sgl);
         changed |= drain_removed(&mut self.removed_layers);
         changed |= drain_removed(&mut self.removed_prepass);
@@ -138,10 +136,6 @@ impl SceneChanges<'_, '_> {
         changed |= drain_assets(&mut self.standard_events);
         changed |= drain_assets(&mut self.sgl_events);
         changed |= drain_assets(&mut self.image_events);
-        changed |= self
-            .ambient
-            .as_ref()
-            .is_some_and(|ambient| ambient.is_changed());
         changed
     }
 }
@@ -230,7 +224,7 @@ pub(crate) fn freeze_view_visibility_while_idle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Headlight, aim_headlight, blank_view};
+    use crate::blank_view;
     use bevy::asset::AssetPlugin;
     use bevy::camera::visibility::{VisibilityPlugin, VisibilitySystems};
     use bevy::mesh::MeshPlugin;
@@ -403,8 +397,7 @@ mod tests {
         assert!(is_active(&app, camera), "删网格没有唤醒相机");
     }
 
-    /// 选中描边的三种变化都得唤醒相机：选中件挂上 / 摘掉遮罩层（PBR 外观下 X-Ray 件选中前后材质不换，
-    /// 只有这一层在变），以及相机上的描边设置变了。
+    /// 选中轮廓的遮罩层和样式变化均需唤醒相机。
     #[test]
     fn selection_outline_changes_wake_the_camera() {
         let (mut app, camera) = gate_app();
@@ -547,39 +540,4 @@ mod tests {
         assert!(!view_visibility(&app).0, "相机活跃时可见性照常更新");
     }
 
-    #[test]
-    fn the_headlight_is_not_rewritten_while_the_camera_is_still() {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins).add_systems(
-            PostUpdate,
-            aim_headlight.before(TransformSystems::Propagate),
-        );
-        app.world_mut().spawn((
-            ViewCamera,
-            Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
-        ));
-        let light = app
-            .world_mut()
-            .spawn((Transform::default(), Headlight))
-            .id();
-        app.update();
-        let aimed = app
-            .world()
-            .entity(light)
-            .get_ref::<Transform>()
-            .unwrap()
-            .last_changed();
-        for _ in 0..3 {
-            app.update();
-        }
-        assert_eq!(
-            app.world()
-                .entity(light)
-                .get_ref::<Transform>()
-                .unwrap()
-                .last_changed(),
-            aimed,
-            "相机没动，头灯的 Transform 却每帧都被标记为已改"
-        );
-    }
 }

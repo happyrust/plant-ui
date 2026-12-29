@@ -1,5 +1,5 @@
 //! 选中描边：遮罩相机提供完整剪影，E3D 主相机的 prepass 提供可见面。
-//! 选项控制被遮挡的部分。PBR、线框、半透明件等缺少可见面信息时保留完整剪影。
+//! 选项控制被遮挡的部分。线框、半透明件等缺少可见面信息时保留完整剪影。
 //!
 //! - `apply_materials` 给选中件（主选中、其它选中、X-Ray 叠选中）在缺省的 0 层之外多挂一层 [`MASK_LAYER`]，
 //!   取消选中摘掉；悬停不描。
@@ -335,8 +335,7 @@ pub(crate) fn update_selection_outline(
 ) {
     let active = !selected.is_empty();
     // 多选共用一张剪影，混有未写入深度的对象时整体回退，避免丢失任何选中轮廓。
-    let hidden_edges = if view.look.mode == plant_ui::LookMode::E3d
-        && view.post_effects_supported
+    let hidden_edges = if view.post_effects_supported
         && look_materials.palette() != crate::SelectionPalette::Web
         && through.is_empty()
     {
@@ -395,7 +394,7 @@ impl Plugin for SelectionOutlinePlugin {
             return;
         };
         // 排在 E3D 后处理之后：描边不该被边线 / 伪阴影压暗，也不参与它的字节域合成；色调映射之前，FXAA 顺带把它抹匀。
-        // PBR 外观下前一个系统不跑，这里就是主通道之后的第一段。
+        // 后处理关闭时，此处直接接在主通道之后。
         render_app
             .init_gpu_resource::<SelectionOutlinePipeline>()
             .add_systems(
@@ -722,8 +721,10 @@ mod tests {
 
     fn model_mesh() -> ModelMesh {
         ModelMesh {
+            edges: true,
             refno: aios_core::RefU64(1),
             owner: aios_core::RefU64(1),
+            engineering: crate::EngineeringRole::Inherit,
             colour: [255; 4],
             line: false,
             room_shell: false,
@@ -851,7 +852,7 @@ mod tests {
         let outline = outline_of(&app, main);
         assert!(outline.active);
         assert_eq!(outline.colour, SelectionPalette::Native.outline());
-        assert_eq!(outline.width_px, outline_width_px(1.0, Default::default()));
+        assert_eq!(outline.width_px, outline_width_px(1.0, plant_ui::settings::OutlineWeight::Regular));
         assert!(SelectionOutline::extract_component(outline).is_some());
 
         settle(&mut app);
@@ -901,15 +902,18 @@ mod tests {
     /// 宽度按逻辑点定、随屏幕缩放换算成像素，两头有界。
     #[test]
     fn the_outline_width_follows_the_screen_scale() {
-        assert_eq!(outline_width_px(1.0, Default::default()), 2.0);
-        assert_eq!(outline_width_px(1.5, Default::default()), 3.0);
+        use plant_ui::settings::OutlineWeight;
+        assert_eq!(outline_width_px(1.0, Default::default()), 1.25);
+        assert_eq!(outline_width_px(1.5, Default::default()), 1.875);
+        assert_eq!(outline_width_px(1.0, OutlineWeight::Regular), 2.0);
+        assert_eq!(outline_width_px(1.5, OutlineWeight::Regular), 3.0);
         assert_eq!(
-            outline_width_px(0.5, Default::default()),
+            outline_width_px(0.5, OutlineWeight::Regular),
             1.0,
             "再细就看不清了"
         );
         assert_eq!(
-            outline_width_px(4.0, Default::default()),
+            outline_width_px(4.0, OutlineWeight::Regular),
             6.0,
             "再宽细管子的描边会断成节"
         );
@@ -965,10 +969,10 @@ mod tests {
         assert!(!outline_of(&app, main).needs_prepass());
         assert_eq!(outline_of(&app, main).uniform().params.z, 1.);
         app.world_mut().entity_mut(part).remove::<ThroughOutline>();
-        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::Pbr;
+        app.world_mut().resource_mut::<View3d>().post_effects_supported = false;
         app.update();
         assert_eq!(outline_of(&app, main).uniform().params.z, 1.);
-        app.world_mut().resource_mut::<View3d>().look.mode = plant_ui::LookMode::E3d;
+        app.world_mut().resource_mut::<View3d>().post_effects_supported = true;
         app.update();
         assert_eq!(outline_of(&app, main).uniform().params.z, 0.45);
         app.insert_resource(LookMaterials::with_palette(SelectionPalette::Web));

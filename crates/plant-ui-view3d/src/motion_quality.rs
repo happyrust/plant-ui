@@ -567,7 +567,6 @@ fn prepare(
         q.report_load = true;
     }
     let active = view.interacting()
-        && view.look.mode == LookMode::E3d
         && view.drag_downgrade
         && !pending
         && !mesh_lod::exact_required(&view, Some(&clip), Some(&holes))

@@ -976,10 +976,12 @@ mod tests {
         for (id, visibility) in [(81, InheritedVisibility::VISIBLE), (82, InheritedVisibility::HIDDEN)] {
             app.world_mut().spawn((
                 ModelMesh {
+                    edges: true,
                     refno: RefU64(id),
                     owner: RefU64(80),
                     line: false,
                     room_shell: false,
+                    engineering: crate::EngineeringRole::Inherit,
                     colour: [255; 4],
                 },
                 Mesh3d::default(),

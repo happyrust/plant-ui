@@ -21,8 +21,6 @@ def foreground(rgb, look):
     blue = rgb[:, :, 2] < 205
     if look == "e3d":
         return blue | (np.ptp(rgb, axis=2) < 8)
-    if look == "pbr":
-        return blue
     raise ValueError("Unknown look")
 
 

@@ -17,7 +17,6 @@ fn material(app: &mut App, opacity: f32) -> Handle<SglLookMaterial> {
 fn setup() -> (App, Entity, Vec<Entity>) {
     let mut app = App::new();
     let mut view = blank_view();
-    view.look.mode = LookMode::E3d;
     view.look.mesh_lod = false;
     view.size = UVec2::new(800, 600);
     view.pixels_per_point = 1.;
@@ -55,10 +54,12 @@ fn setup() -> (App, Entity, Vec<Entity>) {
         };
         let mut e = app.world_mut().spawn((
             ModelMesh {
+                edges: true,
                 refno,
                 owner,
                 line: i == 4,
                 room_shell: i == 5,
+                engineering: crate::EngineeringRole::Inherit,
                 colour: [255; 4],
             },
             ModelPickTarget {

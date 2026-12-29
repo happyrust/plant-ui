@@ -93,8 +93,10 @@ fn material(app: &mut App, color: u32) -> MeshMaterial3d<SglLookMaterial> {
 
 fn model(id: u64) -> ModelMesh {
     ModelMesh {
+        edges: true,
         refno: RefU64(id),
         owner: RefU64(id),
+        engineering: crate::EngineeringRole::Inherit,
         colour: [255; 4],
         line: false,
         room_shell: false,
@@ -637,7 +639,7 @@ impl Replay {
                 let old = tuner.stage;
                 if ready {
                     eligible += 1;
-                    let revision = (0, UVec2::new(WIDTH, HEIGHT), false, generation);
+                    let revision = (0, UVec2::new(WIDTH, HEIGHT), generation);
                     if tuner.revision != Some(revision) {
                         tuner.revision = Some(revision);
                         tuner.reset();

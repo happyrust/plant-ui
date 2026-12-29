@@ -7,7 +7,7 @@ use egui::{
 
 use crate::style::theme_tokens::Font;
 use crate::style::widgets;
-use crate::{AntiAlias, ColourScheme, LookMode, LookPreset};
+use crate::{AntiAlias, LookPreset};
 
 /// 内容使用独立滚动区，页脚、搜索和分类在切换页面或出现设备提示时保持原位。
 pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> Option<Settings> {
@@ -289,6 +289,10 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
             }
             scroll.show(&mut content, |ui| {
                 ui.set_width(ui.available_width().max(1.));
+                if state.page == Page::Colours && query.is_empty() {
+                    colour_editor::show(ui, t, d, state);
+                    return;
+                }
                 if matches.is_empty() {
                     ui.add_space(d.px(42.));
                     ui.vertical_centered(|ui| {
@@ -327,12 +331,14 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
                             t,
                             d,
                             state.draft.selection_appearance,
-                            state.draft.look.mode,
                         );
                     }
                     ui.push_id(field, |ui| field_ui(ui, t, d, field, state));
                     if field == Field::Stats && query.is_empty() {
-                        graphics_footer(ui, t, d, &mut state.draft.look);
+                        graphics_footer(ui, t, d, state);
+                    }
+                    if field == Field::Colour && ui.button("编辑模型配色…").clicked() {
+                        state.page=Page::Colours;state.query.clear();
                     }
                     previous = Some(page);
                 }
@@ -341,8 +347,9 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
 
             p.hline(rect.x_range(), head.bottom(), Stroke::new(1., t.border));
             p.hline(rect.x_range(), footer.top(), Stroke::new(1., t.border));
-            let dirty = state.draft != state.saved;
-            let valid = state.draft.shortcuts.valid();
+            let dirty = state.draft != state.saved || state.engineering_requested || state.palette_requested || state.follow_site || state.save_warning.is_some();
+            let colour_error = state.editor.invalid.clone().or_else(||state.draft.profiles.validate().err());
+            let valid = state.draft.shortcuts.valid() && colour_error.is_none();
             let mut buttons = section_ui(
                 ui,
                 "footer",
@@ -351,7 +358,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
             );
             if buttons
                 .add_enabled(valid, widgets::button(t, d, "确定").primary())
-                .on_disabled_hover_text("请先处理快捷键冲突")
+                .on_disabled_hover_text(colour_error.as_deref().unwrap_or("请先处理快捷键冲突"))
                 .clicked()
             {
                 action = SettingsAction::Ok;
@@ -364,14 +371,23 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
                 .on_disabled_hover_text(if valid {
                     "没有更改"
                 } else {
-                    "请先处理快捷键冲突"
+                    colour_error.as_deref().unwrap_or("请先处理快捷键冲突")
                 })
                 .on_hover_text("保存更改并继续编辑")
                 .clicked()
             {
                 action = SettingsAction::Apply;
             }
-            if !valid && state.page != Page::Shortcuts {
+            if let Some(error) = colour_error {
+                if buttons.button("检查配色").on_hover_text(error).clicked(){
+                    state.page=Page::Colours;state.query.clear();
+                }
+            } else if let Some(warning) = &state.save_warning {
+                if buttons.button("未保存").on_hover_text(warning).clicked() {
+                    state.page = Page::Colours;
+                    state.query.clear();
+                }
+            } else if !valid && state.page != Page::Shortcuts {
                 if buttons.button("解决冲突").clicked() {
                     state.page = Page::Shortcuts;
                     state.query.clear();
@@ -518,25 +534,27 @@ fn selection_preview(
     t: &Tokens,
     d: Density,
     style: SelectionAppearance,
-    mode: LookMode,
 ) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), d.px(133.)), Sense::hover());
     let p = ui.painter();
+    use engineering_selection as engineering;
     let classic = style.style == SelectionStyle::Classic;
+    let engineering = style.style == SelectionStyle::Engineering;
+    let swatch = Tokens::selection_swatch;
     let original = style.style == SelectionStyle::OutlineOnly;
-    let core = if classic {
+    let core = if engineering {
+        swatch(engineering::OUTLINE)
+    } else if classic {
         Color32::from_rgb(255, 69, 0)
     } else {
         Color32::from_rgb(0, 127, 255)
     };
     let w = style.weight.points() * d.scale();
     p.rect_filled(rect, 6., t.viewport_top);
-    let fills = if classic {
-        if mode == LookMode::Pbr {
-            [core, core]
-        } else {
-            [Color32::from_rgb(255, 255, 79), Color32::WHITE]
-        }
+    let fills = if engineering {
+        [swatch(engineering::PRIMARY), swatch(engineering::SECONDARY)]
+    } else if classic {
+        [swatch(0xffff4f), swatch(0xffffff)]
     } else if original {
         [
             Color32::from_rgb(139, 160, 177),
@@ -569,7 +587,7 @@ fn selection_preview(
                 line(
                     &path,
                     2. * radius + 3.5 * w,
-                    Color32::from_rgb(127, 191, 255),
+                    swatch(if engineering { engineering::RIM } else { engineering::BLUE_RIM }),
                 );
             }
             line(&path, 2. * radius + 2. * w, core);
@@ -577,7 +595,7 @@ fn selection_preview(
         let color = if i < 2 {
             fills[i]
         } else {
-            Color32::from_rgb(255, 144, 41)
+            swatch(engineering::HOVER)
         };
         line(&path, 2. * radius, color.gamma_multiply(0.74));
         line(&path.map(|v| v - vec2(0., 1.5)), 1.6 * radius, color);
@@ -586,7 +604,7 @@ fn selection_preview(
             d.px(2.),
             Color32::from_white_alpha(112),
         );
-        if i == 1 && mode == LookMode::E3d {
+        if i == 1 {
             let cover =
                 Rect::from_center_size(pos2(x + length * 0.25, y), vec2(length * 0.63, d.px(74.)));
             p.rect_filled(cover, 3., t.text_secondary.gamma_multiply(0.85));
@@ -649,30 +667,23 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
     use Field as F;
     let lock = state.post_effects_lock.as_deref();
     let draft = &mut state.draft;
-    let e3d = draft.look.mode == LookMode::E3d;
     let effect_enabled = POST_EFFECTS_AVAILABLE && lock.is_none();
     let local = !cfg!(target_arch = "wasm32");
     let mut note = None;
     let detail = match field {
         F::Shortcuts => return shortcuts::editor(ui, t, d, state),
-        F::Theme => "工具栏、面板与三维背景一起切换。",
+        F::Theme => "工具栏与面板切换主题。选择跟随主题时，视口背景也会切换。",
         F::Density => "调整文字、按钮和列表行高。",
-        F::Background => "关闭后，视口背景跟随界面主题。",
-        F::Selection => "仅描边保留原色。经典沿用当前渲染模式的配色。",
+        F::Background => "工程灰上深下浅，出厂灰较亮。也可跟随主题。",
+        F::Selection => "工程紫用于主选中。仅描边保留原色。",
         F::Weight => "宽度随屏幕缩放，同步调整外沿。",
-        F::HiddenEdges => {
-            if e3d {
-                "仅影响不透明实体。半透明件、线框和穿透视图保留完整轮廓。"
-            } else {
-                "切换至 E3D 外观后生效。Web PBR 保留完整轮廓。"
-            }
-        }
-        F::Mode => "选择三维模型使用的着色方式。",
+        F::HiddenEdges => "仅影响不透明实体。半透明件、线框和穿透视图保留完整轮廓。",
+        F::EditColours => "复制方案，修改元素和高亮颜色，或导入规则。",
         F::Preset => draft.look.preset.description(),
-        F::Colour => "按构件类型区分管线与结构等对象。",
+        F::Colour => "工程银灰使用银灰管道、绿色托盘，管夹与支吊架同色。",
         F::Edges => "根据法线和深度变化绘制构件边线。",
         F::Ambient => "增强管口和接触面的明暗层次。",
-        F::Gradient => "使用 E3D 灰色背景时，叠加明暗渐变。",
+        F::Gradient => "工程灰和出厂灰可关闭渐变。跟随主题时使用主题自带的背景。",
         F::AntiAlias => "超采样保留更多细节，FXAA 开销较低。",
         F::MeshLod => "远处优先使用已有粗网格。拾取保留原始精度，缺少副本时继续显示原网格。",
         F::Stats => "在视口中显示绘制数量和帧率。",
@@ -710,6 +721,7 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
     let controls = |ui: &mut Ui| {
         let look = &mut draft.look;
         match field {
+            F::EditColours => {if ui.button("打开模型配色").clicked(){state.page=Page::Colours;state.query.clear();}},
             F::Shortcuts => unreachable!(),
             F::Theme => theme_preview(ui, t, d, &mut draft.theme),
             F::Density => {
@@ -726,7 +738,17 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
                 );
             }
             F::Background => {
-                ui.add(widgets::toggle(t, d, &mut draft.e3d_background));
+                widgets::segmented(
+                    ui,
+                    t,
+                    d,
+                    &mut draft.viewport_background,
+                    &[
+                        (ViewportBackground::EngineeringGrey, "工程灰"),
+                        (ViewportBackground::E3dGrey, "出厂灰"),
+                        (ViewportBackground::Theme, "跟随主题"),
+                    ],
+                );
             }
             F::Selection => {
                 widgets::segmented(
@@ -735,6 +757,7 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
                     d,
                     &mut draft.selection_appearance.style,
                     &[
+                        (SelectionStyle::Engineering, "工程紫"),
                         (SelectionStyle::Blue, "蓝色双层"),
                         (SelectionStyle::OutlineOnly, "仅描边"),
                         (SelectionStyle::Classic, "经典"),
@@ -755,58 +778,44 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
                 );
             }
             F::HiddenEdges => {
-                ui.add_enabled_ui(e3d, |ui| {
-                    widgets::segmented(
-                        ui,
-                        t,
-                        d,
-                        &mut draft.selection_appearance.hidden_edges,
-                        &[
-                            (HiddenEdges::Hidden, "隐藏"),
-                            (HiddenEdges::Faded, "淡显"),
-                            (HiddenEdges::Full, "完整"),
-                        ],
-                    );
-                });
-            }
-            F::Mode => {
                 widgets::segmented(
                     ui,
                     t,
                     d,
-                    &mut look.mode,
-                    &[(LookMode::E3d, "E3D 外观"), (LookMode::Pbr, "Web PBR")],
+                    &mut draft.selection_appearance.hidden_edges,
+                    &[
+                        (HiddenEdges::Hidden, "隐藏"),
+                        (HiddenEdges::Faded, "淡显"),
+                        (HiddenEdges::Full, "完整"),
+                    ],
                 );
             }
             F::Preset => {
-                ui.add_enabled_ui(e3d, |ui| {
-                    let mut preset = look.preset;
-                    if widgets::segmented(
-                        ui,
-                        t,
-                        d,
-                        &mut preset,
-                        &[
-                            (LookPreset::E3d31Factory, LookPreset::E3d31Factory.label()),
-                            (LookPreset::SglMachine, LookPreset::SglMachine.label()),
-                        ],
-                    ) {
-                        look.apply_preset(preset);
-                    }
-                });
+                let mut preset = look.preset;
+                if widgets::segmented(
+                    ui,
+                    t,
+                    d,
+                    &mut preset,
+                    &[
+                        (LookPreset::E3d31Factory, LookPreset::E3d31Factory.label()),
+                        (LookPreset::SglMachine, LookPreset::SglMachine.label()),
+                    ],
+                ) {
+                    look.apply_preset(preset);
+                }
             }
             F::Colour => {
-                ui.add_enabled_ui(e3d, |ui| {
-                    widgets::segmented(
-                        ui,
-                        t,
-                        d,
-                        &mut look.colour_scheme,
-                        &[
-                            (ColourScheme::E3dFactory, "E3D 出厂"),
-                            (ColourScheme::ByType, "按类型"),
-                        ],
-                    );
+                ui.add_enabled_ui(!state.scheme_lock, |ui| {
+                    let label=draft.profiles.selected(look.colour_scheme).map(|p|p.name.as_str())
+                        .unwrap_or_else(||crate::colours::scheme_name(look.colour_scheme));
+                    egui::ComboBox::from_id_salt("palette-scheme").selected_text(label.to_owned()).show_ui(ui, |ui|{
+                        for (scheme,name) in crate::colours::SCHEMES{
+                            if ui.selectable_label(draft.profiles.active.is_none() && look.colour_scheme==scheme,name).clicked(){
+                                look.colour_scheme=scheme;draft.profiles.active=None;state.editor=Default::default();state.follow_site=false;state.palette_requested=true;
+                            }
+                        }
+                    });
                 });
             }
             F::Edges | F::Ambient | F::Gradient => {
@@ -815,19 +824,23 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
                     F::Ambient => &mut look.ao,
                     _ => &mut look.gradient,
                 };
-                let enabled = e3d && (field == F::Gradient || effect_enabled);
+                let enabled = if field == F::Gradient {
+                    draft.viewport_background != ViewportBackground::Theme
+                } else {
+                    effect_enabled
+                };
                 let response = ui.add_enabled(enabled, widgets::toggle(t, d, on));
                 if !enabled {
-                    response.on_disabled_hover_text(if e3d {
-                        lock.unwrap_or(PENDING_HINT)
+                    response.on_disabled_hover_text(if field == F::Gradient {
+                        "背景跟随主题时，不能单独调整渐变"
                     } else {
-                        "仅 E3D 外观可用"
+                        lock.unwrap_or(PENDING_HINT)
                     });
                 }
             }
             F::AntiAlias => {
                 let response = ui
-                    .add_enabled_ui(e3d && ANTI_ALIAS_AVAILABLE && lock.is_none(), |ui| {
+                    .add_enabled_ui(ANTI_ALIAS_AVAILABLE && lock.is_none(), |ui| {
                         widgets::segmented(
                             ui,
                             t,
@@ -841,13 +854,11 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
                         );
                     })
                     .response;
-                if e3d {
-                    response.on_disabled_hover_text(if lock.is_some() {
-                        AA_LOCK_HINT
-                    } else {
-                        PENDING_HINT
-                    });
-                }
+                response.on_disabled_hover_text(if lock.is_some() {
+                    AA_LOCK_HINT
+                } else {
+                    PENDING_HINT
+                });
             }
             F::MeshLod => {
                 ui.add(widgets::toggle(t, d, &mut look.mesh_lod));
@@ -958,11 +969,18 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
     ui.separator();
 }
 
-fn graphics_footer(ui: &mut Ui, t: &Tokens, d: Density, look: &mut ViewportLook) {
+fn graphics_footer(ui: &mut Ui, t: &Tokens, d: Density, state: &mut State) {
     ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(!state.scheme_lock, widgets::button(t, d, "采用工程默认"))
+            .on_hover_text("预览 E3D 3.1、工程彩色、工程灰、边线、伪阴影、渐变、2×2 超采样和工程紫选择。确定或应用后保存。")
+            .clicked()
+        {
+            state.use_engineering_defaults();
+        }
+        let look = &mut state.draft.look;
         if ui
             .add_enabled(
-                look.mode == LookMode::E3d && look.is_modified_from_preset(),
+                look.is_modified_from_preset(),
                 widgets::button(t, d, "恢复预设出厂位"),
             )
             .clicked()
@@ -971,7 +989,7 @@ fn graphics_footer(ui: &mut Ui, t: &Tokens, d: Density, look: &mut ViewportLook)
         }
         if cfg!(target_arch = "wasm32") {
             ui.label(
-                RichText::new("渲染参数仅在本次会话生效，刷新后沿用站点配置。")
+                RichText::new("配色与背景可保存。采用工程默认时保存整套效果。地址栏覆盖不落盘。")
                     .font(Font::meta(d))
                     .color(t.text_secondary),
             );

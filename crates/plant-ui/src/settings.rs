@@ -1,5 +1,6 @@
 //! 工作台偏好、当前编辑的草稿和设置分类。
 
+mod colour_editor;
 mod window;
 pub mod shortcuts;
 
@@ -7,7 +8,7 @@ pub use window::show;
 
 use egui_phosphor::regular as ph;
 
-use crate::ViewportLook;
+use crate::{ViewportBackground, ViewportLook};
 use crate::style::tokens::{Density, Tokens};
 
 /// 模型服务地址的出厂默认。
@@ -133,10 +134,11 @@ impl TreeSourceKind {
     }
 }
 
-/// 选择反馈独立于视口光照预设，切换 E3D / PBR 时沿用。
+/// 选择反馈独立于视口光照预设。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SelectionStyle {
     #[default]
+    Engineering,
     Blue,
     OutlineOnly,
     Classic,
@@ -144,8 +146,8 @@ pub enum SelectionStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum OutlineWeight {
-    Fine,
     #[default]
+    Fine,
     Regular,
     Bold,
 }
@@ -158,6 +160,19 @@ impl OutlineWeight {
             Self::Bold => 2.75,
         }
     }
+}
+
+impl SelectionStyle {
+}
+
+/// 工程选择的 sRGB 色值，视口与设置预览共用。
+pub mod engineering_selection {
+    pub const PRIMARY: u32 = 0xff50ff;
+    pub const SECONDARY: u32 = 0x4c7fcb;
+    pub const HOVER: u32 = 0xff9029;
+    pub const OUTLINE: u32 = 0x55205d;
+    pub const RIM: u32 = 0xffe4fc;
+    pub const BLUE_RIM: u32 = 0x7fbfff;
 }
 
 /// 选中对象被其他不透明几何挡住时，怎样显示轮廓。
@@ -184,8 +199,7 @@ pub struct Settings {
     pub selection_toolbar: bool,
     pub follow_selection: bool,
     pub theme: Theme,
-    /// Opt in to the legacy E3D grey background independently of the UI theme.
-    pub e3d_background: bool,
+    pub viewport_background: ViewportBackground,
     pub selection_appearance: SelectionAppearance,
     pub tools: crate::workbench::ribbon::Preferences,
     /// Opt in only. Browsing an empty scope is read-only by default.
@@ -217,8 +231,8 @@ pub struct Settings {
     /// 没这一格按出厂值。开关只在房间视图的 HUD 上。
     pub room_view_only_room: bool,
     pub room_appearance: crate::room_space::RoomAppearance,
-    /// 三维视口外观（E3D 外观移植计划）。出厂 = E3D 外观 + 出厂 E3D 3.1 预设；老 `settings.ron`
-    /// 没这一格就是出厂值，于是老用户升级即切到 E3D 外观，设置窗一键切回 PBR。随本文件按机器落盘。
+    /// 个人配色方案与 E3D 视口外观分别保存。
+    pub profiles: crate::colours::Profiles,
     pub look: ViewportLook,
     /// 三维视口的渲染统计（显卡 / 帧率 / 三角形 / 网格实例，[`crate::viewport_stats`]）展开没有。出厂 `false`：
     /// 它是查性能时才看的读数，不该默认压在模型上，收着时宿主也不量；老 `settings.ron` 没这一格按出厂值。
@@ -233,7 +247,7 @@ impl Default for Settings {
             selection_toolbar: true,
             follow_selection: true,
             theme: Theme::Light,
-            e3d_background: false,
+            viewport_background: ViewportBackground::default(),
             selection_appearance: SelectionAppearance::default(),
             tools: Default::default(),
             generate_on_display: false,
@@ -247,6 +261,7 @@ impl Default for Settings {
             room_view_truncate_tubes: true,
             room_view_only_room: false,
             room_appearance: Default::default(),
+            profiles: Default::default(),
             look: ViewportLook::default(),
             viewport_stats: false,
         }
@@ -268,12 +283,27 @@ pub struct State {
     /// （WebGL2 缺 `EXT_color_buffer_float`）：两格灰掉、悬停说这一句；设置里的值照存照发，换台机器就生效。宿主填。
     pub post_effects_lock: Option<String>,
     draft: Settings,
+    editor: colour_editor::Editor,
+    pub colour_hint: Option<crate::colours::Hint>,
+    pub colour_notice: Option<String>,
+    pub colour_retry: bool,
+    pub colour_retry_available: bool,
+    pub colour_counts: Option<std::sync::Arc<crate::colours::Counts>>,
+    pub save_warning: Option<String>,
+    pub scheme_lock:bool,
+    pub site_scheme:Option<crate::ColourScheme>,
+    palette_requested:bool,
+    palette_applied:bool,
+    follow_site:bool,
+    followed_site:bool,
     recorder: shortcuts::Recorder,
     page: Page,
     query: String,
     last_query: String,
     mesh_dir_status: MeshDirStatus,
     browse_requested: bool,
+    engineering_requested: bool,
+    engineering_applied: bool,
 }
 
 impl State {
@@ -292,7 +322,12 @@ impl State {
         self.draft.theme = theme;
     }
 
+    pub fn take_palette_applied(&mut self)->bool {std::mem::take(&mut self.palette_applied)}
+    pub fn take_follow_site(&mut self)->bool{std::mem::take(&mut self.followed_site)}
     pub fn open(&mut self) {
+        self.follow_site=false;self.palette_requested=false;
+        self.editor = Default::default();
+        self.engineering_requested = false;
         self.recorder = Default::default();
         self.draft = self.saved.clone();
         self.query.clear();
@@ -363,16 +398,18 @@ enum Page {
     Appearance,
     Selection,
     Graphics,
+    Colours,
     Model,
     Services,
     Shortcuts,
 }
 
 impl Page {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Selection,
         Self::Graphics,
+        Self::Colours,
         Self::Model,
         Self::Services,
         Self::Shortcuts,
@@ -383,6 +420,7 @@ impl Page {
             Self::Appearance => "外观",
             Self::Selection => "选择高亮",
             Self::Graphics => "渲染外观",
+            Self::Colours => "模型配色",
             Self::Model => "模型与资产",
             Self::Services => "服务与数据",
             Self::Shortcuts => "快捷键",
@@ -394,6 +432,7 @@ impl Page {
             Self::Appearance => ph::PALETTE,
             Self::Selection => ph::CURSOR_CLICK,
             Self::Graphics => ph::CUBE,
+            Self::Colours => ph::PALETTE,
             Self::Model => ph::FOLDERS,
             Self::Services => ph::DATABASE,
             Self::Shortcuts => ph::TERMINAL_WINDOW,
@@ -410,8 +449,8 @@ enum Field {
     Selection,
     Weight,
     HiddenEdges,
-    Mode,
     Preset,
+    EditColours,
     Colour,
     Edges,
     Ambient,
@@ -435,15 +474,15 @@ impl Field {
     const ALL: [Self; 25] = [
         Self::Theme,
         Self::Density,
-        Self::Background,
         Self::SelectionToolbar,
         Self::FollowSelection,
         Self::Selection,
         Self::Weight,
         Self::HiddenEdges,
-        Self::Mode,
         Self::Preset,
+        Self::EditColours,
         Self::Colour,
+        Self::Background,
         Self::Edges,
         Self::Ambient,
         Self::Gradient,
@@ -462,14 +501,15 @@ impl Field {
 
     fn page(self) -> Page {
         match self {
+            Self::EditColours => Page::Colours,
             Self::Shortcuts => Page::Shortcuts,
-            Self::Theme | Self::Density | Self::Background | Self::SelectionToolbar => {
+            Self::Theme | Self::Density | Self::SelectionToolbar => {
                 Page::Appearance
             }
             Self::Selection | Self::Weight | Self::HiddenEdges => Page::Selection,
-            Self::Mode
-            | Self::Preset
+            Self::Preset
             | Self::Colour
+            | Self::Background
             | Self::Edges
             | Self::Ambient
             | Self::Gradient
@@ -486,12 +526,12 @@ impl Field {
             Self::Shortcuts => "自定义快捷键",
             Self::Theme => "界面主题",
             Self::Density => "界面密度",
-            Self::Background => "使用 E3D 灰色背景",
+            Self::Background => "视口背景",
             Self::Selection => "选中样式",
             Self::Weight => "描边粗细",
             Self::HiddenEdges => "被遮挡的轮廓",
-            Self::Mode => "三维外观",
             Self::Preset => "E3D 预设",
+            Self::EditColours => "编辑配色",
             Self::Colour => "元素配色",
             Self::Edges => "边线",
             Self::Ambient => "伪阴影",
@@ -516,13 +556,13 @@ impl Field {
             Self::Shortcuts => "键盘 按键 冲突 键位 命令 快捷键 shortcut keyboard",
             Self::Theme => "深色 亮色 暗色 浅色 颜色 theme light dark",
             Self::Density => "行高 字号 紧凑 标准 宽松 缩放 density",
-            Self::Background => "灰色 跟随 视口 background",
-            Self::Selection => "选择 选中 描边 高亮 经典 颜色 蓝色 填充 轮廓 selection outline",
+            Self::Background => "工程灰 E3D 灰色 跟随 视口 主题 background",
+            Self::Selection => "选择 选中 描边 高亮 工程紫 经典 颜色 蓝色 填充 轮廓 selection outline",
             Self::Weight => "线宽 选中 高亮 粗细 轮廓 描边 outline width",
             Self::HiddenEdges => "遮挡 隐藏线 选中 描边 淡显 穿透 完整 hidden edges occlusion",
-            Self::Mode => "E3D PBR 光照",
-            Self::Preset => "SGL 出厂 预设",
-            Self::Colour => "按类型 出厂 颜色 灰色",
+            Self::EditColours => "银灰 配色 自定义 颜色 透明度 规则 Design",
+            Self::Preset => "E3D SGL 出厂 光照 预设",
+            Self::Colour => "工程彩色 银灰 管夹 管道 按类型 出厂 颜色 灰色",
             Self::Edges => "轮廓线 HLR EnhancedEdges",
             Self::Ambient => "遮蔽 AO HBAO",
             Self::Gradient => "灰色 视口",
@@ -556,6 +596,24 @@ impl Field {
 }
 
 impl State {
+    fn use_engineering_defaults(&mut self) {
+        self.draft.look = ViewportLook {
+            mesh_lod: self.draft.look.mesh_lod,
+            ..ViewportLook::default()
+        };
+        self.draft.profiles.active = None;
+        self.editor = Default::default();
+        self.draft.viewport_background = ViewportBackground::EngineeringGrey;
+        self.draft.selection_appearance = SelectionAppearance::default();
+        self.engineering_requested = true;
+        self.follow_site=false;
+    }
+
+    /// 显式采用默认方案，即使碰巧与 URL 覆盖相同，也要能保存。
+    pub fn take_engineering_applied(&mut self) -> bool {
+        std::mem::take(&mut self.engineering_applied)
+    }
+
     fn reset_page(&mut self) {
         let defaults = Settings::default();
         let value = &mut self.draft;
@@ -567,12 +625,23 @@ impl State {
             Page::Appearance => {
                 value.theme = defaults.theme;
                 value.density = defaults.density;
-                value.e3d_background = defaults.e3d_background;
                 value.selection_toolbar = defaults.selection_toolbar;
             }
             Page::Selection => value.selection_appearance = defaults.selection_appearance,
+            Page::Colours => {
+                if self.scheme_lock{return;}
+                self.palette_requested=true;self.follow_site=false;
+                value.profiles.active = None;
+                value.look.colour_scheme = crate::ColourScheme::Engineering;
+                self.editor = Default::default();
+            }
             Page::Graphics => {
+                if self.scheme_lock{return;}
+                self.palette_requested=true;self.follow_site=false;
+                value.profiles.active = None;
+                self.editor = Default::default();
                 value.look = defaults.look;
+                value.viewport_background = defaults.viewport_background;
                 value.viewport_stats = defaults.viewport_stats;
             }
             Page::Model => {
@@ -598,13 +667,14 @@ impl State {
 
     fn finish(&mut self, action: SettingsAction) -> Option<Settings> {
         if matches!(action, SettingsAction::Apply | SettingsAction::Ok)
-            && !self.draft.shortcuts.valid()
+            && (!self.draft.shortcuts.valid() || self.editor.invalid.is_some() || self.draft.profiles.validate().is_err())
         {
             return None;
         }
         match action {
             SettingsAction::None => return None,
             SettingsAction::Cancel => {
+                self.engineering_requested = false;
                 self.draft = self.saved.clone();
                 self.open = false;
                 return None;
@@ -622,7 +692,10 @@ impl State {
         if self.draft.mesh_dir != self.saved.mesh_dir {
             self.draft.mesh_dir = normalize_mesh_dir(&self.draft.mesh_dir);
         }
-        if self.draft == self.saved {
+        self.palette_applied=std::mem::take(&mut self.palette_requested);
+        self.followed_site=std::mem::take(&mut self.follow_site);
+        self.engineering_applied = std::mem::take(&mut self.engineering_requested);
+        if self.draft == self.saved && !self.engineering_applied && !self.palette_applied && !self.followed_site && self.save_warning.is_none() {
             return None;
         }
         self.saved = self.draft.clone();
@@ -670,7 +743,6 @@ fn normalize_data_api_url(raw: &str) -> String {
 mod tests {
     use super::window::{mesh_dir_notice, tree_source_widget};
     use super::*;
-    use crate::LookMode;
 
     #[test]
     fn search_finds_individual_fields_and_page_titles() {
@@ -681,7 +753,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(matching("选中   线宽"), [Field::Weight]);
-        assert_eq!(matching("pBr"), [Field::Mode]);
+        assert!(matching("pBr").is_empty());
         assert_eq!(matching("服务地址"), [Field::ModelUrl, Field::DataUrl]);
         assert_eq!(
             matching("选择高亮"),
@@ -693,6 +765,39 @@ mod tests {
         for page in Page::ALL {
             assert!(Field::ALL.iter().any(|f| f.page() == page));
         }
+    }
+
+    #[test]
+    fn engineering_defaults_preview_cancel_and_apply_preserve_unrelated_preferences() {
+        let mut state = State::default();
+        state.saved.look.preset = crate::LookPreset::SglMachine;
+        state.saved.look.mesh_lod = true;
+        state.saved.theme = Theme::Dark;
+        state.saved.viewport_background = ViewportBackground::Theme;
+        state.saved.selection_appearance.style = SelectionStyle::Classic;
+        state.saved.viewport_stats = true;
+        let initial = state.saved.clone();
+        state.open();
+        state.use_engineering_defaults();
+        assert_eq!(state.preview().look.mode, crate::LookMode::E3d);
+        assert_eq!(state.preview().viewport_background, ViewportBackground::EngineeringGrey);
+        assert_eq!(state.preview().selection_appearance.style, SelectionStyle::Engineering);
+        assert_eq!(state.preview().selection_appearance.weight, OutlineWeight::Fine);
+        assert_eq!(state.preview().look.preset, crate::LookPreset::E3d31Factory);
+        state.finish(SettingsAction::Cancel);
+        assert_eq!(state.preview(), &initial);
+        assert!(!state.take_engineering_applied());
+        state.open();
+        state.use_engineering_defaults();
+        let saved = state.finish(SettingsAction::Apply).unwrap();
+        assert!(state.take_engineering_applied());
+        assert!(!state.take_engineering_applied());
+        assert!(saved.look.mesh_lod && saved.viewport_stats);
+        assert_eq!(saved.theme, Theme::Dark);
+        assert_eq!(saved.room_appearance, initial.room_appearance);
+        assert_eq!(saved.model_api_url, initial.model_api_url);
+        state.use_engineering_defaults();
+        assert!(state.finish(SettingsAction::Ok).is_some());
     }
 
     #[test]
@@ -1048,7 +1153,6 @@ mod tests {
 
     /// 「渲染外观」里还没落地的格子（边线 / 伪阴影 / 抗锯齿）是默认态下**仅有**的灰控件；两个
     /// `*_AVAILABLE` 常量都翻成 true 那天，这里就该是 0——没有别的东西有资格在这张窗里灰着。
-    /// 切到 web PBR 后整节（预设 / 配色 / 渐变 / 恢复按钮）跟着灰，灰控件只多不少。
     #[test]
     fn pending_look_widgets_are_the_only_grey_ones() {
         let ctx = egui::Context::default();
@@ -1072,20 +1176,11 @@ mod tests {
         } else {
             assert!(pending > 0, "还没落地的格子该灰着，而不是看着像能改");
         }
-
-        state.draft.look.mode = LookMode::Pbr;
-        for _ in 0..3 {
-            one_frame(&ctx, &mut state);
-        }
-        assert!(
-            disabled_widgets(&ctx) > pending,
-            "web PBR 下 E3D 预设这一节该整体灰掉"
-        );
     }
 
     /// 渲染器说这台设备没有半浮点颜色附件：边线 / 伪阴影两格连同「抗锯齿」那一行灰掉（超采样 / FXAA 在那台设备上
     /// 同样不生效），其它格照旧；锁撤了就亮回来。抗锯齿是分段控件，egui 给它登记几个控件矩形是实现细节，
-    /// 所以只夹在「比两格多」与「比切到 web PBR 整节灰掉少」之间，不钉死数目。
+    /// 用解锁前后的数量差校验，不依赖分段控件内部实现。
     #[test]
     fn a_device_without_float_targets_greys_the_effect_rows_and_anti_alias() {
         let ctx = egui::Context::default();
@@ -1113,15 +1208,6 @@ mod tests {
             one_frame(&ctx, &mut state);
         }
         assert_eq!(disabled_widgets(&ctx), baseline, "锁一撤全亮回来");
-
-        state.draft.look.mode = LookMode::Pbr;
-        for _ in 0..3 {
-            one_frame(&ctx, &mut state);
-        }
-        assert!(
-            disabled_widgets(&ctx) > locked,
-            "锁只灰三行；切到 web PBR 整节（预设 / 配色 / 渐变 / 恢复按钮）都灰，必须更多"
-        );
     }
 
     #[test]
@@ -1186,5 +1272,49 @@ mod tests {
                 .all(|pair| (pair[1] - pair[0]).abs() < f32::EPSILON),
             "tree_source_lock 下设置窗口高度逐帧增长：{heights:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use crate::{ColourScheme, colours::*};
+    #[test]
+    fn palette_apply_then_cancel_keeps_the_applied_copy() {
+        let mut state=State::default();
+        state.open();
+        assert_eq!(state.preview().look.colour_scheme,ColourScheme::Engineering);
+        let mut p=Profile::builtin(ColourScheme::Engineering);
+        let mut support=p.rules()[1].clone();support.colour="#314159".into();p.put(support);
+        state.draft.profiles.insert(p);
+        let saved=state.finish(SettingsAction::Apply).unwrap();
+        assert_eq!(saved.profiles.items.len(),1);
+        state.draft.profiles.items[0].changes[0].colour="blue".into();
+        state.finish(SettingsAction::Cancel);
+        assert_eq!(state.saved,saved);
+        state.open();
+        state.page=Page::Colours;
+        state.reset_page();
+        assert!(state.draft.profiles.active.is_none());
+        assert_eq!(state.draft.profiles.items.len(),1);
+        state.finish(SettingsAction::Cancel);
+        assert_eq!(state.saved,saved);
+    }
+    #[test]
+    fn imported_scheme_and_profile_keep_ron_and_json_contracts(){
+        let mut state=State::default();
+        state.open();
+        state.draft.look.colour_scheme=ColourScheme::E3dDesign;
+        let mut p=Profile::builtin(ColourScheme::E3dDesign);
+        let mut r=p.rules()[6].clone();r.colour="42".into();p.put(r);
+        state.draft.profiles.insert(p);
+        let data=state.finish(SettingsAction::Ok).unwrap();
+        let s=serde_json::to_string(&data).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&s).unwrap(),data);
+        state.open();
+        state.draft.profiles.items[0].changes[0].colour="bogus".into();
+        assert!(state.finish(SettingsAction::Ok).is_none());
+        assert!(state.open);
+        assert_eq!(state.saved,data);
     }
 }

@@ -9,7 +9,9 @@ class MissingEvidence(ValueError):
 
 def adaptive_reference(look, instances):
     """Cold start of a fully visible snapshot, before scene hysteresis."""
-    return "D" if look == "e3d" and instances >= 8192 else "C"
+    if look != "e3d":
+        raise ValueError("Expected an E3D capture")
+    return "D" if instances >= 8192 else "C"
 
 
 def inventory(data, phases):
@@ -31,6 +33,8 @@ def inventory(data, phases):
 
 def validate_policy(lod, look, expected, rows, *, reduction="required", phases=None):
     """Validate actual inventories independently of the comparison pair."""
+    if look != "e3d":
+        raise ValueError("Expected an E3D capture")
     if reduction not in ("required", "none"):
         raise ValueError("Unknown lodReduction in frozen manifest")
     fallback = lod == "adaptive" and adaptive_reference(look, expected) == "C"
