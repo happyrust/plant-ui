@@ -382,7 +382,25 @@ impl Prism {
 
 /// 原型网格沿三根局部轴各算不算棱柱，按 X、Y、Z 排；`None` = 沿那根轴不算。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Prisms([Option<Prism>; 3]);
+struct Prisms {
+    along: [Option<Prism>; 3],
+    end_axis: Option<usize>,
+}
+
+/// 烘焙风管的原点落在一个端面中心时，沿该面的法线截，不能沿碰墙的截面宽度截。
+fn centred_end_axis(min: Vec3, max: Vec3) -> Option<usize> {
+    let span = max - min;
+    if !span.is_finite() || span.min_element() <= 0.0 {
+        return None;
+    }
+    let tolerance = span * PRISM_TOL;
+    let centred = |i: usize| ((min[i] + max[i]) * 0.5).abs() <= tolerance[i];
+    (0..3).find(|&axis| {
+        min[axis].abs().min(max[axis].abs()) <= tolerance[axis]
+            && centred((axis + 1) % 3)
+            && centred((axis + 2) % 3)
+    })
+}
 
 impl Prisms {
     fn of(mesh: &Mesh) -> Prisms {
@@ -397,16 +415,22 @@ impl Prisms {
         let Some((min, max)) = local_bounds(positions) else {
             return Prisms::default();
         };
-        Prisms([0, 1, 2].map(|axis| Prism::along(positions, min, max, axis)))
+        Prisms {
+            along: [0, 1, 2].map(|axis| Prism::along(positions, min, max, axis)),
+            end_axis: centred_end_axis(min, max),
+        }
     }
 
     /// 按截断对象挑管轴；`None` = 截不了。直段只认局部 Z：原型按构造沿 Z 摆，单位方盒三根轴
-    /// 都算棱柱也只能是 Z。直管件取最长的那根，见 [`COMPONENT_AXIS_RATIO`]。
+    /// 都算棱柱也只能是 Z。直管件优先认端面中心，其次才按长短判断。
     fn pick(&self, kind: StraightKind) -> Option<Prism> {
         match kind {
-            StraightKind::Segment => self.0[2],
+            StraightKind::Segment => self.along[2],
             StraightKind::Component => {
-                let mut found: Vec<Prism> = self.0.iter().flatten().copied().collect();
+                if let Some(axis) = self.end_axis {
+                    return self.along[axis];
+                }
+                let mut found: Vec<Prism> = self.along.iter().flatten().copied().collect();
                 found.sort_by(|a, b| b.length().total_cmp(&a.length()));
                 match found.as_slice() {
                     [] => None,
@@ -426,10 +450,10 @@ impl Prisms {
     /// （2026-12-08）。方盒沿哪根轴都是棱柱，沿与墙相交的那根截，留下的就是房间体内的那一截；几根都
     /// 被截到取最长的。直段不走这一条：它的管轴按构造就是局部 Z。
     fn pick_by_room(&self, body: &TubeBody, solid: &RoomSolid) -> Option<Prism> {
-        if body.kind != StraightKind::Component {
+        if body.kind != StraightKind::Component || self.end_axis.is_some() {
             return None;
         }
-        self.0
+        self.along
             .iter()
             .flatten()
             .copied()
@@ -1454,20 +1478,11 @@ fn fitting_placement(
     solid.part_placement(&points, &indices)
 }
 
-/// 按网格局部包围盒判：8 个角全在房间体内、沿包围盒最长边的中线也整段在内，才算整段在内；
+/// 8 个包围盒角点和轴线都在房间体内才算整段在内，直管件认不出端面中心时用最长边中线；
 /// 角全在外、中线也整段在外，才算在外。中线补的是角看不出的那种：两头都在房外、中间穿过房间的
 /// 长件。
 fn uncut_of(body: &TubeBody, mesh: Option<&Mesh>, solid: &RoomSolid) -> Uncut {
-    placement_of(&body.root, &body.base, mesh, solid)
-}
-
-/// 一件网格落在房间体哪一侧：`root` 是模型根的变换，`base` 是网格子实体自己的。判法见 [`uncut_of`]。
-fn placement_of(
-    root: &Transform,
-    base: &Transform,
-    mesh: Option<&Mesh>,
-    solid: &RoomSolid,
-) -> Uncut {
+    let (root, base) = (&body.root, &body.base);
     let bounds = mesh.and_then(|mesh| match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
         Some(VertexAttributeValues::Float32x3(positions)) => local_bounds(positions),
         _ => None,
@@ -1489,7 +1504,11 @@ fn placement_of(
         })
         .count();
     let size = max - min;
-    let axis = if size.x >= size.y && size.x >= size.z {
+    let axis = if body.kind == StraightKind::Component
+        && let Some(axis) = centred_end_axis(min, max)
+    {
+        axis
+    } else if size.x >= size.y && size.x >= size.z {
         0
     } else if size.y >= size.z {
         1
@@ -1508,7 +1527,7 @@ fn placement_of(
 }
 
 /// 不是棱柱的直段 / 直管件沿哪根轴切、轴线被房间体截成什么样（2026-12-08）。管轴与两端从网格的局部包围盒读：
-/// 直段的管轴按构造是局部 Z；直管件取明显最长的那根（[`COMPONENT_AXIS_RATIO`]），判不出时取中线被房间体
+/// 直段的管轴按构造是局部 Z；直管件先认端面中心，再认明显最长的那根，判不出时取中线被房间体
 /// 截到的那根，几根都截到取最长的。说不出管轴时为 `None`。
 fn run_of(body: &TubeBody, mesh: Option<&Mesh>, solid: &RoomSolid) -> Option<(Prism, Plan)> {
     let mesh = mesh?;
@@ -1540,6 +1559,9 @@ fn run_of(body: &TubeBody, mesh: Option<&Mesh>, solid: &RoomSolid) -> Option<(Pr
     match body.kind {
         StraightKind::Segment => (size.z > 0.0).then(|| planned(2)),
         StraightKind::Component => {
+            if let Some(axis) = centred_end_axis(min, max) {
+                return Some(planned(axis));
+            }
             let mut order = [0_usize, 1, 2];
             order.sort_by(|a, b| size[*b].total_cmp(&size[*a]));
             let longest = size[order[0]];
@@ -2273,19 +2295,18 @@ pub(super) fn sync_room_roots(
                     }
                 } else if a.route_parts.contains(&model.refno) && !a.branches.contains(&model.refno)
                 {
-                    // A baked straight component may have a reversed local axis.
-                    // Do not invent its route direction from the mesh's Z sign.
-                    cuts.part(
-                        model.refno,
-                        match ends {
-                            [false, false] => PartPlacement::Outside,
-                            [true, true] => PartPlacement::Inside,
-                            _ => PartPlacement::Unknown,
-                        },
-                    );
+                    if ends[0] != ends[1] {
+                        cuts.cut_component(model.refno, a.tube_ends[&child]);
+                    } else {
+                        cuts.part(
+                            model.refno,
+                            if ends[0] { PartPlacement::Inside } else { PartPlacement::Outside },
+                        );
+                    }
                 }
             }
         }
+        cuts.orient_components(&a.route_paths, &anchors);
         let stopped = cuts.stopped(&a.route_paths);
         if stopped != a.stopped_ids {
             a.stopped_ids = stopped;
@@ -3057,6 +3078,45 @@ mod tests {
             .set_room_truncation(false);
         app.update();
         assert_eq!(visibility_of(&app, outside), Visibility::Inherited);
+    }
+
+    #[test]
+    fn r124_end_centred_duct_never_cuts_through_its_side() {
+        let square = |r: f32| [[-r, -r], [r, -r], [r, r], [-r, r]];
+        let flanged = merged(
+            prism_mesh(&square(50.), 0., 100.),
+            prism_mesh(&square(70.), 0., 5.),
+        );
+        for mesh in [prism_mesh(&square(70.), 0., 100.), flanged] {
+            let mut app = test_app();
+            let duct = add_mesh(&mut app, mesh);
+            let ids = [51, 52, 53].map(RefU64::from);
+            activate_with(&mut app, vec![room_box()], &[], &ids, true);
+            // 三件的横向中线都穿过侧墙，但只有最后一件的管轴穿过屋顶。
+            let outside = spawn_component(&mut app, ids[0], Vec3::new(500., -25., 450.), duct.clone());
+            let inside = spawn_component(&mut app, ids[1], Vec3::new(500., 25., 450.), duct.clone());
+            let roof = spawn_component(&mut app, ids[2], Vec3::new(500., 25., 950.), duct.clone());
+            app.update();
+            app.update();
+
+            assert_eq!(visibility_of(&app, outside), Visibility::Hidden);
+            assert_ne!(visibility_of(&app, inside), Visibility::Hidden);
+            assert_eq!(transform_of(&app, inside), Transform::IDENTITY);
+            assert_eq!(app.world().get::<Mesh3d>(inside).unwrap().0, duct);
+            assert_ne!(visibility_of(&app, roof), Visibility::Hidden);
+            let (lo, hi) = mesh_bounds(&app, roof);
+            let t = transform_of(&app, roof);
+            assert!(close(t.transform_point(lo), Vec3::new(-70., -70., 0.)));
+            assert!(close(t.transform_point(hi), Vec3::new(70., 70., 50.)));
+            assert_eq!(extras(&mut app), (0, 1));
+
+            app.world_mut().resource_mut::<View3d>().set_room_truncation(false);
+            app.update();
+            assert_eq!(visibility_of(&app, outside), Visibility::Inherited);
+            assert_eq!(transform_of(&app, roof), Transform::IDENTITY);
+            assert_eq!(app.world().get::<Mesh3d>(roof).unwrap().0, duct);
+            assert_eq!(extras(&mut app), (0, 0));
+        }
     }
 
     #[test]
@@ -4006,6 +4066,57 @@ mod tests {
             app.world_mut().resource_mut::<View3d>().set_room_truncation(false);
             app.update();
             assert_eq!(visibility_of(&app, beyond), Visibility::Inherited);
+        }
+    }
+
+    /// 直管件上只有一个端点留在房内。沿同一条分支，只留接在该端的最后一件，
+    /// 不把更远的擦墙件带回来。局部管轴可与成员顺序相反。
+    #[test]
+    fn r124_baked_cut_keeps_only_the_fitting_on_its_connected_side() {
+        for reversed in [false, true] {
+            let mut app = test_app();
+            let [outside, grazing, connected, duct, spacer, beyond] =
+                [1, 7, 3, 6, 5, 4].map(RefU64::from);
+            let route = [outside, grazing, connected, duct, spacer, beyond];
+            activate_with(&mut app, vec![room_box()], &[], &[duct], true);
+            enrol(&mut app, &route, &route);
+            app.world_mut()
+                .resource_mut::<RoomClip>()
+                .active
+                .as_mut()
+                .unwrap()
+                .route_paths
+                .push(route.to_vec());
+
+            let fitting = add_mesh(&mut app, part_box());
+            let mut place = |id, y, z| {
+                spawn_part(&mut app, id, Vec3::new(500., y, z), fitting.clone())
+            };
+            place(outside, -100., 650.);
+            let far = place(grazing, -20., 750.);
+            let near = place(connected, 25., 850.);
+            let past = place(beyond, 25., 1030.);
+            let mesh = add_mesh(&mut app, prism_mesh(
+                &[[-30., -30.], [30., -30.], [30., 30.], [-30., 30.]],
+                0.,
+                120.,
+            ));
+            let root = if reversed {
+                Transform::from_xyz(500., 25., 1020.)
+                    .with_rotation(Quat::from_rotation_x(std::f32::consts::PI))
+            } else {
+                Transform::from_xyz(500., 25., 900.)
+            };
+            spawn_body(&mut app, duct, root, mesh, TubeBody::component(Transform::IDENTITY, root));
+            for on in [true, false, true] {
+                app.world_mut().resource_mut::<View3d>().set_room_truncation(on);
+                app.update();
+                app.update();
+                assert_ne!(visibility_of(&app, near), Visibility::Hidden, "reverse={reversed}");
+                assert_eq!(visibility_of(&app, far) == Visibility::Hidden, on);
+                assert_eq!(visibility_of(&app, past) == Visibility::Hidden, on);
+                assert_eq!(extras(&mut app), (0, usize::from(on)));
+            }
         }
     }
 
