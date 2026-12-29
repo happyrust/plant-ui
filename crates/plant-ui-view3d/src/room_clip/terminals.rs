@@ -1,6 +1,6 @@
 //! A wall contact can terminate an interior run, but cannot start another one
 //! on the far side of a cut. Only a real interior interval opens a run again.
-use super::{HashMap, HashSet, PartPlacement, RefU64};
+use super::{CutEnds, DVec3, HashMap, HashSet, PartPlacement, RefU64};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -13,6 +13,8 @@ enum Side {
 #[derive(Default)]
 pub(super) struct BranchCuts {
     parts: HashMap<RefU64, PartPlacement>,
+    // A partial baked straight has two different sides, unlike a fitting.
+    partial: HashMap<RefU64, CutEnds>,
     before: HashMap<RefU64, Side>,
     after: HashMap<RefU64, Side>,
 }
@@ -22,6 +24,7 @@ impl BranchCuts {
         self.parts
             .entry(id)
             .and_modify(|p| {
+                self.partial.remove(&id);
                 // Duplicate placements are handled independently in the viewport.
                 // Never infer a known side through conflicting instances.
                 if *p != placement {
@@ -29,6 +32,42 @@ impl BranchCuts {
                 }
             })
             .or_insert(placement);
+    }
+
+    pub fn cut_component(&mut self, id: RefU64, cut: CutEnds) {
+        // With two placements the adjacent fittings cannot identify a unique cut.
+        if !self.parts.contains_key(&id) {
+            self.partial.insert(id, cut);
+        }
+        self.part(id, PartPlacement::Unknown);
+    }
+
+    pub fn orient_components(
+        &mut self,
+        paths: &[Vec<RefU64>],
+        anchors: &HashMap<RefU64, Option<DVec3>>,
+    ) {
+        if self.partial.is_empty() {
+            return;
+        }
+        let anchor = |id: RefU64| anchors.get(&id).copied().flatten();
+        for path in paths {
+            // Skip non-rendered containers, never skip another physical straight.
+            let mut members = path.iter().copied().filter(|id| self.parts.contains_key(id)).peekable();
+            let mut previous = None;
+            while let Some(id) = members.next() {
+                let next = members.peek().copied();
+                if let Some(cut) = self.partial.get(&id)
+                    && let Some([left, right]) =
+                        cut.in_route_order(previous.and_then(anchor), next.and_then(anchor))
+                {
+                    // An explicit TUBI connection takes precedence over route adjacency.
+                    self.before.entry(id).or_insert(if left { Side::In } else { Side::Out });
+                    self.after.entry(id).or_insert(if right { Side::In } else { Side::Out });
+                }
+                previous = Some(id);
+            }
+        }
     }
 
     pub fn link(&mut self, branch: RefU64, from: RefU64, to: RefU64, ends: [bool; 2]) {
