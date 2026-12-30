@@ -4,7 +4,7 @@
 //! 句柄按最终配色与显示状态缓存，供实例共享。
 //!
 //! 模型网格出生时**不带材质**：`load_models`、房间截断补出来的兄弟段都只挂 `ModelMesh`，材质由
-//! `apply_materials` 同帧按 `Added<ModelMesh>` 补上；虚拟孔洞的 `apply_hole_materials` 也从这里取。
+//! `apply_materials` 同帧按 `Added<ModelMesh>` 补上，孔洞穿透与描边也使用同一次判断。
 //!
 //! 选中配色（填色 + 描边色）也在这儿定：[`SelectionPalette`]。选中 / 悬停**只换颜色**——明暗照算、透明度还是元素
 //! 自己的，选中轮廓由 selection_outline 绘制。

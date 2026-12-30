@@ -255,3 +255,199 @@ fn missing_fields_exclude_disproved_groups_and_custom_priority_is_stable() {
     profiles.insert(p);
     profiles.validate().unwrap();
 }
+
+#[test]
+fn unresolved_parents_are_distinct_from_no_drawable_parent() {
+    let p = design();
+    let normal = [9, 10, 11, 255];
+    for noun in ["TUBI", "BOX", "CYLI", "EXTR", "NOZZ", "ELBO", "VALV"] {
+        let result = p.resolve(noun, &Facts::default(), normal);
+        assert_eq!(result.source, Source::ParentUnknown, "{noun}");
+        assert!(result.source.needs_lookup());
+        let absent = Facts {
+            inheritance: Inheritance::None,
+            ..Default::default()
+        };
+        assert_eq!(p.resolve(noun, &absent, normal).source, Source::Fallback);
+    }
+    assert!(
+        !p.resolve("HNUT", &Facts::default(), normal)
+            .source
+            .needs_lookup()
+    );
+    for (noun, parent, expected) in [
+        ("TUBI", "PIPE", [0, 188, 0, 255]),
+        ("BOX", "EQUI", [255, 190, 0, 255]),
+    ] {
+        let mut f = Facts {
+            inheritance: Inheritance::Confirmed {
+                refno: "7/1".into(),
+                noun: parent.into(),
+                attributes: Default::default(),
+            },
+            ..Default::default()
+        };
+        let paint = p.resolve(noun, &f, normal);
+        assert_eq!(paint.rgba, expected);
+        assert!(matches!(paint.source, Source::Inherited(_)));
+        f.explicit_rgb = Some([3, 4, 5]);
+        assert_eq!(p.resolve(noun, &f, normal).rgba, [3, 4, 5, 255]);
+    }
+}
+#[test]
+fn parent_terms_are_evaluated_in_the_parent_context() {
+    let p = design();
+    let mut f = with(&[("zone_purp", "CABL")]);
+    f.inheritance = Inheritance::Confirmed {
+        refno: "7/2".into(),
+        noun: "BRAN".into(),
+        attributes: Default::default(),
+    };
+    assert!(matches!(
+        p.resolve("TUBI", &f, [255; 4]).source,
+        Source::ParentMissing(_)
+    ));
+    if let Inheritance::Confirmed { attributes, .. } = &mut f.inheritance {
+        attributes.insert("zone_purp".into(), "HVAC".into());
+    }
+    let paint = p.resolve("TUBI", &f, [255; 4]);
+    assert_eq!(paint.rgba, [141, 188, 0, 255]);
+    assert!(matches!(paint.source, Source::Inherited(_)));
+    f.conflict = true;
+    assert_eq!(p.resolve("TUBI", &f, [255; 4]).source, Source::Conflict);
+}
+#[test]
+fn conflicting_geometry_overrides_and_complementary_fields_do_not_depend_on_order() {
+    let a = with(&[("iclass", "")]);
+    let mut b = with(&[("owner_type", "FRMW")]);
+    b.explicit_rgb = Some([1, 2, 3]);
+    let mut first = a.clone();
+    first.merge_record(&b);
+    let mut last = b.clone();
+    last.merge_record(&a);
+    assert_eq!(first, last);
+    assert!(!last.conflict);
+    assert_eq!(last.attributes["iclass"], "");
+    assert_eq!(last.explicit_rgb, Some([1, 2, 3]));
+    b.explicit_rgb = Some([7, 8, 9]);
+    last.merge_record(&b);
+    assert!(last.conflict);
+}
+
+#[test]
+fn branch_colour_precedes_pipe_but_never_an_explicit_override() {
+    let palette = design();
+    for noun in ["ELBO", "TUBI"] {
+        let mut f = with(&[
+            ("owner_type", if noun == "ELBO" { "BRAN" } else { "PIPE" }),
+            ("zone_purp", "CABL"),
+        ]);
+        f.branch_record = noun == "TUBI";
+        f.inheritance = Inheritance::Confirmed {
+            refno: "7/51".into(),
+            noun: "PIPE".into(),
+            attributes: Default::default(),
+        };
+        let resolve = |f: &Facts| palette.resolve(noun, f, [255; 4]);
+        let cable = resolve(&f);
+        assert_eq!(cable.rgba, [255, 255, 0, 255]);
+        assert!(matches!(cable.source, Source::Inherited(_)));
+        f.attributes.remove("zone_purp");
+        assert!(matches!(resolve(&f).source, Source::Missing(_)));
+        f.attributes.insert("zone_purp".into(), "PROC".into());
+        assert_eq!(resolve(&f).rgba, [0, 188, 0, 255]);
+        f.explicit_rgb = Some([9, 18, 137]);
+        assert_eq!(resolve(&f).rgba, [9, 18, 137, 255]);
+    }
+}
+
+#[test]
+#[ignore = "requires the matching gen-model AMS /ALL colour evidence stream"]
+fn ams_design_source_audit() {
+    use std::io::{BufRead, Write};
+    let rows = std::path::PathBuf::from(std::env::var_os("PLANT_COLOUR_AUDIT_ROWS").unwrap());
+    let dest = std::path::PathBuf::from(std::env::var_os("PLANT_COLOUR_AUDIT_OUTPUT").unwrap());
+    assert!(dest.is_absolute() && rows.is_absolute());
+    #[cfg(windows)]
+    assert!(
+        !dest
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("c:")
+    );
+    let palette = design();
+    let input = std::io::BufReader::new(std::fs::File::open(rows).unwrap());
+    let mut output = std::io::BufWriter::new(std::fs::File::create_new(dest).unwrap());
+    let mut versions = BTreeMap::new();
+    let mut counts = BTreeMap::<&str, usize>::new();
+    let mut requested = 0usize;
+    let mut seen = HashSet::new();
+    writeln!(
+        output,
+        "dbnum,session,refno,noun,source,rule,rgb,alpha,edges,parent,missing"
+    )
+    .unwrap();
+    for line in input.lines() {
+        let row: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if let Some(db) = row["db"].as_u64() {
+            let version = row["session"].as_u64().unwrap();
+            assert!(version > 0 && versions.insert(db, version).is_none());
+            requested += row["requested"].as_u64().unwrap() as usize;
+            continue;
+        }
+        let db = row["dbnum"].as_u64().unwrap();
+        let session = versions[&db];
+        let id = row["refno"].as_str().unwrap();
+        assert!(id.bytes().all(|b| b.is_ascii_digit() || b == b'/') && seen.insert(id.to_owned()));
+        if row["missing"] == true {
+            writeln!(output, "{db},{session},{id},,absent,,,,,,").unwrap();
+            *counts.entry("absent").or_default() += 1;
+            continue;
+        }
+        let noun = row["noun"].as_str().unwrap();
+        assert!(noun.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+        let facts: Facts = serde_json::from_value(row["facts"].clone()).unwrap();
+        let paint = palette.resolve(noun, &facts, [255; 4]);
+        let (status, idx) = match paint.source {
+            Source::Explicit => ("explicit", None),
+            Source::Rule(i) => ("direct", Some(i)),
+            Source::Inherited(i) => ("inherited", Some(i)),
+            Source::Missing(i) => ("missing", Some(i)),
+            Source::ParentMissing(i) => ("parent_missing", Some(i)),
+            Source::ParentUnknown => ("unknown", None),
+            Source::Fallback => ("fallback", None),
+            Source::Conflict => ("conflict", None),
+        };
+        let rule = idx.map(|i| palette.row(i).unwrap());
+        let missing = match (paint.source, rule) {
+            (Source::Missing(_), Some(r)) => r.missing_fields(&facts).join("|"),
+            (Source::ParentMissing(_), Some(r)) => {
+                r.missing_terms(facts.parent_attributes()).join("|")
+            }
+            _ => String::new(),
+        };
+        let parent = match &facts.inheritance {
+            Inheritance::Confirmed { noun, refno, .. } => format!("{noun} {refno}"),
+            _ => String::new(),
+        };
+        assert!(
+            parent
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" _/".contains(&b))
+        );
+        let [r, g, b, a] = paint.rgba;
+        let label = rule.map_or("", |r| r.id.as_str());
+        writeln!(output,"{db},{session},{id},{noun},{status},{label},#{r:02X}{g:02X}{b:02X},{a},{},{parent},{missing}",paint.edges).unwrap();
+        *counts.entry(status).or_default() += 1;
+    }
+    output.flush().unwrap();
+    assert!(!versions.is_empty() && requested > 0);
+    assert_eq!(seen.len(), requested);
+    assert_eq!(counts.values().sum::<usize>(), requested);
+    assert_eq!(counts.get("absent"), None);
+    assert_eq!(counts.get("conflict"), None);
+    eprintln!(
+        "AMS-SOURCE libraries={} requested={requested} counts={counts:?}",
+        versions.len()
+    );
+}

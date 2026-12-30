@@ -329,12 +329,11 @@ impl Plugin for View3dPlugin {
                     )
                         .chain(),
                     // 虚拟孔洞（ADR-0031）：指令与布尔推进同样排在材质刷新之前；
-                    // 被替换过网格的实体由 apply_hole_materials 在 apply_materials 之后接管材质。
+                    // 孔洞穿透和选中描边由 apply_materials 同步维护。
                     virtual_hole::apply_virtual_hole_ops,
                     virtual_hole::advance_virtual_hole,
                     (room_space::classify, room_space::sync).chain(),
                     (colour_runtime::paint,apply_materials).chain(),
-                    virtual_hole::apply_hole_materials,
                     animate_snap,
                     update_grid,
                     // 选中描边的遮罩跟着本帧的离屏图尺寸与投影走：排在 apply_resize 与改投影的几个系统之后。
@@ -2334,34 +2333,41 @@ fn project_dimension_labels(
         .collect()
 }
 
-/// 只有偏离原类型色的角色需要额外标记。不能仅凭专业名把未知件染黄。
+/// Only meshes without a colour input need the built-in engineering mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EngineeringRole {
     Inherit,
-    Pipe,
-    InlineAccent,
-    Tray,
+    Builtin(u32),
 }
 
 impl EngineeringRole {
     fn rgb(self, original: u32) -> u32 {
         match self {
             Self::Inherit => original,
-            Self::Pipe => 0xbdbdbd,
-            Self::InlineAccent => 0xe6b942,
-            Self::Tray => 0x00bc00,
+            Self::Builtin(rgb) => rgb,
         }
     }
 }
 
-#[cfg(test)]
-fn type_color(generic: &str) -> Color {
-    model_colours(generic).0
+fn model_colours(generic: &str) -> (Color, EngineeringRole) {
+    use plant_ui::colours::{Facts, Palette, Profile};
+    static ENGINEERING: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
+    let palette = ENGINEERING
+        .get_or_init(|| Palette::compile(Profile::builtin(plant_ui::ColourScheme::Engineering)));
+    let original = type_color(generic);
+    let raw = original.to_srgba().to_u8_array();
+    let [r, g, b, _] = palette.resolve(generic, &Facts::default(), raw).rgba;
+    let role = if [r, g, b] == raw[..3] {
+        EngineeringRole::Inherit
+    } else {
+        EngineeringRole::Builtin(u32::from_be_bytes([0, r, g, b]))
+    };
+    (original, role)
 }
 
 /// 模型记录给出的是叶子类型（如 PCLA、HROD），其中有些不在 PdmsGenericType 里。
 /// 与网页端 E3D 专业色共用 PDMS 色值。状态色和房间透明度由 LookMaterials 处理。
-fn model_colours(generic: &str) -> (Color, EngineeringRole) {
+fn type_color(generic: &str) -> Color {
     let noun = generic.trim();
     // 规范记录已经大写，直接匹配，避免每个实例都分配字符串。
     let uppercase = noun
@@ -2371,14 +2377,9 @@ fn model_colours(generic: &str) -> (Color, EngineeringRole) {
     let noun = uppercase.as_deref().unwrap_or(noun);
     let original_green = Color::srgb_u8(0, 188, 0);
     let other = Color::srgb_u8(213, 191, 169);
-    let colour = match noun {
+    match noun {
         "PIPE" | "BRAN" | "TUBI" | "ELBO" | "BEND" | "TEE" | "CROS" | "REDU" | "CAP" | "COUP"
-        | "OLET" | "WELD" | "PCOM" | "FTUB" => return (original_green, EngineeringRole::Pipe),
-        "TEES" | "FLAN" | "GASK" | "VALV" => return (other, EngineeringRole::Pipe),
-        "CTRAY" | "TRAY" => return (original_green, EngineeringRole::Tray),
-        "CTSTRA" => return (other, EngineeringRole::Tray),
-        // noun_full_names.json 将 INST 定义为 INSTRUMENT，实模记录确有该叶类型。
-        "INST" => return (other, EngineeringRole::InlineAccent),
+        | "OLET" | "WELD" | "PCOM" | "FTUB" | "CTRAY" | "TRAY" => original_green,
         "SCTN" | "GENSEC" | "SUPPO" | "SUPP" | "PCLA" => Color::srgb_u8(188, 141, 125),
         "HROD" | "HELE" => Color::srgb_u8(0, 62, 255),
         "PANE" | "PANEL" => Color::srgb_u8(170, 211, 255),
@@ -2388,8 +2389,7 @@ fn model_colours(generic: &str) -> (Color, EngineeringRole) {
         "CE" => Color::srgba_u8(44, 84, 220, 200),
         "WALL" | "STWALL" | "GWALL" => Color::srgb_u8(150, 150, 150),
         _ => other,
-    };
-    (colour, EngineeringRole::Inherit)
+    }
 }
 
 /// 房间壳：房间与它的面板（`ROOM` / `PANE`）。在册房间的面板就是 PANE，一块往往就是整间房的体积。
@@ -2839,7 +2839,7 @@ fn load_models(
             } else {
                 None
             };
-            let (original, engineering) = model_colours(&model.generic);
+            let (original, engineering) = (type_color(&model.generic), EngineeringRole::Inherit);
             let colour = original.to_srgba().to_u8_array();
             let room_shell = colour_facts.as_ref().and_then(|f| f.room_shell).unwrap_or_else(||is_room_shell(&model.generic));
             let colour_input = colour_runtime::Input::new(&model.generic,colour,engineering,colour_facts);
@@ -3842,6 +3842,9 @@ fn apply_materials(
     xray: Res<XRayMaterial>,
     born: Query<(Entity, Ref<ModelMesh>), Changed<ModelMesh>>,
     mut retired: RemovedComponents<ModelMesh>,
+    previewed: Query<&virtual_hole::HolePreviewed>,
+    preview_changes: Query<Entity, Changed<virtual_hole::HolePreviewed>>,
+    mut preview_removed: RemovedComponents<virtual_hole::HolePreviewed>,
     mut meshes: Query<(
         Entity,
         &ModelMesh,
@@ -3851,7 +3854,10 @@ fn apply_materials(
         Has<selection_outline::ThroughOutline>,
     )>,
 ) {
-    let mut changed = HashSet::new();
+    let mut changed: HashSet<_> = preview_changes
+        .iter()
+        .chain(preview_removed.read())
+        .collect();
     let full = view.material_dirty;
     let selection = view.selection_dirty;
     let hover = view.hover_dirty;
@@ -3862,7 +3868,9 @@ fn apply_materials(
             index.remove(entity);
         }
         for (entity, mesh) in &born {
-            if mesh.is_added(){index.insert(entity, [mesh.refno, mesh.owner]);}
+            if mesh.is_added() {
+                index.insert(entity, [mesh.refno, mesh.owner]);
+            }
             changed.insert(entity);
         }
         let mut add = |id: &RefU64| {
@@ -3912,18 +3920,29 @@ fn apply_materials(
                       mesh: &ModelMesh,
                       line: Option<Mut<MeshMaterial3d<StandardMaterial>>>,
                       sgl_material: Option<Mut<MeshMaterial3d<SglLookMaterial>>>,
-                      masked: bool, through: bool| {
-        let state = material_state(
-            &view.selected,
-            view.primary,
-            &view.xray,
-            view.hovered,
-            mesh.refno,
-            mesh.owner,
-        );
+                      masked: bool,
+                      through: bool| {
+        let state = if previewed.get(entity).is_ok_and(|p| p.xray) {
+            if view.selected.contains(&mesh.refno) || view.selected.contains(&mesh.owner) {
+                MaterialState::XraySelected
+            } else {
+                MaterialState::XRay
+            }
+        } else {
+            material_state(
+                &view.selected,
+                view.primary,
+                &view.xray,
+                view.hovered,
+                mesh.refno,
+                mesh.owner,
+            )
+        };
         // 保留网格身份和原材质，切段或退出后由同一套材质缓存自动复原。
         let mut tinted;
-        let mesh = if let Some(&colour) = view.clearance_targets.get(&mesh.refno)
+        let mesh = if let Some(&colour) = view
+            .clearance_targets
+            .get(&mesh.refno)
             .or_else(|| view.clearance_targets.get(&mesh.owner))
         {
             tinted = mesh.clone();

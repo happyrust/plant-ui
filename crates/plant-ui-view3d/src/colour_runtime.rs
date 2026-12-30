@@ -31,6 +31,11 @@ pub(super) struct Runtime {
     pub(super) revision: u64,
     fetch_epoch: u64,
     requested: HashSet<RefU64>,
+    expected: std::collections::HashMap<RefU64, (u32, u32)>,
+    nouns: std::collections::HashMap<RefU64, Arc<str>>,
+    pinned: std::collections::BTreeMap<u32, u32>,
+    conflicts: HashSet<RefU64>,
+    unverified: HashSet<RefU64>,
     received: HashSet<RefU64>,
     fetched: std::collections::HashMap<RefU64, (String, Facts)>,
     queue: std::collections::VecDeque<RefU64>,
@@ -56,6 +61,11 @@ impl View3d {
         self.colours.received.clear();
         self.colours.queue.clear();
         self.colours.fetched.clear();
+        self.colours.expected.clear();
+        self.colours.nouns.clear();
+        self.colours.pinned.clear();
+        self.colours.conflicts.clear();
+        self.colours.unverified.clear();
         self.colours.dirty = true;
         self.colours.types = None;
     }
@@ -66,6 +76,8 @@ impl View3d {
         cr.fetch_epoch = cr.fetch_epoch.wrapping_add(1);
         cr.queue.clear();
         cr.requested.clear();
+        cr.conflicts.clear();
+        cr.unverified.clear();
         cr.dirty = true;
         cr.types = None;
     }
@@ -77,18 +89,116 @@ impl View3d {
         if cr.queue.is_empty() {
             return None;
         }
-        Some((
-            cr.fetch_epoch,
-            cr.queue.drain(..max.min(cr.queue.len())).collect(),
-        ))
+        let mut ids = Vec::new();
+        let mut batch_session = None;
+        while ids.len() < max.min(512) {
+            let Some(&id) = cr.queue.front() else { break };
+            // A conflicting design library must not invalidate unrelated rows.
+            let session = cr.expected.get(&id).copied();
+            if !ids.is_empty() && batch_session != session {
+                break;
+            }
+            batch_session = session;
+            ids.push(id);
+            cr.queue.pop_front();
+        }
+        (!ids.is_empty()).then_some((cr.fetch_epoch, ids))
     }
-    pub fn accept_colour_facts(&mut self, epoch: u64, rows: Vec<(RefU64, String, Facts)>) {
+    pub fn expected_colour_sessions(&self, ids: &[RefU64]) -> std::collections::BTreeMap<u32, u32> {
+        let cr = &self.colours;
+        ids.iter()
+            .filter_map(|id| cr.expected.get(id).copied())
+            .collect()
+    }
+
+    pub fn accept_colour_reply(&mut self, epoch: u64, ids: &[RefU64], reply: Reply) -> bool {
+        let cr = &mut self.colours;
+        if epoch != cr.fetch_epoch {
+            return false;
+        }
+        let mut pending: HashSet<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| cr.requested.contains(id))
+            .collect();
+        let changed = reply
+            .sessions
+            .iter()
+            .any(|(db, version)| cr.pinned.get(db).is_some_and(|old| old != version));
+        let mut ok = true;
+        let mut accepted = Vec::new();
+        for (id, noun, db, mut facts) in reply.items {
+            if !pending.remove(&id) {
+                ok = false;
+                continue;
+            }
+            let Some((expected_db, expected)) = cr.expected.get(&id).copied() else {
+                cr.unverified.insert(id);
+                cr.received.insert(id);
+                ok = false;
+                continue;
+            };
+            if cr.nouns.get(&id).is_some_and(|n| {
+                !noun.eq_ignore_ascii_case(n) && !(n.as_ref() == "TUBI" && noun == "BRAN")
+            }) || db.is_some_and(|actual| actual != expected_db)
+                || changed
+                || reply
+                    .sessions
+                    .get(&expected_db)
+                    .is_some_and(|actual| *actual != expected)
+            {
+                cr.conflicts.insert(id);
+                cr.received.insert(id);
+                ok = false;
+                continue;
+            }
+            if !reply.sessions.contains_key(&expected_db) {
+                cr.unverified.insert(id);
+                cr.received.insert(id);
+                ok = false;
+                continue;
+            }
+            facts.model_session = Some((expected_db, expected));
+            facts.branch_record = noun == "BRAN";
+            accepted.push((id, noun, facts));
+        }
+        for key in pending {
+            ok = false;
+            if changed
+                || cr
+                    .expected
+                    .get(&key)
+                    .is_some_and(|(db, v)| reply.sessions.get(db).is_some_and(|x| x != v))
+            {
+                cr.conflicts.insert(key);
+            } else {
+                cr.unverified.insert(key);
+            }
+            cr.received.insert(key);
+        }
+        if !accepted.is_empty() {
+            cr.pinned.extend(reply.sessions);
+        }
+        self.accept_colour_facts(epoch, accepted);
+        ok
+    }
+
+    fn accept_colour_facts(&mut self, epoch: u64, rows: Vec<(RefU64, String, Facts)>) {
         let cr = &mut self.colours;
         if epoch != cr.fetch_epoch {
             return;
         }
         for (key, noun, facts) in rows {
             if cr.requested.contains(&key) {
+                let facts = match cr.fetched.get(&key) {
+                    Some((old, prev))
+                        if old.eq_ignore_ascii_case(&noun)
+                            && prev.model_session == facts.model_session =>
+                    {
+                        prev.supplemented(&facts)
+                    }
+                    _ => facts,
+                };
                 cr.fetched.insert(key, (noun, facts));
                 cr.received.insert(key);
             }
@@ -257,29 +367,30 @@ pub(super) fn paint(
     let blank = Facts::default();
     let mut update = |input: &Input, mut mesh: Mut<ModelMesh>, born: bool| {
         let hit = primary.is_some_and(|id| mesh.refno == id || mesh.owner == id);
-        let reply = cr
-            .fetched
-            .get(&mesh.refno)
-            .filter(|(n, _)| {
-                n.eq_ignore_ascii_case(&input.noun)
-                    || (input.noun.as_ref() == "TUBI" && n == "BRAN")
-            })
-            .map(|(_, facts)| facts);
-        // Inline facts describe this drawable, including empty strings and
-        // explicit overrides; the service can only supply omitted keys.
+        let inline = input.facts.as_deref().unwrap_or(&blank);
+        let cached = cr.fetched.get(&mesh.refno);
+        let reply = cached.filter(|(n, f)| {
+            (n.eq_ignore_ascii_case(&input.noun) || (input.noun.as_ref() == "TUBI" && n == "BRAN"))
+                && f.model_session == inline.model_session
+        });
         let merged;
-        let facts = match (input.facts.as_deref(), reply) {
-            (None, None) => &blank,
-            (Some(f), None) | (None, Some(f)) => f,
-            (Some(inline), Some(extra)) => {
-                let mut combined = extra.clone();
-                combined.attributes.extend(inline.attributes.clone());
-                combined.explicit_rgb = inline.explicit_rgb.or(combined.explicit_rgb);
-                combined.room_shell = inline.room_shell.or(combined.room_shell);
-                combined.inherited_type = inline.inherited_type.clone().or(combined.inherited_type);
-                merged = combined;
+        let facts = match reply {
+            Some((_, extra))
+                if input.facts.is_none()
+                    || (inline.attributes.is_empty()
+                        && inline.room_shell.is_none()
+                        && inline.explicit_rgb.is_none()
+                        && inline.inherited_type.is_none()
+                        && inline.inheritance.unknown()
+                        && !inline.conflict) =>
+            {
+                extra
+            }
+            Some((_, extra)) => {
+                merged = inline.supplemented(extra);
                 &merged
             }
+            None => inline,
         };
         let dirty = born
             || trans
@@ -287,10 +398,13 @@ pub(super) fn paint(
             || all
                 && types.as_ref().is_none_or(|names| {
                     names.contains(input.noun.as_ref())
-                        || facts
-                            .inherited_type
-                            .as_ref()
-                            .is_some_and(|t| names.contains(t))
+                        || facts.parent_noun().is_some_and(|t| names.contains(t))
+                        || (names.contains("BRAN")
+                            && (input.noun.as_ref() == "TUBI"
+                                || facts
+                                    .attributes
+                                    .get("owner_type")
+                                    .is_some_and(|n| n == "BRAN")))
                 });
         if !dirty && !hit && stats.is_none() {
             return;
@@ -299,7 +413,7 @@ pub(super) fn paint(
             look.colour_scheme,
             ColourScheme::E3dDesign | ColourScheme::Engineering
         );
-        let paint = if apply {
+        let mut paint = if apply {
             palette.resolve(&input.noun, facts, input.original)
         } else {
             Paint {
@@ -308,26 +422,44 @@ pub(super) fn paint(
                 source: Source::Fallback,
             }
         };
+        if apply && paint.source.needs_lookup() {
+            if cr.conflicts.contains(&mesh.refno) || (cached.is_some() && reply.is_none()) {
+                paint.source = Source::Conflict;
+            } else if let Some(stamp) = inline.model_session {
+                if cr.requested.insert(mesh.refno) {
+                    cr.expected.insert(mesh.refno, stamp);
+                    cr.nouns.insert(mesh.refno, input.noun.clone());
+                    cr.queue.push_back(mesh.refno);
+                }
+            }
+        }
+        let unverified = paint.source.needs_lookup()
+            && (inline.model_session.is_none() || cr.unverified.contains(&mesh.refno));
         if let Some(stats) = stats.as_mut() {
             stats.total += 1;
+            stats.unverified += usize::from(unverified);
             match paint.source {
                 Source::Rule(i) | Source::Inherited(i) => {
+                    if matches!(paint.source, Source::Rule(_)) {
+                        stats.direct += 1
+                    } else {
+                        stats.inherited += 1
+                    }
                     if let Some(rule) = palette.row(i) {
                         *stats.rules.entry(rule.id.clone()).or_default() += 1;
                     }
                 }
-                Source::Missing(i) => {
+                Source::Missing(i) | Source::ParentMissing(i) => {
                     stats.missing += 1;
                     if let Some(rule) = palette.row(i) {
                         stats.pending.insert(rule.id.clone());
                     }
                 }
                 Source::Fallback => stats.fallback += 1,
-                Source::Explicit => {}
+                Source::Explicit => stats.explicit += 1,
+                Source::ParentUnknown => stats.parent_unknown += 1,
+                Source::Conflict => stats.conflicts += 1,
             }
-        }
-        if apply && matches!(paint.source, Source::Missing(_)) && cr.requested.insert(mesh.refno) {
-            cr.queue.push_back(mesh.refno);
         }
         let shell = facts
             .room_shell
@@ -351,29 +483,57 @@ pub(super) fn paint(
             let (idx, label) = match paint.source {
                 Source::Rule(i) => (Some(i), "命中"),
                 Source::Missing(i) => (Some(i), "缺少属性，暂用回退色"),
+                Source::ParentMissing(i) => (Some(i), "父项缺少条件，暂用回退色"),
+                Source::ParentUnknown => (None, "可绘制父项待确认，暂用回退色"),
+                Source::Conflict => (None, "配色依据或保存版本冲突，暂用回退色"),
                 Source::Inherited(i) => (Some(i), "继承"),
                 Source::Explicit => (None, "显式颜色"),
                 Source::Fallback => (None, "未命中 / 兼容色"),
             };
             let rule = idx.and_then(|i| palette.row(i));
-            let [r, g, b, _] =
-                if look.colour_scheme == ColourScheme::E3dFactory {
-                    [189; 4]
-                } else {
-                    paint.rgba
-                };
-            let info = rule.map(|r| r.name.as_str()).unwrap_or("");
-            let missing = if matches!(paint.source, Source::Missing(_)) {
-                rule.map(|r| format!(" [{}]", r.missing_fields(facts).join("、")))
-                    .unwrap_or_default()
+            let [r, g, b, _] = if look.colour_scheme == ColourScheme::E3dFactory {
+                [189; 4]
             } else {
-                String::new()
+                paint.rgba
+            };
+            let info = rule.map(|r| r.name.as_str()).unwrap_or("");
+            let missing = match (paint.source, rule) {
+                (Source::Missing(_), Some(r)) => {
+                    format!(" [{}]", r.missing_fields(facts).join("、"))
+                }
+                (Source::ParentMissing(_), Some(r)) => format!(
+                    " [{}]",
+                    r.missing_terms(facts.parent_attributes()).join("、")
+                ),
+                _ => String::new(),
+            };
+            let parent = match &facts.inheritance {
+                _ if matches!(paint.source, Source::Inherited(_))
+                    && rule.is_some_and(|r| r.types.iter().any(|t| t == "BRAN"))
+                    && facts.parent_noun() != Some("BRAN") =>
+                {
+                    " · BRAN 分支条件".to_owned()
+                }
+                Inheritance::Confirmed { refno, noun, .. }
+                    if matches!(
+                        paint.source,
+                        Source::Inherited(_) | Source::ParentMissing(_)
+                    ) =>
+                {
+                    format!(" · {noun} {refno}")
+                }
+                _ => String::new(),
+            };
+            let version = if unverified {
+                " · 版本未核实"
+            } else {
+                ""
             };
             cr.hint = Some(Hint {
                 noun: input.noun.to_string(),
                 rule_id: rule.map(|r| r.id.clone()),
                 description: format!(
-                    "{label} {info}{missing} · 本色 #{r:02X}{g:02X}{b:02X}（选中时叠加高亮）"
+                    "{label} {info}{parent}{missing}{version} · 本色 #{r:02X}{g:02X}{b:02X}（选中时叠加高亮）"
                 ),
             });
         }
@@ -405,6 +565,13 @@ pub(super) fn paint(
 mod tests {
     use super::*;
 
+    fn with_session() -> Facts {
+        Facts {
+            model_session: Some((7, 40)),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn reopening_counts_includes_originals_parked_by_navigation() {
         use bevy::ecs::entity_disabling::Disabled;
@@ -420,7 +587,7 @@ mod tests {
             ids.push(
                 app.world_mut()
                     .spawn((
-                        Input::new(noun, colour, EngineeringRole::Inherit, None),
+                        Input::new(noun, colour, EngineeringRole::Inherit, Some(with_session())),
                         ModelMesh {
                             refno: key,
                             owner: key,
@@ -465,9 +632,10 @@ mod tests {
         let counts = view.colour_counts(true).unwrap();
         assert_eq!(counts.total, 4);
         assert_eq!(counts.missing, 2);
+        assert_eq!(counts.parent_unknown, 1);
         let (epoch, batch) = view.take_colour_requests(512).unwrap();
-        assert_eq!(batch.len(), 2);
-        let mut f = Facts::default();
+        assert_eq!(batch.len(), 3);
+        let mut f = with_session();
         f.attributes.insert("owner_type".into(), "FRMW".into());
         view.accept_colour_facts(epoch, vec![(RefU64(3), "PANE".into(), f)]);
         app.update();
@@ -495,7 +663,7 @@ mod tests {
         for id in [1, 1, 2] {
             let rgba = [170, 211, 255, 255];
             app.world_mut().spawn((
-                Input::new("PANE", rgba, EngineeringRole::Inherit, None),
+                Input::new("PANE", rgba, EngineeringRole::Inherit, Some(with_session())),
                 ModelMesh {
                     refno: RefU64(id),
                     owner: RefU64(id),
@@ -513,7 +681,7 @@ mod tests {
         assert_eq!(batch.len(), 2);
         let mut facts = Facts {
             room_shell: Some(false),
-            ..Default::default()
+            ..with_session()
         };
         facts.attributes.insert("owner_type".into(), "FRMW".into());
         view.accept_colour_facts(epoch, vec![(RefU64(1), "PANE".into(), facts.clone())]);
@@ -542,7 +710,7 @@ mod tests {
         let key = RefU64(123);
         let mut inline = Facts {
             room_shell: Some(false),
-            ..Default::default()
+            ..with_session()
         };
         inline
             .attributes
@@ -574,7 +742,7 @@ mod tests {
         assert_eq!(batch, vec![key]);
         let mut reply = Facts {
             room_shell: Some(true),
-            ..Default::default()
+            ..with_session()
         };
         reply
             .attributes
@@ -667,5 +835,191 @@ mod tests {
             app.world().get::<ModelMesh>(pipe).unwrap().colour,
             [0, 188, 0, 255]
         );
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    #[test]
+    fn batch_limits_and_retries_are_version_scoped() {
+        let mut view = crate::blank_view();
+        for n in 0..515 {
+            let key = RefU64::from_two_nums(7, n);
+            let db = if n < 513 { 7 } else { 8 };
+            view.colours.queue.push_back(key);
+            view.colours.requested.insert(key);
+            view.colours.expected.insert(key, (db, 40));
+        }
+        assert!(view.take_colour_requests(0).is_none());
+        let (_, first) = view.take_colour_requests(900).unwrap();
+        assert_eq!(first.len(), 512);
+        let (_, second) = view.take_colour_requests(900).unwrap();
+        assert_eq!(second.len(), 1);
+        let (_, third) = view.take_colour_requests(900).unwrap();
+        assert_eq!(third.len(), 2);
+        assert_eq!(
+            view.expected_colour_sessions(&first),
+            std::collections::BTreeMap::from([(7u32, 40u32)])
+        );
+        assert_eq!(
+            view.expected_colour_sessions(&third),
+            std::collections::BTreeMap::from([(8u32, 40u32)])
+        );
+        assert!(!view.has_pending_colours());
+    }
+
+    #[test]
+    fn lookup_is_pinned_by_geometry_and_dependency_database() {
+        let mut view = crate::blank_view();
+        let stamp = (55, 40);
+        let k = RefU64::from_two_nums(7, 1);
+        let second = RefU64::from_two_nums(7, 2);
+        let third = RefU64::from_two_nums(7, 3);
+        for id in [k, second, third] {
+            view.colours.requested.insert(id);
+            view.colours.expected.insert(id, stamp);
+        }
+        let batch = |id, session, catalogue| Reply {
+            items: vec![(
+                id,
+                "BOX".into(),
+                Some(55),
+                Facts {
+                    inherited_type: Some("EQUI".into()),
+                    ..Default::default()
+                },
+            )],
+            sessions: [(55, session), (90, catalogue)].into(),
+        };
+        assert!(view.accept_colour_reply(0, &[k], batch(k, 40, 15)));
+        assert!(!view.accept_colour_reply(0, &[second], batch(second, 41, 15)));
+        assert!(!view.accept_colour_reply(0, &[third], batch(third, 40, 16)));
+        assert_eq!(view.colours.fetched.len(), 1);
+        assert!(
+            view.colours.conflicts.contains(&second) && view.colours.conflicts.contains(&third)
+        );
+        view.retry_colour_requests();
+        assert!(!view.accept_colour_reply(0, &[k], batch(k, 40, 15)));
+        assert_eq!(view.colours.fetched.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    #[test]
+    fn design_lookup_uses_versioned_facts_and_keeps_other_meshes_unchanged() {
+        let mut app = App::new();
+        let mut view = crate::blank_view();
+        view.look.colour_scheme = ColourScheme::E3dDesign;
+        view.set_colour_profile(ColourScheme::E3dDesign, None);
+        view.colour_counts(true);
+        app.insert_resource(view).add_systems(Update, paint);
+        let ids = [1, 2, 3, 4, 5].map(|i| RefU64::from_two_nums(7, i));
+        let mut entities = vec![];
+        for (index, noun) in ["TUBI", "BOX", "BOX", "BOX", "BOX"].iter().enumerate() {
+            let key = ids[index];
+            let facts = Facts {
+                model_session: (index != 2).then_some((7, 40)),
+                explicit_rgb: (index == 3).then_some([12, 23, 34]),
+                inheritance: if index == 4 {
+                    Inheritance::None
+                } else {
+                    Inheritance::Unknown
+                },
+                ..Default::default()
+            };
+            entities.push(
+                app.world_mut()
+                    .spawn((
+                        Input::new(noun, [255; 4], EngineeringRole::Inherit, Some(facts)),
+                        ModelMesh {
+                            refno: key,
+                            owner: ids[0],
+                            engineering: EngineeringRole::Inherit,
+                            edges: true,
+                            colour: [255; 4],
+                            line: false,
+                            room_shell: false,
+                        },
+                    ))
+                    .id(),
+            );
+        }
+        app.update();
+        let mut view = app.world_mut().resource_mut::<View3d>();
+        let (epoch, mut requested) = view.take_colour_requests(512).unwrap();
+        requested.sort();
+        assert_eq!(requested, ids[..2]);
+        let facts = |noun: &str| Facts {
+            inheritance: Inheritance::Confirmed {
+                refno: "7/88".into(),
+                noun: noun.into(),
+                attributes: Default::default(),
+            },
+            attributes: [("zone_purp".to_string(), "PROC".to_string())].into(),
+            ..Default::default()
+        };
+        assert!(view.accept_colour_reply(
+            epoch,
+            &requested,
+            Reply {
+                sessions: [(7, 40)].into(),
+                items: vec![
+                    (ids[1], "BOX".into(), Some(7), facts("EQUI")),
+                    (ids[0], "BRAN".into(), Some(7), facts("PIPE")),
+                ]
+            }
+        ));
+        app.update();
+        let colours: Vec<_> = entities
+            .iter()
+            .map(|&e| app.world().get::<ModelMesh>(e).unwrap().colour)
+            .collect();
+        assert_eq!(
+            colours,
+            vec![
+                [0, 188, 0, 255],
+                [255, 190, 0, 255],
+                [189, 189, 189, 255],
+                [12, 23, 34, 255],
+                [189, 189, 189, 255]
+            ]
+        );
+        let mut view = app.world_mut().resource_mut::<View3d>();
+        let stats = view.colour_counts(true).unwrap();
+        assert_eq!(
+            (
+                stats.total,
+                stats.inherited,
+                stats.explicit,
+                stats.fallback,
+                stats.parent_unknown,
+                stats.unverified
+            ),
+            (5, 2, 1, 1, 1, 1)
+        );
+        assert!(!view.has_pending_colours());
+        view.retry_colour_requests();
+        app.update();
+        assert!(!app.world().resource::<View3d>().has_pending_colours());
+    }
+
+    #[test]
+    fn wrong_noun_and_missing_session_cannot_contaminate_the_cache() {
+        let mut view = crate::blank_view();
+        let id = RefU64(11);
+        view.colours.requested.insert(id);
+        view.colours.nouns.insert(id, Arc::from("BOX"));
+        view.colours.expected.insert(id, (7, 40));
+        for (noun, sessions) in [("PIPE", [(7, 40)].into()), ("BOX", Default::default())] {
+            let reply = Reply {
+                sessions,
+                items: vec![(id, noun.to_string(), Some(7), Facts::default())],
+            };
+            assert!(!view.accept_colour_reply(0, &[id], reply));
+            assert!(view.colours.fetched.is_empty());
+        }
     }
 }

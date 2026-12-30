@@ -14,7 +14,7 @@
 //! 布尔回执（[`VirtualHoleReceipt`]）攒在 `View3d` 上，宿主每帧取走落进会话；帧号
 //! （`epoch`）对不上的回执宿主自己丢。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use aios_core::RefU64;
@@ -31,12 +31,15 @@ use plant_ui::virtual_hole::{
 };
 use web_time::{Duration, Instant};
 
+#[cfg(test)]
 use super::e3d_look::env_cube::SglEnvCube;
+#[cfg(test)]
 use super::e3d_look::material::SglLookMaterial;
-use super::look_materials::{LookMaterials, MaterialAssets};
+#[cfg(test)]
+use super::look_materials::LookMaterials;
 use super::{
-    DimensionLabel, MaterialState, ModelMesh, ModelRoot, OrbitCamera, View3d, ViewCamera,
-    XRayMaterial, frame_bounds, material_state, room_clip::triangles_of, scene_bounds_from_mm,
+    DimensionLabel, ModelMesh, ModelRoot, OrbitCamera, View3d, ViewCamera,
+    frame_bounds, room_clip::triangles_of, scene_bounds_from_mm,
     scene_transform,
 };
 
@@ -59,11 +62,9 @@ pub(crate) struct CutterSolid {
     hole_id: String,
 }
 
-/// 被布尔预览替换过网格的实例实体。标记存在期间，材质由 [`apply_hole_materials`]
-/// 接管（房间 X-Ray 与选中高亮照常生效，孔洞 X-Ray 开关叠在上面）。
 #[derive(Component)]
 pub(crate) struct HolePreviewed {
-    target: RefU64,
+    pub(super) xray:bool,
 }
 
 /// 切削体的两枚共享材质。
@@ -570,10 +571,17 @@ pub(crate) fn apply_virtual_hole_ops(
                 }
             }
             VirtualHoleOp::SetXRay(on) => {
-                // 材质由 `apply_hole_materials` 每帧按开关落。
-                holes.xray = on;
+                if holes.xray!=on {
+                    holes.xray=on;
+                    for entity in holes.previews.values().flat_map(|p|p.swapped.keys()){
+                        if let Ok(mut e)=commands.get_entity(*entity){
+                            e.insert(HolePreviewed{xray:on});
+                        }
+                    }
+                }
             }
             VirtualHoleOp::Clear => {
+                holes.xray=false;
                 let previews: Vec<TargetPreview> =
                     holes.previews.drain().map(|(_, preview)| preview).collect();
                 for mut preview in previews {
@@ -612,6 +620,7 @@ pub(crate) fn advance_virtual_hole(
     }
     // 字段级拆借：`pending` 与 `backend`/`next_job` 要在同一循环里交叉访问，
     // 不能对 `ResMut` 各拿各的（DerefMut 拿走的是整个资源）。
+    let hole_xray=holes.xray;
     let HolePreview {
         pending,
         next_job,
@@ -770,9 +779,7 @@ pub(crate) fn advance_virtual_hole(
                     let preview_handle = meshes.add(preview_render_mesh(&data));
                     if let Ok(mut mesh3d) = mesh3ds.get_mut(instance.entity) {
                         mesh3d.0 = preview_handle.clone();
-                        commands.entity(instance.entity).insert(HolePreviewed {
-                            target: job.target,
-                        });
+                        commands.entity(instance.entity).insert(HolePreviewed {xray:hole_xray});
                         if !mesh_keys.contains(&instance.mesh_key) {
                             mesh_keys.push(instance.mesh_key);
                         }
@@ -898,62 +905,6 @@ pub(crate) fn advance_virtual_hole(
     }
 }
 
-/// `HolePreviewed` 实体的材质维护：房间 X-Ray / 选中高亮照常（与 `apply_materials` 同一套裁决、
-/// 同一张 `LookMaterials` 表），孔洞 X-Ray 开关叠在最上。跑在 `apply_materials` 之后，赢最后一笔。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_hole_materials(
-    mut commands: Commands,
-    view: Res<View3d>,
-    mut look_materials: ResMut<LookMaterials>,
-    mut standard: ResMut<Assets<StandardMaterial>>,
-    mut sgl: ResMut<Assets<SglLookMaterial>>,
-    env: Res<SglEnvCube>,
-    xray: Res<XRayMaterial>,
-    holes: Res<HolePreview>,
-    mut previewed: Query<(
-        Entity,
-        &ModelMesh,
-        &HolePreviewed,
-        Option<&mut MeshMaterial3d<StandardMaterial>>,
-        Option<&mut MeshMaterial3d<SglLookMaterial>>,
-    )>,
-) {
-    let hole_xray: HashSet<RefU64> = if holes.xray {
-        holes.previews.keys().copied().collect()
-    } else {
-        HashSet::new()
-    };
-    let mut assets = MaterialAssets {
-        standard: &mut standard,
-        sgl: &mut sgl,
-        env: env.0.clone(),
-        xray: xray.0.clone(),
-    };
-    for (entity, mesh, previewed, line, sgl_material) in &mut previewed {
-        let selected_hit = view.selected.contains(&mesh.refno) || view.selected.contains(&mesh.owner);
-        let state = if hole_xray.contains(&previewed.target) {
-            // 孔洞 X-Ray 压在选中之上；但选中了还要看得出「点了谁」——同 `material_state` 的 X-Ray 叠选中口径。
-            if selected_hit {
-                MaterialState::XraySelected
-            } else {
-                MaterialState::XRay
-            }
-        } else {
-            material_state(
-                &view.selected,
-                view.primary,
-                &view.xray,
-                view.hovered,
-                mesh.refno,
-                mesh.owner,
-            )
-        };
-        look_materials
-            .resolve(view.look, mesh, state, &mut assets)
-            .attach(entity, line, sgl_material, &mut commands);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,7 +946,7 @@ mod tests {
             .insert_resource(SglEnvCube(None))
             .insert_resource(blank_view())
             .insert_resource(OrbitCamera::default())
-            .insert_resource(XRayMaterial(Handle::default()))
+            .insert_resource(crate::XRayMaterial(Handle::default()))
             .insert_resource(CutterMaterials {
                 normal: Handle::default(),
                 selected: Handle::default(),
@@ -1006,7 +957,7 @@ mod tests {
                 (
                     apply_virtual_hole_ops,
                     advance_virtual_hole,
-                    apply_hole_materials,
+                    super::super::apply_materials,
                 )
                     .chain(),
             );
@@ -1447,14 +1398,27 @@ mod tests {
     /// 孔洞预览开启穿透后使用 SGL 半透明直出，关闭后恢复原来的实体材质。
     #[test]
     fn hole_xray_swaps_previewed_material() {
+        for alpha in [255, 120] {
+            check_preview_clear(alpha);
+        }
+    }
+
+    fn check_preview_clear(alpha: u8) {
         let (mut app, outbox) = test_app();
         let original = add_mesh(&mut app, cube_mesh());
         let instance = spawn_instance(&mut app, target(), original);
-        op(&mut app, VirtualHoleOp::Preview {
-            epoch: 1,
-            target: target(),
-            holes: vec![hole("H1")],
-        });
+        app.world_mut()
+            .get_mut::<ModelMesh>(instance)
+            .unwrap()
+            .colour = [80, 90, 100, alpha];
+        op(
+            &mut app,
+            VirtualHoleOp::Preview {
+                epoch: 1,
+                target: target(),
+                holes: vec![hole("H1")],
+            },
+        );
         app.update();
         outbox.lock().unwrap().push_back(BooleanOutcome {
             job_id: 1,
@@ -1472,18 +1436,59 @@ mod tests {
         });
         app.update();
         let handle = |app: &App| {
-            app.world().get::<MeshMaterial3d<SglLookMaterial>>(instance).unwrap().0.clone()
+            app.world()
+                .get::<MeshMaterial3d<SglLookMaterial>>(instance)
+                .unwrap()
+                .0
+                .clone()
         };
         let original = handle(&app);
         op(&mut app, VirtualHoleOp::SetXRay(true));
         app.update();
         let xray = handle(&app);
         assert_ne!(xray, original);
-        let mat = app.world().resource::<Assets<SglLookMaterial>>().get(&xray).unwrap();
+        let mat = app
+            .world()
+            .resource::<Assets<SglLookMaterial>>()
+            .get(&xray)
+            .unwrap();
         assert_eq!(mat.params.flags.z, crate::e3d_look::material::SHADING_FLAT);
         assert!(mat.opacity() > 0. && mat.opacity() < 1.);
         op(&mut app, VirtualHoleOp::SetXRay(false));
         app.update();
         assert_eq!(handle(&app), original);
+        op(&mut app, VirtualHoleOp::SetXRay(true));
+        app.update();
+        assert_eq!(handle(&app), xray);
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .set_selection(vec![target()], Some(target()));
+        app.update();
+        assert!(
+            app.world()
+                .get::<crate::selection_outline::ThroughOutline>(instance)
+                .is_some()
+        );
+        op(&mut app, VirtualHoleOp::Clear);
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<crate::selection_outline::ThroughOutline>(instance)
+                .is_some(),
+            alpha != 255
+        );
+        let selected_material = app
+            .world()
+            .resource::<Assets<SglLookMaterial>>()
+            .get(&handle(&app))
+            .unwrap();
+        assert!((selected_material.opacity() - f32::from(alpha) / 255.).abs() < 1e-5);
+        assert_ne!(handle(&app), xray);
+        app.world_mut()
+            .resource_mut::<View3d>()
+            .set_selection(vec![], None);
+        app.update();
+        assert_eq!(handle(&app), original);
+        assert!(app.world().get::<HolePreviewed>(instance).is_none());
     }
 }

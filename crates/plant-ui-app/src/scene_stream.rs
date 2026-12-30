@@ -454,8 +454,10 @@ pub(super) async fn collect(
         eprintln!("[plant-stream] {report}");
     }
     let origin = manifest.origin.scope();
+    let mut records:Vec<_>=records.into_iter().map(|x|x.1).collect();
+    origin.bind_sessions(&manifest.origin.model_sessions,&mut records);
     Ok(ModelRecords {
-        records: records.into_iter().map(|x| x.1).collect(),
+        records,
         sources: origin
             .source
             .map(|s| (origin.dbnum, s))

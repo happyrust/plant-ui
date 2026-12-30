@@ -516,6 +516,8 @@ pub struct HealthCapabilities {
     pub model_records_batch_max_roots: Option<u64>,
     #[serde(default, deserialize_with = "lenient_u64")]
     pub colour_facts_max_keys: Option<u64>,
+    #[serde(default)]
+    pub colour_facts_version: Option<u32>,
     /// PMB1 网格批读的键数上限。旧服务没有这一项。
     #[serde(default, deserialize_with = "lenient_u64")]
     pub mesh_batch_max_keys: Option<u64>,

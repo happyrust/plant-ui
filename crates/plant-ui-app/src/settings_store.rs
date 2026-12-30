@@ -330,7 +330,7 @@ fn resolve_browser_look(
     s.viewport_background = resolved.background.unwrap_or_default();
 }
 
-/// 只记录用户确实改变的字段。统一采用工程默认时记录整套，但不接管远景 LOD。
+/// 只记录用户确实改变的字段。采用整套参考外观时记录整套，但不接管远景 LOD。
 #[cfg(any(target_arch = "wasm32", test))]
 pub fn record_browser_look(
     personal: &mut LookOverrides,
@@ -416,7 +416,7 @@ pub fn query_scheme()->Option<plant_ui::ColourScheme>{
 }
 #[cfg(target_arch="wasm32")]
 pub fn site_scheme()->plant_ui::ColourScheme{
-    BROWSER_LOOK.get().and_then(|(s,_)|s.colour_scheme).unwrap_or(plant_ui::ColourScheme::Engineering)
+    BROWSER_LOOK.get().and_then(|(s,_)|s.colour_scheme).unwrap_or_else(||plant_ui::ViewportLook::default().colour_scheme)
 }
 
 #[cfg(target_arch = "wasm32")]
