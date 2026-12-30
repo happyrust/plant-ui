@@ -179,7 +179,7 @@ export async function verifyEngineering(page, backend, failures, reports) {
 }
 
 // Exercise the real egui controls and the composited model, without poking Rust state.
-export async function verifyPaletteEditor(page, backend, failures) {
+export async function verifyPaletteEditor(page, backend, failures, recoveryAction) {
   const out = outputFolder();
   const save = async (tag) => {
     await page.waitForTimeout(650);
@@ -197,6 +197,63 @@ export async function verifyPaletteEditor(page, backend, failures) {
   const open = async () => {await click(1087,51);await click(270,321);};
   await page.waitForTimeout(1100);
   await click(798,281);await page.mouse.move(12,12);
+  if (recoveryAction) {
+    const reloadModel = async () => {
+      await page.reload();
+      await page.waitForFunction(() => window.snap?.connected && !window.snap.blocked &&
+        window.snap.rows?.some(row => row.name.includes("TEST-SCENE")), null, {timeout:45000});
+      await recoveryAction("toggle");
+      await recoveryAction("show");
+      await page.waitForFunction(() => window.snap.rows.some(row => row.state === "已显示"), null, {timeout:40000});
+      await click(798,281);
+      await page.mouse.move(12,12);
+      assert.equal(await page.evaluate(() => window.backend), backend);
+    };
+    const typed = await save("by-type");
+    for (const [i, [r,g,b]] of typed.samples.entries()) {
+      if (i <= 2) assert.ok(r-g > 18 && g-b > 4 && g-b < 18, roles[i] + " should be tan");
+      else if (i <= 4) assert.ok(g > r+60 && g > b+60, roles[i] + " should be green by type");
+      else assert.ok(r-g > 7 && r-g < 25 && g-b > 7 && g-b < 25, roles[i] + " should be beige");
+    }
+    await open();
+    await save("by-type-settings");
+    await click(653,226); // 采用工程银灰
+    assert.equal((await preferences())?.look?.colour_scheme ?? null, null, "Preview was saved");
+    await click(945,681);
+    assert.equal((await preferences()).look.colour_scheme, "engineering");
+    await click(1001,681);
+    await page.mouse.move(12,12);
+    const silver = await save("silver");
+    for (const [r,g,b] of silver.samples.slice(3,6)) {
+      assert.ok(Math.max(r,g,b)-Math.min(r,g,b) <= 6 && r > 110 && r < 240, "Expected silver pipe fittings");
+    }
+    const [r,g,b] = silver.samples[6];
+    assert.ok(g > r+60 && g > b+60, "Expected green engineering tray");
+    assert.deepEqual(silver.samples.slice(0,3), typed.samples.slice(0,3), "Support colour changed");
+    await reloadModel();
+    assert.deepEqual((await save("silver-reload")).samples, silver.samples, "Personal choice was lost");
+    await open();
+    await click(275,680); // 恢复本页默认值
+    await click(1059,679);
+    assert.equal((await preferences()).look.colour_scheme, "by_type");
+    await page.mouse.move(12,12);
+    assert.deepEqual((await save("reset")).samples, typed.samples, "Reset did not restore type colours");
+    await reloadModel();
+    assert.deepEqual((await save("reload")).samples, typed.samples, "Type colours did not survive reload");
+    await open();
+    await click(653,226);
+    await click(945,681);
+    await click(871,226); // 跟随站点
+    await click(1059,679);
+    assert.equal((await preferences()).look?.colour_scheme ?? null, null, "Site choice was pinned");
+    await page.mouse.move(12,12);
+    assert.deepEqual((await save("follow")).samples, typed.samples, "Wrong site default");
+    assert.deepEqual(failures, []);
+    const record = {backend, byType:typed.samples, silver:silver.samples, reset:true, reload:true, follow:true};
+    writeFileSync(join(out,backend+"-recovery.json"), JSON.stringify(record,null,2), {flag:"wx"});
+    console.log("by-type recovery ok", JSON.stringify(record));
+    return;
+  }
   const base=await save("silver");
   await open();
   await save("settings");

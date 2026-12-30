@@ -680,7 +680,7 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
         F::HiddenEdges => "仅影响不透明实体。半透明件、线框和穿透视图保留完整轮廓。",
         F::EditColours => "复制方案，修改元素和高亮颜色，或导入规则。",
         F::Preset => draft.look.preset.description(),
-        F::Colour => "工程银灰使用银灰管道、绿色托盘，管夹与支吊架同色。",
+        F::Colour => "默认按类型着色。直管和弯头为绿色，管夹与支吊架为暖棕色。",
         F::Edges => "根据法线和深度变化绘制构件边线。",
         F::Ambient => "增强管口和接触面的明暗层次。",
         F::Gradient => "工程灰和出厂灰可关闭渐变。跟随主题时使用主题自带的背景。",
@@ -810,8 +810,8 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
                     let label=draft.profiles.selected(look.colour_scheme).map(|p|p.name.as_str())
                         .unwrap_or_else(||crate::colours::scheme_name(look.colour_scheme));
                     egui::ComboBox::from_id_salt("palette-scheme").selected_text(label.to_owned()).show_ui(ui, |ui|{
-                        for (scheme,name) in crate::colours::SCHEMES{
-                            if ui.selectable_label(draft.profiles.active.is_none() && look.colour_scheme==scheme,name).clicked(){
+                        for (scheme, _) in crate::colours::SCHEMES {
+                            if ui.selectable_label(draft.profiles.active.is_none() && look.colour_scheme == scheme, crate::colours::scheme_name(scheme)).clicked(){
                                 look.colour_scheme=scheme;draft.profiles.active=None;state.editor=Default::default();state.follow_site=false;state.palette_requested=true;
                             }
                         }
@@ -971,8 +971,8 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
 
 fn graphics_footer(ui: &mut Ui, t: &Tokens, d: Density, state: &mut State) {
     ui.horizontal_wrapped(|ui| {
-        if ui.add_enabled(!state.scheme_lock, widgets::button(t, d, "采用工程默认"))
-            .on_hover_text("预览 E3D 3.1、工程彩色、工程灰、边线、伪阴影、渐变、2×2 超采样和工程紫选择。确定或应用后保存。")
+        if ui.add_enabled(!state.scheme_lock, widgets::button(t, d, "采用默认外观"))
+            .on_hover_text("预览 E3D 3.1、按类型配色、工程灰、边线、伪阴影、渐变、2×2 超采样和工程紫选择。确定或应用后保存。")
             .clicked()
         {
             state.use_engineering_defaults();
@@ -989,7 +989,7 @@ fn graphics_footer(ui: &mut Ui, t: &Tokens, d: Density, state: &mut State) {
         }
         if cfg!(target_arch = "wasm32") {
             ui.label(
-                RichText::new("配色与背景可保存。采用工程默认时保存整套效果。地址栏覆盖不落盘。")
+                RichText::new("配色与背景可保存。采用默认外观时保存整套效果。地址栏覆盖不落盘。")
                     .font(Font::meta(d))
                     .color(t.text_secondary),
             );

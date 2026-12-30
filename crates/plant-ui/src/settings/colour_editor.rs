@@ -314,8 +314,8 @@ pub(super) fn show(ui: &mut Ui, t: &Tokens, _d: Density, state: &mut State) {
             .selected_text(label)
             .width(186.)
             .show_ui(ui, |ui| {
-                for (id, n) in SCHEMES {
-                    if ui.selectable_label(!personal && id == base, n).clicked() {
+                for (id, _) in SCHEMES {
+                    if ui.selectable_label(!personal && id == base, scheme_name(id)).clicked() {
                         selected = id;
                         active = None;
                     }
@@ -330,7 +330,7 @@ pub(super) fn show(ui: &mut Ui, t: &Tokens, _d: Density, state: &mut State) {
                     }
                 }
             });
-        if ui.button("恢复工程默认").clicked() {
+        if ui.button("采用工程银灰").clicked() {
             selected = ColourScheme::Engineering;
             active = None;
             draft.selection_appearance.style = super::SelectionStyle::Engineering;
@@ -415,7 +415,7 @@ pub(super) fn show(ui: &mut Ui, t: &Tokens, _d: Density, state: &mut State) {
         ui.label(&ed.message);
     }
     if !matches!(base, ColourScheme::Engineering | ColourScheme::E3dDesign) {
-        ui.weak("旧版方案仅用于兼容。请选择工程银灰或 Design 进行编辑。");
+        ui.weak("此方案使用固定配色。如需编辑，请选择工程银灰或 Design。");
         return;
     }
     ui.horizontal_wrapped(|ui| {
@@ -759,7 +759,7 @@ mod behaviour {
                 }
             }
             assert!(s.finish(SettingsAction::Cancel).is_none());
-            assert_eq!(s.saved.look.colour_scheme, ColourScheme::Engineering);
+            assert_eq!(s.saved.look.colour_scheme, ColourScheme::ByType);
         }
     }
 }

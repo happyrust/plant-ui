@@ -649,7 +649,7 @@ mod tests {
         use plant_ui::settings::SelectionStyle;
         let mut bench = Bench::new();
         bench.table.set_selection_style(SelectionStyle::Engineering);
-        let look = ViewportLook::default();
+        let look = ViewportLook { colour_scheme: ColourScheme::Engineering, ..default() };
         for (noun, base) in [("PCLA", [188, 141, 125]), ("CTSTRA", [0, 188, 0]), ("TUBI", [189; 3])] {
             let part = mesh(noun, false);
             let original = bench.resolve(look, &part, MaterialState::Base);
@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn engineering_pipes_are_silver_and_clamps_share_support_colour() {
-        let look = ViewportLook::default();
+        let look = ViewportLook { colour_scheme: ColourScheme::Engineering, ..default() };
         let base = |generic: &str| {
             e3d_colour(look, SelectionPalette::Native, &mesh(generic, false), MaterialState::Base)
         };
@@ -780,8 +780,7 @@ mod tests {
             "悬停态染色"
         );
 
-        let mut by_type = look;
-        by_type.colour_scheme = ColourScheme::ByType;
+        let by_type = ViewportLook::default();
         let typed_pipe = bench.resolve(by_type, &pipe, MaterialState::Base);
         assert_eq!(bench.sgl_colour(&typed_pipe), ([0, 188, 0], 1.0));
         let typed_equi = bench.resolve(by_type, &equi, MaterialState::Base);
@@ -833,10 +832,10 @@ mod tests {
     fn lines_stay_unlit_in_base_hover_selection_and_xray() {
         let mut bench = Bench::new();
         let line = mesh("TUBI", true);
-        let by_type = ViewportLook { colour_scheme: ColourScheme::ByType, ..default() };
-        let typed = bench.resolve(by_type, &line, MaterialState::Base);
+        let typed = bench.resolve(ViewportLook::default(), &line, MaterialState::Base);
         assert_eq!(bench.standard_colour(&typed), type_color("TUBI").to_srgba().to_u8_array());
-        let e3d = bench.resolve(ViewportLook::default(), &line, MaterialState::Base);
+        let engineering = ViewportLook { colour_scheme: ColourScheme::Engineering, ..default() };
+        let e3d = bench.resolve(engineering, &line, MaterialState::Base);
         assert_eq!(bench.standard_colour(&e3d), [189, 189, 189, 255]);
         let ce = bench.resolve(ViewportLook::default(), &line, MaterialState::Ce);
         assert_eq!(bench.standard_colour(&ce), [255, 255, 0, 255]);

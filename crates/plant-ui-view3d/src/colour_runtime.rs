@@ -353,6 +353,7 @@ pub(super) fn paint(
                 Source::Missing(i) => (Some(i), "缺少属性，暂用回退色"),
                 Source::Inherited(i) => (Some(i), "继承"),
                 Source::Explicit => (None, "显式颜色"),
+                Source::Fallback if look.colour_scheme == ColourScheme::ByType => (None, "按类型"),
                 Source::Fallback => (None, "未命中 / 兼容色"),
             };
             let rule = idx.and_then(|i| palette.row(i));
@@ -410,7 +411,7 @@ mod tests {
         use bevy::ecs::entity_disabling::Disabled;
         let mut app = App::new();
         let mut view = crate::blank_view();
-        view.look = plant_ui::ViewportLook::default();
+        view.look.colour_scheme = ColourScheme::Engineering;
         view.set_colour_profile(ColourScheme::Engineering, None);
         app.insert_resource(view).add_systems(Update, paint);
         let mut ids = Vec::new();
@@ -601,7 +602,7 @@ mod tests {
     fn applying_edit_changes_only_one_role_and_cancel_restores_colour() {
         let mut app = App::new();
         let mut view = crate::blank_view();
-        view.look = plant_ui::ViewportLook::default();
+        view.look.colour_scheme = ColourScheme::Engineering;
         view.set_colour_profile(ColourScheme::Engineering, None);
         app.insert_resource(view).add_systems(Update, paint);
         let mut spawn = |id, kind: &str| {

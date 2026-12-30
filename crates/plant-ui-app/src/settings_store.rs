@@ -330,7 +330,7 @@ fn resolve_browser_look(
     s.viewport_background = resolved.background.unwrap_or_default();
 }
 
-/// 只记录用户确实改变的字段。统一采用工程默认时记录整套，但不接管远景 LOD。
+/// 只记录用户确实改变的字段。统一采用默认外观时记录整套，但不接管远景 LOD。
 #[cfg(any(target_arch = "wasm32", test))]
 pub fn record_browser_look(
     personal: &mut LookOverrides,
@@ -416,7 +416,10 @@ pub fn query_scheme()->Option<plant_ui::ColourScheme>{
 }
 #[cfg(target_arch="wasm32")]
 pub fn site_scheme()->plant_ui::ColourScheme{
-    BROWSER_LOOK.get().and_then(|(s,_)|s.colour_scheme).unwrap_or(plant_ui::ColourScheme::Engineering)
+    BROWSER_LOOK
+        .get()
+        .and_then(|(site, _)| site.colour_scheme)
+        .unwrap_or_else(|| plant_ui::ViewportLook::default().colour_scheme)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -527,6 +530,22 @@ mod tests {
         let text = ron::ser::to_string(&Settings::default()).unwrap()
             .replace("viewport_background:engineering_grey", "e3d_background:false");
         assert_eq!(decode_settings(&text).unwrap().viewport_background, Theme);
+    }
+
+    #[test]
+    fn browser_uses_by_type_only_when_no_palette_is_specified() {
+        use plant_ui::ColourScheme;
+        let mut settings = Settings::default();
+        let empty = LookOverrides::default();
+        let silver = LookOverrides::from_query("look_colours=engineering");
+        resolve_browser_look(&mut settings, empty, empty, empty);
+        assert_eq!(settings.look.colour_scheme, ColourScheme::ByType);
+        resolve_browser_look(&mut settings, silver, empty, empty);
+        assert_eq!(settings.look.colour_scheme, ColourScheme::Engineering);
+        resolve_browser_look(&mut settings, empty, silver, empty);
+        assert_eq!(settings.look.colour_scheme, ColourScheme::Engineering);
+        resolve_browser_look(&mut settings, empty, silver, LookOverrides::from_query("look_colours=by_type"));
+        assert_eq!(settings.look.colour_scheme, ColourScheme::ByType);
     }
 
     #[test]
