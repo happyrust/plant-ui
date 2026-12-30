@@ -50,10 +50,10 @@ pub const FIELDS: &[&str] = &[
     "clgref_func",
 ];
 pub const SCHEMES: [(ColourScheme, &str); 4] = [
+    (ColourScheme::ByType, "按类型（旧版）"),
     (ColourScheme::Engineering, "工程银灰"),
     (ColourScheme::E3dDesign, "E3D 3.1 · Design"),
     (ColourScheme::E3dFactory, "E3D 单灰（旧版）"),
-    (ColourScheme::ByType, "按类型（旧版）"),
 ];
 pub const ROLES: [&str; 3] = ["主选中", "次选中", "悬停"];
 pub const DESIGN_ROLES: [u32; 3] = [0xff00ff, 0xff0000, 0x003eff];
@@ -86,6 +86,10 @@ pub fn parse_colour(raw: &str) -> Option<u32> {
     pdms_colour_hex(&raw.to_ascii_lowercase())
 }
 pub fn scheme_name(s: ColourScheme) -> &'static str {
+    // SCHEMES 中的保留名用于校验旧副本，更新显示文案不能让已有同名副本失效。
+    if s == ColourScheme::ByType {
+        return "E3D 按类型";
+    }
     SCHEMES
         .iter()
         .find(|(c, _)| *c == s)

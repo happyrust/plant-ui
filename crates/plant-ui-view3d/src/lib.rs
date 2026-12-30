@@ -7208,7 +7208,9 @@ mod tests {
     #[test]
     fn engineering_selection_changes_only_target_and_restores_current_colour() {
         use plant_ui::settings::SelectionAppearance;
-        let mut app = materials_app(test_view());
+        let mut view = test_view();
+        view.look.colour_scheme = plant_ui::ColourScheme::Engineering;
+        let mut app = materials_app(view);
         let a = RefU64(10);
         let b = RefU64(11);
         let clamp = spawn_model_mesh(&mut app, a, RefU64(1), "PCLA");

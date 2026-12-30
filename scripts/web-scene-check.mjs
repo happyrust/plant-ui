@@ -1,4 +1,4 @@
-// node scripts/web-scene-check.mjs [--design-colours | --palette-editor | --engineering | --motion-quality | --dtx | --dtx-compact | --draws | --blocks | --pipeline | --worker | --adaptive | --upload | --camera]，依赖 Chrome、playwright-core 和双后端发布包。
+// node scripts/web-scene-check.mjs [--by-type | --silver-recovery | --design-colours | --palette-editor | --engineering | --motion-quality | --dtx | --dtx-compact | --draws | --blocks | --pipeline | --worker | --adaptive | --upload | --camera]，依赖 Chrome、playwright-core 和双后端发布包。
 // 只启动回环服务器，使用本地模拟数据。要求测试机能够提供 WebGPU 和 WebGL 2.0。
 import { strict as assert } from "node:assert";
 import { createServer } from "node:http";
@@ -108,7 +108,12 @@ if (process.argv.includes("--mixed-mesh") && !process.argv.includes("--adaptive"
 }
 // 工程件故意置于末尾。请求日志验证它们能前移，最后的回执仍须覆盖全部网格。
 const designColours = process.argv.includes("--design-colours");
-const engineering = designColours || process.argv.includes("--engineering") || process.argv.includes("--palette-editor")
+const byType = process.argv.includes("--by-type");
+const silverRecovery = process.argv.includes("--silver-recovery");
+const paletteEditor = process.argv.includes("--palette-editor");
+const colourModes = [byType, silverRecovery, designColours, paletteEditor, process.argv.includes("--engineering")];
+if (colourModes.filter(Boolean).length > 1) throw new Error("请单独运行各配色用例");
+const engineering = colourModes.some(Boolean)
   ? await import("./web-engineering-colour-check.mjs") : null;
 const checkQuality = process.argv.includes("--motion-quality");
 const checkSparse = process.argv.includes("--dtx-compact");
@@ -392,6 +397,8 @@ const server = createServer(async (request, response) => {
   };
   if (path === "/config.json") {
     const config = JSON.parse(readFileSync(root + "config.example.json", "utf8"));
+    if (silverRecovery) config.look = { mode: "pbr", colour_scheme: "by_type" };
+    else if (engineering && !byType) config.look = { colour_scheme: "engineering" };
     const { project, mdb, namespace } = records.health;
     return json({
       ...config,
@@ -1013,8 +1020,9 @@ async function checkScene(browser, mode, backend, storage = "default") {
     assert.equal(await page.evaluate(() => window.backend), backend);
     if (engineering) {
       if (designColours) await engineering.verifyDesign(page, backend, failures, seen);
-      else if (process.argv.includes("--palette-editor")) await engineering.verifyPaletteEditor(page, backend, failures);
-      else await engineering.verifyEngineering(page, backend, failures, reports);
+      else if (byType || silverRecovery || paletteEditor) {
+        await engineering.verifyPaletteEditor(page, backend, failures, paletteEditor ? null : act);
+      } else await engineering.verifyEngineering(page, backend, failures, reports);
       return;
     }
     if (checkCamera) {

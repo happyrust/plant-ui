@@ -451,7 +451,7 @@ _Avoid_: X-Ray 高亮、选中穿透、隔离色
 _Avoid_: 悬停选中、鼠标高亮、hover 选中（那是点中）
 
 **元素配色**:
-普通三维视口默认工程银灰；E3D 3.1 Design 按条件配色，旧单灰和按类型仍可用。个人副本只影响视口。详见 docs/ui/model-colours.md。
+普通三维视口默认 E3D 按类型（`by_type`）；工程银灰、E3D 3.1 Design 条件配色和单灰仍可选。个人副本只影响视口。详见 docs/ui/model-colours.md。
 _Avoid_: 材质、颜色模式、着色方案
 
 **超采样**:

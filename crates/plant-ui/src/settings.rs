@@ -632,7 +632,7 @@ impl State {
                 if self.scheme_lock{return;}
                 self.palette_requested=true;self.follow_site=false;
                 value.profiles.active = None;
-                value.look.colour_scheme = crate::ColourScheme::Engineering;
+                value.look.colour_scheme = defaults.look.colour_scheme;
                 self.editor = Default::default();
             }
             Page::Graphics => {
@@ -771,6 +771,7 @@ mod tests {
     fn engineering_defaults_preview_cancel_and_apply_preserve_unrelated_preferences() {
         let mut state = State::default();
         state.saved.look.preset = crate::LookPreset::SglMachine;
+        state.saved.look.colour_scheme = crate::ColourScheme::Engineering;
         state.saved.look.mesh_lod = true;
         state.saved.theme = Theme::Dark;
         state.saved.viewport_background = ViewportBackground::Theme;
@@ -793,6 +794,7 @@ mod tests {
         assert!(state.take_engineering_applied());
         assert!(!state.take_engineering_applied());
         assert!(saved.look.mesh_lod && saved.viewport_stats);
+        assert_eq!(saved.look.colour_scheme, crate::ColourScheme::ByType);
         assert_eq!(saved.theme, Theme::Dark);
         assert_eq!(saved.room_appearance, initial.room_appearance);
         assert_eq!(saved.model_api_url, initial.model_api_url);
@@ -1283,18 +1285,22 @@ mod profile_tests {
     fn palette_apply_then_cancel_keeps_the_applied_copy() {
         let mut state=State::default();
         state.open();
-        assert_eq!(state.preview().look.colour_scheme,ColourScheme::Engineering);
+        assert_eq!(state.preview().look.colour_scheme, ColourScheme::ByType);
+        state.draft.look.colour_scheme = ColourScheme::Engineering;
         let mut p=Profile::builtin(ColourScheme::Engineering);
+        p.name = "E3D 按类型".into();
         let mut support=p.rules()[1].clone();support.colour="#314159".into();p.put(support);
         state.draft.profiles.insert(p);
         let saved=state.finish(SettingsAction::Apply).unwrap();
         assert_eq!(saved.profiles.items.len(),1);
+        assert_eq!(saved.profiles.items[0].name, "E3D 按类型");
         state.draft.profiles.items[0].changes[0].colour="blue".into();
         state.finish(SettingsAction::Cancel);
         assert_eq!(state.saved,saved);
         state.open();
         state.page=Page::Colours;
         state.reset_page();
+        assert_eq!(state.preview().look.colour_scheme, ColourScheme::ByType);
         assert!(state.draft.profiles.active.is_none());
         assert_eq!(state.draft.profiles.items.len(),1);
         state.finish(SettingsAction::Cancel);

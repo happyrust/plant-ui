@@ -274,7 +274,7 @@ pub enum ColourScheme {
     Engineering,
     /// E3D 出厂：所有元素一色 lightgrey #bdbdbd（Design 模块 autocolour 关、Add element colour = lightgrey）。
     E3dFactory,
-    /// 旧按类型配色：管线和托盘用绿色，支架、管夹和型钢用暖棕色。
+    /// 默认按类型配色：管线和托盘用绿色，支架、管夹和型钢用暖棕色。
     ByType,
 }
 
@@ -323,10 +323,10 @@ pub struct ViewportLook {
 }
 
 impl Default for ViewportLook {
-    /// 产品默认采用工程彩色，显式 for_preset 仍可取得原厂单灰。
+    /// 产品默认按类型着色，显式 for_preset 仍可取得原厂单灰。
     fn default() -> Self {
         Self {
-            colour_scheme: ColourScheme::Engineering,
+            colour_scheme: ColourScheme::ByType,
             ..Self::for_preset(LookPreset::E3d31Factory)
         }
     }
@@ -1210,9 +1210,9 @@ mod tests {
         AntiAlias, ColourScheme, LookMode, LookPreset, ViewportLook, ViewportLookOverrides,
     };
 
-    /// 工程彩色继承 E3D 3.1 的光照、边线、伪阴影与 2×2 超采样；原厂单灰可显式选择。
+    /// 按类型配色继承 E3D 3.1 的光照、边线、伪阴影与 2×2 超采样；原厂单灰可显式选择。
     #[test]
-    fn engineering_default_keeps_factory_lighting_and_explicit_factory_grey() {
+    fn by_type_default_keeps_factory_lighting_and_explicit_factory_grey() {
         let look = ViewportLook::default();
         assert_eq!(look.mode, LookMode::E3d);
         assert_eq!(look.preset, LookPreset::E3d31Factory);
@@ -1222,10 +1222,15 @@ mod tests {
         assert!(on.apply(look).mesh_lod);
         assert!(!on.then(ViewportLookOverrides::from_query("?mesh_lod=0")).apply(look).mesh_lod);
         assert_eq!(look.aa, AntiAlias::Ssaa2x2);
-        assert_eq!(look.colour_scheme, ColourScheme::Engineering);
+        assert_eq!(look.colour_scheme, ColourScheme::ByType);
         let factory = ViewportLook::for_preset(LookPreset::E3d31Factory);
         assert_eq!(factory.colour_scheme, ColourScheme::E3dFactory);
-        assert_eq!(ViewportLookOverrides::from_query("look_colors=engineering").apply(factory), look);
+        assert_eq!(ViewportLookOverrides::from_query("look_colors=type").apply(factory), look);
+        assert_eq!(
+            ViewportLookOverrides::from_query("look_colors=engineering").apply(look).colour_scheme,
+            ColourScheme::Engineering
+        );
+        assert_eq!(serde_json::from_str::<ViewportLook>("{}").unwrap(), look);
         assert!(!look.is_modified_from_preset());
         assert!(!look.effects_off());
     }
