@@ -330,7 +330,7 @@ fn resolve_browser_look(
     s.viewport_background = resolved.background.unwrap_or_default();
 }
 
-/// 只记录用户确实改变的字段。统一采用默认外观时记录整套，但不接管远景 LOD。
+/// 只记录用户确实改变的字段。采用默认或参考外观时记录整套，但不接管远景 LOD。
 #[cfg(any(target_arch = "wasm32", test))]
 pub fn record_browser_look(
     personal: &mut LookOverrides,

@@ -21,6 +21,28 @@ pub(super) struct RecordScope {
 }
 
 impl RecordScope {
+    pub(super) fn bind_sessions(
+        self,
+        sessions: &std::collections::BTreeMap<u32, u32>,
+        items: &mut [ModelRecord],
+    ) {
+        if sessions.is_empty() {
+            return;
+        }
+        for item in items {
+            // Same database encoding as e3d-io RefNo::dbno; an extent is not a database.
+            let id = item.refno.refno();
+            let high = id.get_0();
+            let db = (high & 0x1fff) | ((high >> 13) & 0x3e000);
+            if db == 0 || high >> 31 != 0 || id.get_1() >> 31 != 0 {
+                continue;
+            }
+            if let Some(&version) = sessions.get(&db).filter(|v| **v > 0) {
+                item.colour_facts.get_or_insert_default().model_session = Some((db, version));
+            }
+        }
+    }
+
     /// 契约里还没有 `dbnum` / `source` 那阵子的形态（测试与 sim 用）。
     pub(super) fn legacy() -> Self {
         Self {
@@ -33,7 +55,7 @@ impl RecordScope {
 #[derive(Default)]
 pub(super) struct ModelRecordUnion {
     records: Vec<ModelRecord>,
-    multiplicity: HashMap<String, usize>,
+    multiplicity: HashMap<String, Vec<usize>>,
     /// 每个桶（dbnum）已经认下的源。`None` 键 = 服务端没给 dbnum 的那一桶。
     sources: HashMap<Option<u32>, ModelSource>,
 }
@@ -67,23 +89,31 @@ impl ModelRecordUnion {
         // (and, from gen-model's records route, their own `tube` identity).
         // Preserve the maximum multiplicity per scope, including coincident records.
         let mut scope_counts = HashMap::<String, usize>::new();
-        for record in records {
+        for mut record in records {
             // The records endpoint labels `owner` with the queried scope, so
             // BRAN and member queries return different owners for the same mesh.
             // Keep the first record's owner but do not use this scope label as identity.
+            let facts = record.colour_facts.take();
             let mut identity = serde_json::to_value(&record)?;
             identity
                 .as_object_mut()
                 .expect("GeomInstQuery serializes as an object")
                 .remove("owner");
-            identity.as_object_mut().unwrap().remove("colour_facts");
             let key = serde_json::to_string(&identity)?;
             let count = scope_counts.entry(key.clone()).or_default();
             *count += 1;
             let published = self.multiplicity.entry(key).or_default();
-            if *count > *published {
+            if let Some(&index) = published.get(*count - 1) {
+                if let Some(facts) = facts {
+                    self.records[index]
+                        .colour_facts
+                        .get_or_insert_default()
+                        .merge_record(&facts);
+                }
+            } else {
+                record.colour_facts = facts;
+                published.push(self.records.len());
                 self.records.push(record);
-                *published = *count;
             }
         }
         Ok(())
@@ -137,6 +167,60 @@ mod tests {
             .map(|record| record.tube.as_ref().unwrap().ordinal)
             .collect();
         assert_eq!(ordinals, vec![0, 1]);
+    }
+
+    #[test]
+    fn repeated_geometry_merges_colour_evidence_regardless_of_scope_order() {
+        let run = |values: [Option<[u8; 3]>; 2]| {
+            let mut union = ModelRecordUnion::default();
+            for value in values {
+                let mut item = fixture().pop().unwrap();
+                item.colour_facts = value.map(|rgb| plant_ui::colours::Facts {
+                    explicit_rgb: Some(rgb),
+                    ..Default::default()
+                });
+                union
+                    .extend_scope(RecordScope::legacy(), vec![item])
+                    .unwrap();
+            }
+            let mut kept = union.finish();
+            assert_eq!(kept.len(), 1);
+            kept.pop().unwrap().colour_facts.unwrap()
+        };
+        let red = Some([255, 0, 0]);
+        let blue = Some([0, 0, 255]);
+        assert_eq!(run([red, None]), run([None, red]));
+        assert_eq!(run([None, red]).explicit_rgb, red);
+        assert!(run([red, blue]).conflict);
+        assert_eq!(run([red, blue]), run([blue, red]));
+    }
+
+    #[test]
+    fn geometry_uses_its_physical_database_not_extent_or_scope() {
+        let mut rows = fixture();
+        let page = RecordScope::legacy();
+        let sample = rows[0].refno.refno();
+        let db = sample.get_0() & 0x1fff;
+        assert_eq!(db, 8000);
+        assert_ne!(sample.get_0(), db);
+        page.bind_sessions(&[(71, 14)].into(), &mut rows);
+        assert!(rows.iter().all(|r| r.colour_facts.is_none()));
+        page.bind_sessions(&[(db, 41), (71, 14)].into(), &mut rows);
+        assert!(
+            rows.iter()
+                .all(|r| r.colour_facts.as_ref().unwrap().model_session == Some((db, 41)))
+        );
+        let mut union = ModelRecordUnion::default();
+        union.extend_scope(page, rows).unwrap();
+        let mut later = fixture();
+        page.bind_sessions(&[(db, 42)].into(), &mut later);
+        union.extend_scope(page, later).unwrap();
+        assert!(
+            union
+                .finish()
+                .iter()
+                .all(|r| r.colour_facts.as_ref().unwrap().conflict)
+        );
     }
 
     fn scope(dbnum: u32, source: ModelSource) -> RecordScope {

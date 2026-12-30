@@ -302,8 +302,8 @@ pub struct State {
     last_query: String,
     mesh_dir_status: MeshDirStatus,
     browse_requested: bool,
-    engineering_requested: bool,
-    engineering_applied: bool,
+    reference_requested: bool,
+    reference_applied: bool,
 }
 
 impl State {
@@ -327,7 +327,7 @@ impl State {
     pub fn open(&mut self) {
         self.follow_site=false;self.palette_requested=false;
         self.editor = Default::default();
-        self.engineering_requested = false;
+        self.reference_requested = false;
         self.recorder = Default::default();
         self.draft = self.saved.clone();
         self.query.clear();
@@ -596,22 +596,41 @@ impl Field {
 }
 
 impl State {
-    fn use_engineering_defaults(&mut self) {
+    fn use_default_look(&mut self) {
+        self.adopt_reference(
+            ViewportLook::default().colour_scheme,
+            ViewportBackground::EngineeringGrey,
+        );
+    }
+
+    fn use_design_reference(&mut self) {
+        self.adopt_reference(crate::ColourScheme::E3dDesign, ViewportBackground::E3dGrey);
+    }
+
+    fn adopt_reference(
+        &mut self,
+        colour_scheme: crate::ColourScheme,
+        background: ViewportBackground,
+    ) {
+        if self.scheme_lock {
+            return;
+        }
         self.draft.look = ViewportLook {
             mesh_lod: self.draft.look.mesh_lod,
-            ..ViewportLook::default()
+            colour_scheme,
+            ..ViewportLook::for_preset(crate::LookPreset::E3d31Factory)
         };
         self.draft.profiles.active = None;
         self.editor = Default::default();
-        self.draft.viewport_background = ViewportBackground::EngineeringGrey;
+        self.draft.viewport_background = background;
         self.draft.selection_appearance = SelectionAppearance::default();
-        self.engineering_requested = true;
-        self.follow_site=false;
+        self.reference_requested = true;
+        self.follow_site = false;
     }
 
     /// 显式采用默认方案，即使碰巧与 URL 覆盖相同，也要能保存。
-    pub fn take_engineering_applied(&mut self) -> bool {
-        std::mem::take(&mut self.engineering_applied)
+    pub fn take_reference_applied(&mut self) -> bool {
+        std::mem::take(&mut self.reference_applied)
     }
 
     fn reset_page(&mut self) {
@@ -674,7 +693,7 @@ impl State {
         match action {
             SettingsAction::None => return None,
             SettingsAction::Cancel => {
-                self.engineering_requested = false;
+                self.reference_requested = false;
                 self.draft = self.saved.clone();
                 self.open = false;
                 return None;
@@ -694,8 +713,8 @@ impl State {
         }
         self.palette_applied=std::mem::take(&mut self.palette_requested);
         self.followed_site=std::mem::take(&mut self.follow_site);
-        self.engineering_applied = std::mem::take(&mut self.engineering_requested);
-        if self.draft == self.saved && !self.engineering_applied && !self.palette_applied && !self.followed_site && self.save_warning.is_none() {
+        self.reference_applied = std::mem::take(&mut self.reference_requested);
+        if self.draft == self.saved && !self.reference_applied && !self.palette_applied && !self.followed_site && self.save_warning.is_none() {
             return None;
         }
         self.saved = self.draft.clone();
@@ -745,6 +764,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reference_preview_is_cancelable_preserves_lod_and_scheme_lock() {
+        use crate::{ColourScheme, LookPreset};
+        let mut state = State::default();
+        state.saved.look.mesh_lod = true;
+        state.saved.look.apply_preset(LookPreset::SglMachine);
+        state.saved.viewport_background = ViewportBackground::Theme;
+        state.saved.selection_appearance.style = SelectionStyle::Classic;
+        let saved = state.saved.clone();
+        state.open();
+        state.use_design_reference();
+        assert_eq!(state.preview().look.colour_scheme, ColourScheme::E3dDesign);
+        assert_eq!(state.preview().look.preset, LookPreset::E3d31Factory);
+        assert!(state.preview().look.gradient && state.preview().look.mesh_lod);
+        assert_eq!(
+            state.preview().viewport_background,
+            ViewportBackground::E3dGrey
+        );
+        state.finish(SettingsAction::Cancel);
+        assert_eq!(*state.preview(), saved);
+        state.open();
+        state.scheme_lock = true;
+        state.use_design_reference();
+        assert_eq!(*state.preview(), saved);
+        state.scheme_lock = false;
+        state.use_design_reference();
+        assert!(state.finish(SettingsAction::Apply).is_some());
+        assert!(state.take_reference_applied());
+        state.use_default_look();
+        assert_eq!(
+            state.preview().look.colour_scheme,
+            ColourScheme::ByType
+        );
+        assert_eq!(
+            state.preview().viewport_background,
+            ViewportBackground::EngineeringGrey
+        );
+    }
+
+    #[test]
     fn search_finds_individual_fields_and_page_titles() {
         let matching = |q: &str| {
             Field::ALL
@@ -779,7 +837,7 @@ mod tests {
         state.saved.viewport_stats = true;
         let initial = state.saved.clone();
         state.open();
-        state.use_engineering_defaults();
+        state.use_default_look();
         assert_eq!(state.preview().look.mode, crate::LookMode::E3d);
         assert_eq!(state.preview().viewport_background, ViewportBackground::EngineeringGrey);
         assert_eq!(state.preview().selection_appearance.style, SelectionStyle::Engineering);
@@ -787,18 +845,18 @@ mod tests {
         assert_eq!(state.preview().look.preset, crate::LookPreset::E3d31Factory);
         state.finish(SettingsAction::Cancel);
         assert_eq!(state.preview(), &initial);
-        assert!(!state.take_engineering_applied());
+        assert!(!state.take_reference_applied());
         state.open();
-        state.use_engineering_defaults();
+        state.use_default_look();
         let saved = state.finish(SettingsAction::Apply).unwrap();
-        assert!(state.take_engineering_applied());
-        assert!(!state.take_engineering_applied());
+        assert!(state.take_reference_applied());
+        assert!(!state.take_reference_applied());
         assert!(saved.look.mesh_lod && saved.viewport_stats);
         assert_eq!(saved.look.colour_scheme, crate::ColourScheme::ByType);
         assert_eq!(saved.theme, Theme::Dark);
         assert_eq!(saved.room_appearance, initial.room_appearance);
         assert_eq!(saved.model_api_url, initial.model_api_url);
-        state.use_engineering_defaults();
+        state.use_default_look();
         assert!(state.finish(SettingsAction::Ok).is_some());
     }
 

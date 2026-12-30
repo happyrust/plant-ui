@@ -276,7 +276,7 @@ async fn fetch_root<T: RecordsTransport + ?Sized>(
             .post_records(single_body(identity, root, page_size, cursor))
             .await?;
         tally.note(text.len());
-        let page: ModelRecordsPage =
+        let mut page: ModelRecordsPage =
             serde_json::from_str(&text).context("解析模型更新服务响应失败")?;
         // 同一根分页中途翻面（第一页内存、第二页 rocksdb）：两页算的未必是同一版，
         // 与跨根混源同一条纪律，整根报错让调用点重来。
@@ -293,6 +293,7 @@ async fn fetch_root<T: RecordsTransport + ?Sized>(
             }
             Some(_) => {}
         }
+        this.bind_sessions(&page.model_sessions, &mut page.items);
         records.extend(page.items);
         match page.next_cursor {
             Some(next) => cursor = Some(next),
@@ -327,6 +328,8 @@ struct BatchRootTotal {
 /// （`model-records-gpset.json`）是单根形，`ModelRecordsPage` 那张字段清单不该为它多一格。
 #[derive(Debug, Deserialize)]
 struct ModelRecordsBatchPage {
+    #[serde(default)]
+    model_sessions:std::collections::BTreeMap<u32,u32>,
     #[serde(default)]
     items: Vec<ModelRecord>,
     #[serde(default)]
@@ -363,7 +366,8 @@ struct SplitBatch {
 /// 没截断：每个成员都齐。截断（整批超过一页）：装完的照收，没装完的连同条数回 `rest_totals`。
 /// 对不上（没有 `roots`、根数或根名不符、条数不是非负整数、条数和记录数矛盾）回 `None`：调用方
 /// 退回一个成员一发，不猜。
-fn split_batch_page(page: ModelRecordsBatchPage, members: &[RefU64]) -> Option<SplitBatch> {
+fn split_batch_page(mut page: ModelRecordsBatchPage, members: &[RefU64]) -> Option<SplitBatch> {
+    page.scope().bind_sessions(&page.model_sessions,&mut page.items);
     let roots = page.roots.as_ref()?;
     if roots.len() != members.len() {
         return None;

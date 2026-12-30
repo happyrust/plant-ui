@@ -257,7 +257,7 @@ export async function verifyPaletteEditor(page, backend, failures, recoveryActio
   const base=await save("silver");
   await open();
   await save("settings");
-  await click(830,458);await page.keyboard.press("Control+a");
+  await click(830,482);await page.keyboard.press("Control+a");
   await page.keyboard.type("#0077FF",{delay:75});
   await save("preview");
   assert.equal((await preferences())?.profiles?.active ?? null,null,"draft leaked to storage");
@@ -337,10 +337,10 @@ export function designRows(sample) {
 export function designFacts(body) {
   assert.deepEqual([...body.refnos].sort(), Object.keys(designCases));
   return {
-    source: "e3d-io", sessions: {7: 1},
+    source: "e3d-io", sessions: {7: 40},
     items: body.refnos.map(refno => {
       const [noun, attributes] = designCases[refno];
-      return {refno, noun, facts: {attributes, room_shell: false}};
+      return {refno, dbnum: 7, noun, facts: {attributes, room_shell: false}};
     }),
   };
 }
@@ -385,4 +385,113 @@ export async function verifyDesign(page, backend, failures, seen) {
   assert.ok(wr>wg && wg>wb && wr>wb+30,"structural panel should be wheat");
   assert.deepEqual(failures,[]);
   writeFileSync(join(out,backend+"-design.json"),JSON.stringify({backend,before,after,requests:facts(),geometry:geometry(),failures},null,2),{flag:"wx"});
+}
+
+
+// Keep the audit's geometry and sample centres. Only the evidence changes.
+export function parityRows(sample) {
+  const types = ["TUBI", "TUBI", "TUBI", "PIPE", "BOX", "BOX", "EQUI", "GENSEC"];
+  const facts = [null, { inherited_type: "PIPE" }, { explicit_rgb: [255, 0, 0] },
+    null, null, { inherited_type: "EQUI" }, null, null];
+  return engineeringRows(sample).map((row, i) => ({
+    ...row, generic: types[i], colour_facts: facts[i],
+  }));
+}
+
+export function parityFacts(body, scenario, batch) {
+  const session = scenario === "mixed" ? 39 + batch : 40;
+  const items = body.refnos.map(refno => {
+    const noun = { "7/900": "BRAN", "7/904": "BOX", "7/907": "GENSEC" }[refno];
+    const attributes = noun === "GENSEC" ? {stru_purp:"CPUS"} : {zone_purp:"PROC"};
+    const inheritance = noun === "GENSEC" ? {status:"none"} : {
+      status:"confirmed", refno: noun === "BRAN" ? "7/31" : "7/41",
+      noun: noun === "BRAN" ? "PIPE" : "EQUI", attributes:{zone_purp:"PROC"},
+    };
+    return {refno, noun, dbnum:7, facts:{attributes, inheritance}};
+  });
+  return {source:"e3d-io", sessions:{7:session}, items};
+}
+
+export async function verifyParity(page, backend, failures, seen, batches, scenario) {
+  const out = outputFolder();
+  await page.waitForTimeout(1100);
+  await page.mouse.move(798,281);
+  await page.waitForTimeout(140);
+  await page.mouse.click(798,281,{delay:165});
+  await page.mouse.move(12,12);
+  const count = scenario === "mixed" ? 3 : scenario === "unknown" ? 0 : 1;
+  for(let i=0;i<60 && batches.length<count;++i) await page.waitForTimeout(150);
+  await page.waitForTimeout(1000);
+  const png = await page.screenshot();
+  const {samples,background} = await analyse(page,png);
+  const name = backend+"-parity-"+scenario;
+  writeFileSync(join(out,name+".png"),png,{flag:"wx"});
+  writeFileSync(join(out,name+".json"),JSON.stringify({backend,scenario,samples,background,batches,failures,seen},null,2),{flag:"wx"});
+  assert.deepEqual(failures,[]);
+  assert.equal(batches.length,count);
+  const keys=batches.flatMap(b=>b.refnos);
+  assert.deepEqual([...keys].sort(),count ? ["7/900","7/904","7/907"] : []);
+  for(const b of batches) assert.deepEqual(b.expected_sessions,{"7":40});
+  const [t,peer,red,pipe,box,other,equi,sec]=samples;
+  const grey=([r,g,b])=>Math.max(r,g,b)-Math.min(r,g,b)<4;
+  const green=([r,g,b])=>g>r+60 && g>b+60;
+  const gold=([r,g,b])=>r>g+25 && g>b+65;
+  const blue=([r,g,b])=>b>r+40 && b>g && g>r;
+  const accept=id=>scenario==="matched" || (scenario==="mixed" && id===keys[0]);
+  assert.ok(green(peer) && green(pipe) && gold(other) && gold(equi) && red[0]>red[1]+90);
+  for(const [id,rgb,colour] of [["7/900",t,green],["7/904",box,gold],["7/907",sec,blue]]){
+    assert.ok((accept(id)?colour:grey)(rgb),[backend,scenario,id,rgb].join(" "));
+  }
+  assert.equal(seen.filter(x=>x==="/api/v1/model/records").length,1);
+  assert.equal(seen.filter(x=>x.endsWith(".mesh") || x.endsWith("/meshes/batch")).length,1);
+  assert.ok(background.every((c,i)=>c.every(v=>Math.abs(v-[159,180,201,222,242][i])<=1)));
+  console.log("parity",name,JSON.stringify({samples,keys}));
+}
+
+
+export async function verifyDesignReference(page, backend, failures) {
+  const out = outputFolder();
+  const click = async (x, y) => {
+    await page.mouse.move(x, y);
+    await page.waitForTimeout(120);
+    await page.mouse.click(x, y, {delay:130});
+    await page.waitForTimeout(510);
+  };
+  const snapshot = async tag => {
+    await page.waitForTimeout(420);
+    await page.screenshot({path:join(out, backend + "-" + tag + ".png")});
+  };
+  const prefs = () => page.evaluate(() => JSON.parse(localStorage.getItem("plant-ui.appearance.v1")));
+  await page.waitForTimeout(1250);
+  await click(798,281);
+  await page.mouse.move(12,12);
+  await click(1087,51);
+  await click(270,276);
+  await page.mouse.move(740,492);
+  await page.mouse.wheel(0,680);
+  await page.waitForTimeout(920);
+  await snapshot("graphics");
+  await click(491,595);
+  await snapshot("reference-preview");
+  await click(1058,679);
+  await page.mouse.move(12,12);
+  await snapshot("applied");
+  const saved = await prefs();
+  assert.equal(saved.look.colour_scheme, "e3d_design");
+  assert.equal(saved.look.background, "e3d_grey");
+  assert.equal(saved.look.preset, "e3d31_factory");
+  assert.equal(saved.look.gradient, true);
+  assert.equal(saved.look.hlr, true);
+  assert.equal(saved.look.ao, true);
+  assert.equal(saved.look.aa, "ssaa2x2");
+  await page.reload();
+  await page.waitForFunction(() => window.snap?.connected && !window.snap?.blocked,null,{timeout:45000});
+  await page.waitForTimeout(1200);
+  assert.deepEqual(await prefs(),saved);
+  await click(1087,51);
+  await click(270,276);
+  await snapshot("reloaded");
+  assert.deepEqual(failures, []);
+  writeFileSync(join(out,backend+"-reference.json"),JSON.stringify(saved.look,null,2),{flag:"wx"});
+  console.log("reference OK",backend);
 }

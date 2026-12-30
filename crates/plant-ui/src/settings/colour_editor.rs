@@ -281,6 +281,29 @@ fn rule_details(
     }
     edited
 }
+fn display_coverage(ui: &mut Ui, counts: Option<&Counts>, can_retry: bool) -> bool {
+    if let Some(stats) = counts {
+        ui.weak(format!(
+            "已加载 {} · 直接命中 {} · 继承 {} · 显式色 {} · 确定回退 {}",
+            stats.total, stats.direct, stats.inherited, stats.explicit, stats.fallback
+        ));
+        ui.weak(format!(
+            "缺条件 {} · 父项待确认 {} · 冲突 {} · 其中版本未核实 {}",
+            stats.missing, stats.parent_unknown, stats.conflicts, stats.unverified
+        ));
+        if stats.missing + stats.parent_unknown + stats.conflicts > 0
+            && can_retry
+            && ui
+                .small_button("重试缺失属性")
+                .on_hover_text("只补齐缺失的配色属性，不重新加载几何")
+                .clicked()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn show(ui: &mut Ui, t: &Tokens, _d: Density, state: &mut State) {
     let draft = &mut state.draft;
     let ed = &mut state.editor;
@@ -291,6 +314,12 @@ pub(super) fn show(ui: &mut Ui, t: &Tokens, _d: Density, state: &mut State) {
         ui.label(msg);
     }
     if state.scheme_lock {
+        state.colour_retry |= display_coverage(
+            ui, state.colour_counts.as_deref(), state.colour_retry_available,
+        );
+        if let Some(h) = &state.colour_hint {
+            ui.label(format!("主选 {} · {}", h.noun, h.description));
+        }
         ui.label(
             "地址栏临时指定了配色。移除 look_colours / look_colors 后刷新，即可编辑个人方案。",
         );
@@ -333,14 +362,12 @@ pub(super) fn show(ui: &mut Ui, t: &Tokens, _d: Density, state: &mut State) {
         if ui.button("采用工程银灰").clicked() {
             selected = ColourScheme::Engineering;
             active = None;
-            draft.selection_appearance.style = super::SelectionStyle::Engineering;
             state.follow_site = false;
             state.palette_requested = true;
         }
         if ui.button("采用 Design 配色").clicked() {
             selected = ColourScheme::E3dDesign;
             active = None;
-            draft.selection_appearance.style = super::SelectionStyle::Engineering;
             state.follow_site = false;
             state.palette_requested = true;
         }
@@ -480,21 +507,9 @@ pub(super) fn show(ui: &mut Ui, t: &Tokens, _d: Density, state: &mut State) {
         *ed = Default::default();
         return;
     }
-    if let Some(stats) = &state.colour_counts {
-        ui.weak(format!(
-            "已加载 {} 个网格 · {} 个缺属性 · {} 个回退",
-            stats.total, stats.missing, stats.fallback
-        ));
-        if stats.missing > 0
-            && state.colour_retry_available
-            && ui
-                .small_button("重试缺失属性")
-                .on_hover_text("只补齐缺失的配色属性，不重新加载几何")
-                .clicked()
-        {
-            state.colour_retry = true;
-        }
-    }
+    state.colour_retry |= display_coverage(
+        ui, state.colour_counts.as_deref(), state.colour_retry_available,
+    );
     if let Some(h) = &state.colour_hint {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("主选 {} · {}", h.noun, h.description));

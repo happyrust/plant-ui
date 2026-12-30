@@ -1762,6 +1762,9 @@ fn cleanup_path(
 
 #[derive(Debug, Deserialize)]
 struct ModelRecordsPage {
+    #[serde(default)]
+    model_sessions: std::collections::BTreeMap<u32,u32>,
+
     /// 每条 = `GeomInstQuery` 原样 + 直段记录才有的 `tube{ordinal,from,to}`（房间树逐段眼睛的身份，ADR-0033 阶段四）。
     #[serde(default)]
     items: Vec<plant_ui::ModelRecord>,
@@ -3064,7 +3067,7 @@ mod tests {
             "/model/records",
             &dto_fields::<ModelRecordsPage>(),
             gen_model::RECORDS,
-            &[],
+            &["model_sessions"],
         );
     }
 
@@ -3638,45 +3641,108 @@ mod tests {
 }
 
 #[derive(serde::Deserialize)]
-struct ColourResponse{
-    source:String,
-    items:Vec<ColourItem>,
+struct ColourResponse {
+    source: String,
+    #[serde(default)]
+    sessions: std::collections::BTreeMap<u32, u32>,
+    items: Vec<ColourItem>,
 }
 #[derive(serde::Deserialize)]
-struct ColourItem{
-    refno:String,
-    noun:String,
-    facts:plant_ui::colours::Facts,
-}
-/// Accept only the requested identities. One bad response must not poison later batches.
-fn checked_colour_response(reply:ColourResponse,requested:&[RefU64])->anyhow::Result<Vec<(RefU64,String,plant_ui::colours::Facts)>>{
-    anyhow::ensure!(reply.source=="e3d-io","未知配色数据源");
-    let mut allowed:std::collections::HashSet<_>=requested.iter().copied().collect();
-    let mut items=Vec::new();
-    for row in reply.items {
-        let target=parse_pdms_refno(row.refno.trim_start_matches('=')).context("无效配色编号")?;
-        anyhow::ensure!(allowed.remove(&target),"配色批次包含重复或未请求的构件");
-        items.push((target,row.noun,row.facts));
-    }
-    Ok(items)
+struct ColourItem {
+    refno: String,
+    noun: String,
+    #[serde(default)]
+    dbnum: Option<u32>,
+    facts: plant_ui::colours::Facts,
 }
 
-pub(crate) async fn colour_facts(base:&str,project:&str,mdb:&str,namespace:&str,ids:&[RefU64])->anyhow::Result<Vec<(RefU64,String,plant_ui::colours::Facts)>>{
-    let refs:Vec<_>=ids.iter().map(|id|id.to_slash_string()).collect();
-    let data=serde_json::json!({"project":project,"mdb":mdb,"namespace":namespace,"refnos":refs});
-    let reply=post(base,"/api/v1/model/colour-facts",data.to_string(),Duration::from_secs(20)).await?;
-    checked_colour_response(reply,ids)
+pub(crate) type ColourReply = plant_ui::colours::Reply;
+
+fn checked_colour_response(
+    reply: ColourResponse,
+    requested: &[RefU64],
+) -> anyhow::Result<ColourReply> {
+    use plant_ui::colours::Inheritance;
+    anyhow::ensure!(reply.source == "e3d-io", "未知配色数据源");
+    anyhow::ensure!(
+        reply.sessions.iter().all(|(db, v)| *db > 0 && *v > 0),
+        "无效配色保存版本"
+    );
+    let mut allowed: std::collections::HashSet<_> = requested.iter().copied().collect();
+    let mut items = Vec::new();
+    for row in reply.items {
+        let target = parse_pdms_refno(row.refno.trim_start_matches('=')).context("无效配色编号")?;
+        anyhow::ensure!(allowed.remove(&target), "配色批次包含重复或未请求的构件");
+        anyhow::ensure!(
+            row.dbnum != Some(0) && !row.noun.trim().is_empty(),
+            "无效配色来源"
+        );
+        if let Inheritance::Confirmed { refno, noun, .. } = &row.facts.inheritance {
+            let parent =
+                parse_pdms_refno(refno.trim_start_matches('=')).context("无效可绘制父项编号")?;
+            anyhow::ensure!(
+                parent.0 != 0 && !noun.trim().is_empty() && (parent != target || noun == "BRAN"),
+                "无效可绘制父项"
+            );
+        }
+        items.push((target, row.noun, row.dbnum, row.facts));
+    }
+    Ok(ColourReply {
+        sessions: reply.sessions,
+        items,
+    })
+}
+
+pub(crate) async fn colour_facts(
+    base: &str,
+    project: &str,
+    mdb: &str,
+    namespace: &str,
+    ids: &[RefU64],
+    expected: Option<&std::collections::BTreeMap<u32, u32>>,
+) -> anyhow::Result<ColourReply> {
+    let refs: Vec<_> = ids.iter().map(|id| id.to_slash_string()).collect();
+    let mut data =
+        serde_json::json!({"project":project,"mdb":mdb,"namespace":namespace,"refnos":refs});
+    if let Some(versions) = expected {
+        data["expected_sessions"] = serde_json::to_value(versions)?;
+    }
+    let reply = post(
+        base,
+        "/api/v1/model/colour-facts",
+        data.to_string(),
+        Duration::from_secs(20),
+    )
+    .await?;
+    checked_colour_response(reply, ids)
 }
 #[cfg(test)]
-mod colour_tests{
+mod colour_tests {
     use super::*;
     #[test]
-    fn response_scope_and_duplicate_keys_are_checked(){
-        let id=RefU64::from_two_nums(3,7);
-        let entry=||ColourItem{refno:"3/7".into(),noun:"PANE".into(),facts:Default::default()};
-        let batch=|items|ColourResponse{source:"e3d-io".into(),items};
-        assert!(checked_colour_response(batch(vec![entry()]),&[id]).is_ok());
-        assert!(checked_colour_response(batch(vec![entry(),entry()]),&[id]).is_err());
-        assert!(checked_colour_response(batch(vec![entry()]),&[]).is_err());
+    fn response_scope_and_duplicate_keys_are_checked() {
+        let id = RefU64::from_two_nums(3, 7);
+        let entry = || ColourItem {
+            refno: "3/7".into(),
+            noun: "PANE".into(),
+            dbnum: Some(7),
+            facts: Default::default(),
+        };
+        let batch = |items| ColourResponse {
+            source: "e3d-io".into(),
+            items,
+            sessions: [(7, 34)].into(),
+        };
+        assert_eq!(
+            checked_colour_response(batch(vec![entry()]), &[id])
+                .unwrap()
+                .sessions[&7],
+            34
+        );
+        assert!(checked_colour_response(batch(vec![entry(), entry()]), &[id]).is_err());
+        assert!(checked_colour_response(batch(vec![entry()]), &[]).is_err());
+        let mut invalid = batch(vec![entry()]);
+        invalid.sessions.insert(7, 0);
+        assert!(checked_colour_response(invalid, &[id]).is_err());
     }
 }

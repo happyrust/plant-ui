@@ -347,7 +347,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, d: Density, state: &mut State) -> O
 
             p.hline(rect.x_range(), head.bottom(), Stroke::new(1., t.border));
             p.hline(rect.x_range(), footer.top(), Stroke::new(1., t.border));
-            let dirty = state.draft != state.saved || state.engineering_requested || state.palette_requested || state.follow_site || state.save_warning.is_some();
+            let dirty = state.draft != state.saved || state.reference_requested || state.palette_requested || state.follow_site || state.save_warning.is_some();
             let colour_error = state.editor.invalid.clone().or_else(||state.draft.profiles.validate().err());
             let valid = state.draft.shortcuts.valid() && colour_error.is_none();
             let mut buttons = section_ui(
@@ -971,11 +971,17 @@ fn field_ui(ui: &mut Ui, t: &Tokens, d: Density, field: Field, state: &mut State
 
 fn graphics_footer(ui: &mut Ui, t: &Tokens, d: Density, state: &mut State) {
     ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(!state.scheme_lock, widgets::button(t, d, "采用 E3D 原厂参考外观"))
+            .on_hover_text("预览 Design、出厂灰渐变、出厂光照、边线、伪阴影、2×2 超采样和方案状态色。不会覆盖个人副本。")
+            .clicked()
+        {
+            state.use_design_reference();
+        }
         if ui.add_enabled(!state.scheme_lock, widgets::button(t, d, "采用默认外观"))
             .on_hover_text("预览 E3D 3.1、按类型配色、工程灰、边线、伪阴影、渐变、2×2 超采样和工程紫选择。确定或应用后保存。")
             .clicked()
         {
-            state.use_engineering_defaults();
+            state.use_default_look();
         }
         let look = &mut state.draft.look;
         if ui
@@ -989,7 +995,7 @@ fn graphics_footer(ui: &mut Ui, t: &Tokens, d: Density, state: &mut State) {
         }
         if cfg!(target_arch = "wasm32") {
             ui.label(
-                RichText::new("配色与背景可保存。采用默认外观时保存整套效果。地址栏覆盖不落盘。")
+                RichText::new("配色与背景可保存。采用整套外观时同时保存光照和选择样式。地址栏覆盖不落盘。")
                     .font(Font::meta(d))
                     .color(t.text_secondary),
             );

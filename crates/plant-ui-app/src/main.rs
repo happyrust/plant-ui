@@ -14430,7 +14430,7 @@ impl App {
         if let Some(settings) = saved.as_ref() {
             settings_store::record_browser_look(
                 &mut self.browser_look, old_view, settings,
-                self.settings_state.take_engineering_applied(),
+                self.settings_state.take_reference_applied(),
             );
             if self.settings_state.take_follow_site(){self.browser_look.colour_scheme=None;}
             else if (self.settings_state.take_palette_applied() || previous_profile!=settings.profiles.active) && !self.settings_state.scheme_lock{

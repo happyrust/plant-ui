@@ -18,11 +18,23 @@ pub struct Hint {
 #[derive(Debug, Clone, Default)]
 pub struct Counts {
     pub total: usize,
+    pub direct: usize,
+    pub inherited: usize,
+    pub explicit: usize,
+    pub parent_unknown: usize,
+    pub conflicts: usize,
+    pub unverified: usize,
     pub fallback: usize,
     pub missing: usize,
     pub pending: HashSet<String>,
     pub rules: HashMap<String, usize>,
 }
+#[derive(Debug, Default)]
+pub struct Reply {
+    pub sessions: BTreeMap<u32, u32>,
+    pub items: Vec<(crate::RefU64, String, Option<u32>, Facts)>,
+}
+
 pub const VERSION: u16 = 1;
 pub const MAX_RULES: usize = 500;
 pub const FIELDS: &[&str] = &[
@@ -171,14 +183,17 @@ impl Rule {
     /// Only unresolved alternatives can explain an unknown result. Ignore
     /// missing terms in groups that another term already disproves.
     pub fn missing_fields<'a>(&'a self, f: &Facts) -> Vec<&'a str> {
-        if self.matches(f).is_some() {
+        self.missing_terms(&f.attributes)
+    }
+    pub fn missing_terms<'a>(&'a self, f: &BTreeMap<String, String>) -> Vec<&'a str> {
+        if self.match_terms(f).is_some() {
             return vec![];
         }
         let mut missing = Vec::new();
         for group in &self.when {
             if Self::group_matches(group, f).is_none() {
                 for [field, _, _] in group {
-                    if !f.attributes.contains_key(field) && !missing.contains(&field.as_str()) {
+                    if !f.contains_key(field) && !missing.contains(&field.as_str()) {
                         missing.push(field.as_str());
                     }
                 }
@@ -186,10 +201,10 @@ impl Rule {
         }
         missing
     }
-    fn group_matches(group: &[[String; 3]], f: &Facts) -> Option<bool> {
+    fn group_matches(group: &[[String; 3]], f: &BTreeMap<String, String>) -> Option<bool> {
         let mut unknown = false;
         for [field, op, want] in group {
-            let Some(value) = f.attributes.get(field) else {
+            let Some(value) = f.get(field) else {
                 unknown = true;
                 continue;
             };
@@ -206,7 +221,11 @@ impl Rule {
         }
         if unknown { None } else { Some(true) }
     }
+    #[cfg(test)]
     fn matches(&self, f: &Facts) -> Option<bool> {
+        self.match_terms(&f.attributes)
+    }
+    fn match_terms(&self, f: &BTreeMap<String, String>) -> Option<bool> {
         if self.when.is_empty() {
             return Some(true);
         }
@@ -245,6 +264,25 @@ pub fn defaults(base: ColourScheme) -> &'static [Rule] {
     }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Inheritance {
+    #[default]
+    Unknown,
+    None,
+    Confirmed {
+        refno: String,
+        noun: String,
+        #[serde(default)]
+        attributes: BTreeMap<String, String>,
+    },
+}
+impl Inheritance {
+    pub fn unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Facts {
     pub attributes: BTreeMap<String, String>,
@@ -252,7 +290,123 @@ pub struct Facts {
     pub explicit_rgb: Option<[u8; 3]>,
     /// Validated drawable parent, not the UI selection group.
     pub inherited_type: Option<String>,
+    #[serde(skip_serializing_if = "Inheritance::unknown")]
+    pub inheritance: Inheritance,
+    #[serde(skip)]
+    pub model_session: Option<(u32, u32)>,
+    /// TUBI can be an implied segment whose RefNo names the BRAN itself.
+    #[serde(skip)]
+    pub branch_record: bool,
+    #[serde(skip)]
+    pub conflict: bool,
     pub room_shell: Option<bool>,
+}
+impl Facts {
+    pub fn parent_noun(&self) -> Option<&str> {
+        match &self.inheritance {
+            Inheritance::Confirmed { noun, .. } => Some(noun),
+            Inheritance::None => None,
+            Inheritance::Unknown => self.inherited_type.as_deref(),
+        }
+    }
+
+    pub fn parent_attributes(&self) -> &BTreeMap<String, String> {
+        static EMPTY: BTreeMap<String, String> = BTreeMap::new();
+        match &self.inheritance {
+            Inheritance::Confirmed { attributes, .. } => attributes,
+            _ => &EMPTY,
+        }
+    }
+
+    /// Duplicate geometry has no preferred input order. Disagreement is sticky.
+    pub fn merge_record(&mut self, other: &Facts) {
+        fn fill<T: Clone + Eq>(slot: &mut Option<T>, value: &Option<T>) -> bool {
+            match (&slot, value) {
+                (Some(a), Some(b)) => a != b,
+                (None, Some(_)) => {
+                    *slot = value.clone();
+                    false
+                }
+                _ => false,
+            }
+        }
+        fn attrs(to: &mut BTreeMap<String, String>, from: &BTreeMap<String, String>) -> bool {
+            let mut conflict = false;
+            for (key, value) in from {
+                conflict |= to.entry(key.clone()).or_insert_with(|| value.clone()) != value;
+            }
+            conflict
+        }
+        self.conflict |= other.conflict
+            || fill(&mut self.model_session, &other.model_session)
+            || fill(&mut self.explicit_rgb, &other.explicit_rgb)
+            || fill(&mut self.room_shell, &other.room_shell)
+            || fill(&mut self.inherited_type, &other.inherited_type)
+            || attrs(&mut self.attributes, &other.attributes);
+        match (&mut self.inheritance, &other.inheritance) {
+            (_, Inheritance::Unknown) | (Inheritance::None, Inheritance::None) => (),
+            (slot @ Inheritance::Unknown, parent) => *slot = parent.clone(),
+            (
+                Inheritance::Confirmed {
+                    refno: a,
+                    noun: b,
+                    attributes: c,
+                },
+                Inheritance::Confirmed {
+                    refno: x,
+                    noun: y,
+                    attributes: z,
+                },
+            ) => {
+                self.conflict |= a != x || b != y || attrs(c, z);
+            }
+            _ => self.conflict = true,
+        }
+        if let Some(t) = &self.inherited_type
+            && self
+                .parent_noun()
+                .is_none_or(|p| !p.eq_ignore_ascii_case(t))
+        {
+            self.conflict = true;
+        }
+        self.branch_record |= other.branch_record;
+        if self.conflict {
+            *self = Facts {
+                conflict: true,
+                ..Default::default()
+            };
+        }
+    }
+
+    /// A lookup fills omissions only. Locally known empty values are significant.
+    pub fn supplemented(&self, extra: &Self) -> Self {
+        let mut merged = extra.clone();
+        merged.attributes.extend(self.attributes.clone());
+        merged.explicit_rgb = self.explicit_rgb.or(merged.explicit_rgb);
+        merged.room_shell = self.room_shell.or(merged.room_shell);
+        merged.model_session = self.model_session.or(merged.model_session);
+        merged.conflict |= self.conflict;
+        merged.branch_record |= self.branch_record;
+        if !self.inheritance.unknown() || self.inherited_type.is_some() {
+            merged.inherited_type = self.inherited_type.clone();
+            match (&self.inheritance, &mut merged.inheritance) {
+                (
+                    Inheritance::Confirmed {
+                        refno: a,
+                        noun: b,
+                        attributes: c,
+                    },
+                    Inheritance::Confirmed {
+                        refno: x,
+                        noun: y,
+                        attributes: z,
+                    },
+                ) if a == x && b == y => z.extend(c.clone()),
+                (own, slot) => *slot = own.clone(),
+            }
+        }
+        merged
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -423,6 +577,9 @@ pub enum Source {
     Inherited(usize),
     Explicit,
     Missing(usize),
+    ParentMissing(usize),
+    ParentUnknown,
+    Conflict,
     Fallback,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +595,15 @@ pub struct Palette {
     by_type: HashMap<String, Vec<usize>>,
     pub states: [Option<u32>; 3],
 }
+impl Source {
+    pub fn needs_lookup(self) -> bool {
+        matches!(
+            self,
+            Self::Missing(_) | Self::ParentMissing(_) | Self::ParentUnknown
+        )
+    }
+}
+
 impl Palette {
     pub fn compile(profile: Profile) -> Self {
         let mut by_type = HashMap::<String, Vec<usize>>::new();
@@ -496,22 +662,40 @@ impl Palette {
                 &[189; 3]
             });
         }
+        if facts.conflict {
+            paint.source = Source::Conflict;
+            return paint;
+        }
         if let Some(c) = facts.explicit_rgb {
             paint.rgba[..3].copy_from_slice(&c);
             paint.source = Source::Explicit;
             return paint;
         }
-        for (kind, inherited) in [
-            (Some(noun), false),
-            (facts.inherited_type.as_deref().filter(|_| design), true),
+        let parent = facts.parent_noun().filter(|_| design);
+        let branch = design
+            && noun != "BRAN"
+            && (noun == "TUBI" && facts.branch_record
+                || parent == Some("PIPE")
+                    && facts
+                        .attributes
+                        .get("owner_type")
+                        .is_some_and(|t| t == "BRAN"));
+        for (kind, inherited, attributes) in [
+            (Some(noun), false, &facts.attributes),
+            (branch.then_some("BRAN"), true, &facts.attributes),
+            (parent, true, facts.parent_attributes()),
         ] {
             let Some(kind) = kind else { continue };
             for &i in self.candidates(kind) {
                 let (ref r, mut rgba) = self.rows[i];
-                match r.matches(facts) {
+                match r.match_terms(attributes) {
                     Some(false) => continue,
                     None => {
-                        paint.source = Source::Missing(i);
+                        paint.source = if inherited && !(branch && kind == "BRAN") {
+                            Source::ParentMissing(i)
+                        } else {
+                            Source::Missing(i)
+                        };
                         return paint;
                     }
                     Some(true) => {
@@ -528,6 +712,52 @@ impl Palette {
                     }
                 }
             }
+        }
+        // These leaves warrant an ancestry lookup, not an inferred colour.
+        if design
+            && parent.is_none()
+            && facts.inheritance.unknown()
+            && matches!(
+                noun,
+                "BOX"
+                    | "CYLI"
+                    | "EXTR"
+                    | "AEXTR"
+                    | "AREVO"
+                    | "POHE"
+                    | "POLYHE"
+                    | "APOLYH"
+                    | "NOZZ"
+                    | "CONE"
+                    | "DISH"
+                    | "PYRA"
+                    | "RTOR"
+                    | "CTOR"
+                    | "SNOU"
+                    | "SLCY"
+                    | "REVO"
+                    | "FILT"
+                    | "TRAP"
+                    | "UNIO"
+                    | "INST"
+                    | "TUBI"
+                    | "BRAN"
+                    | "ELBO"
+                    | "BEND"
+                    | "TEE"
+                    | "CROS"
+                    | "REDU"
+                    | "CAP"
+                    | "COUP"
+                    | "OLET"
+                    | "WELD"
+                    | "FTUB"
+                    | "FLAN"
+                    | "GASK"
+                    | "VALV"
+            )
+        {
+            paint.source = Source::ParentUnknown;
         }
         paint
     }
