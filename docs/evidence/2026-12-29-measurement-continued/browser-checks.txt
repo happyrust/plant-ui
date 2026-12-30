@@ -1,0 +1,104 @@
+[finalF-BASE]
+webgl2 Elevation Direct 0
+webgl2 Delta Direct 0
+webgl2 Angle Angle 55.00455
+webgl2 Shortest Shortest 500
+webgl2 Surface Mesh 202.49026489257812
+webgl2 Objects Sample 140
+webgl2 PipeWall Sample 140
+webgl2 Centers Center 500
+webgl2 Wall Surface 140
+webgl2 Rows Gap 140
+webgl2 Pipes Surface 140
+webgl2 Structure Surface 140
+webgl2 距离 500 mm
+webgpu Elevation Direct 0
+webgpu Delta Direct 0
+webgpu Angle Angle 55.00455
+webgpu Shortest Shortest 500
+webgpu Surface Mesh 202.49026489257812
+webgpu Objects Sample 140
+webgpu PipeWall Sample 140
+webgpu Centers Center 500
+webgpu Wall Surface 140
+webgpu Rows Gap 140
+webgpu Pipes Surface 140
+webgpu Structure Surface 140
+webgpu 距离 500 mm
+[finalF-OPERAND]
+webgl2 pp-perp 400 [[-180,-240,0],[-500,0,0]]
+webgl2 pp-short 500 [[-500,0,0],[0,0,0]]
+webgl2 elbo-perp 500 [[0,0,0],[-500,0,0]]
+webgl2 elbo-short 500 [[-500,0,0],[0,0,0]]
+webgpu pp-perp 400 [[-180,-240,0],[-500,0,0]]
+webgpu pp-short 500 [[-500,0,0],[0,0,0]]
+webgpu elbo-perp 500 [[0,0,0],[-500,0,0]]
+webgpu elbo-short 500 [[-500,0,0],[0,0,0]]
+[finalF-SUPPORT]
+webgl2 s1 computed 7/2 787 Support
+webgl2 s2 computed 7/2 842 Review
+webgl2 panel computed 7/2 770 Support
+webgl2 offset computed 7/2 786 Support
+webgl2 clamp computed 7/2 786 Review
+webgl2 span computed 7/2 786 Support
+webgpu s1 computed 7/2 787 Support
+webgpu s2 computed 7/2 842 Review
+webgpu panel computed 7/2 770 Support
+webgpu offset computed 7/2 786 Support
+webgpu clamp computed 7/2 786 Review
+webgpu span computed 7/2 786 Support
+[finalF-DRAWING]
+webgl2 converted / undo / redo / svg / reload linear 1 747
+webgpu converted / undo / redo / svg / reload linear 1 747
+[finalF-ALL_DIMS]
+webgl2 linear linear true
+webgl2 projected linear,projected true
+webgl2 angular linear,projected,angular true
+webgl2 radial linear,projected,angular,radial true
+webgl2 chain linear,projected,angular,radial,chain true
+webgpu linear linear true
+webgpu projected linear,projected true
+webgpu angular linear,projected,angular true
+webgpu radial linear,projected,angular,radial true
+webgpu chain linear,projected,angular,radial,chain true
+[finalF-CLEAR]
+webgl2 mixed 2, cancelled 2, cleared measurements 1, cleared clearances 0
+webgpu mixed 2, cancelled 2, cleared measurements 1, cleared clearances 0
+[finalF-OPENING]
+webgl2 clearance.json validated
+webgl2 clearance.csv validated
+webgl2 clearance.html validated
+webgpu clearance.json validated
+webgpu clearance.csv validated
+webgpu clearance.html validated
+[finalF-ENGINEERING]
+webgl2 engineering 0 surface-clearance 140|整件最近点
+webgl2 engineering 2 envelope-clearance 25|COLUMN
+webgl2 engineering 3 envelope-clearance 40|COLUMN
+webgl2 engineering 4 nearby 350|1500|最窄净宽|中心线净高
+webgl2 engineering 5 clearance-preview 140|40|39.90|已采最小
+webgl2 engineering 6 findings DEMO-10|40|违规
+webgl2 engineering 7 quick-run DEMO-10|检出问题|问题 1
+webgpu engineering 0 surface-clearance 140|整件最近点
+webgpu engineering 2 envelope-clearance 25|COLUMN
+webgpu engineering 3 envelope-clearance 40|COLUMN
+webgpu engineering 4 nearby 350|1500|最窄净宽|中心线净高
+webgpu engineering 5 clearance-preview 140|40|39.90|已采最小
+webgpu engineering 6 findings DEMO-10|40|违规
+webgpu engineering 7 quick-run DEMO-10|检出问题|问题 1
+[finalF-SCAN]
+webgl2 branches source 7/1 + 7/2 unique pair 1 distance 140
+webgl2 rooms source 7/1 + 7/2 unique pair 1 distance 140
+webgpu branches source 7/1 + 7/2 unique pair 1 distance 140
+webgpu rooms source 7/1 + 7/2 unique pair 1 distance 140
+[finalF-V7]
+webgl2 unscoped blocked, confirmed 250 mm history hidden, wrong project refused, restart and unscoped re-export OK
+webgl2 UI V7 500 mm semantic-point-pair
+webgpu unscoped blocked, confirmed 250 mm history hidden, wrong project refused, restart and unscoped re-export OK
+webgpu UI V7 500 mm semantic-point-pair
+PASS: Web native V7 guard webgl2 distance
+PASS: Web native V7 guard webgpu distance
+[["distance",true],["angle",true],["elevation_point",true],["elevation_delta",true]]
+[finalF-SLEEVE]
+webgl2 sleeve mesh 3 pairs, +78 / -78 mm, 20 / 20 / 10 mm
+webgpu sleeve mesh 3 pairs, +78 / -78 mm, 20 / 20 / 10 mm

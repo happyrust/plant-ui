@@ -1,0 +1,51 @@
+[full4]
+    Finished `test` profile [unoptimized] target(s) in 1m 32s
+test branch_structure::tests::replay_measured_route_settings ... ignored, 需要 AMS_ROUTE_FIXTURE_DIR，内含 all、wall、model、civil、long 等分页响应
+test workbench::measure_ui::support::tests::clicking_diagram_tag_via_egui_returns_only_the_requested_part ... ok
+test workbench::measure_ui::support::tests::clicking_a_dimension_focuses_its_own_measurement_and_empty_side_has_no_focus ... ok
+test workbench::measure_ui::tests::tools_and_panels_fit_both_themes_and_densities ... ok
+test workbench::measure_ui::tests::measured_window_keeps_the_model_center_clear_and_uses_available_height ... ok
+test workbench::measure_ui::support::tests::all_six_guides_are_visible_before_computing_in_both_themes ... ok
+test result: ok. 731 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.70s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+test occlusion::native_replay::hardware_replay ... ignored, Requires native Vulkan hardware and GPU timestamps
+test stats::tests::scene_count_timing ... ignored, 手动实测：只打印数一遍场景的耗时，用 --ignored --nocapture 显式跑
+test result: ok. 411 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.68s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test data_handover::tests::check_timing_live ... ignored, 手动实测：要一台模型服务与 PLANT_TEST_CHECK_* 环境变量，用 --ignored --nocapture 显式跑
+test history_api::tests::ams_history_live ... ignored, requires an isolated AMS RocksDB service and a verified capture
+test history_api::tests::ams_large_tree_live ... ignored, requires the isolated AMS scale fixture
+test history_api::tests::ams_two_sided_history_live ... ignored, requires an isolated AMS service with branch moves
+test history_api::tests::cross_db_captured_replay ... ignored, requires the two-database export from ams_transfer_history
+test history_host::tests::windows_egui_bevy_history_live ... ignored, requires local AMS RocksDB and its mesh folder
+test history_host::tests::windows_growth_live ... ignored, requires the isolated AMS design database, history service and local meshes
+test history_host::tests::windows_growth_range_live ... ignored, requires the isolated AMS database and history meshes
+test measurement::engineering::engineering_live_ams ... ignored, requires read-only AMS service with clearance capabilities
+test measurement::live_tests::measurement_clearance_scenarios_current_ams ... ignored, read-only current AMS: valve, corridor, equipment and rigid motion
+test measurement::live_tests::measurement_current_ams ... ignored, requires current AMS with current room and pipe geometry
+test measurement::live_tests::measurement_live_ams ... ignored, requires PLANT_SPATIAL_TEST_BASE and AvevaMarineSample
+test measurement::live_tests::measurement_rows_live_ams ... ignored, 需要 PLANT_SPATIAL_TEST_BASE 指向已生成排管样本的 AMS 项目
+test measurement::live_tests::measurement_support_deleted_panels_ams ... ignored, 需要固定 AMS 7999@88 与 1112@722 的埋板回放，不能用其他会话替代
+test measurement::live_tests::measurement_support_live_ams ... ignored, 需要已提供支吊架复核接口的 AMS 服务
+test measurement::live_tests::measurement_workbench_current_ams ... ignored, read-only AMS local workbench
+test measurement::review::tests::isolated_review_roundtrip ... ignored, only isolated local DEMO RocksDB with explicitly supplied test login
+test model_update_api::tests::live_increment_view_matches_captured_pages ... ignored, 需要 AIOS_DATABASE_URL 和 PLANT_UI_INCREMENT_CASES 指向只读验收现场及对照文件
+test model_update_api::tests::live_model_lines_e2e_ams251007_aps250212_ams8000 ... ignored, live E2E gate: requires running gen-model AMS (:18122) and APS (:18123) servers
+test room_catalog::tests::check_local_ams_capture_when_provided ... ignored, 需要指定真实 AMS 房间清单和房间明细目录
+test room_export::tests::captured_rooms_detail_book ... ignored, 本机真实房间树采集目录
+test spatial_api::range_tests::spatial_live_ams ... ignored, requires PLANT_SPATIAL_TEST_BASE and AvevaMarineSample
+test startup::config_compatibility::archived_ams_option ... ignored, 使用本地 AMS 运行配置验证，不将项目配置复制到源码中
+test result: ok. 540 passed; 0 failed; 23 ignored; 0 measured; 0 filtered out; finished in 1.85s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[native4]
+    Finished `dev` profile [unoptimized] target(s) in 30.13s
+[look4-webgl2]
+    Finished `wasm-release` profile [optimized] target(s) in 1m 39s
+forge: 0 units from the store, 3 compiled (3 added to the store)
+[look4-webgpu]
+    Finished `wasm-release` profile [optimized] target(s) in 1m 36s
+forge: 0 units from the store, 3 compiled (3 added to the store)

@@ -9,7 +9,7 @@ use std::{
     thread,
 };
 
-fn server(
+pub(super) fn server(
     count: usize,
     respond: impl Fn(&str) -> Value + Send + 'static,
 ) -> (String, thread::JoinHandle<()>) {
@@ -511,4 +511,56 @@ async fn automatic_pipe_allowance_checks_straight_surface_and_version() {
             assert!(out.warnings.iter().any(|s| s.contains("保留原净距")));
         }
     }
+}
+
+#[tokio::test]
+async fn mixed_refinement_preserves_each_failure_and_retries_only_that_pair() {
+    let (base, thread) = server(2, |req| {
+        if req.contains("7%2F3") || req.contains("7%2f3") {
+            return json!({"success":false,"message":"missing geometry"});
+        }
+        surface("any")
+    });
+    let make = |n| {
+        Record::new(
+            Tool::Structure,
+            Method::Bounds,
+            vec![target(1), target(n)],
+            vec![[0., 0., 0.], [0., 50., 0.]],
+            50.,
+        )
+        .unwrap()
+    };
+    let mut job = Query {
+        tool: Tool::Structure,
+        mode: Mode::Whole,
+        targets: vec![target(1), target(2)],
+        refine: vec![make(2), make(3)],
+        ..Default::default()
+    };
+    let out = service::compute(
+        &base,
+        &Identity::default(),
+        job.clone(),
+        &AtomicBool::new(false),
+        |_, _| {},
+    )
+    .await
+    .unwrap();
+    thread.join().unwrap();
+    assert_eq!(out.records.len(), 2);
+    assert_eq!(out.records[0].method, Method::Surface);
+    assert_eq!(out.records[0].value, 100.);
+    assert_eq!(out.records[1].value, 50.);
+    assert_eq!(out.records[1].method, Method::Bounds);
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].0, 1);
+    let mut session = Session::default();
+    session.preview = out.records;
+    session.refine_errors = out.failed.into_iter().collect();
+    job.refine = session.failed_refinements();
+    assert_eq!(job.refine.len(), 1);
+    assert_eq!(job.refine[0].inputs[1].id(), target(3).id());
+    session.clear_preview();
+    assert!(session.failed_refinements().is_empty());
 }

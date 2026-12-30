@@ -37,7 +37,97 @@ fn version(data: &mut DesignData, body: &Value) {
         }
     }
 }
-fn catalogue(v: &Value, data: &mut DesignData, primary: bool) -> Result<(), String> {
+
+fn element_arc(
+    noun: &str,
+    corner: P,
+    ends: [Option<P>; 3],
+    radius: Option<f64>,
+) -> Option<Geometry> {
+    let [a, b, h] = ends;
+    let (a, b, o) = (V::from(a?), V::from(b?), V::from(corner));
+    let (center, rim, normal) = match noun {
+        "CTOR" | "RTOR" | "CTORUS" | "RTORUS" => {
+            let (x, y) = (V::from(h?) - a, b - a);
+            let n = x.cross(y);
+            if n.length() <= 1e-6 * x.length() * y.length() {
+                return None;
+            }
+            let delta = (y.cross(n) * x.length_squared() + n.cross(x) * y.length_squared())
+                / (2. * n.length_squared());
+            (a + delta, a, n.try_normalize()?)
+        }
+        "ELBO" | "ELBOW" | "BEND" => {
+            let r = radius.filter(|r| r.is_finite() && *r > 0.)?;
+            let (x, y) = ((a - o).try_normalize()?, (b - o).try_normalize()?);
+            let cross = x.cross(y);
+            let sin = cross.length();
+            if sin <= 1e-6 {
+                return None;
+            }
+            let t = r / (sin.atan2(x.dot(y)) * 0.5).tan();
+            (o + (x + y) * (r / sin), o + x * t, cross / sin)
+        }
+        _ => return None,
+    };
+    let arc = Geometry::Arc {
+        center: center.into(),
+        rim: rim.into(),
+        normal: normal.into(),
+    };
+    arc.valid().then_some(arc)
+}
+async fn bend_radius(base: &str, identity: &Identity, id: RefU64, noun: &str) -> Option<f64> {
+    async fn attr(base: &str, identity: &Identity, id: RefU64, name: &str) -> Option<String> {
+        let rows = api::element_attributes(
+            base,
+            id,
+            &identity.project,
+            &identity.mdb,
+            &identity.namespace,
+        )
+        .await
+        .ok()?;
+        let mut values = rows
+            .into_iter()
+            .filter(|r| r.name.eq_ignore_ascii_case(name));
+        let value = values.next()?.value;
+        values.next().is_none().then_some(value)
+    }
+    fn reference(s: &str) -> Option<RefU64> {
+        parse_id(s.trim().trim_start_matches("pe:").trim_start_matches('='))
+    }
+    let radius = match noun {
+        "BEND" => attr(base, identity, id, "RADI")
+            .await?
+            .trim()
+            .trim_end_matches("mm")
+            .trim()
+            .parse::<f64>()
+            .ok()?,
+        "ELBO" | "ELBOW" => {
+            let spec = reference(&attr(base, identity, id, "SPRE").await?)?;
+            let cat = reference(&attr(base, identity, spec, "CATR").await?)?;
+            let raw = attr(base, identity, cat, "PARA").await?;
+            let text = raw.trim().trim_matches(['[', ']', '(', ')']);
+            let value = if text.contains(',') {
+                text.split(',').nth(1)?
+            } else {
+                text.split_whitespace().nth(1)?
+            };
+            value.trim().parse::<f64>().ok()?
+        }
+        _ => return None,
+    };
+    (radius.is_finite() && radius > 0.).then_some(radius)
+}
+
+fn catalogue(
+    v: &Value,
+    data: &mut DesignData,
+    primary: bool,
+    radius: Option<f64>,
+) -> Result<(), String> {
     let id = id_of(v).ok_or("连接点缺少构件号")?;
     if v["unit"] != "mm" {
         return Err("连接点坐标单位错误".into());
@@ -56,7 +146,7 @@ fn catalogue(v: &Value, data: &mut DesignData, primary: bool) -> Result<(), Stri
             data.branch = Some(id)
         }
     }
-    let mut ends = [None; 2];
+    let mut ends = [None; 3];
     for p in list(v, "points") {
         let (Some(pt), Some(number)) = (triple(&p["pt"]), p["number"].as_i64()) else {
             continue;
@@ -65,7 +155,7 @@ fn catalogue(v: &Value, data: &mut DesignData, primary: bool) -> Result<(), Stri
         if !valid(world) {
             continue;
         }
-        if (1..=2).contains(&number) {
+        if (1..=3).contains(&number) {
             ends[(number - 1) as usize] = Some(world)
         }
         data.features.push(Feature {
@@ -81,7 +171,7 @@ fn catalogue(v: &Value, data: &mut DesignData, primary: bool) -> Result<(), Stri
     }
     if primary {
         let mut geom = Geometry::Point;
-        if let [Some(a), Some(b)] = ends
+        if let [Some(a), Some(b), _] = ends
             && distance(a, b) > 1e-9
         {
             if matches!(
@@ -102,22 +192,8 @@ fn catalogue(v: &Value, data: &mut DesignData, primary: bool) -> Result<(), Stri
             ) {
                 geom = Geometry::Line(a, b)
             }
-            if matches!(noun, "ELBO" | "BEND") {
-                let (x, y) = (V::from(a) - V::from(origin), V::from(b) - V::from(origin));
-                if let (Some(n), Some(bisector)) = (
-                    x.cross(y).try_normalize(),
-                    (x.normalize_or_zero() + y.normalize_or_zero()).try_normalize(),
-                ) {
-                    let t = x.length() / x.normalize().dot(bisector);
-                    let arc = Geometry::Arc {
-                        center: (V::from(origin) + t * bisector).into(),
-                        rim: a,
-                        normal: n.into(),
-                    };
-                    if arc.valid() {
-                        geom = arc
-                    }
-                }
+            if let Some(arc) = element_arc(noun, origin, ends, radius) {
+                geom = arc;
             }
         }
         data.features.push(Feature {
@@ -131,15 +207,15 @@ fn catalogue(v: &Value, data: &mut DesignData, primary: bool) -> Result<(), Stri
     }
     Ok(())
 }
-fn parse_ptset(id: RefU64, v: &Value) -> Result<DesignData, String> {
+fn parse_ptset(id: RefU64, v: &Value, radius: Option<f64>) -> Result<DesignData, String> {
     if id_of(v) != Some(id) {
         return Err("连接点响应与所选构件不符".into());
     }
     let mut data = DesignData::default();
     version(&mut data, v);
-    catalogue(v, &mut data, true)?;
+    catalogue(v, &mut data, true, radius)?;
     for member in list(v, "members") {
-        if catalogue(member, &mut data, false).is_err() {
+        if catalogue(member, &mut data, false, None).is_err() {
             data.note = "部分成员缺少连接点或变换矩阵".into()
         }
     }
@@ -148,7 +224,24 @@ fn parse_ptset(id: RefU64, v: &Value) -> Result<DesignData, String> {
         .as_str()
         .and_then(parse_id)
         .or(data.branch);
+    let mut axes: std::collections::BTreeMap<&str, [Option<P>; 2]> = Default::default();
+    let mut duplicate = HashSet::new();
     for end in list(tubes, "endpoints") {
+        if let Some((segment, slot)) = end["point_id"].as_str().and_then(|s| s.rsplit_once(':'))
+            && segment.contains('~')
+            && matches!(slot, "LEAVE" | "ARRIVE")
+        {
+            let segment = segment.strip_prefix("TUBI:").unwrap_or(segment);
+            let point = &mut axes.entry(segment).or_default()[usize::from(slot == "LEAVE")];
+            if point.is_some()
+                || end["instance_refno"]
+                    .as_str()
+                    .is_some_and(|name| name != segment)
+            {
+                duplicate.insert(segment);
+            }
+            *point = triple(&end["position"]);
+        }
         if let Some(p) = triple(&end["position"]) {
             data.features.push(Feature {
                 source: Source::Key,
@@ -157,6 +250,19 @@ fn parse_ptset(id: RefU64, v: &Value) -> Result<DesignData, String> {
                 direction: triple(&end["direction"]),
                 ..Default::default()
             });
+        }
+    }
+    for (name, pair) in axes {
+        if let [Some(a), Some(b)] = pair
+            && !duplicate.contains(name)
+            && distance(a, b) > 0.001
+        {
+            data.features.push(Feature::line(
+                Source::Axis,
+                format!("设计直段轴线 {name}"),
+                a,
+                b,
+            ));
         }
     }
     Ok(data)
@@ -395,7 +501,25 @@ pub(super) async fn resolve(
         id
     };
     let raw = body(base, identity, requested, false, with_points).await?;
-    let mut data = parse_ptset(requested, &raw)?;
+    let noun = raw["noun"].as_str().unwrap_or("");
+    let radius = if with_points {
+        bend_radius(base, identity, requested, noun).await
+    } else {
+        None
+    };
+    let mut data = parse_ptset(requested, &raw, radius)?;
+    if with_points
+        && matches!(
+            noun,
+            "ELBO" | "ELBOW" | "BEND" | "RTOR" | "CTOR" | "RTORUS" | "CTORUS"
+        )
+        && !data
+            .features
+            .iter()
+            .any(|f| matches!(f.geom, Geometry::Arc { .. }))
+    {
+        data.note = "缺少可核实的弧半径或连接点，不能用元素弧求交".into();
+    }
     data.owner = parent.first().copied();
     if matches!(raw["noun"].as_str(), Some("SCTN" | "GENSEC")) {
         if let Err(e) = body(base, identity, requested, true, false)
@@ -450,11 +574,36 @@ pub(super) async fn resolve(
 mod tests {
     use super::*;
     #[test]
+    fn element_arc_requires_catalogue_radius_or_three_torus_points() {
+        let points = [Some([10., 0., 0.]), Some([0., 12., 0.]), None];
+        assert!(element_arc("ELBO", [0.; 3], points, None).is_none());
+        let Geometry::Arc { center, rim, .. } =
+            element_arc("ELBO", [0.; 3], points, Some(4.)).unwrap()
+        else {
+            panic!()
+        };
+        assert!(distance(center, [4., 4., 0.]) < 1e-9);
+        assert!(distance(rim, [4., 0., 0.]) < 1e-9);
+        let Geometry::Arc { center, rim, .. } = element_arc(
+            "RTOR",
+            [9.; 3],
+            [Some([2., 0., 0.]), Some([-2., 0., 0.]), Some([0., 2., 0.])],
+            None,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(distance(center, [0.; 3]) < 1e-9);
+        assert!((distance(center, rim) - 2.).abs() < 1e-9);
+        assert!(element_arc("CTOR", [0.; 3], points, None).is_none());
+    }
+
+    #[test]
     fn ptset_uses_world_transform_once_and_plines_are_world() {
         let id = RefU64::from_two_nums(2, 3);
         let v = json!({"refno":"2/3","noun":"GENSEC","unit":"mm","world_transform":[0,1,0,0,-1,0,0,0,0,0,1,0,10,20,30,1],"points":[{"pt":[1,2,3],"dir":[1,0,0],"number":1}],
             "tubi_endpoints":{"endpoints":[{"position":[2,3,4],"direction":[0,0,1]}]}});
-        let mut data = parse_ptset(id, &v).unwrap();
+        let mut data = parse_ptset(id, &v, None).unwrap();
         assert_eq!(data.features[0].p, [8., 21., 33.]);
         assert_eq!(data.features[0].direction, Some([0., 1., 0.]));
         assert_eq!(data.features.last().unwrap().p, [2., 3., 4.]);
@@ -468,5 +617,45 @@ mod tests {
         assert_eq!(parse_pos("W 20mm S 3mm U 12mm"), Some([-20., -3., 12.]));
         assert_eq!(parse_pos("1.1, 2, -1e-5"), Some([1.1, 2., -1e-5]));
         assert!(parse_pos("E 2 W 1 U 3").is_none());
+    }
+
+    #[test]
+    fn tubi_endpoints_match_real_segment_without_borrowing_an_adjacent_axis() {
+        let id = parse_id("7/1").unwrap();
+        let v = json!({"refno":"7/1","noun":"BRAN","unit":"mm","world_transform":DMat4::IDENTITY.to_cols_array(),"points":[],
+        "tubi_endpoints":{"branch_refno":"7/1","endpoints":[
+            {"point_id":"TUBI:Head~7_2:ARRIVE","instance_refno":"Head~7_2","position":[0,0,0]},
+            {"point_id":"TUBI:Head~7_2:LEAVE","instance_refno":"Head~7_2","position":[500,0,0]},
+            {"point_id":"TUBI:7_2~Tail:LEAVE","instance_refno":"7_2~Tail","position":[500,500,0]}
+        ]}});
+        let data = parse_ptset(id, &v, None).unwrap();
+        let mut ray = Ray {
+            origin: [250., 0., 20.],
+            direction: [0., 0., -1.],
+            hits: vec![Hit {
+                id,
+                segment: Some(plant_ui::TubeSegment {
+                    from: "Head".into(),
+                    to: "7_2".into(),
+                    ordinal: 0,
+                }),
+                p: [250., 0., 0.],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let cache = HashMap::from([(id, data)]);
+        let mut snaps = SnapSettings::default();
+        snaps.enabled.fill(false);
+        snaps.enabled[Source::Axis as usize] = true;
+        snaps.method = PickMethod::Midpoint;
+        let picked = ray.candidates(&snaps, &cache, &[], 0, |_| Some(0.));
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].anchor.p, [250., 0., 0.]);
+        ray.hits[0].segment.as_mut().unwrap().to = "7_3".into();
+        assert!(
+            ray.candidates(&snaps, &cache, &[], 0, |_| Some(0.))
+                .is_empty()
+        );
     }
 }

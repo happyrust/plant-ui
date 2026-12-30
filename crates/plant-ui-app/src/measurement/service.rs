@@ -163,7 +163,7 @@ fn pair_key(a: RefU64, b: RefU64) -> String {
     ids.sort();
     ids.join(" ↔ ")
 }
-fn surface_result(
+pub(super) fn surface_result(
     q: &Query,
     v: &Value,
     a: RefU64,
@@ -403,7 +403,13 @@ impl Client<'_> {
         let v = api::get_with_timeout(self.base, &url, Duration::from_secs(90))
             .await
             .map_err(|e| {
-                if api::failure_of(&e).code == api::ROUTE_MISSING
+                let failure=api::failure_of(&e);
+                if let Some(detail)=failure.detail.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok())
+                    && detail["reason"]=="no_model_mesh"{
+                    let id=detail["refno"].as_str().and_then(parse_id).map(|r|r.to_slash_string()).unwrap_or_else(||"所选构件".into());
+                    return format!("{id} 缺少模型网格，请检查所属库的初始化状态或换用有网格的构件。未计算净距。")
+                }
+                if failure.code == api::ROUTE_MISSING
                     && let Some((_, name)) = SUPPORT.iter().find(|(route, _)| *route == path)
                 {
                     return format!(
@@ -944,15 +950,35 @@ pub(super) async fn compute(
                             out.warnings.push(e)
                         }
                     }
+                    if matches!(rec.method, Method::Bounds | Method::VerticalEstimate)
+                        && matches!(
+                            old.method,
+                            Method::Surface | Method::Vertical | Method::Intersection
+                        )
+                    {
+                        let msg = "精算未命中，保留此前的精算记录".to_owned();
+                        out.failed.push((i, msg.clone()));
+                        out.warnings.push(msg);
+                        out.records.push(old.clone());
+                        continue;
+                    }
                     rec.id = old.id;
                     rec.group = old.group.clone();
                     rec.hidden = old.hidden;
                     out.records.push(rec);
                 }
                 other => {
+                    c.active()?;
+                    let why = other
+                        .err()
+                        .unwrap_or_else(|| "无有效网格，保留原结果".into());
+                    out.failed.push((i, why.clone()));
                     out.records.push(old.clone());
-                    out.warnings
-                        .push(other.err().unwrap_or("无有效网格，保留原结果".into()))
+                    out.warnings.push(format!(
+                        "{} → {}：{why}",
+                        a.to_slash_string(),
+                        b.to_slash_string()
+                    ));
                 }
             }
         }

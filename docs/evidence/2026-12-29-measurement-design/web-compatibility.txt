@@ -1,0 +1,6 @@
+WASM / Brotli exact rs-plant_bg.wasm 42500204
+WASM / Brotli exact rs-plant-webgpu_bg.wasm 40879791
+Web dimension guard webgl2 5
+Web V7 guard webgl2 500
+Web dimension guard webgpu 5
+Web V7 guard webgpu 500

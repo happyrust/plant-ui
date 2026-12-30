@@ -210,13 +210,25 @@ impl Overlay<'_> {
         let label = row.label(prefs, &s.frame);
         let a = row.points[0];
         let mut at = self.pos(a);
-        if prefs.markers {
+        if if row.tool == Tool::Angle {
+            prefs.angle_markers
+        } else {
+            prefs.markers
+        } {
             for &p in &row.points {
                 self.dot(p, c)
             }
         }
         match row.tool {
-            Tool::Elevation => (),
+            Tool::Elevation => {
+                if prefs.elevation_leader
+                    && let Some(origin) = at
+                {
+                    let end = origin + vec2(32., -26.);
+                    self.segment(origin, end, c, 1.);
+                    at = Some(end)
+                }
+            }
             Tool::Angle => {
                 let (b, d) = (row.points[1], row.points[2]);
                 self.line(a, b, c);
@@ -246,7 +258,7 @@ impl Overlay<'_> {
                     self.line(a, foot, c);
                     self.line(foot, b, c)
                 }
-                if prefs.absolute {
+                if prefs.delta_ends {
                     for p in [a, b] {
                         if let Some(at) = self.pos(p) {
                             self.text(at, prefs.length(s.frame.point(p)[2]), c, row.id)
@@ -293,7 +305,11 @@ impl Overlay<'_> {
                                         } else {
                                             ["U", "V", "W"][i]
                                         },
-                                        prefs.length(if frame.gensec { dist.abs() } else { dist })
+                                        prefs.distance_text(if frame.gensec {
+                                            dist.abs()
+                                        } else {
+                                            dist
+                                        })
                                     ),
                                     tint,
                                     0,
@@ -306,7 +322,10 @@ impl Overlay<'_> {
                 at = self.pos(V::from(a).midpoint(b.into()).into()).or(at);
             }
         }
-        if let Some(at) = at {
+        if let Some(at) = at
+            && (row.tool != Tool::Angle || prefs.angle_label)
+            && (row.tool != Tool::Delta || prefs.delta_label)
+        {
             self.text(at, label, c, row.id)
         }
     }
@@ -314,7 +333,7 @@ impl Overlay<'_> {
         let s = &self.vm.measurement;
         let snaps = s.snaps();
         for f in &s.aids {
-            if snaps.show[Source::Aid as usize] {
+            if !f.hidden && snaps.show[Source::Aid as usize] {
                 self.feature(f.geom, f.extent, self.t.text_secondary)
             }
         }
@@ -335,6 +354,9 @@ impl Overlay<'_> {
             self.dot(a.p, self.t.success);
             if let Some(at) = self.pos(a.p) {
                 self.text(at, a.label.clone(), self.t.success, 0)
+            }
+            if s.dimensions.edit.is_some() || s.engineering.picking {
+                return;
             }
             if let Some(t) = s.tool.filter(|t| t.design())
                 && s.inputs.len() + 1 == t.count(&s.saved.settings)
@@ -371,6 +393,12 @@ pub(in crate::workbench) fn overlay(
     if !s.render() {
         return false;
     }
+    if s.panel == Some(Panel::Engineering) {
+        if super::engineering::paint(ui, vm, rect, uv, t, d, cmds) {
+            return true;
+        }
+    }
+    let dim_hit = super::drawing::paint(ui, response, vm, rect, uv, t, d, avoid, labels, cmds);
     let mut draw = Overlay {
         painter: ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())),
         rect,
@@ -413,6 +441,9 @@ pub(in crate::workbench) fn overlay(
             continue;
         }
         draw.record(row, s.selected == Some(row.id))
+    }
+    if dim_hit {
+        return true;
     }
     let mut captured = false;
     if !s.pick_list && s.support_active() && !s.busy {

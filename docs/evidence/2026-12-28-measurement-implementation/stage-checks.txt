@@ -1,0 +1,127 @@
+[v5-operands]
+webgl2 pp-perp 400 [[-180,-240,0],[-500,0,0]]
+webgl2 pp-short 500 [[-500,0,0],[0,0,0]]
+webgl2 elbo-perp 500 [[0,0,0],[-500,0,0]]
+webgl2 elbo-short 500 [[-500,0,0],[0,0,0]]
+webgpu pp-perp 400 [[-180,-240,0],[-500,0,0]]
+webgpu pp-short 500 [[-500,0,0],[0,0,0]]
+webgpu elbo-perp 500 [[0,0,0],[-500,0,0]]
+webgpu elbo-short 500 [[-500,0,0],[0,0,0]]
+[v7-main]
+webgl2 Elevation Direct 0
+webgl2 Delta Direct 0
+webgl2 Angle Angle 55.00455
+webgl2 Shortest Shortest 500
+webgl2 Surface Mesh 202.49026489257812
+webgl2 Objects Sample 140
+webgl2 PipeWall Sample 140
+webgl2 Centers Center 500
+webgl2 Wall Surface 140
+webgl2 Rows Gap 140
+webgl2 Pipes Surface 140
+webgl2 Structure Surface 140
+webgl2 距离 500 mm
+webgpu Elevation Direct 0
+webgpu Delta Direct 0
+webgpu Angle Angle 55.00455
+webgpu Shortest Shortest 500
+webgpu Surface Mesh 202.49026489257812
+webgpu Objects Sample 140
+webgpu PipeWall Sample 140
+webgpu Centers Center 500
+webgpu Wall Surface 140
+webgpu Rows Gap 140
+webgpu Pipes Surface 140
+webgpu Structure Surface 140
+webgpu 距离 500 mm
+[v7-ops]
+webgl2 pp-perp 400 [[-180,-240,0],[-500,0,0]]
+webgl2 pp-short 500 [[-500,0,0],[0,0,0]]
+webgl2 elbo-perp 500 [[0,0,0],[-500,0,0]]
+webgl2 elbo-short 500 [[-500,0,0],[0,0,0]]
+webgpu pp-perp 400 [[-180,-240,0],[-500,0,0]]
+webgpu pp-short 500 [[-500,0,0],[0,0,0]]
+webgpu elbo-perp 500 [[0,0,0],[-500,0,0]]
+webgpu elbo-short 500 [[-500,0,0],[0,0,0]]
+[v7-support]
+webgl2 s1 computed 7/2 787 Support
+webgl2 s2 computed 7/2 842 Review
+webgl2 panel computed 7/2 770 Support
+webgl2 offset computed 7/2 786 Support
+webgl2 clamp computed 7/2 786 Review
+webgl2 span computed 7/2 786 Support
+webgpu s1 computed 7/2 787 Support
+webgpu s2 computed 7/2 842 Review
+webgpu panel computed 7/2 770 Support
+webgpu offset computed 7/2 786 Support
+webgpu clamp computed 7/2 786 Review
+webgpu span computed 7/2 786 Support
+[v7-draw]
+webgl2 converted / undo / redo / svg / reload linear 1 747
+webgpu converted / undo / redo / svg / reload linear 1 747
+[dim7all]
+webgl2 linear linear true
+webgl2 projected linear,projected true
+webgl2 angular linear,projected,angular true
+webgl2 radial linear,projected,angular,radial true
+webgl2 chain linear,projected,angular,radial,chain true
+webgpu linear linear true
+webgpu projected linear,projected true
+webgpu angular linear,projected,angular true
+webgpu radial linear,projected,angular,radial true
+webgpu chain linear,projected,angular,radial,chain true
+[sync3review]
+    Finished `test` profile [unoptimized] target(s) in 1.14s
+test measurement::review::tests::isolated_review_roundtrip ... review version=2 favorites=1 retained annotation and extension, rejected stale/foreign writes
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 549 filtered out; finished in 0.24s
+[eng7]
+    Finished `test` profile [unoptimized] target(s) in 1m 13s
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 686 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test measurement::engineering::engineering_live_ams ... ignored, requires read-only AMS service with clearance capabilities
+test measurement::live_tests::measurement_current_ams ... ignored, requires current AMS with current room and pipe geometry
+test measurement::live_tests::measurement_live_ams ... ignored, requires PLANT_SPATIAL_TEST_BASE and AvevaMarineSample
+test measurement::live_tests::measurement_rows_live_ams ... ignored, 需要 PLANT_SPATIAL_TEST_BASE 指向已生成排管样本的 AMS 项目
+test measurement::live_tests::measurement_support_deleted_panels_ams ... ignored, 需要固定 AMS 7999@88 与 1112@722 的埋板回放，不能用其他会话替代
+test measurement::live_tests::measurement_support_live_ams ... ignored, 需要已提供支吊架复核接口的 AMS 服务
+test measurement::review::tests::isolated_review_roundtrip ... ignored, only isolated local DEMO RocksDB with explicitly supplied test login
+test result: ok. 38 passed; 0 failed; 7 ignored; 0 measured; 505 filtered out; finished in 0.05s
+[amsCurrent]
+    Finished `test` profile [unoptimized] target(s) in 52.20s
+test measurement::engineering::engineering_live_ams ... AMS valve 4 hits []
+ELBO 145121 radius Some(356.0000000000002)
+AMS rules 82 ["规则包版本 0 · 读数对照不替代正式校验"]
+AMS motion ["全程余量下界 1494.36 mm · 已采最小 1495.12 mm · 71 姿态"]
+test measurement::live_tests::measurement_current_ams ... current AMS wall Intersection distance 0 versions [(7997, 531)]
+test measurement::live_tests::measurement_support_live_ams ... AMS 支架定位 24383/90540 5000 mm [(Review, -2992.0)]
+AMS 支架定位 24383/86739 5000 mm [(Review, 738.0)]
+AMS 支架定位 24383/86739 100 mm [(Review, -2462.0)]
+AMS 对应埋板 24383/89904 5000 mm []
+AMS 埋板偏移 24383/88342 5000 mm []
+AMS 管夹管件 24383/69029 5000 mm [(Review, 0.005194573046434869)]
+AMS 托盘跨度 24383/86525 5000 mm [(Review, 1100.0012627265487), (Review, 1599.998101311373)]
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 535 filtered out; finished in 1.84s
+[ams1]
+    Finished `test` profile [unoptimized] target(s) in 1.90s
+test measurement::engineering::engineering_live_ams ... AMS valve 4 hits []
+ELBO 145121 radius Some(356.0000000000002)
+AMS rules 82 ["规则包版本 0 · 读数对照不替代正式校验"]
+AMS motion ["全程余量下界 1494.36 mm · 已采最小 1495.12 mm · 71 姿态"]
+test measurement::live_tests::measurement_live_ams ... AMS PLINE=29 centers=[1583.6975498937024, 1919.7010201851754, 1920.0107224991693, 1979.7275946457432, 2718.962882856101, 6829.2275440345375]
+thread 'measurement::live_tests::measurement_live_ams' (58752) panicked at crates\plant-ui-app\src\measurement\live_tests.rs:13:10:
+thread 'measurement::live_tests::measurement_rows_live_ams' (78704) panicked at crates\plant-ui-app\src\measurement\live_tests.rs:248:9:
+test measurement::live_tests::measurement_rows_live_ams ... FAILED
+test measurement::live_tests::measurement_support_live_ams ... AMS 支架定位 24383/90540 5000 mm [(Review, -2992.0)]
+AMS 支架定位 24383/86739 5000 mm [(Review, 738.0)]
+AMS 支架定位 24383/86739 100 mm [(Review, -2462.0)]
+AMS 对应埋板 24383/89904 5000 mm []
+AMS 埋板偏移 24383/88342 5000 mm []
+AMS 管夹管件 24383/69029 5000 mm [(Review, 0.005194573046434869)]
+AMS 托盘跨度 24383/86525 5000 mm [(Review, 1100.0012627265487), (Review, 1599.998101311373)]
+failures:
+failures:
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 532 filtered out; finished in 1.97s

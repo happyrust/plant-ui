@@ -139,3 +139,42 @@ export function supportFixture(path, params) {
   }
   return data;
 }
+
+// Controlled geometry for the measurement UI. No real project or writing endpoint.
+export function engineeringFixture(path, params, data){
+  switch(path){
+    case "/api/v1/spatial/rooms/7_10/tree":
+      return {spatial_state:"ready",total_tube_count:0,truncated_candidates:false,tubes_truncated:false,room_status:{unresolved:0,library_alignment_current:true},rooms:[{refno:"7_10",room_num:"R10",specs:[{unit_types:[{noun:"BRAN",units:[{refno:"7_1",noun:"BRAN"},{refno:"7_2",noun:"BRAN"}]}]}]}]};
+    case "/api/v1/spatial/nearby/branches":
+      return {coverage:"global-tree-bran-tube-index-and-current-projection",total_count:1,has_more:false,truncated_candidates:false,results:[{refno:params.get("refno")==="7/1"?"7_2":"7_1",noun:"BRAN"}]};
+    case "/api/v1/spatial/surface-clearance":{
+      const reply=fixture(path,params,data);
+      return reply?{...reply,model:{source_sesno:7,target_sesno:7}}:undefined;
+    }
+    case "/api/v1/spatial/clearance-capabilities":
+      return {version:2,coverage:"tree-tubes-projection",preview:true,rigid_path:true,translation_path:true,max_via:16,max_poses:128,max_exclusions:128};
+    case "/api/v1/spatial/envelope-clearance":{
+      const pose=data.poses[0], start=pose.center_mm;
+      const gap=pose.shape==="cylinder"?25:40;
+      return {unit:"mm",method:"mesh-poses",coverage:"tree-tubes-projection",complete:true,truncated:false,skipped:0,checked:1,reasons:[],tube_bounds:[],hits:[{
+        refno:"7_3",noun:"COLUMN",pose:0,model_sesno:7,intersects:false,distance_mm:gap,source_point_mm:start,target_point_mm:[start[0]+gap,start[1],start[2]]
+      }]};
+    }
+    case "/api/v1/spatial/nearby":return {spatial_state:"ready",coverage:"global-tree",total_count:1,truncated_candidates:false,has_more:false,results:[{refno:"7_3",aabb:{min:[100,-100,1500],max:[900,100,2600]}}]};
+    case "/api/v1/spatial/clearance-preview":{
+      const point={source:"7_1",target:"7_2",sessions:[7,7],intersects:false};
+      const before={...point,distance_mm:140,remaining_mm:140,points_mm:[[-320,0,0],[-180,0,0]]};
+      const after={...point,distance_mm:40,remaining_mm:40,points_mm:[[-220,0,0],[-180,0,0]]};
+      return {trial:true,unit:"mm",delta_mm:[100,0,0],before,after,path:{method:"mesh-translation-bounds",waypoints_mm:[[0,0,0],[100,0,0]],status:"separated",length_mm:100,minimum:{...after,delta_mm:[100,0,0],segment:0,fraction:1,travel_mm:100},first_hit:null,samples:3,unresolved:0,budget_exhausted:false,tolerance_mm:0.1,lower_mm:39.9,first_possible_mm:null}};
+    }
+    case "/api/v1/rule-check/rule-pack":return {project:"DEMO",active:true,checksum:"fixture-v1",revision:42,overrides:{}};
+    case "/api/v1/rule-check/rules":return [{id:"DEMO-10",title:"间隔示例",unit:"mm",threshold_mm:100,requirement:">= 100 mm"}];
+    case "/api/v1/rule-check/readiness-audit":return {status:"passed",engine_readiness:{spatial:"passed"}};
+    case "/api/v1/rule-check/quick-run":
+      return {rule_pack_revision:42,rule_pack_checksum:"fixture-v1",readiness_status:"passed",warnings:[],summary:{rule_results:[{rule_id:"DEMO-10",engine:"spatial",verdict:"violated",truncated:false,violation_total:1,effective_requirement:">= 100 mm",coverage:{checked:1,applicable:1,pending:0,unchecked:0,reasons:{}}}],total_findings:1,pending_count:0,details_complete:true,geometry_coverage_version:1}};
+    case "/api/v1/rule-check/runs":
+      return {offset:0,total:1,items:[{project:"DEMO",mdb:"/ALL",namespace:"plant",run_id:"demo-1",status:"completed",rule_pack_revision:42,summary:{total_findings:1,pending_count:0,verdict:"violated",details_complete:true}}]};
+    case "/api/v1/rule-check/runs/demo-1":return {project:"DEMO",mdb:"/ALL",namespace:"plant",run_id:"demo-1",status:"completed",rule_pack_revision:42,durable:true};
+    case "/api/v1/rule-check/runs/demo-1/findings":return {offset:0,total:1,run_id:"demo-1",items:[{run_id:"demo-1",seq:1,kind:"violation",measured_mm:40,source_refno:"7_1",target_refno:"7_2",rule_id:"DEMO-10",severity:"warning",witness:{intersects:false,source_point:[-220,0,0],target_point:[-180,0,0]},effective_requirement:">= 100 mm"}]};
+  }
+}

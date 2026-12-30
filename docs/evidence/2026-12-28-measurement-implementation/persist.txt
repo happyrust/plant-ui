@@ -1,0 +1,1 @@
+DEMO independent RocksDB: after stopping and restarting both processes, confirmed records 1; measurements 5; annotations 4; dimensions 6; document v7; favorites v3; original annotation, note and unknown measurement retained.

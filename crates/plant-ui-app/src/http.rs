@@ -13,6 +13,10 @@
 
 use std::time::Duration;
 
+fn sensitive(req: &ehttp::Request) -> bool {
+    req.headers.headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+}
+
 /// 超时时给人看的那半句。调用方会在前面垫上是哪台服务。
 fn timed_out(limit: Duration) -> String {
     format!("等了 {} 秒没有回完", limit.as_secs_f32())
@@ -104,6 +108,7 @@ fn call(request: &ehttp::Request) -> Result<ureq::http::Response<ureq::Body>, ur
         let ask = ask
             .config()
             .timeout_global(request.timeout)
+            .max_redirects(if sensitive(request) { 0 } else { 10 })
             // 非 2xx 也要拿到应答：错误包封在包体里。
             .http_status_as_error(false)
             .build();
@@ -127,6 +132,7 @@ fn call(request: &ehttp::Request) -> Result<ureq::http::Response<ureq::Body>, ur
         let mut ask = ask
             .config()
             .timeout_global(request.timeout)
+            .max_redirects(if sensitive(request) { 0 } else { 10 })
             .http_status_as_error(false)
             .build();
         for (key, value) in &request.headers {
@@ -211,6 +217,9 @@ mod web {
     ) -> Result<ehttp::Response, JsValue> {
         let init = RequestInit::new();
         init.set_method(request.method.as_str());
+        if super::sensitive(request) {
+            js_sys::Reflect::set(&init, &JsValue::from_str("redirect"), &JsValue::from_str("error"))?;
+        }
         init.set_mode(request.mode.into());
         init.set_credentials(request.credentials.into());
         init.set_signal(Some(signal));

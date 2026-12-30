@@ -175,7 +175,7 @@ impl Export {
         {
             let _ = ctx;
             Some(
-                match report_book(&report).and_then(|bytes| download(&name, &bytes)) {
+                match report_book(&report).and_then(|bytes| download(&name, &bytes,"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")) {
                     Ok(()) => format!("已请求下载 {total} 间房、{members} 个构件归属 · {name}"),
                     Err(e) => format!("导出失败，请重试 · {e}"),
                 },
@@ -200,7 +200,7 @@ impl Export {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn download(name: &str, data: &[u8]) -> Result<()> {
+pub(crate) fn download(name: &str, data: &[u8],mime:&str) -> Result<()> {
     use wasm_bindgen::JsCast;
     use web_sys::{Blob, BlobPropertyBag, HtmlAnchorElement, Url};
     let window = web_sys::window().ok_or_else(|| anyhow::anyhow!("浏览器窗口不可用"))?;
@@ -216,9 +216,9 @@ fn download(name: &str, data: &[u8]) -> Result<()> {
     let parts = js_sys::Array::new();
     parts.push(&js_sys::Uint8Array::from(data));
     let options = BlobPropertyBag::new();
-    options.set_type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    options.set_type(mime);
     let blob = Blob::new_with_u8_array_sequence_and_options(&parts, &options)
-        .map_err(|_| anyhow::anyhow!("无法创建工作簿"))?;
+        .map_err(|_| anyhow::anyhow!("无法创建下载文件"))?;
     let url =
         Url::create_object_url_with_blob(&blob).map_err(|_| anyhow::anyhow!("无法获取下载地址"))?;
     link.set_href(&url);

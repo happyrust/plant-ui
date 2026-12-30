@@ -1,0 +1,4 @@
+webgl2 linear,projected,angular,radial,chain accepted by Plant3D Web V2 adapter
+webgpu linear,projected,angular,radial,chain accepted by Plant3D Web V2 adapter
+v12: Both browser documents validated with original Web reviewSnapshotAdapter V2.
+DEMO after restart: 6 dimensions in v7 validated with Web reviewSnapshotAdapter V2.

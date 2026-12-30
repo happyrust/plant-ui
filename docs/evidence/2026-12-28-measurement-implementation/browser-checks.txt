@@ -1,0 +1,67 @@
+[v12-webgl2]
+    Finished `wasm-release` profile [optimized] target(s) in 1m 47s
+[v12-webgpu]
+    Finished `wasm-release` profile [optimized] target(s) in 1m 33s
+[web12-base]
+webgl2 Elevation Direct 0
+webgl2 Delta Direct 0
+webgl2 Angle Angle 55.00455
+webgl2 Shortest Shortest 500
+webgl2 Surface Mesh 202.49026489257812
+webgl2 Objects Sample 140
+webgl2 PipeWall Sample 140
+webgl2 Centers Center 500
+webgl2 Wall Surface 140
+webgl2 Rows Gap 140
+webgl2 Pipes Surface 140
+webgl2 Structure Surface 140
+webgl2 距离 500 mm
+webgpu Elevation Direct 0
+webgpu Delta Direct 0
+webgpu Angle Angle 55.00455
+webgpu Shortest Shortest 500
+webgpu Surface Mesh 202.49026489257812
+webgpu Objects Sample 140
+webgpu PipeWall Sample 140
+webgpu Centers Center 500
+webgpu Wall Surface 140
+webgpu Rows Gap 140
+webgpu Pipes Surface 140
+webgpu Structure Surface 140
+webgpu 距离 500 mm
+[web12-op]
+webgl2 pp-perp 400 [[-180,-240,0],[-500,0,0]]
+webgl2 pp-short 500 [[-500,0,0],[0,0,0]]
+webgl2 elbo-perp 500 [[0,0,0],[-500,0,0]]
+webgl2 elbo-short 500 [[-500,0,0],[0,0,0]]
+webgpu pp-perp 400 [[-180,-240,0],[-500,0,0]]
+webgpu pp-short 500 [[-500,0,0],[0,0,0]]
+webgpu elbo-perp 500 [[0,0,0],[-500,0,0]]
+webgpu elbo-short 500 [[-500,0,0],[0,0,0]]
+[web12-support]
+webgl2 s1 computed 7/2 787 Support
+webgl2 s2 computed 7/2 842 Review
+webgl2 panel computed 7/2 770 Support
+webgl2 offset computed 7/2 786 Support
+webgl2 clamp computed 7/2 786 Review
+webgl2 span computed 7/2 786 Support
+webgpu s1 computed 7/2 787 Support
+webgpu s2 computed 7/2 842 Review
+webgpu panel computed 7/2 770 Support
+webgpu offset computed 7/2 786 Support
+webgpu clamp computed 7/2 786 Review
+webgpu span computed 7/2 786 Support
+[web12-convert]
+webgl2 converted / undo / redo / svg / reload linear 1 747
+webgpu converted / undo / redo / svg / reload linear 1 747
+[web12-create]
+webgl2 linear linear true
+webgl2 projected linear,projected true
+webgl2 angular linear,projected,angular true
+webgl2 radial linear,projected,angular,radial true
+webgl2 chain linear,projected,angular,radial,chain true
+webgpu linear linear true
+webgpu projected linear,projected true
+webgpu angular linear,projected,angular true
+webgpu radial linear,projected,angular,radial true
+webgpu chain linear,projected,angular,radial,chain true

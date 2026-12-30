@@ -540,3 +540,252 @@ async fn measurement_support_deleted_panels_ams() {
         assert!(out.warnings.iter().any(|w| w.contains("未匹配")));
     }
 }
+
+// Current AMS read-only acceptance is independent of the archived four-tube layout.
+#[tokio::test]
+#[ignore = "requires current AMS with current room and pipe geometry"]
+async fn measurement_current_ams() {
+    let (base, identity) = ams().await;
+    let first = target("24381/145018", "BRAN");
+    let wall = compute(
+        &base,
+        &identity,
+        Query {
+            tool: Tool::Wall,
+            targets: vec![first.clone(), target("24381/35798", "PANE")],
+            ..Default::default()
+        },
+    )
+    .await;
+    let w = &wall.records[0];
+    assert!(
+        w.method == Method::Intersection && w.value == 0.
+            || w.method == Method::Surface
+                && (w.value - distance(w.points[0], w.points[1])).abs() < 0.01
+    );
+    println!(
+        "current AMS wall {:?} distance {} versions {:?}",
+        w.method, w.value, w.versions
+    );
+    let scene = scene_branches(
+        &base,
+        &identity,
+        &["24381/106191", "24381/106285", "24381/106326"],
+    )
+    .await;
+    let job = Query {
+        tool: Tool::Rows,
+        mode: Mode::Row,
+        targets: scene,
+        row_metric: 2,
+        use_scene: true,
+        ..Default::default()
+    };
+    let rows = compute(&base, &identity, job.clone()).await;
+    assert!(rows.records.len() >= 4 && rows.records.len() % 2 == 0);
+    for pair in rows.records.chunks_exact(2) {
+        assert_eq!(pair[0].method, Method::Gap);
+        assert_eq!(pair[1].method, Method::Center);
+        assert_eq!(pair[0].points, pair[1].points);
+        assert!((pair[1].value - distance(pair[1].points[0], pair[1].points[1])).abs() < 0.01);
+        assert!(pair[0].value < pair[1].value);
+        println!(
+            "current AMS pair {} centers={} gap={}",
+            pair[1].group, pair[1].value, pair[0].value
+        );
+    }
+    let mut reduced = job;
+    reduced
+        .targets
+        .retain(|r| r.id() != parse_id("24381/106191"));
+    assert!(
+        service::compute(
+            &base,
+            &identity,
+            reduced,
+            &AtomicBool::new(false),
+            |_, _| {}
+        )
+        .await
+        .unwrap()
+        .records
+        .is_empty()
+    );
+    let column = compute(
+        &base,
+        &identity,
+        Query {
+            tool: Tool::Pipes,
+            targets: vec![first.clone(), target("24381/144924", "BRAN")],
+            range: 5000.,
+            ignore_connected: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let value = &column.records[0];
+    assert_eq!(value.method, Method::Surface);
+    assert!((value.value - distance(value.points[0], value.points[1])).abs() < 0.01);
+    println!("current AMS surface {} {:?}", value.value, value.versions);
+    let insulation = compute(
+        &base,
+        &identity,
+        Query {
+            tool: Tool::Rows,
+            mode: Mode::Row,
+            targets: vec![first, target("24381/144924", "BRAN")],
+            insulation: 1,
+            adjacent: 2000.,
+            ..Default::default()
+        },
+    )
+    .await;
+    println!(
+        "current AMS insulation {:?} {:?}",
+        insulation
+            .records
+            .iter()
+            .map(|r| (r.method, r.value))
+            .collect::<Vec<_>>(),
+        insulation.warnings
+    );
+    assert!(
+        insulation
+            .records
+            .iter()
+            .any(|r| r.method == Method::Insulation && (r.value - 1269.40).abs() < 0.01)
+    );
+}
+
+#[tokio::test]
+#[ignore = "read-only current AMS: valve, corridor, equipment and rigid motion"]
+async fn measurement_clearance_scenarios_current_ams() {
+    use plant_ui::measurement::engineering::{Shape, Spec, Task};
+    let (base, identity) = ams().await;
+    let stop = AtomicBool::new(false);
+    let mut valve = Spec::new(Task::Valve);
+    valve.source = "24381/145035".into();
+    valve.read_design = true;
+    let proposal = engineering::run(&base, &identity, &valve, &stop).await;
+    println!(
+        "AMS P3 {:?}",
+        proposal
+            .as_ref()
+            .map(|v| v.proposal.as_ref().map(|q| (q.origin, q.axis)))
+    );
+    let mut support = Spec::new(Task::Support);
+    support.read_design = true;
+    support.source = "24381/145018".into();
+    let supports = engineering::run(&base, &identity, &support, &stop).await;
+    match supports {
+        Ok(r) => {
+            assert!(!r.lines.is_empty());
+            println!("AMS verified stations {}", r.lines.len());
+        }
+        Err(e) => {
+            assert!(e.contains("未找到可核实的支吊点"), "{e}");
+            println!("AMS missing CREF: no verified hanger; no fictitious span");
+        }
+    }
+    let mut path = Spec::new(Task::Path);
+    path.path = "7350,-1400,1500;7750,-1400,1500;7750,-1100,1500".into();
+    path.size = [900., 700., 2000.];
+    path.reach = 100.;
+    let corridor = engineering::run(&base, &identity, &path, &stop).await;
+    println!(
+        "AMS walk {:?}",
+        corridor.as_ref().map(|v| (
+            v.lines.len(),
+            &v.notes,
+            v.lines
+                .iter()
+                .filter(|r| r.name.contains("通道"))
+                .map(|r| (&r.name, r.value))
+                .collect::<Vec<_>>()
+        ))
+    );
+    let mut equipment = Spec::new(Task::Equipment);
+    equipment.origin = [7608.62, -1427.95, 2350.];
+    equipment.reach = 200.;
+    equipment.shape = Shape::Extract;
+    let extract = engineering::run(&base, &identity, &equipment, &stop).await;
+    println!(
+        "AMS extract {:?}",
+        extract.as_ref().map(|v| (v.lines.len(), &v.notes))
+    );
+    let mut move_job = Spec::new(Task::Motion);
+    move_job.source = "24381/145018".into();
+    move_job.target = "24381/67345".into();
+    move_job.path = "20,0,0".into();
+    move_job.delta = [40., 0., 0.];
+    move_job.origin = equipment.origin;
+    move_job.rotation = true;
+    move_job.angles = "0.1,0.2".into();
+    let moved = engineering::run(&base, &identity, &move_job, &stop).await;
+    println!("AMS rigid {:?}", moved.as_ref().map(|v| &v.notes));
+    let proposal = proposal.unwrap();
+    assert!(proposal.lines.is_empty());
+    assert!(
+        proposal
+            .notes
+            .iter()
+            .any(|s| s.contains("15 mm") && s.contains("候选"))
+    );
+    let v = *proposal.proposal.unwrap();
+    assert!(!v.read_design);
+    assert!(valid(v.origin));
+    let checked = engineering::run(&base, &identity, &v, &stop).await.unwrap();
+    assert!(!checked.poses.is_empty());
+    assert!(
+        checked
+            .poses
+            .iter()
+            .any(|p| distance(v.origin, p.center_mm) < 0.01)
+    );
+    let result = corridor.unwrap();
+    assert_eq!(result.poses.len(), 3);
+    assert_eq!(
+        result
+            .lines
+            .iter()
+            .filter(|r| r.name.contains("通道") && r.points.is_some())
+            .count(),
+        4
+    );
+    assert!(!extract.unwrap().lines.is_empty());
+    assert!(moved.unwrap().lines.len() >= 3);
+}
+
+#[tokio::test]
+#[ignore = "read-only AMS local workbench"]
+async fn measurement_workbench_current_ams() {
+    use plant_ui::measurement::engineering::{Search, Spec, Task};
+    let (base, id) = ams().await;
+    let stop = AtomicBool::new(false);
+    let mut s = Spec::new(Task::Workbench);
+    s.search = Search::Branches;
+    s.source = "24381/145018".into();
+    s.reach = 1000.;
+    s.limit = 200.;
+    let r = engineering::run(&base, &id, &s, &stop).await.unwrap();
+    let mut names = HashSet::new();
+    assert!(r.lines.iter().all(|v| names.insert(&v.name)));
+    assert!(r.lines.iter().any(|v| v.value.is_some()));
+    assert!(r.snapshot.is_none());
+    println!("AMS scan {} {:?}", r.lines.len(), r.notes);
+
+    s.search = Search::Rooms;
+    s.source = "24381/5112".into();
+    s.reach = 500.;
+    let rooms = engineering::run(&base, &id, &s, &stop).await.unwrap();
+    let source: Value = serde_json::from_str(&rooms.json).unwrap();
+    assert!(source["branches"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(
+        source["rooms"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|names| names[0] == "L509")
+    );
+    println!("AMS L509 {} {:?}", rooms.lines.len(), rooms.notes);
+}

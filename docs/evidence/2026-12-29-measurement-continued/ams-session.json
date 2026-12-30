@@ -1,0 +1,32 @@
+{
+  "databases": [
+    {
+      "dbnum": 1112,
+      "initialized": false,
+      "not_in_project": false,
+      "file_latest_sesno": 749,
+      "model_sesno": 0,
+      "applied_sesno": 0
+    },
+    {
+      "dbnum": 7997,
+      "initialized": true,
+      "not_in_project": false,
+      "file_latest_sesno": 531,
+      "model_sesno": 531,
+      "applied_sesno": 531
+    },
+    {
+      "dbnum": 7999,
+      "initialized": false,
+      "not_in_project": false,
+      "file_latest_sesno": 242,
+      "model_sesno": 0,
+      "applied_sesno": 0
+    }
+  ],
+  "build_id": "0.6.2+g23ce67f198b5.1798429085",
+  "namespace": "1516",
+  "project": "AvevaMarineSample",
+  "mdb": "/ALL"
+}

@@ -1,9 +1,13 @@
 //! The measuring panel is part of the viewport. Geometry is read-only here.
 //! Every operation, including a retained label's context action, goes through Cmd.
+mod drawing;
+mod engineering;
 mod overlay;
+mod review;
 mod special;
 pub(in crate::workbench) mod support;
 use super::picking::project_point;
+use crate::style::{room_controls as controls, tokens::radius};
 use crate::{
     Cmd, ModelAction, RefU64,
     measurement::*,
@@ -19,6 +23,228 @@ use egui::{Align, Layout, Pos2, Rect, RichText, Stroke, Ui, pos2, vec2};
 use egui_phosphor::regular as ph;
 pub(super) use overlay::overlay;
 use std::sync::Arc;
+
+fn primary(ui: &mut Ui, t: &Tokens, d: Density, label: &str, enabled: bool) -> egui::Response {
+    controls::button(ui, t, d, label, "", true, enabled)
+}
+
+fn title_bar(
+    ui: &mut Ui,
+    vm: &WorkbenchVm,
+    current: Panel,
+    t: &Tokens,
+    d: Density,
+    cmds: &mut Vec<Cmd>,
+) {
+    let s = &vm.measurement;
+    let (icon, title) = match current {
+        Panel::History => (
+            ph::LIST_DASHES,
+            format!("测量记录 · {}", s.saved.records.len()),
+        ),
+        Panel::Engineering => (ph::BOUNDING_BOX, "工程净空".to_owned()),
+        Panel::Dimensions => (ph::RULER, "尺寸标注".to_owned()),
+        Panel::Review => (ph::LIST_DASHES, "交换与校审".to_owned()),
+        Panel::Settings => (ph::CROSSHAIR_SIMPLE, "捕捉设置".to_owned()),
+        Panel::Aids => (ph::CROSSHAIR_SIMPLE, "辅助线面".to_owned()),
+        Panel::Tools => (ph::RULER, "测量工具".to_owned()),
+        _ => s
+            .tool
+            .map(|tool| {
+                let (glyph, label) = super::ribbon::Tool::Measure(tool).label(vm);
+                (glyph, label.to_owned())
+            })
+            .unwrap_or((ph::RULER, "测量工具".to_owned())),
+    };
+    let width = ui.available_width();
+    let h = d.px(36.);
+    let (r, _) = ui.allocate_exact_size(vec2(width, h), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        r,
+        egui::CornerRadius {
+            nw: radius::LG,
+            ne: radius::LG,
+            sw: 0,
+            se: 0,
+        },
+        t.bg_header,
+    );
+    painter.hline(r.x_range(), r.bottom(), Stroke::new(1., t.border));
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(r.shrink2(vec2(d.px(7.), 0.)))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    bar.spacing_mut().item_spacing.x = d.px(3.);
+    for (glyph, help, action) in [
+        (ph::X, "退出测量", Action::Exit),
+        (ph::MINUS, "收起面板", Action::Panel(None)),
+    ] {
+        let response = bar
+            .add_sized(
+                vec2(d.px(26.), d.px(26.)),
+                egui::Button::new(
+                    RichText::new(glyph)
+                        .font(Font::icon(d, 15.))
+                        .color(t.text_secondary),
+                )
+                .frame(false),
+            )
+            .on_hover_text(help);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, help));
+        if response.clicked() {
+            send(cmds, action)
+        }
+    }
+    bar.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add_space(d.px(4.));
+        ui.label(RichText::new(icon).font(Font::icon(d, 18.)).color(t.accent));
+        ui.add_space(d.px(3.));
+        ui.add(
+            egui::Label::new(
+                RichText::new(&title)
+                    .font(Font::title(d))
+                    .color(t.text_primary),
+            )
+            .truncate(),
+        )
+        .on_hover_text(title);
+    });
+}
+
+fn tabs(ui: &mut Ui, s: &Session, current: Panel, t: &Tokens, d: Density, cmds: &mut Vec<Cmd>) {
+    let main = if s.tool.is_some_and(Tool::panel) {
+        Panel::Special
+    } else {
+        Panel::Result
+    };
+    let design = s.interactive() && s.tool.is_some_and(Tool::design);
+    let entries = [
+        (Panel::Tools, "工具", true),
+        (
+            main,
+            "测量",
+            s.interactive() && s.dimensions.edit.is_none() && !s.engineering.picking,
+        ),
+        (Panel::Settings, "捕捉", design),
+        (Panel::Aids, "辅助", design),
+        (Panel::History, "记录", true),
+        (Panel::Dimensions, "尺寸", true),
+        (Panel::Review, "校审", true),
+    ];
+    let count = entries.iter().filter(|(_, _, on)| *on).count();
+    let full = ui.available_width();
+    let cols = ((full / d.px(40.)).floor() as usize).clamp(1, count);
+    let w = full / cols as f32;
+    let h = d.px(32.);
+    let (strip, _) = ui.allocate_exact_size(
+        vec2(full, h * count.div_ceil(cols) as f32),
+        egui::Sense::hover(),
+    );
+    ui.painter()
+        .hline(strip.x_range(), strip.bottom(), Stroke::new(1., t.border));
+    for (i, (key, label, _)) in entries.into_iter().filter(|(_, _, on)| *on).enumerate() {
+        let rect = Rect::from_min_size(
+            strip.min + vec2((i % cols) as f32 * w, (i / cols) as f32 * h),
+            vec2(w, h),
+        );
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with(("measure-tab", key as usize)),
+            egui::Sense::click(),
+        );
+        let active = key == current;
+        response
+            .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+        if response.hovered() || response.has_focus() {
+            ui.painter()
+                .rect_filled(rect.shrink(2.), radius::SM, t.bg_hover);
+        }
+        if active || response.has_focus() {
+            ui.painter().hline(
+                (rect.left() + d.px(5.))..=(rect.right() - d.px(5.)),
+                rect.bottom() - 1.,
+                Stroke::new(2., t.accent),
+            );
+        }
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            if active {
+                Font::strong(d)
+            } else {
+                Font::label(d)
+            },
+            if active {
+                t.accent_strong
+            } else {
+                t.text_secondary
+            },
+        );
+        if response.clicked() && !active {
+            send(cmds, Action::Panel(Some(key)))
+        }
+    }
+}
+
+fn reading(ui: &mut Ui, row: &Record, prefs: &Settings, s: &Session, t: &Tokens, d: Density) {
+    let caution = row.method.approximate() || row.status != Status::Current;
+    let (ink, bg) = if caution {
+        (t.warn, t.warn_bg)
+    } else {
+        (t.accent_strong, t.accent_bg)
+    };
+    egui::Frame::NONE
+        .fill(bg)
+        .corner_radius(radius::MD)
+        .inner_margin(egui::Margin::symmetric(d.px(11.) as i8, d.px(8.) as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(1.));
+            ui.horizontal_wrapped(|ui| {
+                let mut font = Font::page(d);
+                font.size = d.px(21.);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(row.label(prefs, &s.frame))
+                            .font(font)
+                            .color(ink),
+                    )
+                    .wrap(),
+                );
+                let frame = if row.method == Method::Perpendicular {
+                    "世界坐标系"
+                } else {
+                    &s.frame.name
+                };
+                ui.label(
+                    RichText::new(format!("{} · {frame}", row.method.label()))
+                        .font(Font::body(d))
+                        .color(ink),
+                );
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(row.components(prefs, &s.frame))
+                        .font(Font::body(d))
+                        .color(t.text_primary),
+                )
+                .wrap(),
+            );
+            if !row.detail.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&row.detail)
+                            .font(Font::body(d))
+                            .color(t.text_secondary),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+}
+
 fn send(cmds: &mut Vec<Cmd>, action: Action) {
     cmds.push(Cmd::Measure(action))
 }
@@ -35,9 +261,36 @@ fn projected(vm: &WorkbenchVm, ray: &Ray, layer: usize, rect: Rect) -> Vec<snap:
         return vec![];
     };
     let s = &vm.measurement;
-    ray.candidates(&s.snaps(), &s.design, &s.aids, layer, |p| {
-        screen(vm, rect, uv, p).map(|q| at.distance(q))
-    })
+    let snaps = s.snaps();
+    let pixels = |p| screen(vm, rect, uv, p).map(|q| at.distance(q));
+    let mut candidates = ray.candidates(&snaps, &s.design, &s.aids, layer, pixels);
+    if layer == 0
+        && s.design_needed()
+        && let Some(near) = s.nearby.as_ref().filter(|h| {
+            h.revision == ray.revision
+                && h.hits.first().is_some_and(|a| {
+                    !vm.room_range.scene.hit_hidden(a.id, a.segment.as_ref())
+                        && ray.hits.first().is_none_or(|b| b.instance != a.instance)
+                })
+        })
+    {
+        candidates.extend(
+            near.candidates(&snaps, &s.design, &[], 0, pixels)
+                .into_iter()
+                .filter(|c| {
+                    let a = &c.anchor;
+                    matches!(
+                        a.source,
+                        Source::Connection | Source::Key | Source::Design | Source::Origin
+                    ) && pixels(a.p).is_some_and(|n| n <= snaps.radius[a.source as usize])
+                        && !a.hidden(&vm.room_range.scene)
+                        && (glam::DVec3::from(a.p) - glam::DVec3::from(near.origin)).length()
+                            <= distance(near.hits[0].p, near.origin) + 0.01
+                }),
+        );
+        snap::rank(&mut candidates);
+    }
+    candidates
 }
 pub(super) fn pick(
     vm: &WorkbenchVm,
@@ -47,6 +300,12 @@ pub(super) fn pick(
     rect: Rect,
     cmds: &mut Vec<Cmd>,
 ) {
+    if matches!(
+        vm.measurement.dimensions.edit,
+        Some(dimensions::Edit::Place { .. })
+    ) {
+        return;
+    }
     let items = projected(vm, &ray, layer, rect);
     send(
         cmds,
@@ -60,6 +319,7 @@ pub(super) fn pick(
 }
 #[derive(Clone, Default)]
 struct Form {
+    review: review::Fields,
     reference: String,
     name: String,
     points: [P; 3],
@@ -67,7 +327,6 @@ struct Form {
     size: f64,
     message: String,
     filter: String,
-    confirm: Option<bool>,
     special: special::Form,
 }
 fn button(ui: &mut Ui, caption: &str, cmds: &mut Vec<Cmd>, action: Action) {
@@ -110,45 +369,87 @@ pub(super) fn menu(ui: &mut Ui, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
         }
     }
     ui.separator();
+    ui.menu_button("工程净空", |ui| {
+        for task in crate::measurement::engineering::Task::ALL {
+            if ui.button(task.title()).clicked() {
+                send(
+                    cmds,
+                    Action::Engineering(crate::measurement::engineering::Command::Open(task)),
+                );
+                ui.close()
+            }
+        }
+    });
+    if ui.button("尺寸标注").clicked() {
+        send(cmds, Action::Dimension(dimensions::Command::Open));
+        ui.close();
+    }
     if ui.button("支吊架计算").clicked() {
         send(cmds, Action::OpenSupport);
         ui.close();
+    }
+    for (name, which) in [("清空测量", false), ("清空净距", true)] {
+        if ui.button(name).clicked() {
+            send(cmds, Action::AskClear(which));
+            ui.close()
+        }
     }
     if ui.button("测量记录").clicked() {
         send(cmds, Action::Panel(Some(Panel::History)));
         ui.close();
     }
 }
-fn tools(ui: &mut Ui, vm: &WorkbenchVm, cmds: &mut Vec<Cmd>) {
+fn tools(ui: &mut Ui, vm: &WorkbenchVm, t: &Tokens, d: Density, cmds: &mut Vec<Cmd>) {
     for (title, group) in [
         ("基础测量", &Tool::ALL[0..4]),
         ("最近距离", &Tool::ALL[4..7]),
         ("管道测量", &Tool::ALL[7..10]),
         ("专项工具", &Tool::ALL[10..]),
     ] {
-        ui.strong(title);
+        controls::section(ui, t, d, title);
         ui.horizontal_wrapped(|ui| {
             for &tool in group {
-                let r = super::ribbon::Tool::Measure(tool).command(vm);
-                let b = ui.add_enabled(
-                    r.is_ok(),
-                    egui::Button::new(tool.label())
-                        .selected(vm.measurement.tool == Some(tool) && !vm.measurement.quick),
+                let item = super::ribbon::Tool::Measure(tool);
+                let action = item.command(vm);
+                let (icon, label) = item.label(vm);
+                let selected = vm.measurement.tool == Some(tool) && !vm.measurement.quick;
+                let response = ui.add_enabled(
+                    action.is_ok(),
+                    egui::Button::new(RichText::new(format!("{icon}  {label}")).color(
+                        if selected {
+                            t.accent_strong
+                        } else {
+                            t.text_primary
+                        },
+                    ))
+                    .min_size(vec2(0., d.px(28.)))
+                    .selected(selected),
                 );
-                match r {
+                match action {
                     Ok(cmd) => {
-                        if b.on_hover_text(tool.hint()).clicked() {
+                        if response.on_hover_text(tool.hint()).clicked() {
                             cmds.push(cmd)
                         }
                     }
                     Err(e) => {
-                        b.on_disabled_hover_text(e);
+                        response.on_disabled_hover_text(e);
                     }
                 }
             }
         });
-        ui.add_space(5.);
     }
+    controls::section(ui, t, d, "工程净空");
+    ui.horizontal_wrapped(|ui| {
+        for task in crate::measurement::engineering::Task::ALL {
+            if ui.button(task.title()).clicked() {
+                send(
+                    cmds,
+                    Action::Engineering(crate::measurement::engineering::Command::Open(task)),
+                )
+            }
+        }
+        button(ui, "支吊架计算", cmds, Action::OpenSupport);
+    });
     if vm.access_point.read_face == ReadFaceKind::Store {
         ui.weak("库供数可使用表面、网格和辅助几何。设计数据与管道专项需切换到模型服务。");
     }
@@ -181,37 +482,55 @@ fn row_actions(ui: &mut Ui, row: &Record, s: &Session, cmds: &mut Vec<Cmd>) {
             copy(ui, row.report(&s.saved.settings, &s.frame))
         }
         if row.id != 0 {
+            let visibility = if row.hidden { "显示" } else { "隐藏" };
+            let allowed = dimensions::Body::convert(row, &s.frame);
+            let response = ui.add_enabled(allowed.is_ok(), egui::Button::new("转尺寸"));
+            if response.clicked() {
+                send(
+                    cmds,
+                    Action::Dimension(dimensions::Command::Convert(row.id)),
+                )
+            }
+            if let Err(reason) = allowed {
+                response.on_disabled_hover_text(reason);
+            }
             button(
                 ui,
-                if row.hidden { "显示" } else { "隐藏" },
+                visibility,
                 cmds,
                 Action::Record(row.id, Change::Visible),
             );
-            if ui
-                .add_enabled(
-                    row.status != Status::Missing && !s.busy,
-                    egui::Button::new("重测"),
-                )
-                .on_disabled_hover_text("请先加载被测构件，或等待当前计算完成")
-                .clicked()
-            {
-                send(cmds, Action::Record(row.id, Change::Remeasure))
-            }
-            button(ui, "删除", cmds, Action::Record(row.id, Change::Delete));
+            ui.menu_button("更多", |ui| {
+                if ui
+                    .add_enabled(
+                        row.status != Status::Missing && !s.busy,
+                        egui::Button::new("重测"),
+                    )
+                    .on_disabled_hover_text("请先加载被测构件，或等待当前计算完成")
+                    .clicked()
+                {
+                    send(cmds, Action::Record(row.id, Change::Remeasure));
+                    ui.close()
+                }
+                if ui.button("删除此条").clicked() {
+                    send(cmds, Action::Record(row.id, Change::Delete));
+                    ui.close()
+                }
+            });
         }
     });
 }
-fn history(ui: &mut Ui, s: &Session, form: &mut Form, cmds: &mut Vec<Cmd>) {
+fn history(ui: &mut Ui, s: &Session, form: &mut Form, t: &Tokens, d: Density, cmds: &mut Vec<Cmd>) {
     ui.horizontal_wrapped(|ui| {
         button(ui, "全部显示", cmds, Action::ShowAll(true));
         button(ui, "全部隐藏", cmds, Action::ShowAll(false));
         for (name, which) in [("清空测量", false), ("清空净距", true)] {
             if ui.button(name).clicked() {
-                form.confirm = Some(which)
+                send(cmds, Action::AskClear(which))
             }
         }
     });
-    if let Some(which) = form.confirm {
+    if let Some(which) = s.confirm_clear {
         let n = s
             .saved
             .records
@@ -225,10 +544,9 @@ fn history(ui: &mut Ui, s: &Session, form: &mut Form, cmds: &mut Vec<Cmd>) {
             ));
             if ui.button("确认删除").clicked() {
                 send(cmds, Action::Clear(which));
-                form.confirm = None
             }
             if ui.button("取消").clicked() {
-                form.confirm = None
+                send(cmds, Action::Panel(Some(Panel::History)))
             }
         });
     }
@@ -237,34 +555,56 @@ fn history(ui: &mut Ui, s: &Session, form: &mut Form, cmds: &mut Vec<Cmd>) {
             .hint_text("按构件编号、类型或读数筛选")
             .desired_width(f32::INFINITY),
     );
-    if s.saved.records.is_empty() {
-        ui.weak("暂无保留记录");
-    }
+    let needle = form.filter.trim().to_lowercase();
+    let mut found = false;
     for r in s.saved.records.iter().rev() {
         let text = r.report(&s.saved.settings, &s.frame);
-        if !text
-            .to_lowercase()
-            .contains(&form.filter.trim().to_lowercase())
-        {
+        if !needle.is_empty() && !text.to_lowercase().contains(&needle) {
             continue;
         }
+        found = true;
         ui.push_id(r.id, |ui| {
-            ui.separator();
+            controls::rule(ui, t);
             let active = s.selected == Some(r.id);
             let label = format!(
-                "{}  {}  {}",
+                "{}    {}{}",
                 r.tool.label(),
                 r.label(&s.saved.settings, &s.frame),
-                if r.hidden { "已隐藏" } else { "" }
+                if r.hidden { "  ·  已隐藏" } else { "" }
             );
-            if ui
-                .selectable_label(active, label)
-                .on_hover_text(text)
-                .clicked()
-            {
+            let tone = if r.status != Status::Current || r.method.approximate() {
+                t.warn
+            } else {
+                t.accent_strong
+            };
+            let response = ui
+                .add(
+                    egui::Button::new(RichText::new(&label).font(Font::strong(d)).color(tone))
+                        .frame(false)
+                        .selected(active)
+                        .wrap(),
+                )
+                .on_hover_text(text);
+            if response.clicked() {
                 send(cmds, Action::Record(r.id, Change::Activate));
             }
-            ui.weak(format!("{}  {}", r.method.label(), r.status.text()));
+            ui.horizontal_wrapped(|ui| {
+                controls::badge(ui, t, d, r.method.label(), r.method.approximate());
+                if r.status != Status::Current {
+                    ui.label(
+                        RichText::new(r.status.text())
+                            .font(Font::body(d))
+                            .color(t.warn),
+                    );
+                }
+                if !active {
+                    ui.label(
+                        RichText::new(format!("#{}", r.id))
+                            .font(Font::meta(d))
+                            .color(t.text_muted),
+                    );
+                }
+            });
             if active {
                 for a in &r.inputs {
                     ui.label(a.caption());
@@ -276,6 +616,19 @@ fn history(ui: &mut Ui, s: &Session, form: &mut Form, cmds: &mut Vec<Cmd>) {
             }
             row_actions(ui, r, s, cmds);
         });
+    }
+    if !found {
+        controls::message(
+            ui,
+            t,
+            d,
+            if s.saved.records.is_empty() {
+                "尚无记录。测量后自动保留，专项结果需点击「保留可见结果」。"
+            } else {
+                "没有匹配的记录，请更换关键词。"
+            },
+            false,
+        );
     }
 }
 fn settings(ui: &mut Ui, vm: &WorkbenchVm, form: &mut Form, cmds: &mut Vec<Cmd>) {
@@ -396,6 +749,17 @@ fn units(ui: &mut Ui, prefs: &mut Settings) {
         );
     });
     ui.horizontal_wrapped(|ui| {
+        ui.label("距离单位");
+        for (u, label) in [
+            (None, "跟随全局"),
+            (Some(LengthUnit::Mm), "mm"),
+            (Some(LengthUnit::Cm), "cm"),
+            (Some(LengthUnit::M), "m"),
+        ] {
+            ui.selectable_value(&mut prefs.distance_unit, u, label);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
         ui.label("角度");
         for (u, label) in [
             (AngleUnit::Degrees, "度"),
@@ -416,6 +780,12 @@ fn units(ui: &mut Ui, prefs: &mut Settings) {
         ui.checkbox(&mut prefs.shortest_axes, "最短距分轴");
         ui.checkbox(&mut prefs.markers, "端点");
         ui.checkbox(&mut prefs.guides, "高差引线");
+        ui.checkbox(&mut prefs.keep_lines, "保留旧距离图形");
+        ui.checkbox(&mut prefs.angle_label, "角度标签");
+        ui.checkbox(&mut prefs.angle_markers, "角度端点");
+        ui.checkbox(&mut prefs.elevation_leader, "标高引线");
+        ui.checkbox(&mut prefs.delta_ends, "起终点标高");
+        ui.checkbox(&mut prefs.delta_label, "高差标签");
     });
 }
 fn frame(ui: &mut Ui, vm: &WorkbenchVm, form: &mut Form, cmds: &mut Vec<Cmd>) {
@@ -519,6 +889,12 @@ fn aids(ui: &mut Ui, s: &Session, form: &mut Form, cmds: &mut Vec<Cmd>) {
     for (i, f) in s.aids.iter().enumerate() {
         ui.horizontal_wrapped(|ui| {
             ui.label(&f.label);
+            button(
+                ui,
+                if f.hidden { "显示" } else { "隐藏" },
+                cmds,
+                Action::ToggleAid(i),
+            );
             button(ui, "删除", cmds, Action::RemoveAid(i));
         });
     }
@@ -586,11 +962,12 @@ fn result(
     };
     for (i, a) in input.iter().enumerate() {
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "{}  {}",
-                ["A", "B", "C"].get(i).unwrap_or(&"·"),
-                a.caption()
-            ));
+            controls::badge(ui, t, d, ["A", "B", "C"].get(i).unwrap_or(&"·"), false);
+            ui.label(
+                RichText::new(a.caption())
+                    .font(Font::label(d))
+                    .color(t.text_primary),
+            );
             if let Some(ray) = s
                 .layers
                 .get(i)
@@ -616,31 +993,17 @@ fn result(
         });
     }
     if tool == Tool::Wall && s.inputs.len() == 2 {
-        button(ui, "确认计算  Enter", cmds, Action::Confirm)
+        if primary(ui, t, d, "确认计算  Enter", !s.busy).clicked() {
+            send(cmds, Action::Confirm)
+        }
     }
     if let Some(row) = &s.latest {
-        ui.separator();
-        ui.label(
-            RichText::new(row.label(&prefs, &s.frame))
-                .font(Font::strong(d))
-                .color(t.accent),
-        );
-        ui.weak(format!(
-            "{} · {}",
-            row.method.label(),
-            if row.method == Method::Perpendicular {
-                "世界坐标系"
-            } else {
-                &s.frame.name
-            }
-        ));
-        ui.label(row.components(&prefs, &s.frame));
-        if !row.detail.is_empty() {
-            ui.weak(&row.detail);
-        }
+        reading(ui, row, &prefs, s, t, d);
         row_actions(ui, row, s, cmds);
         if row.id == 0 {
-            button(ui, "保留本次标注", cmds, Action::Retain)
+            if primary(ui, t, d, "保留本次标注", true).clicked() {
+                send(cmds, Action::Retain)
+            }
         }
         if let Some(text) = &s.previous
             && ui.button("复制上一组").clicked()
@@ -659,7 +1022,9 @@ fn result(
             && s.inputs.is_empty()
             && s.latest.is_some()
         {
-            button(ui, "从终点继续  空格", cmds, Action::Repeat)
+            if primary(ui, t, d, "从终点继续  空格", true).clicked() {
+                send(cmds, Action::Repeat)
+            }
         }
     });
     if tool.design() {
@@ -682,6 +1047,10 @@ pub(super) fn panel(
     avoid: &[Rect],
 ) -> Rect {
     let s = &vm.measurement;
+    if s.dimensions.dirty && s.dimensions.since.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(420))
+    }
     if s.design_needed()
         && s.hover
             .as_ref()
@@ -703,21 +1072,28 @@ pub(super) fn panel(
     let Some(current) = s.panel else {
         return Rect::NOTHING;
     };
-    let key = ui
-        .scope_id()
-        .with(("survey-panel", &vm.project, vm.refresh_generation));
+    let key = ui.scope_id().with((
+        "survey-panel",
+        &vm.project,
+        &vm.measurement.dimensions.local.document.document_id,
+        vm.refresh_generation,
+    ));
     let mut form = ui
         .data_mut(|data| data.remove_temp::<Form>(key))
         .unwrap_or_else(|| Form {
             size: 1000.,
             ..Default::default()
         });
-    let width = d.px(346.).min((rect.width() - d.px(20.)).max(d.px(160.)));
-    let max_height = (rect.height() - d.px(118.)).max(d.px(86.));
-    if current != Panel::History {
-        form.confirm = None
-    }
-    let mut pos = pos2(rect.right() - width - d.px(14.), rect.top() + d.px(46.));
+    let width = d.px(356.).min((rect.width() - d.px(24.)).max(1.));
+    let top = if rect.height() < d.px(300.) {
+        d.px(4.)
+    } else {
+        d.px(46.)
+    };
+    let max_height = (rect.height() - top - d.px(72.))
+        .max(d.px(65.))
+        .min((rect.height() - top - 2.).max(1.));
+    let mut pos = pos2(rect.right() - width - d.px(14.), rect.top() + top);
     if let Some(strip) = super::picking::navigation::clear_strip(
         rect,
         Rect::from_min_size(pos, vec2(width, max_height)),
@@ -728,154 +1104,170 @@ pub(super) fn panel(
     ) {
         pos.x = (strip.right() - width - d.px(8.)).max(strip.left());
     }
+    let t = &t.workbench();
     let layer = egui::Window::new("测量")
         .id(ui.scope_id().with((
             "survey-window",
+            d.base() as i32,
             rect.width().round() as i32,
             rect.height().round() as i32,
         )))
         .default_pos(pos)
-        .default_width(width)
-        .default_height(max_height)
+        .default_size(vec2(width + 2., max_height + 2.))
+        .min_size(vec2(0., 0.))
         .constrain_to(rect)
         .resizable(false)
         .title_bar(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(t.bg_panel)
+                .stroke(Stroke::new(1., t.border_strong))
+                .corner_radius(radius::LG)
+                .shadow(t.room_shadow()),
+        )
         .show(ui.ctx(), |ui| {
-            ui.set_width(width.min((rect.width() - d.px(26.)).max(d.px(125.))));
-            ui.spacing_mut().item_spacing = vec2(d.px(5.), d.px(5.));
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if current == Panel::History {
-                        format!("测量记录 · {}", s.saved.records.len())
-                    } else {
-                        s.tool
-                            .map(|v| v.label().to_owned())
-                            .unwrap_or_else(|| "测量工具".into())
-                    })
-                    .font(Font::strong(d)),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(ph::X).on_hover_text("退出测量").clicked() {
-                        send(cmds, Action::Exit)
-                    }
-                    if ui.button(ph::MINUS).on_hover_text("收起面板").clicked() {
-                        send(cmds, Action::Panel(None))
-                    }
-                });
-            });
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = vec2(0., 0.);
+            let start = ui.cursor().top();
+            title_bar(ui, vm, current, t, d, cmds);
+            let fixed = max_height >= d.px(135.) && width >= d.px(280.);
+            if fixed {
+                tabs(ui, s, current, t, d, cmds);
+            }
+            let remaining = (max_height - (ui.cursor().top() - start)).max(1.);
             egui::ScrollArea::vertical()
-                .id_salt(("measure-body", current as usize, s.tool))
-                .max_height(max_height - d.px(32.))
+                .id_salt((
+                    "measure-body",
+                    current as usize,
+                    s.tool,
+                    s.engineering.spec.task as usize,
+                ))
+                .max_height(remaining)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let main = if s.tool.is_some_and(Tool::panel) {
-                            Panel::Special
-                        } else {
-                            Panel::Result
-                        };
-                        for (panel, name) in [
-                            (Panel::Tools, "工具"),
-                            (main, "测量"),
-                            (Panel::Settings, "捕捉"),
-                            (Panel::Aids, "辅助"),
-                            (Panel::History, "记录"),
-                        ] {
-                            if panel != Panel::Tools
-                                && panel != Panel::History
-                                && (!s.interactive()
-                                    || s.tool.is_some_and(|v| !v.design()) && panel != main)
-                            {
-                                continue;
-                            }
-                            if ui.selectable_label(current == panel, name).clicked() {
-                                send(cmds, Action::Panel(Some(panel)))
-                            }
-                        }
-                    });
-                    if let Some(tool) = s.tool.filter(|_| s.interactive()) {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(s.prompt())
-                                .color(t.accent)
-                                .font(Font::meta_strong(d)),
-                        );
-                        if tool.design() {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        vm.access_point.read_face != ReadFaceKind::Store,
-                                        egui::Button::new("设计捕捉").selected(!s.free),
+                    if !fixed {
+                        tabs(ui, s, current, t, d, cmds);
+                    }
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(d.px(10.) as i8, d.px(9.) as i8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width().max(1.));
+                            ui.spacing_mut().item_spacing = vec2(d.px(5.), d.px(5.));
+                            ui.spacing_mut().button_padding = vec2(d.px(7.), d.px(4.));
+                            if let Some(tool) = s.tool.filter(|_| {
+                                s.interactive()
+                                    && matches!(
+                                        current,
+                                        Panel::Result
+                                            | Panel::Special
+                                            | Panel::Aids
+                                            | Panel::Settings
+                                            | Panel::Dimensions
                                     )
-                                    .on_disabled_hover_text("设计捕捉需要模型服务")
-                                    .clicked()
+                            }) {
+                                ui.label(
+                                    RichText::new(
+                                        if s.latest.is_some()
+                                            && s.inputs.is_empty()
+                                            && current == Panel::Result
+                                        {
+                                            "测量完成，可继续拾点".to_owned()
+                                        } else {
+                                            s.prompt()
+                                        },
+                                    )
+                                    .color(t.accent_strong)
+                                    .font(Font::strong(d)),
+                                );
+                                if tool.design() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                vm.access_point.read_face != ReadFaceKind::Store,
+                                                egui::Button::new("设计捕捉").selected(!s.free),
+                                            )
+                                            .on_disabled_hover_text("设计捕捉需要模型服务")
+                                            .clicked()
+                                        {
+                                            send(cmds, Action::Free(false))
+                                        }
+                                        if ui.selectable_label(s.free, "自由表面").clicked() {
+                                            send(cmds, Action::Free(true))
+                                        }
+                                        if !s.free {
+                                            ui.weak(format!(
+                                                "{} · {}",
+                                                s.snaps().filter.label(),
+                                                s.snaps().method().label()
+                                            ));
+                                        }
+                                    });
+                                }
+                            }
+                            if !s.choices.is_empty() && current != Panel::Result {
+                                for (i, c) in s.choices.iter().enumerate() {
+                                    button(
+                                        ui,
+                                        &c.anchor.caption(),
+                                        cmds,
+                                        Action::SelectCandidate(i),
+                                    )
+                                }
+                                button(ui, "取消", cmds, Action::Cancel);
+                            }
+                            if s.pending_hit.is_some() {
+                                ui.label("正在加载设计点…");
+                                button(ui, "取消拾取", cmds, Action::Cancel);
+                            }
+                            if !s.info.is_empty() {
+                                ui.weak(&s.info);
+                            }
+                            if s.design_needed()
+                                && let Some(hit) = s.hover.as_ref().and_then(|ray| ray.hits.first())
+                            {
+                                if s.loading.contains(&hit.id) && s.pending_hit.is_none() {
+                                    ui.weak("正在读取连接点和构件原点…");
+                                }
+                                if let Some(data) = s.design.get(&hit.id)
+                                    && !data.note.is_empty()
+                                    && s.error.is_empty()
                                 {
-                                    send(cmds, Action::Free(false))
+                                    ui.colored_label(t.warn, &data.note);
                                 }
-                                if ui.selectable_label(s.free, "自由表面").clicked() {
-                                    send(cmds, Action::Free(true))
+                            }
+                            if !s.error.is_empty() {
+                                controls::message(ui, t, d, &s.error, true);
+                                button(ui, "重试", cmds, Action::Retry)
+                            }
+                            if !s.warning.is_empty() {
+                                ui.collapsing("数据与覆盖提示", |ui| {
+                                    ui.colored_label(t.warn, &s.warning);
+                                });
+                            }
+                            if !s.storage_error.is_empty() {
+                                controls::message(ui, t, d, &s.storage_error, true);
+                                button(ui, "重试保存", cmds, Action::Save)
+                            }
+                            if s.busy {
+                                ui.spinner();
+                                button(ui, "停止计算", cmds, Action::Stop);
+                            }
+                            match current {
+                                Panel::Engineering => engineering::panel(ui, vm, t, d, cmds),
+                                Panel::Dimensions => drawing::panel(ui, vm, t, d, cmds),
+                                Panel::Review => {
+                                    review::panel(ui, vm, &mut form.review, t, d, cmds)
                                 }
-                                if !s.free {
-                                    ui.weak(format!(
-                                        "{} · {}",
-                                        s.snaps().filter.label(),
-                                        s.snaps().method().label()
-                                    ));
+                                Panel::Tools => tools(ui, vm, t, d, cmds),
+                                Panel::Result => result(ui, vm, &mut form, rect, t, d, cmds),
+                                Panel::Settings => settings(ui, vm, &mut form, cmds),
+                                Panel::Aids => aids(ui, s, &mut form, cmds),
+                                Panel::History => history(ui, s, &mut form, t, d, cmds),
+                                Panel::Special => {
+                                    special::show(ui, vm, &mut form.special, t, d, cmds)
                                 }
-                            });
-                        }
-                    }
-                    if !s.choices.is_empty() && current != Panel::Result {
-                        for (i, c) in s.choices.iter().enumerate() {
-                            button(ui, &c.anchor.caption(), cmds, Action::SelectCandidate(i))
-                        }
-                        button(ui, "取消", cmds, Action::Cancel);
-                    }
-                    if s.pending_hit.is_some() {
-                        ui.label("正在加载设计点…");
-                        button(ui, "取消拾取", cmds, Action::Cancel);
-                    }
-                    if !s.info.is_empty() {
-                        ui.weak(&s.info);
-                    }
-                    if s.design_needed()
-                        && let Some(hit) = s.hover.as_ref().and_then(|ray| ray.hits.first())
-                    {
-                        if s.loading.contains(&hit.id) && s.pending_hit.is_none() {
-                            ui.weak("正在读取连接点和构件原点…");
-                        }
-                        if let Some(data) = s.design.get(&hit.id)
-                            && !data.note.is_empty()
-                            && s.error.is_empty()
-                        {
-                            ui.colored_label(t.warn, &data.note);
-                        }
-                    }
-                    if !s.error.is_empty() {
-                        ui.colored_label(t.warn, &s.error);
-                        button(ui, "重试", cmds, Action::Retry)
-                    }
-                    if !s.warning.is_empty() {
-                        ui.collapsing("数据与覆盖提示", |ui| {
-                            ui.colored_label(t.warn, &s.warning);
+                            }
                         });
-                    }
-                    if !s.storage_error.is_empty() {
-                        ui.colored_label(t.warn, &s.storage_error);
-                        button(ui, "重试保存", cmds, Action::Save)
-                    }
-                    if s.busy {
-                        ui.spinner();
-                        button(ui, "停止计算", cmds, Action::Stop);
-                    }
-                    ui.separator();
-                    match current {
-                        Panel::Tools => tools(ui, vm, cmds),
-                        Panel::Result => result(ui, vm, &mut form, rect, t, d, cmds),
-                        Panel::Settings => settings(ui, vm, &mut form, cmds),
-                        Panel::Aids => aids(ui, s, &mut form, cmds),
-                        Panel::History => history(ui, s, &mut form, cmds),
-                        Panel::Special => special::show(ui, vm, &mut form.special, t, cmds),
-                    }
                 });
         });
     ui.data_mut(|data| data.insert_temp(key, form));
@@ -913,6 +1305,81 @@ mod tests {
                     }
                     assert!(cmds.is_empty());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn measured_window_keeps_the_model_center_clear_and_uses_available_height() {
+        for d in Density::ALL {
+            for t in [Tokens::light(), Tokens::dark()] {
+                let ctx = egui::Context::default();
+                crate::style::theme_tokens::apply(&ctx, &t, d);
+                let mut vm = WorkbenchVm::default();
+                let mut cmds = vec![];
+                let view = Rect::from_min_max(pos2(272., 128.), pos2(1320., 962.));
+                let cube = Rect::from_min_size(pos2(1228., 145.), vec2(75., 80.));
+                let bar = Rect::from_min_size(pos2(650., 904.), vec2(292., 40.));
+                let mut bounds = Rect::NOTHING;
+                let mut tick = 0;
+                for active in [
+                    Panel::Result,
+                    Panel::Engineering,
+                    Panel::History,
+                    Panel::Dimensions,
+                    Panel::Review,
+                    Panel::Aids,
+                    Panel::Settings,
+                    Panel::Tools,
+                ] {
+                    vm.measurement.enter(Some(Tool::Distance), false, false);
+                    vm.measurement.panel = Some(active);
+                    if active == Panel::Engineering {
+                        vm.measurement.tool = None;
+                        vm.measurement.engineering.spec =
+                            crate::measurement::engineering::Spec::new(
+                                crate::measurement::engineering::Task::Opening,
+                            );
+                        vm.measurement.engineering.spec.path = "0 0 -500; 0 0 500".into();
+                    }
+                    let mut prior = Rect::NOTHING;
+                    for frame in 0..24 {
+                        tick += 1;
+                        let raw = egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 990.))),
+                            time: Some(tick as f64 / 60.),
+                            ..Default::default()
+                        };
+                        let mut output = ctx.run_ui(raw, |ui| {
+                            egui::CentralPanel::default().show(ui, |ui| {
+                                bounds = panel(ui, view, &vm, &t, d, &mut cmds, &[cube, bar]);
+                            });
+                        });
+                        output.textures_delta.clear();
+                        if frame >= 12 {
+                            assert!(
+                                bounds.is_positive() && view.expand(2.).contains_rect(bounds),
+                                "{active:?} {d:?} {bounds:?}"
+                            );
+                            assert!(
+                                !bounds.contains(view.center())
+                                    && !bounds.intersects(cube)
+                                    && !bounds.intersects(bar),
+                                "{active:?} {d:?} {bounds:?}"
+                            );
+                            assert!(
+                                (bounds.height() - prior.height()).abs() < 1.1
+                                    && (bounds.width() - prior.width()).abs() < 1.1,
+                                "unstable {active:?} {prior:?} {bounds:?}"
+                            );
+                        }
+                        prior = bounds;
+                    }
+                    if active == Panel::Engineering {
+                        assert!(bounds.height() > d.px(500.), "short body {d:?} {bounds:?}");
+                    }
+                }
+                assert!(cmds.is_empty());
             }
         }
     }

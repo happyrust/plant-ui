@@ -4,6 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
+    Review,
+    Engineering,
+    Dimensions,
     Tools,
     Result,
     Settings,
@@ -17,6 +20,8 @@ pub struct Saved {
     pub version: u8,
     pub settings: Settings,
     pub records: Vec<Record>,
+    #[serde(default)]
+    pub last_id: u64,
 }
 impl Default for Saved {
     fn default() -> Self {
@@ -24,6 +29,7 @@ impl Default for Saved {
             version: 1,
             settings: Default::default(),
             records: vec![],
+            last_id: 0,
         }
     }
 }
@@ -47,6 +53,12 @@ impl Saved {
         {
             return Err("测量记录版本或数据无效，保留原文件".into());
         }
+        state.last_id = state
+            .last_id
+            .max(state.records.iter().map(|r| r.id).max().unwrap_or(0));
+        if state.last_id >= u64::MAX - 1 {
+            return Err("记录编号超出范围，保留原文件".into());
+        }
         for row in &mut state.records {
             row.hidden = true;
             row.status = Status::History
@@ -65,6 +77,9 @@ impl Saved {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
+    Exchange(exchange::Command),
+    Engineering(engineering::Command),
+    Dimension(dimensions::Command),
     TogglePreview,
     Start(Tool),
     OpenSupport,
@@ -80,6 +95,7 @@ pub enum Action {
     SetQuery(Box<Query>),
     AddAid(Feature),
     RemoveAid(usize),
+    ToggleAid(usize),
     ClearAids,
     Hit {
         ray: Arc<Ray>,
@@ -96,6 +112,7 @@ pub enum Action {
     Record(u64, Change),
     ShowAll(bool),
     Clear(bool),
+    AskClear(bool),
     Save,
     Legacy(Box<Record>, bool),
     Query(Box<Query>),
@@ -105,6 +122,10 @@ pub enum Action {
     Confirm,
     Refine(usize),
     RefineAll,
+    RefineVisible,
+    RefineFailed,
+    OnlyGroup(String),
+    RevealPreview,
     KeepPreview,
     HidePreview(usize),
     Stop,
@@ -118,6 +139,9 @@ pub enum Change {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Session {
+    pub exchange: exchange::State,
+    pub engineering: engineering::State,
+    pub dimensions: dimensions::Editor,
     pub frame_pending: bool,
     pub tool: Option<Tool>,
     pub panel: Option<Panel>,
@@ -135,6 +159,7 @@ pub struct Session {
     pub layer_indices: Vec<usize>,
     pub replace: Option<usize>,
     pub hover: Option<Arc<Ray>>,
+    pub nearby: Option<Arc<Ray>>,
     pub click: Option<Arc<Ray>>,
     pub choices: Vec<snap::Candidate>,
     pub choice_ray: Option<Arc<Ray>>,
@@ -145,11 +170,13 @@ pub struct Session {
     pub error: String,
     pub storage_error: String,
     pub dirty: bool,
+    pub confirm_clear: Option<bool>,
     pub serial: u64,
     pub pending_hit: Option<(Arc<Ray>, usize, bool)>,
     pub busy: bool,
     pub generation: u64,
     pub preview: Vec<Record>,
+    pub refine_errors: HashMap<usize, String>,
     pub support: Option<SupportResult>,
     pub support_selection: SupportSelection,
     pub targets: Vec<Anchor>,
@@ -173,7 +200,8 @@ impl Session {
         self.active() && !self.quick
     }
     pub fn render(&self) -> bool {
-        self.panel.is_some()
+        self.dimensions.visible()
+            || self.panel.is_some()
             || self.active()
             || !self.preview.is_empty()
             || self.saved.records.iter().any(|r| !r.hidden)
@@ -202,6 +230,7 @@ impl Session {
     pub fn invalidate_rays(&mut self) {
         self.pending_hit = None;
         self.hover = None;
+        self.nearby = None;
         self.click = None;
         self.choice_ray = None;
         self.choices.clear();
@@ -209,7 +238,16 @@ impl Session {
         self.layer_indices.clear();
         self.replace = None;
     }
+    pub fn failed_refinements(&self) -> Vec<Record> {
+        self.preview
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.refine_errors.contains_key(i))
+            .map(|(_, r)| r.clone())
+            .collect()
+    }
     pub fn clear_preview(&mut self) {
+        self.refine_errors.clear();
         self.preview.clear();
         if self.support.take().is_some() {
             self.info.clear();
@@ -236,6 +274,13 @@ impl Session {
     }
     pub fn enter(&mut self, tool: Option<Tool>, quick: bool, store: bool) {
         self.invalidate_job();
+        self.confirm_clear = None;
+        self.dimensions.edit = None;
+        self.engineering.picking = false;
+        self.engineering.report = None;
+        self.engineering.meshes.clear();
+        self.engineering.spec.support_part = None;
+        self.engineering.heatmap = false;
         self.reset_draft();
         self.generation = self.generation.wrapping_add(1);
         self.frame_pending = false;
@@ -320,6 +365,12 @@ impl Session {
         false
     }
     pub fn prompt(&self) -> String {
+        if self.engineering.picking {
+            return "通道 · 依次选择地面点，Esc 结束绘制".into();
+        }
+        if self.dimensions.edit.is_some() {
+            return self.dimensions.prompt();
+        }
         if self.busy {
             return self
                 .progress
@@ -327,10 +378,18 @@ impl Session {
                 .unwrap_or_else(|| "计算中…".into());
         }
         if self.support_active() {
-            let target = if self.query.operation==3 {"管夹 PCLA"}else{"支架"};
-            return if self.pick_list {format!("点选{target}，Enter 确认")}
-                else if self.support.is_some() {"支吊架 · 点击图中读数定位".into()}
-                else {format!("支吊架 · 选择{target}")};
+            let target = if self.query.operation == 3 {
+                "管夹 PCLA"
+            } else {
+                "支架"
+            };
+            return if self.pick_list {
+                format!("点选{target}，Enter 确认")
+            } else if self.support.is_some() {
+                "支吊架 · 点击图中读数定位".into()
+            } else {
+                format!("支吊架 · 选择{target}")
+            };
         }
         if self.pick_list {
             return if self.box_pick {
@@ -409,16 +468,10 @@ impl Session {
     }
     pub fn retain(&mut self, mut r: Record) -> u64 {
         if r.id == 0 {
-            r.id = self
-                .saved
-                .records
-                .iter()
-                .map(|x| x.id)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1)
+            r.id = self.saved.last_id.saturating_add(1)
         }
         let id = r.id;
+        self.saved.last_id = self.saved.last_id.max(id);
         if let Some(old) = self.saved.records.iter_mut().find(|x| x.id == id) {
             *old = r
         } else {
@@ -434,6 +487,17 @@ impl Session {
         }
         if let Some(id) = self.replacing.take() {
             r.id = id
+        }
+        if !self.saved.settings.keep_lines && matches!(r.tool, Tool::Distance | Tool::Shortest) {
+            for previous in self
+                .saved
+                .records
+                .iter_mut()
+                .filter(|v| v.id != r.id && matches!(v.tool, Tool::Distance | Tool::Shortest))
+            {
+                previous.hidden = true;
+                self.dirty = true;
+            }
         }
         if self.saved.settings.retain || r.tool.clearance() || r.id != 0 {
             r.id = self.retain(r.clone())
@@ -597,6 +661,15 @@ impl Session {
         if !a.valid() || a.hidden(scene) {
             return Err("该测点不可用，请重新选择".into());
         }
+        if self.engineering.picking {
+            let path = &mut self.engineering.spec.path;
+            if !path.is_empty() {
+                path.push('\n')
+            }
+            path.push_str(&format!("{:.6}, {:.6}, {:.6}", a.p[0], a.p[1], a.p[2]));
+            self.engineering.report = None;
+            return Ok(None);
+        }
         if t == Tool::Wall
             && self.inputs.first().is_some_and(|p| p.id() == a.id())
             && self.replace != Some(0)
@@ -629,7 +702,7 @@ impl Session {
             return Ok(None);
         }
         if self.snaps().method() == PickMethod::Intersect {
-            let next = a.operand(false).0;
+            let next = a.operand(snap::OperandUse::Intersect).0;
             if next == Geometry::Point {
                 return Err("请选择线、面或圆弧求交".into());
             }
@@ -678,6 +751,12 @@ impl Session {
                 self.cross.push(a);
                 return Ok(None);
             }
+        }
+        if self.dimensions.edit.is_some() {
+            self.dimensions.pick(&a)?;
+            self.panel = Some(Panel::Dimensions);
+            self.error.clear();
+            return Ok(None);
         }
         if self.inputs.iter().any(|p| p.hidden(scene)) {
             self.inputs.clear();
@@ -730,7 +809,10 @@ impl Session {
         if points.len() < t.count(&self.saved.settings) {
             if t == Tool::Angle
                 && self.saved.settings.two_lines
-                && !matches!(points[0].operand(false).0, Geometry::Line(..))
+                && !matches!(
+                    points[0].operand(snap::OperandUse::AngleBase).0,
+                    Geometry::Line(..)
+                )
             {
                 return Err("请选择第一条直线".into());
             }
@@ -777,6 +859,9 @@ impl Session {
         self.info = format!("已保留 {saved} 条结果");
     }
     pub fn reconcile(&mut self, changed: &HashSet<RefU64>, gone: &HashSet<RefU64>) {
+        self.dimensions.invalidate(changed, gone);
+        self.engineering.report = None;
+        self.engineering.baseline = None;
         let mut touched = false;
         for r in self.saved.records.iter_mut().chain(self.latest.iter_mut()) {
             let mut state = None;
@@ -949,6 +1034,69 @@ mod regression {
         );
     }
     #[test]
+    fn direction_does_not_turn_a_point_into_a_plane_for_every_command() {
+        let a = hit(1, [-500., 0., 0.]);
+        let mut p = hit(2, [0.; 3]);
+        let n = [0.6, 0.8, 0.];
+        p.source = Source::Connection;
+        p.direction = Some(n);
+        let settings = Settings {
+            perpendicular: true,
+            ..Default::default()
+        };
+        let measure =
+            |tool, end: &Anchor| calculate(tool, &settings, &[a.clone(), end.clone()]).unwrap();
+        let line = measure(Tool::Distance, &p);
+        assert_eq!(line.method, Method::Perpendicular);
+        assert!((line.value - 400.).abs() < 1e-8);
+        assert!(distance(line.points[0], [-180., -240., 0.]) < 1e-8);
+        assert_eq!(measure(Tool::Shortest, &p).value, 500.);
+        assert_eq!(
+            calculate(Tool::Shortest, &settings, &[p.clone(), a.clone()])
+                .unwrap()
+                .value,
+            500.
+        );
+        p.source = Source::Design;
+        let plane = measure(Tool::Distance, &p);
+        assert_eq!(plane.value, 300.);
+        assert!(distance(plane.points[0], [-320., 240., 0.]) < 1e-8);
+        p.source = Source::Origin;
+        p.direction = None;
+        p.geom = Geometry::Arc {
+            center: [-80., 60., 100.],
+            rim: [-80., 60., 0.],
+            normal: n,
+        };
+        for tool in [Tool::Distance, Tool::Shortest] {
+            let r = measure(tool, &p);
+            assert_eq!(r.value, 500.);
+            assert!(r.points.contains(&p.p));
+        }
+        p.geom = Geometry::Point;
+        let plain = measure(Tool::Distance, &p);
+        assert_eq!(plain.method, Method::Perpendicular);
+        assert_eq!(plain.value, 500.);
+        p.p = a.p;
+        assert!(calculate(Tool::Distance, &settings, &[a.clone(), p]).is_err());
+    }
+    #[test]
+    fn arc_intersects_the_line_projected_onto_its_plane() {
+        let circle = Geometry::Arc {
+            center: [0.; 3],
+            rim: [100., 0., 0.],
+            normal: [0., 0., 1.],
+        };
+        let line = Geometry::Line([-300., 100., 50.], [300., 100., 50.]);
+        for (x, y) in [(line, circle), (circle, line)] {
+            let geometry::Crossing::Position(point) = geometry::intersect(x, y, [0.; 3]).unwrap()
+            else {
+                panic!()
+            };
+            assert!(distance(point, [0., 100., 0.]) < 1e-6);
+        }
+    }
+    #[test]
     fn perpendicular_is_foot_to_source_even_outside_segment() {
         let first = hit(1, [30., 3., 4.]);
         let mut second = hit(2, [1., 0., 0.]);
@@ -991,5 +1139,24 @@ mod regression {
         s.angles = AngleUnit::Gradians;
         assert_eq!(s.value(90., true).0, "100.00");
         assert_eq!(r.points[1], [2., 3., -300.]);
+    }
+}
+
+#[cfg(test)]
+mod retention_checks {
+    use super::*;
+    #[test]
+    fn clearing_does_not_reassign_a_dimension_source_id() {
+        let mut s = Session::default();
+        let a = Anchor::default();
+        let b = Anchor {
+            p: [2., 3., 4.],
+            ..Default::default()
+        };
+        let row = calculate(Tool::Distance, &Settings::default(), &[a, b]).unwrap();
+        let old = s.retain(row.clone());
+        s.saved.records.clear();
+        s.saved = Saved::restore(&serde_json::to_string(&s.saved).unwrap()).unwrap();
+        assert_ne!(s.retain(row), old);
     }
 }

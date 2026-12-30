@@ -151,6 +151,7 @@ pub(super) fn show(
     vm: &WorkbenchVm,
     form: &mut Form,
     t: &Tokens,
+    d: Density,
     cmds: &mut Vec<Cmd>,
 ) {
     let s = &vm.measurement;
@@ -266,22 +267,25 @@ pub(super) fn show(
     if q.mode != Mode::Support {
         insulation(ui, &mut q)
     }
+    controls::section(ui, t, d, "测量对象");
     select(ui, vm, form, &mut q, cmds);
     let changed = s.query != q;
     if changed {
         send(cmds, Action::SetQuery(Box::new(q.clone())))
     }
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                !s.busy,
-                egui::Button::new(if q.mode == Mode::Row {
-                    "检查选中"
-                } else {
-                    "开始计算"
-                }),
-            )
-            .clicked()
+        if primary(
+            ui,
+            t,
+            d,
+            if q.mode == Mode::Row {
+                "检查选中"
+            } else {
+                "开始计算"
+            },
+            !s.busy,
+        )
+        .clicked()
         {
             let mut job = q.clone();
             job.targets = s.targets.clone();
@@ -304,9 +308,17 @@ pub(super) fn show(
     if changed || s.preview.is_empty() {
         return;
     }
-    ui.separator();
+    controls::section(ui, t, d, "候选结果");
     if q.mode == Mode::Whole && !s.busy && q.insulation < 3 {
-        button(ui, "精算全部候选", cmds, Action::RefineAll)
+        button(ui, "精算全部候选", cmds, Action::RefineAll);
+        if !s.refine_errors.is_empty() {
+            button(
+                ui,
+                &format!("仅重试失败项（{}）", s.refine_errors.len()),
+                cmds,
+                Action::RefineFailed,
+            );
+        }
     }
     ui.horizontal_wrapped(|ui| {
         button(
@@ -328,6 +340,16 @@ pub(super) fn show(
                 .desired_width(150.),
         );
         ui.checkbox(&mut form.only_pending, "仅待复核");
+        button(ui, "恢复全部", cmds, Action::RevealPreview);
+        if q.mode == Mode::Whole && !s.busy && q.insulation < 3 {
+            button(ui, "精算已标注项", cmds, Action::RefineVisible);
+            if ui.button("扩展至每类 100 项").clicked() {
+                let mut job = q.clone();
+                job.targets = s.targets.clone();
+                job.limit = 100;
+                send(cmds, Action::Query(Box::new(job)));
+            }
+        }
     });
     if q.mode == Mode::Row {
         ui.weak("名义管壁间隔按中心距扣除两侧半径，相邻关系随选取范围变化。");
@@ -350,6 +372,9 @@ pub(super) fn show(
                 .on_hover_text(&row.group);
             if q.mode == Mode::Row {
                 let label = &row.group;
+                if ui.small_button("仅标本排").clicked() {
+                    send(cmds, Action::OnlyGroup(label.clone()));
+                }
                 if ui.small_button("隔离本排").clicked() {
                     let mut ids: Vec<_> = s
                         .preview
@@ -385,6 +410,9 @@ pub(super) fn show(
                     .collect::<Vec<_>>()
                     .join(" → "),
             );
+            if let Some(why) = s.refine_errors.get(&i) {
+                ui.colored_label(t.warn, format!("精算失败，保留原值。{why}"));
+            }
             if !row.detail.is_empty() {
                 ui.weak(&row.detail);
             }
