@@ -1,0 +1,8 @@
+webgl2 mixed 2, cancelled 2, cleared measurements 1, cleared clearances 0
+webgpu mixed 2, cancelled 2, cleared measurements 1, cleared clearances 0
+webgl2 clearance.json validated
+webgl2 clearance.csv validated
+webgl2 clearance.html validated
+webgpu clearance.json validated
+webgpu clearance.csv validated
+webgpu clearance.html validated

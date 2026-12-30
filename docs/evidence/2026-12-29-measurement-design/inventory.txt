@@ -1,0 +1,25 @@
+Plant 3D Web 22ce93b5 · src/ribbon/ribbonConfig.ts · 受控回放，不代表现场签收。
+编号 | Web 命令 | 名称 | Plant UI | browser-checks.txt 分组
+01 | measurement.distance | 距离 | Distance | BASE + OPERAND
+02 | measurement.elevation_point | 点标高 | Elevation | BASE
+03 | measurement.elevation_delta | 高差 | Delta | BASE
+04 | measurement.angle | 角度 | Angle | BASE
+05 | measurement.shortest | 最短距离 | Shortest | BASE + OPERAND
+06 | measurement.point_to_mesh | 点到面 | Surface | BASE
+07 | measurement.object_to_object | 构件最近点 | Objects | BASE
+08 | measurement.pipe_to_structure | 管道至墙柱净距 | PipeWall | BASE
+09 | measurement.pipe_to_pipe | 管间中心距 | Centers | BASE
+10 | clearance.componentToWall | 构件至墙净距 | Wall | BASE
+11 | panel.pipeRows | 排管标注 | Rows | BASE
+12 | panel.pipeDistance | 管道距离 | Pipes | BASE
+13 | panel.spatialCompute | 结构净距 | Structure | BASE
+14 | access.support | 支吊架净距 | Support | ENGINEERING 0
+15 | access.opening | 穿墙与孔洞 | Opening | OPENING + SLEEVE
+16 | access.valve | 阀门操作空间 | Valve | ENGINEERING 2
+17 | access.equipment | 设备检修空间 | Equipment | ENGINEERING 3
+18 | access.path | 通道净空 | Path | ENGINEERING 4
+19 | access.preview | 动态移位试算 | Motion | ENGINEERING 5
+20 | access.workbench | 净空检查工作台 | Workbench | ENGINEERING 6 + SCAN
+21 | panel.ruleCheck | 规范校验 | Rules | ENGINEERING 7
+22 | clearance.clear | 清空净距 | Clear(true) | CLEAR
+23 | measurement.clear | 清空测量 | Clear(false) | CLEAR

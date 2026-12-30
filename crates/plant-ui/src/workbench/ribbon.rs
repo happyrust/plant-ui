@@ -50,6 +50,8 @@ pub(super) enum Tool {
     Distance,
     Measure(crate::measurement::Tool),
     MeasureHistory,
+    Drawing,
+    Access(crate::measurement::engineering::Task),
     Dimensions,
     ClearDimensions,
     Rooms,
@@ -75,10 +77,11 @@ pub(super) enum Tool {
 // 已持久化的页签下标与顺序不变。视图页是跨页工具的组合。
 const VIEW: usize = 1;
 const VIEW_MENU: &[Tool] = &[Tool::Fit, Tool::Projection, Tool::Stats, Tool::Classic];
-const TABS: [&str; 6] = ["模型", "视图", "测量", "数据", "提资", "管理"];
+const TABS: [&str; 7] = ["模型", "视图", "测量", "数据", "提资", "管理", "工程净空"];
 const SPACES: [&str; 3] = ["三维设计", "模型审查", "数据管理"];
-const GROUPS: [&[Tool]; 6] = {
+const GROUPS: [&[Tool]; 7] = {
     use Tool::*;
+    use crate::measurement::engineering::Task as E;
     [
         &[Browse, RoomTree, Pbs, Spool, Show, Hide, Focus, Properties],
         &[
@@ -106,11 +109,12 @@ const GROUPS: [&[Tool]; 6] = {
             Measure(M::Shortest),Measure(M::Surface),Measure(M::Objects),
             Measure(M::PipeWall),Measure(M::Centers),Measure(M::Wall),
             Measure(M::Rows),Measure(M::Pipes),Measure(M::Structure), SupportCalculation,
-            MeasureHistory, Distance, Dimensions, ClearDimensions, Rooms,
+            MeasureHistory, Distance, Dimensions, ClearDimensions, Drawing, Rooms,
         ],
         &[Refresh, Update, Tasks, Jobs, Records, Holes, Import],
         &[Publish, Check, Manual],
         &[Project, Monitor, Console, Logs, Settings, Theme, Help],
+        &[Access(E::Support),Access(E::Opening),Access(E::Valve),Access(E::Equipment),Access(E::Path),Access(E::Motion),Access(E::Workbench),Access(E::Rules)],
     ]
 };
 
@@ -177,6 +181,8 @@ impl Tool {
             Stats => "stats fps 性能",
             Measure(m) => m.hint(),
             MeasureHistory => "history 已保留 测量记录 清空净距",
+            Access(task)=>task.title(),
+            Drawing => "尺寸标注 线性 投影 角度 半径 直径 链式 编辑 SVG",
             Distance => "measure distance 测距 两点 距离 标尺",
             Dimensions => "dimension 标注",
             ClearDimensions => "clear 清除标注",
@@ -212,7 +218,7 @@ impl Tool {
 
     fn group(self) -> usize {
         match self {
-            Self::Distance | Self::Dimensions => 2,
+            Self::Distance | Self::Dimensions | Self::Drawing => 2,
             _ => GROUPS
                 .iter()
                 .position(|items| items.contains(&self))
@@ -277,6 +283,8 @@ impl Tool {
                     "两点测距"
                 },
             ),
+            Access(task)=>(ph::BOUNDING_BOX,task.title()),
+            Drawing => (ph::RULER,"尺寸标注"),
             Dimensions => (ph::RULER, "管道尺寸"),
             ClearDimensions => (ph::ERASER, "清除尺寸"),
             Rooms => (ph::DOOR_OPEN, "房间浏览"),
@@ -345,6 +353,8 @@ impl Tool {
             Self::Isolate => vm.isolated,
             Self::SupportCalculation => vm.measurement.support_active(),
             Self::Measure(m) => !vm.measurement.support_active() && !vm.measurement.quick && vm.measurement.tool==Some(m),
+            Self::Access(task)=>vm.measurement.panel==Some(crate::measurement::Panel::Engineering)&&vm.measurement.engineering.spec.task==task,
+            Self::Drawing=>vm.measurement.panel==Some(crate::measurement::Panel::Dimensions),
             Self::MeasureHistory => vm.measurement.panel==Some(crate::measurement::Panel::History),
             Self::Distance => vm.measuring && vm.measurement.quick,
             Self::Stats => vm.view3d.as_ref().is_some_and(|v| v.stats.is_some()),
@@ -401,6 +411,8 @@ impl Tool {
             HideAll => "隐藏所有已加载构件",
             Stats => "切换视口渲染统计",
             Measure(m) => m.hint(),
+            Access(task)=>task.title(),
+            Drawing => "创建与编辑尺寸，导出当前视图 SVG",
             MeasureHistory => "定位、复制、重测、显隐和清空记录",
             Distance => "拾取两点查看三维距离，Esc 结束",
             Dimensions => "显示选中管道分支的尺寸",
@@ -448,7 +460,7 @@ impl Tool {
                 | Isolate
                 | Stats
                 | Distance
-                | Measure(_) | MeasureHistory
+                | Measure(_) | MeasureHistory | Drawing | Access(_)
                 | Dimensions
         ) && !live
         {
@@ -490,6 +502,8 @@ impl Tool {
             Stats => Cmd::SetViewportStats(!vm.view3d.as_ref().is_some_and(|v| v.stats.is_some())),
             Measure(m) if m.service() && vm.access_point.read_face == crate::settings::ReadFaceKind::Store => return Err("需切换到模型服务供数"),
             Measure(m) => Cmd::Measure(crate::measurement::Action::Start(m)),
+            Access(task)=>Cmd::Measure(crate::measurement::Action::Engineering(crate::measurement::engineering::Command::Open(task))),
+            Drawing=>Cmd::Measure(crate::measurement::Action::Dimension(crate::measurement::dimensions::Command::Open)),
             MeasureHistory => Cmd::Measure(crate::measurement::Action::Panel(Some(crate::measurement::Panel::History))),
             Distance => Cmd::Model(ModelAction::ToggleMeasure),
             Dimensions => {
@@ -556,6 +570,8 @@ pub struct Preferences {
     pub(super) workspace: usize,
     tabs: [usize; 3],
     groups: [[Tab; 6]; 3],
+    #[serde(default)]
+    engineering_tabs: [Tab; 3],
     favorites: Vec<Tool>,
     recent: Vec<Tool>,
     // Versioned payloads are decoded individually, preserving unknown workspace versions.
@@ -571,6 +587,7 @@ impl Default for Preferences {
             workspace: 0,
             tabs: [VIEW; 3],
             groups: Default::default(),
+            engineering_tabs:Default::default(),
             favorites: vec![
                 Tool::Fit,
                 Tool::Isolate,
@@ -724,8 +741,9 @@ impl State {
         if prefs.expanded_mode == Mode::Tabs {
             prefs.expanded_mode = Mode::Expanded;
         }
-        for space in &mut prefs.groups {
-            for (i, tab) in space.iter_mut().enumerate() {
+        for space in 0..SPACES.len() {
+            for i in 0..TABS.len() {
+                let tab=prefs.tab_pref_mut(space,i);
                 if let Some(order) = tab.order.as_mut() {
                     let mut seen = Vec::new();
                     order.retain(|tool| {
@@ -1179,9 +1197,9 @@ impl State {
         ui.spacing_mut().item_spacing.x = d.px(3.);
         let tab_w = d.px(if narrow { 39. } else { 56. });
         if ui.available_width()
-            >= 6. * (tab_w + d.px(3.)) + d.px(if contextual.is_some() { 256. } else { 192. })
+            >= TABS.len() as f32 * (tab_w + d.px(3.)) + d.px(if contextual.is_some() { 256. } else { 192. })
         {
-            for i in [VIEW, 0, 2, 3, 4, 5] {
+            for i in [VIEW, 0, 2, 3, 4, 5, 6] {
                 let title = TABS[i];
                 let on = self.active() == i && self.context_tab.is_none();
                 let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, d.px(28.)), Sense::click());
@@ -1385,7 +1403,7 @@ impl State {
         }
         ui.separator();
         ui.label("拖动排序，右键收藏");
-        let tab = &mut self.prefs.groups[space][group];
+        let tab = self.prefs.tab_pref_mut(space,group);
         for &tool in GROUPS[group]
             .iter()
             .chain(if group == VIEW { VIEW_MENU } else { &[] })
@@ -1426,7 +1444,7 @@ impl State {
             self.changed = true;
             ui.close();
         }
-        let tab = &mut self.prefs.groups[self.prefs.workspace][group];
+        let tab = self.prefs.tab_pref_mut(self.prefs.workspace,group);
         let items = tab.items(group).to_vec();
         let Some(i) = items.iter().position(|x| *x == tool) else {
             return;
@@ -1467,7 +1485,7 @@ impl State {
         cmds: &mut Vec<Cmd>,
     ) {
         let group = self.active();
-        let tab = &self.prefs.groups[self.prefs.workspace][group];
+        let tab = self.prefs.tab_pref(self.prefs.workspace,group);
         let contextual = self.context_tab.filter(|_| self.preview.is_none());
         let items = contextual.map_or_else(|| tab.items(group).to_vec(), |c| c.tools(vm));
         let large = tab.large;
@@ -1662,7 +1680,7 @@ impl State {
                             && *src != tool
                             && items.contains(src.as_ref())
                         {
-                            self.prefs.groups[self.prefs.workspace][group]
+                            self.prefs.tab_pref_mut(self.prefs.workspace,group)
                                 .reorder(group, *src, tool);
                             self.changed = true;
                         }
@@ -2240,14 +2258,27 @@ mod tests {
     }
 
     #[test]
+    fn old_layout_opens_new_engineering_tab_without_changing_existing_order(){
+        let mut initial=serde_json::to_value(Preferences::default()).unwrap();
+        initial.as_object_mut().unwrap().remove("engineering_tabs");
+        let mut saved:Preferences=serde_json::from_value(initial).unwrap();
+        let last=TABS.len()-1;
+        assert_eq!(saved.tab_pref(0,last).items(last).len(),8);
+        let first=GROUPS[last][0];let second=GROUPS[last][1];
+        saved.tab_pref_mut(0,last).reorder(last,first,second);
+        let restored=State::new(serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap());
+        assert_eq!(restored.prefs.tab_pref(0,last).items(last)[0],second);
+        assert_eq!(restored.prefs.tab_pref(0,0).items(0),GROUPS[0]);
+    }
+    #[test]
     fn bad_saved_orders_cannot_duplicate_commands_or_mix_tabs() {
         let mut p = Preferences::default();
         p.workspace = 100;
-        p.groups[0][0].order = Some(vec![Tool::Browse, Tool::Check, Tool::Browse, Tool::Spool]);
+        p.tab_pref_mut(0,0).order = Some(vec![Tool::Browse, Tool::Check, Tool::Browse, Tool::Spool]);
         p.expanded_mode = Mode::Tabs;
         let s = State::new(p);
         assert_eq!(s.prefs.workspace, 2);
-        assert_eq!(s.prefs.groups[0][0].items(0), [Tool::Browse, Tool::Spool]);
+        assert_eq!(s.prefs.tab_pref(0,0).items(0), [Tool::Browse, Tool::Spool]);
         assert_eq!(s.prefs.expanded_mode, Mode::Expanded);
     }
 
@@ -2277,11 +2308,11 @@ mod tests {
     #[test]
     fn tab_customization_is_local_and_resettable() {
         let mut p = Preferences::default();
-        p.groups[0][0].reorder(0, Tool::RoomTree, Tool::Browse);
-        assert_eq!(p.groups[0][0].items(0)[0], Tool::RoomTree);
-        assert_eq!(p.groups[1][0].items(0)[0], Tool::Browse);
-        p.groups[0][0] = Tab::default();
-        assert_eq!(p.groups[0][0].items(0), GROUPS[0]);
+        p.tab_pref_mut(0,0).reorder(0, Tool::RoomTree, Tool::Browse);
+        assert_eq!(p.tab_pref(0,0).items(0)[0], Tool::RoomTree);
+        assert_eq!(p.tab_pref(1,0).items(0)[0], Tool::Browse);
+        *p.tab_pref_mut(0,0) = Tab::default();
+        assert_eq!(p.tab_pref(0,0).items(0), GROUPS[0]);
     }
 }
 
@@ -2310,5 +2341,14 @@ fn layout_switch_is_searchable_in_both_directions_and_presets_are_unique() {
     assert_eq!(Tool::Classic.action_label(&vm, &ctx), "返回新版布局");
     for tool in [Tool::Hybrid, Tool::Floating, Tool::Docked, Tool::Classic] {
         assert_eq!(catalogue().filter(|t| *t == tool).count(), 1);
+    }
+}
+
+impl Preferences {
+    fn tab_pref(&self,space:usize,group:usize)->&Tab{
+        if group==6{&self.engineering_tabs[space]}else{&self.groups[space][group]}
+    }
+    fn tab_pref_mut(&mut self,space:usize,group:usize)->&mut Tab{
+        if group==6{&mut self.engineering_tabs[space]}else{&mut self.groups[space][group]}
     }
 }

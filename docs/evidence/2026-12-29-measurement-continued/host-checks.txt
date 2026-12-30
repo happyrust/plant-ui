@@ -1,0 +1,246 @@
+[suiteF]
+    Finished `test` profile [unoptimized] target(s) in 1m 17s
+test measurement::exchange::tests::design_coordinates_and_non_distance_readings_survive_exchange ... ok
+test measurement::exchange::tests::imported_approximate_angles_remain_readable_after_restart ... ok
+test measurement::exchange::tests::snapshots_round_trip_signed_z_and_preserve_extensions ... ok
+test measurement::exchange::tests::unknown_scope_cannot_be_upgraded_by_export ... ok
+test measurement::exchange::tests::web_roundtrip_reexport_and_legacy_scope ... ok
+test measurement::exchange::tests::web_tool_files_require_scope_confirmation_and_preserve_opaque_fields ... ok
+test measurement::exchange::tests::wire_numbers_preserve_integral_coordinates_without_weakening_revisions ... ok
+test measurement::exchange::tests::export_web_v7_has_durable_evidence_and_does_not_relabel_nominal_gaps ... ok
+test result: ok. 730 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.39s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.94s
+test result: ok. 411 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.56s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test measurement::design::tests::tubi_endpoints_match_real_segment_without_borrowing_an_adjacent_axis ... ok
+test measurement::engineering::engineering_live_ams ... ignored, requires read-only AMS service with clearance capabilities
+test measurement::engineering::opening::tests::peers_are_clipped_to_wall_and_sleeve_must_cover_wall ... ok
+test measurement::engineering::opening::tests::sleeve_mesh_verifies_all_three_pairs_and_rejects_wrong_witnesses ... ok
+test measurement::http_tests::mixed_refinement_preserves_each_failure_and_retries_only_that_pair ... ok
+test measurement::live_tests::measurement_clearance_scenarios_current_ams ... ignored, read-only current AMS: valve, corridor, equipment and rigid motion
+test measurement::live_tests::measurement_current_ams ... ignored, requires current AMS with current room and pipe geometry
+test measurement::live_tests::measurement_live_ams ... ignored, requires PLANT_SPATIAL_TEST_BASE and AvevaMarineSample
+test measurement::live_tests::measurement_rows_live_ams ... ignored, 需要 PLANT_SPATIAL_TEST_BASE 指向已生成排管样本的 AMS 项目
+test measurement::live_tests::measurement_support_deleted_panels_ams ... ignored, 需要固定 AMS 7999@88 与 1112@722 的埋板回放，不能用其他会话替代
+test measurement::live_tests::measurement_support_live_ams ... ignored, 需要已提供支吊架复核接口的 AMS 服务
+test measurement::live_tests::measurement_workbench_current_ams ... ignored, read-only AMS local workbench
+test measurement::review::tests::identity_and_revision_are_required ... ok
+test measurement::review::tests::isolated_review_roundtrip ... ignored, only isolated local DEMO RocksDB with explicitly supplied test login
+test measurement::review::tests::receipt_requires_every_field_except_equivalent_json_numbers ... ok
+test measurement::review::tests::repeated_import_keeps_distinct_history_and_ignores_exact_copies ... ok
+test result: ok. 540 passed; 0 failed; 23 ignored; 0 measured; 0 filtered out; finished in 1.78s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test branch_structure::tests::replay_measured_route_settings ... ignored, 需要 AMS_ROUTE_FIXTURE_DIR，内含 all、wall、model、civil、long 等分页响应
+test occlusion::native_replay::hardware_replay ... ignored, Requires native Vulkan hardware and GPU timestamps
+test stats::tests::scene_count_timing ... ignored, 手动实测：只打印数一遍场景的耗时，用 --ignored --nocapture 显式跑
+test data_handover::tests::check_timing_live ... ignored, 手动实测：要一台模型服务与 PLANT_TEST_CHECK_* 环境变量，用 --ignored --nocapture 显式跑
+test history_api::tests::ams_history_live ... ignored, requires an isolated AMS RocksDB service and a verified capture
+test history_api::tests::ams_large_tree_live ... ignored, requires the isolated AMS scale fixture
+test history_api::tests::ams_two_sided_history_live ... ignored, requires an isolated AMS service with branch moves
+test history_api::tests::cross_db_captured_replay ... ignored, requires the two-database export from ams_transfer_history
+test history_host::tests::windows_egui_bevy_history_live ... ignored, requires local AMS RocksDB and its mesh folder
+test history_host::tests::windows_growth_live ... ignored, requires the isolated AMS design database, history service and local meshes
+test history_host::tests::windows_growth_range_live ... ignored, requires the isolated AMS database and history meshes
+test measurement::engineering::engineering_live_ams ... ignored, requires read-only AMS service with clearance capabilities
+test measurement::live_tests::measurement_clearance_scenarios_current_ams ... ignored, read-only current AMS: valve, corridor, equipment and rigid motion
+test measurement::live_tests::measurement_current_ams ... ignored, requires current AMS with current room and pipe geometry
+test measurement::live_tests::measurement_live_ams ... ignored, requires PLANT_SPATIAL_TEST_BASE and AvevaMarineSample
+test measurement::live_tests::measurement_rows_live_ams ... ignored, 需要 PLANT_SPATIAL_TEST_BASE 指向已生成排管样本的 AMS 项目
+test measurement::live_tests::measurement_support_deleted_panels_ams ... ignored, 需要固定 AMS 7999@88 与 1112@722 的埋板回放，不能用其他会话替代
+test measurement::live_tests::measurement_support_live_ams ... ignored, 需要已提供支吊架复核接口的 AMS 服务
+test measurement::live_tests::measurement_workbench_current_ams ... ignored, read-only AMS local workbench
+test measurement::review::tests::isolated_review_roundtrip ... ignored, only isolated local DEMO RocksDB with explicitly supplied test login
+test model_update_api::tests::live_increment_view_matches_captured_pages ... ignored, 需要 AIOS_DATABASE_URL 和 PLANT_UI_INCREMENT_CASES 指向只读验收现场及对照文件
+test model_update_api::tests::live_model_lines_e2e_ams251007_aps250212_ams8000 ... ignored, live E2E gate: requires running gen-model AMS (:18122) and APS (:18123) servers
+test room_catalog::tests::check_local_ams_capture_when_provided ... ignored, 需要指定真实 AMS 房间清单和房间明细目录
+test room_export::tests::captured_rooms_detail_book ... ignored, 本机真实房间树采集目录
+test spatial_api::range_tests::spatial_live_ams ... ignored, requires PLANT_SPATIAL_TEST_BASE and AvevaMarineSample
+test startup::config_compatibility::archived_ams_option ... ignored, 使用本地 AMS 运行配置验证，不将项目配置复制到源码中
+[nativeF]
+    Finished `dev` profile [unoptimized] target(s) in 29.41s
+[contF-webgl2]
+    Finished `wasm-release` profile [optimized] target(s) in 1m 43s
+forge: 0 units from the store, 3 compiled (3 added to the store)
+[contF-webgpu]
+    Finished `wasm-release` profile [optimized] target(s) in 1m 29s
+forge: 0 units from the store, 3 compiled (3 added to the store)
+[liveF]
+    Finished `test` profile [unoptimized] target(s) in 2.10s
+test measurement::engineering::engineering_live_ams ... AMS valve 4 hits []
+ELBO 145121 radius Some(356.0000000000002)
+AMS rules 82 ["规则包 0 · 仅供读数对照，等号及适用范围以规则正文为准。", "就绪度 · \"degraded\" · 本引擎 \"degraded\""]
+AMS motion ["全程余量下界 1494.36 mm · 已采最小 1495.12 mm · 71 姿态", "平移里程 100.00 mm · 已核实分离 · 未决区间 0", "已按设计树核实 1 个计算子件的归属。"]
+test measurement::live_tests::measurement_clearance_scenarios_current_ams ... AMS P3 Ok(Some(([10395.75, 10047.18, 18664.8], [1.0, 0.0, 0.0])))
+AMS missing CREF: no verified hanger; no fictitious span
+AMS walk Ok((37, ["截面按名义通道与障碍包围盒估算，不含操作余量，折角以实体检查为准。", "用途 · 普通通行"], [("通道姿态 1 · 最窄净宽", Some(0.0)), ("通道姿态 1 · 中心线净高", Some(0.0)), ("通道姿态 3 · 最窄净宽", Some(0.0)), ("通道姿态 3 · 中心线净高", Some(0.0))]))
+AMS extract Ok((32, []))
+AMS rigid Ok(["全程余量下界 1487.28 mm · 已采最小 1488.10 mm · 23 姿态", "点行程上界 86.34 mm · 已核实分离 · 未决区间 0", "已按设计树核实 1 个计算子件的归属。"])
+test measurement::live_tests::measurement_current_ams ... current AMS wall Intersection distance 0 versions [(7997, 531)]
+current AMS pair 24381/106191 / 24381/106285 / 24381/106326 · -15065.39–-14321.10 mm centers=90.00626700402681 gap=80.47626700402681
+current AMS pair 24381/106191 / 24381/106285 / 24381/106326 · -15065.39–-14321.10 mm centers=815.8309224955866 gap=806.3009224955866
+current AMS surface 767.5 [(7997, 531)]
+current AMS insulation [(Insulation, 1605.4010201851754), (Insulation, 1665.4277117410738), (Insulation, 1269.400325234448)] ["7 个成员没有长度（穿过件），不参与走廊", "9 个成员没有长度（穿过件），不参与走廊"]
+test measurement::live_tests::measurement_support_live_ams ... AMS 支架定位 24383/90540 5000 mm [(Review, -2992.0)]
+AMS 支架定位 24383/86739 5000 mm [(Review, 738.0)]
+AMS 支架定位 24383/86739 100 mm [(Review, -2462.0)]
+AMS 对应埋板 24383/89904 5000 mm []
+AMS 埋板偏移 24383/88342 5000 mm []
+AMS 管夹管件 24383/69029 5000 mm [(Review, 0.005194573046434869)]
+AMS 托盘跨度 24383/86525 5000 mm [(Review, 1100.0012627265487), (Review, 1599.998101311373)]
+test measurement::live_tests::measurement_workbench_current_ams ... AMS scan 10 ["局部试算，不写归档。来源 1 根支管 · 去重 18 对 · 超范围 8 对 · 失败 0 对。"]
+AMS L509 8 ["局部试算，不写归档。来源 3 根支管 · 去重 8 对 · 超范围 0 对 · 失败 0 对。"]
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 558 filtered out; finished in 3.77s
+[oldF]
+    Finished `test` profile [unoptimized] target(s) in 1.45s
+test measurement::live_tests::measurement_live_ams ... AMS PLINE=29 centers=[1583.6975498937024, 1919.7010201851754, 1920.0107224991693, 1979.7275946457432, 2718.962882856101, 6829.2275440345375]
+thread 'measurement::live_tests::measurement_live_ams' (10068) panicked at crates\plant-ui-app\src\measurement\live_tests.rs:13:10:
+called `Result::unwrap()` on an `Err` value: "17496/106430 缺少模型网格，请检查所属库的初始化状态或换用有网格的构件。未计算净距。"
+thread 'measurement::live_tests::measurement_rows_live_ams' (56364) panicked at crates\plant-ui-app\src\measurement\live_tests.rs:248:9:
+24383/66551 未加载到直管段
+test measurement::live_tests::measurement_rows_live_ams ... FAILED
+thread 'measurement::live_tests::measurement_support_deleted_panels_ams' (5128) panicked at crates\plant-ui-app\src\measurement\live_tests.rs:537:9:
+assertion failed: result.versions.contains(&(7999, 88)) &&
+    result.versions.contains(&(1112, 722))
+test measurement::live_tests::measurement_support_deleted_panels_ams ... FAILED
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 560 filtered out; finished in 0.67s
+[tubi-red]
+    Finished `test` profile [unoptimized] target(s) in 42.43s
+test measurement::design::tests::tubi_endpoints_match_real_segment_without_borrowing_an_adjacent_axis ... FAILED
+thread 'measurement::design::tests::tubi_endpoints_match_real_segment_without_borrowing_an_adjacent_axis' (9812) panicked at crates\plant-ui-app\src\measurement\design.rs:626:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 555 filtered out; finished in 0.00s
+[tubi-green]
+    Finished `test` profile [unoptimized] target(s) in 1m 30s
+test measurement::design::tests::tubi_endpoints_match_real_segment_without_borrowing_an_adjacent_axis ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 552 filtered out; finished in 0.00s
+[wire-red]
+    Finished `test` profile [unoptimized] target(s) in 54.25s
+test measurement::exchange::tests::snapshots_round_trip_signed_z_and_preserve_extensions ... ok
+test measurement::exchange::tests::wire_numbers_preserve_integral_coordinates_without_weakening_revisions ... ok
+test measurement::exchange::tests::design_coordinates_and_non_distance_readings_survive_exchange ... FAILED
+test measurement::exchange::tests::imported_approximate_angles_remain_readable_after_restart ... FAILED
+thread 'measurement::exchange::tests::design_coordinates_and_non_distance_readings_survive_exchange' (75344) panicked at crates\plant-ui\src\measurement\exchange.rs:334:9:
+thread 'measurement::exchange::tests::imported_approximate_angles_remain_readable_after_restart' (66880) panicked at crates\plant-ui\src\measurement\exchange.rs:325:42:
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 721 filtered out; finished in 0.00s
+[wire-green]
+    Finished `test` profile [unoptimized] target(s) in 37.40s
+test measurement::exchange::tests::wire_numbers_preserve_integral_coordinates_without_weakening_revisions ... ok
+test measurement::exchange::tests::design_coordinates_and_non_distance_readings_survive_exchange ... ok
+test measurement::exchange::tests::snapshots_round_trip_signed_z_and_preserve_extensions ... ok
+test measurement::exchange::tests::imported_approximate_angles_remain_readable_after_restart ... ok
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 686 filtered out; finished in 0.00s
+[http-red]
+    Finished `test` profile [unoptimized] target(s) in 58.24s
+thread 'model_update_api::tests::structured_missing_mesh_does_not_masquerade_as_missing_route' (26324) panicked at crates\plant-ui-app\src\model_update_api.rs:2536:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 553 filtered out; finished in 0.00s
+[http-green3]
+    Finished `test` profile [unoptimized] target(s) in 1.67s
+test measurement::engineering::engineering_live_ams ... ignored, requires read-only AMS service with clearance capabilities
+test measurement::engineering::opening::tests::peers_are_clipped_to_wall_and_sleeve_must_cover_wall ... ok
+test measurement::http_tests::mixed_refinement_preserves_each_failure_and_retries_only_that_pair ... ok
+test measurement::live_tests::measurement_clearance_scenarios_current_ams ... ignored, read-only current AMS: valve, corridor, equipment and rigid motion
+test measurement::live_tests::measurement_current_ams ... ignored, requires current AMS with current room and pipe geometry
+test measurement::live_tests::measurement_live_ams ... ignored, requires PLANT_SPATIAL_TEST_BASE and AvevaMarineSample
+test measurement::live_tests::measurement_rows_live_ams ... ignored, 需要 PLANT_SPATIAL_TEST_BASE 指向已生成排管样本的 AMS 项目
+test measurement::live_tests::measurement_support_deleted_panels_ams ... ignored, 需要固定 AMS 7999@88 与 1112@722 的埋板回放，不能用其他会话替代
+test measurement::live_tests::measurement_support_live_ams ... ignored, 需要已提供支吊架复核接口的 AMS 服务
+test measurement::review::tests::identity_and_revision_are_required ... ok
+test measurement::review::tests::isolated_review_roundtrip ... ignored, only isolated local DEMO RocksDB with explicitly supplied test login
+test measurement::review::tests::receipt_requires_every_field_except_equivalent_json_numbers ... ok
+test result: ok. 113 passed; 0 failed; 10 ignored; 0 measured; 432 filtered out; finished in 0.19s
+[retry-green]
+    Finished `test` profile [unoptimized] target(s) in 1m 33s
+test measurement::engineering::engineering_live_ams ... ignored, requires read-only AMS service with clearance capabilities
+test measurement::engineering::opening::tests::peers_are_clipped_to_wall_and_sleeve_must_cover_wall ... ok
+test measurement::http_tests::mixed_refinement_preserves_each_failure_and_retries_only_that_pair ... ok
+test measurement::live_tests::measurement_current_ams ... ignored, requires current AMS with current room and pipe geometry
+test measurement::live_tests::measurement_live_ams ... ignored, requires PLANT_SPATIAL_TEST_BASE and AvevaMarineSample
+test measurement::live_tests::measurement_rows_live_ams ... ignored, 需要 PLANT_SPATIAL_TEST_BASE 指向已生成排管样本的 AMS 项目
+test measurement::live_tests::measurement_support_deleted_panels_ams ... ignored, 需要固定 AMS 7999@88 与 1112@722 的埋板回放，不能用其他会话替代
+test measurement::live_tests::measurement_support_live_ams ... ignored, 需要已提供支吊架复核接口的 AMS 服务
+test measurement::review::tests::identity_and_revision_are_required ... ok
+test measurement::review::tests::isolated_review_roundtrip ... ignored, only isolated local DEMO RocksDB with explicitly supplied test login
+test measurement::review::tests::receipt_requires_every_field_except_equivalent_json_numbers ... ok
+test result: ok. 41 passed; 0 failed; 7 ignored; 0 measured; 505 filtered out; finished in 0.07s
+[local-green]
+    Finished `test` profile [unoptimized] target(s) in 1m 12s
+test measurement::engineering::engineering_live_ams ... ignored, requires read-only AMS service with clearance capabilities
+test measurement::engineering::opening::tests::peers_are_clipped_to_wall_and_sleeve_must_cover_wall ... ok
+test result: ok. 15 passed; 0 failed; 1 ignored; 0 measured; 544 filtered out; finished in 0.02s
+[rebind-green]
+    Finished `test` profile [unoptimized] target(s) in 43.79s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 722 filtered out; finished in 0.00s
+[webV7green]
+    Finished `test` profile [unoptimized] target(s) in 50.03s
+test measurement::exchange::tests::design_coordinates_and_non_distance_readings_survive_exchange ... ok
+test measurement::exchange::tests::wire_numbers_preserve_integral_coordinates_without_weakening_revisions ... ok
+test measurement::exchange::tests::web_tool_files_require_scope_confirmation_and_preserve_opaque_fields ... ok
+test measurement::exchange::tests::snapshots_round_trip_signed_z_and_preserve_extensions ... ok
+test measurement::exchange::tests::imported_approximate_angles_remain_readable_after_restart ... ok
+test measurement::exchange::tests::export_web_v7_has_durable_evidence_and_does_not_relabel_nominal_gaps ... ok
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 686 filtered out; finished in 0.01s
+[sleeve-red]
+    Finished `test` profile [unoptimized] target(s) in 59.32s
+thread 'measurement::engineering::opening::tests::sleeve_mesh_verifies_all_three_pairs_and_rejects_wrong_witnesses' (74448) panicked at crates\plant-ui-app\src\measurement\engineering\opening.rs:276:9:
+test measurement::engineering::opening::tests::sleeve_mesh_verifies_all_three_pairs_and_rejects_wrong_witnesses ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 561 filtered out; finished in 0.01s
+[sleeve-green]
+    Finished `test` profile [unoptimized] target(s) in 1m 36s
+test measurement::engineering::opening::tests::peers_are_clipped_to_wall_and_sleeve_must_cover_wall ... ok
+test measurement::engineering::opening::tests::sleeve_mesh_verifies_all_three_pairs_and_rejects_wrong_witnesses ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 560 filtered out; finished in 0.03s
+[duplicate-red]
+    Finished `test` profile [unoptimized] target(s) in 48.97s
+thread 'measurement::review::tests::repeated_import_keeps_distinct_history_and_ignores_exact_copies' (49124) panicked at crates\plant-ui-app\src\measurement\review.rs:941:9:
+test measurement::review::tests::repeated_import_keeps_distinct_history_and_ignores_exact_copies ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 562 filtered out; finished in 0.00s
+[duplicate-green]
+    Finished `test` profile [unoptimized] target(s) in 1m 35s
+test measurement::engineering::engineering_live_ams ... ignored, requires read-only AMS service with clearance capabilities
+test measurement::design::tests::tubi_endpoints_match_real_segment_without_borrowing_an_adjacent_axis ... ok
+test measurement::engineering::opening::tests::peers_are_clipped_to_wall_and_sleeve_must_cover_wall ... ok
+test measurement::engineering::opening::tests::sleeve_mesh_verifies_all_three_pairs_and_rejects_wrong_witnesses ... ok
+test measurement::http_tests::mixed_refinement_preserves_each_failure_and_retries_only_that_pair ... ok
+test measurement::live_tests::measurement_clearance_scenarios_current_ams ... ignored, read-only current AMS: valve, corridor, equipment and rigid motion
+test measurement::live_tests::measurement_current_ams ... ignored, requires current AMS with current room and pipe geometry
+test measurement::live_tests::measurement_live_ams ... ignored, requires PLANT_SPATIAL_TEST_BASE and AvevaMarineSample
+test measurement::live_tests::measurement_rows_live_ams ... ignored, 需要 PLANT_SPATIAL_TEST_BASE 指向已生成排管样本的 AMS 项目
+test measurement::live_tests::measurement_support_deleted_panels_ams ... ignored, 需要固定 AMS 7999@88 与 1112@722 的埋板回放，不能用其他会话替代
+test measurement::live_tests::measurement_support_live_ams ... ignored, 需要已提供支吊架复核接口的 AMS 服务
+test measurement::live_tests::measurement_workbench_current_ams ... ignored, read-only AMS local workbench
+test measurement::review::tests::identity_and_revision_are_required ... ok
+test measurement::review::tests::isolated_review_roundtrip ... ignored, only isolated local DEMO RocksDB with explicitly supplied test login
+test measurement::review::tests::receipt_requires_every_field_except_equivalent_json_numbers ... ok
+test measurement::review::tests::repeated_import_keeps_distinct_history_and_ignores_exact_copies ... ok
+test result: ok. 48 passed; 0 failed; 9 ignored; 0 measured; 506 filtered out; finished in 0.09s
+[cycle-red]
+    Finished `test` profile [unoptimized] target(s) in 41.02s
+thread 'measurement::exchange::tests::unknown_scope_cannot_be_upgraded_by_export' (5224) panicked at crates\plant-ui\src\measurement\exchange.rs:556:13:
+test measurement::exchange::tests::design_coordinates_and_non_distance_readings_survive_exchange ... ok
+test measurement::exchange::tests::web_tool_files_require_scope_confirmation_and_preserve_opaque_fields ... ok
+test measurement::exchange::tests::snapshots_round_trip_signed_z_and_preserve_extensions ... ok
+test measurement::exchange::tests::wire_numbers_preserve_integral_coordinates_without_weakening_revisions ... ok
+thread 'measurement::exchange::tests::web_roundtrip_reexport_and_legacy_scope' (63740) panicked at crates\plant-ui\src\measurement\exchange.rs:540:55:
+test measurement::exchange::tests::unknown_scope_cannot_be_upgraded_by_export ... FAILED
+test measurement::exchange::tests::web_roundtrip_reexport_and_legacy_scope ... FAILED
+test measurement::exchange::tests::export_web_v7_has_durable_evidence_and_does_not_relabel_nominal_gaps ... ok
+test measurement::exchange::tests::imported_approximate_angles_remain_readable_after_restart ... ok
+test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 723 filtered out; finished in 0.00s
+[cycle-green]
+    Finished `test` profile [unoptimized] target(s) in 34.65s
+test measurement::exchange::tests::web_tool_files_require_scope_confirmation_and_preserve_opaque_fields ... ok
+test measurement::exchange::tests::design_coordinates_and_non_distance_readings_survive_exchange ... ok
+test measurement::exchange::tests::unknown_scope_cannot_be_upgraded_by_export ... ok
+test measurement::exchange::tests::snapshots_round_trip_signed_z_and_preserve_extensions ... ok
+test measurement::exchange::tests::wire_numbers_preserve_integral_coordinates_without_weakening_revisions ... ok
+test measurement::exchange::tests::web_roundtrip_reexport_and_legacy_scope ... ok
+test measurement::exchange::tests::imported_approximate_angles_remain_readable_after_restart ... ok
+test measurement::exchange::tests::export_web_v7_has_durable_evidence_and_does_not_relabel_nominal_gaps ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 723 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.00s

@@ -1,0 +1,12 @@
+called `Result::unwrap()` on an `Err` value: "无法读取 surface-clearance，请核对模型服务和空间索引。route_missing：HTTP 404: {\"code\":\"not_found\",\"message\":\"17496/106430 没有可用的模型网格: 未找到包含网格键的模型面行（inst_relate / tubi_relate）\",\"detail\":{\"reason\":\"no_model_mesh\",\"refno\":\"17496/106430\"}}"
+24383/66551 未加载到直管段
+assertion failed: result.versions.contains(&(7999, 88)) &&
+    result.versions.contains(&(1112, 722))
+ELBO 145121 radius Some(356.0000000000002)
+AMS rules 82 ["规则包 0 · 仅供读数对照，等号及适用范围以规则正文为准。", "就绪度 · \"degraded\" · 本引擎 \"degraded\""]
+AMS motion ["全程余量下界 1494.36 mm · 已采最小 1495.12 mm · 71 姿态", "平移里程 100.00 mm · 已核实分离 · 未决区间 0"]
+test measurement::live_tests::measurement_current_ams ... current AMS wall Intersection distance 0 versions [(7997, 531)]
+current AMS pair 24381/106191 / 24381/106285 / 24381/106326 · -15065.39–-14321.10 mm centers=90.00626700402681 gap=80.47626700402681
+current AMS pair 24381/106191 / 24381/106285 / 24381/106326 · -15065.39–-14321.10 mm centers=815.8309224955866 gap=806.3009224955866
+current AMS surface 767.5 [(7997, 531)]
+current AMS insulation [(Insulation, 1605.4010201851754), (Insulation, 1665.4277117410738), (Insulation, 1269.400325234448)] ["7 个成员没有长度（穿过件），不参与走廊", "9 个成员没有长度（穿过件），不参与走廊"]

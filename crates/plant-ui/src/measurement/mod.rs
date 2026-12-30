@@ -1,5 +1,8 @@
 //! Measurement world space is always PDMS millimetres. Only the view boundary
 //! uses Bevy Y-up, and only formatting converts to display units.
+pub mod dimensions;
+pub mod engineering;
+pub mod exchange;
 pub mod geometry;
 pub use geometry::{Frame, Geometry, P, Triangle, design, distance, valid, viewer};
 mod jobs;
@@ -150,6 +153,13 @@ pub struct Settings {
     pub relative: bool,
     pub absolute: bool,
     pub guides: bool,
+    pub distance_unit: Option<LengthUnit>,
+    pub keep_lines: bool,
+    pub angle_label: bool,
+    pub angle_markers: bool,
+    pub elevation_leader: bool,
+    pub delta_ends: bool,
+    pub delta_label: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -171,6 +181,13 @@ impl Default for Settings {
             relative: true,
             absolute: true,
             guides: true,
+            distance_unit: None,
+            keep_lines: true,
+            angle_label: true,
+            angle_markers: true,
+            elevation_leader: true,
+            delta_ends: true,
+            delta_label: true,
         }
     }
 }
@@ -198,6 +215,22 @@ impl Settings {
             v
         };
         (format!("{v:.dp$}"), u)
+    }
+    pub fn distance_value(&self, n: f64) -> (String, &'static str) {
+        let Some(unit) = self.distance_unit else {
+            return self.value(n, false);
+        };
+        let (v, u) = match unit {
+            LengthUnit::Mm => (format!("{n:.2}"), "mm"),
+            LengthUnit::Cm => (format!("{:.3}", n / 10.), "cm"),
+            LengthUnit::M => (format!("{:.3}", n / 1000.), "m"),
+        };
+        let value = v.trim_end_matches('0').trim_end_matches('.');
+        ((if value == "-0" { "0" } else { value }).into(), u)
+    }
+    pub fn distance_text(&self, n: f64) -> String {
+        let (v, u) = self.distance_value(n);
+        format!("{v} {u}")
     }
     pub fn length(&self, n: f64) -> String {
         let (v, u) = self.value(n, false);
@@ -331,7 +364,7 @@ impl Record {
         };
         let sources = match self.tool {
             Tool::Elevation => 1,
-            Tool::Angle if self.method == Method::Angle => 3,
+            Tool::Angle if self.method != Method::LineAngle => 3,
             _ => 2,
         };
         self.value.is_finite()
@@ -369,11 +402,18 @@ impl Record {
         }
     }
     pub fn number(&self, s: &Settings, frame: &Frame) -> String {
-        s.value(self.reading(frame), self.tool == Tool::Angle).0
+        self.formatted(s, frame).0
+    }
+    fn formatted(&self, s: &Settings, frame: &Frame) -> (String, &'static str) {
+        if matches!(self.tool, Tool::Distance | Tool::Shortest) {
+            s.distance_value(self.reading(frame))
+        } else {
+            s.value(self.reading(frame), self.tool == Tool::Angle)
+        }
     }
     pub fn label(&self, s: &Settings, frame: &Frame) -> String {
         let n = self.reading(frame);
-        let (v, u) = s.value(n, self.tool == Tool::Angle);
+        let (v, u) = self.formatted(s, frame);
         let prefix = if self.status != Status::Current {
             "历史 "
         } else if self.method.approximate() {
@@ -422,9 +462,13 @@ impl Record {
         let a = self.points[0];
         if self.tool == Tool::Angle {
             return format!(
-                "顶点 {}  ·  {}\n两边方向 {} / {}",
+                "顶点 {}  ·  {}\n度分秒 {}° {}′ {}″\n两边方向 {} / {}",
                 self.inputs[0].label,
                 self.method.label(),
+                self.value.trunc() as u32,
+                (self.value.fract() * 60.).trunc() as u32,
+                ((self.value.fract() - (self.value.fract() * 60.).trunc() / 60.) * 3600.).trunc()
+                    as u32,
                 frame
                     .direction(a, self.points[1])
                     .map(geometry::compass)
@@ -448,8 +492,8 @@ impl Record {
         if self.method == Method::Perpendicular {
             return format!(
                 "垂直 {}   水平 {}",
-                s.length((b[2] - a[2]).abs()),
-                s.length((b[0] - a[0]).hypot(b[1] - a[1]))
+                s.distance_text((b[2] - a[2]).abs()),
+                s.distance_text((b[0] - a[0]).hypot(b[1] - a[1]))
             );
         }
         let axes = if frame.name == "世界坐标系" {
@@ -459,7 +503,17 @@ impl Record {
         };
         let v = frame.offsets(a, b);
         let values = (0..3)
-            .map(|i| format!("Δ{} {}", axes[i], s.length(v[i])))
+            .map(|i| {
+                format!(
+                    "Δ{} {}",
+                    axes[i],
+                    if matches!(self.tool, Tool::Distance | Tool::Shortest) {
+                        s.distance_text(v[i])
+                    } else {
+                        s.length(v[i])
+                    }
+                )
+            })
             .collect::<Vec<_>>()
             .join("   ");
         let direction = frame
@@ -502,6 +556,7 @@ impl Record {
 
 pub fn calculate(tool: Tool, s: &Settings, a: &[Anchor]) -> Result<Record, String> {
     use Tool::*;
+    use snap::OperandUse;
     if a.len() != tool.count(s) || !a.iter().all(Anchor::valid) {
         return Err("请完成有效取点".into());
     }
@@ -512,7 +567,10 @@ pub fn calculate(tool: Tool, s: &Settings, a: &[Anchor]) -> Result<Record, Strin
         Elevation => p[2],
         Delta => a[1].p[2] - p[2],
         Angle if s.two_lines => {
-            let (arc, deg) = geometry::line_angle(a[0].operand(false), a[1].operand(true))?;
+            let (arc, deg) = geometry::line_angle(
+                a[0].operand(OperandUse::AngleBase),
+                a[1].operand(OperandUse::AngleReference),
+            )?;
             points = arc.to_vec();
             method = Method::LineAngle;
             deg
@@ -523,13 +581,22 @@ pub fn calculate(tool: Tool, s: &Settings, a: &[Anchor]) -> Result<Record, Strin
         }
         Shortest => {
             method = Method::Shortest;
-            points = geometry::shortest(a[0].operand(false), a[1].operand(true))?.to_vec();
+            points = geometry::shortest(
+                a[0].operand(OperandUse::Shortest),
+                a[1].operand(OperandUse::Shortest),
+            )?
+            .to_vec();
             distance(points[0], points[1])
         }
-        Distance if s.perpendicular && !matches!(a[1].operand(true).0, Geometry::Point) => {
-            let foot = a[1].operand(true).0.foot(p)?;
+        Distance if s.perpendicular => {
+            let (target, at) = a[1].operand(OperandUse::Perpendicular);
+            let foot = if target == Geometry::Point {
+                at
+            } else {
+                target.foot(p)?
+            };
             let len = distance(p, foot);
-            if len < 0.001 {
+            if len <= 0.001 {
                 return Err("垂距为零，请重选目标".into());
             }
             points = vec![foot, p];

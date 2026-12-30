@@ -245,6 +245,15 @@ impl SnapSettings {
         Ok((lo + frac * len * u).into())
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OperandUse {
+    Intersect,
+    AngleBase,
+    AngleReference,
+    Shortest,
+    Perpendicular,
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Anchor {
     pub refno: String,
@@ -301,20 +310,30 @@ impl Anchor {
                 .filter_map(|id| parse_id(id))
                 .any(|id| scene.hit_hidden(id, None))
     }
-    pub fn operand(&self, second: bool) -> (Geometry, P) {
-        if self.geom == Geometry::Point
-            && let Some(n) = self.direction
-        {
-            return (
-                if second {
+    pub(super) fn operand(&self, usage: OperandUse) -> (Geometry, P) {
+        use OperandUse::*;
+        let geom = match (self.geom, usage) {
+            (Geometry::Arc { .. }, Intersect) => self.geom,
+            (Geometry::Arc { .. }, Perpendicular) if self.source != Source::Origin => {
+                self.geom.flat()
+            }
+            (Geometry::Arc { .. }, _) | (Geometry::Point, Shortest) => Geometry::Point,
+            (Geometry::Point, _) => match self
+                .direction
+                .filter(|n| V::from(*n).length_squared() > 1e-24)
+            {
+                None => Geometry::Point,
+                Some(n)
+                    if usage == AngleReference
+                        || (usage == Perpendicular && self.source == Source::Design) =>
+                {
                     Geometry::Plane(self.p, n)
-                } else {
-                    Geometry::Line(self.p, (V::from(self.p) + V::from(n)).into())
-                },
-                self.p,
-            );
-        }
-        (self.geom, self.p)
+                }
+                Some(n) => Geometry::Line(self.p, (V::from(self.p) + V::from(n)).into()),
+            },
+            (g, _) => g,
+        };
+        (geom, self.p)
     }
 }
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -328,6 +347,7 @@ pub struct Feature {
     pub cut: Option<[P; 2]>,
     pub splits: Vec<(usize, P)>,
     pub extent: Option<f64>,
+    pub hidden: bool,
 }
 impl Feature {
     pub fn line(source: Source, label: String, a: P, b: P) -> Self {
@@ -415,6 +435,14 @@ impl Ray {
     ) -> Vec<Candidate> {
         let hit = self.hits.get(layer);
         let semantic = hit.and_then(|h| cache.get(&h.id));
+        let segment_label = hit
+            .and_then(|h| h.segment.as_ref())
+            .map(|s| format!("设计直段轴线 {}~{}", s.from, s.to));
+        let design_axis = semantic.and_then(|d| {
+            d.features
+                .iter()
+                .find(|f| f.source == Source::Axis && segment_label.as_ref() == Some(&f.label))
+        });
         let surface = hit.map(|h| Feature {
             source: Source::Surface,
             label: "表面点".into(),
@@ -431,7 +459,17 @@ impl Ray {
             .chain(aids);
         for (index, raw) in all.enumerate() {
             let src = raw.source;
-            if !settings.filter.accepts(src, method) || !settings.enabled[src as usize] {
+            if src == Source::Axis
+                && (raw.label.starts_with("设计直段轴线 ")
+                    && segment_label.as_ref() != Some(&raw.label)
+                    || design_axis.is_some() && raw.label == "直段轴线")
+            {
+                continue;
+            }
+            if raw.hidden
+                || !settings.filter.accepts(src, method)
+                || !settings.enabled[src as usize]
+            {
                 continue;
             }
             let mut feature;
@@ -448,7 +486,12 @@ impl Ray {
             let ray = (self.origin, self.direction);
             let raw_p = match f.geom {
                 Geometry::Point => f.p,
-                _ if src == Source::Origin => f.p,
+                _ if src == Source::Origin
+                    && !(method == PickMethod::Intersect
+                        && matches!(f.geom, Geometry::Arc { .. })) =>
+                {
+                    f.p
+                }
                 _ => match f.geom.control(ray) {
                     Ok(v) => v,
                     Err(_) => continue,
@@ -515,21 +558,25 @@ impl Ray {
         if has_edge {
             result.retain(|c| c.anchor.source != Source::Face)
         }
-        result.sort_by(|a, b| a.px.total_cmp(&b.px));
-        let mut start = 0;
-        while start < result.len() {
-            let end = start + result[start..].partition_point(|c| c.px - result[start].px <= 4.);
-            result[start..end].sort_by(|a, b| {
-                a.anchor
-                    .source
-                    .priority()
-                    .cmp(&b.anchor.source.priority())
-                    .then(a.px.total_cmp(&b.px))
-                    .then(a.index.cmp(&b.index))
-            });
-            start = end;
-        }
+        rank(&mut result);
         result
+    }
+}
+
+pub fn rank(result: &mut [Candidate]) {
+    result.sort_by(|a, b| a.px.total_cmp(&b.px));
+    let mut start = 0;
+    while start < result.len() {
+        let end = start + result[start..].partition_point(|c| c.px - result[start].px <= 4.);
+        result[start..end].sort_by(|a, b| {
+            a.anchor
+                .source
+                .priority()
+                .cmp(&b.anchor.source.priority())
+                .then(a.px.total_cmp(&b.px))
+                .then(a.index.cmp(&b.index))
+        });
+        start = end;
     }
 }
 #[cfg(test)]
@@ -612,5 +659,50 @@ mod tests {
             |_| Some(0.),
         );
         assert_eq!(picks[0].anchor.p, [1., 2., 0.]);
+    }
+    #[test]
+    fn snapped_tubi_design_axis_ignores_mesh_and_respects_order() {
+        let id = RefU64::from_two_nums(7, 3);
+        let mut ray = Ray {
+            origin: [250., 0., 10.],
+            direction: [0., 0., -1.],
+            hits: vec![Hit {
+                id,
+                segment: Some(TubeSegment {
+                    from: "Head".into(),
+                    to: "7_2".into(),
+                    ordinal: 0,
+                }),
+                features: vec![Feature::line(
+                    Source::Axis,
+                    "直段轴线".into(),
+                    [0.; 3],
+                    [500., 0., 1.],
+                )],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let design = DesignData {
+            features: vec![Feature::line(
+                Source::Axis,
+                "设计直段轴线 Head~7_2".into(),
+                [0.; 3],
+                [500., 0., 0.],
+            )],
+            ..Default::default()
+        };
+        let cache = HashMap::from([(id, design)]);
+        let mut s = SnapSettings::default();
+        s.enabled.fill(false);
+        s.enabled[Source::Axis as usize] = true;
+        s.method = PickMethod::Midpoint;
+        let result = ray.candidates(&s, &cache, &[], 0, |_| Some(0.));
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].anchor.p, [250., 0., 0.]);
+        ray.hits[0].segment.as_mut().unwrap().from = "7_1".into();
+        let fallback = ray.candidates(&s, &cache, &[], 0, |_| Some(0.));
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].anchor.p, [250., 0., 0.5]);
     }
 }

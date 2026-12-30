@@ -341,19 +341,27 @@ pub fn intersect(a: Geometry, b: Geometry, near: P) -> Result<Crossing, String> 
             };
             let Line(p, q) = line else { unreachable!() };
             let d = unit(V::from(q) - V::from(p))?;
-            if n.dot(d).abs() > 1e-9 {
-                let at = line_plane(p.into(), d, c, n, 1e-9)?;
-                if (at.distance(c) - r).abs() > 1e-5 {
+            // The positioning tool intersects the line's projection, not its piercing point.
+            let start = V::from(p) - n * (V::from(p) - c).dot(n);
+            let projected = d - n * d.dot(n);
+            let tol = 1e-9 * r.max(1000.);
+            if projected.length() <= 1e-9 {
+                if (start.distance(c) - r).abs() > tol {
                     return Err("所选项与弧没有交点".into());
                 }
-                at
+                start
             } else {
-                let foot = V::from(line.foot(center)?);
-                let h2 = r * r - foot.distance_squared(c);
-                if h2 < -1e-6 || (foot - c).dot(n).abs() > 1e-5 {
+                let d = projected.normalize();
+                let foot = start + d * (c - start).dot(d);
+                let gap = foot.distance(c);
+                if gap > r + tol {
                     return Err("所选项与弧没有交点".into());
                 }
-                let off = d * h2.max(0.).sqrt();
+                let off = if gap >= r - tol {
+                    V::ZERO
+                } else {
+                    d * (r * r - gap * gap).sqrt()
+                };
                 if (V::from(near) - foot).dot(d) < 0. {
                     foot - off
                 } else {

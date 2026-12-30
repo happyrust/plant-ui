@@ -1062,11 +1062,19 @@ impl State {
         if vm.measurement.interactive() && !vm.shortcuts_blocked && !ui.ctx().text_edit_focused()
             && !crate::settings::shortcuts::composing(ui.ctx()) && ui.memory(|m|m.top_modal_layer().is_none()) {
             use crate::measurement::{Action as A,Change};
-            if vm.measurement.pick_list||vm.measurement.tool==Some(crate::measurement::Tool::Wall) {
+            if vm.measurement.dimensions.edit.is_some() {
+                use crate::measurement::dimensions::{Command,Edit};
+                if ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Backspace)){
+                    cmds.push(Cmd::Measure(A::Dimension(Command::Back)));
+                }else if ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Enter)){
+                    let cmd=if matches!(vm.measurement.dimensions.edit,Some(Edit::Place{..})){Command::Place}else{Command::Finish};
+                    cmds.push(Cmd::Measure(A::Dimension(cmd)));
+                }
+            }else if vm.measurement.pick_list||vm.measurement.tool==Some(crate::measurement::Tool::Wall) {
                 if ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Enter)){cmds.push(Cmd::Measure(A::Confirm))}
             }
-            if vm.measurement.tool==Some(crate::measurement::Tool::Distance)&&ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Space)){cmds.push(Cmd::Measure(A::Repeat))}
-            if let Some(id)=vm.measurement.selected&&ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Delete)||i.consume_key(Modifiers::NONE,Key::Backspace)){cmds.push(Cmd::Measure(A::Record(id,Change::Delete)))}
+            if vm.measurement.dimensions.edit.is_none() && !vm.measurement.engineering.picking && vm.measurement.tool==Some(crate::measurement::Tool::Distance)&&ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Space)){cmds.push(Cmd::Measure(A::Repeat))}
+            if vm.measurement.dimensions.edit.is_none() && !vm.measurement.engineering.picking && let Some(id)=vm.measurement.selected&&ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Delete)||i.consume_key(Modifiers::NONE,Key::Backspace)){cmds.push(Cmd::Measure(A::Record(id,Change::Delete)))}
             if vm.measurement.box_pick{
                 if let Some(origin)=ui.input(|i|i.pointer.press_origin()).filter(|p|free(*p))&&let Some(to)=pos{
                     let bounds=Rect::from_two_pos(origin,to).intersect(rect);

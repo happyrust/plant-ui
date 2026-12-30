@@ -1,0 +1,24 @@
+Windows DX12: AMD Radeon RX590 GME. Native look-demo and inspect, no engineering signoff.
+[distance] 距离
+[elevation] 点标高
+[delta] 高差
+[angle] 角度
+[short] 最短距离
+[surface] 点到面
+[objects] 构件最近点
+[wallpipe] 管道至墙柱净距
+[centers] 管间中心距
+[wall] 构件至墙净距
+[rows] 排管标注
+[pipe] 管道距离
+[structure] 结构净距
+[log] 测量记录 · 0
+[drawing] 尺寸标注
+[eng-0] 支吊架净距
+[eng-1] 穿墙与孔洞
+[eng-2] 阀门操作空间
+[eng-3] 设备检修空间
+[eng-4] 通道净空
+[eng-5] 动态移位试算
+[eng-6] 净空检查工作台
+[eng-7] 规范校验

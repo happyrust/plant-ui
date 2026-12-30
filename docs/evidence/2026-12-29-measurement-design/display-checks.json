@@ -1,0 +1,90 @@
+{
+  "webgl2": {
+    "light": [
+      858,
+      337,
+      1193,
+      479
+    ],
+    "dark": [
+      858,
+      337,
+      1193,
+      479
+    ],
+    "history_search_mae_and_over10_pct": [
+      14.68158,
+      60.811
+    ],
+    "small_header_mae_and_over10_pct": [
+      0.0,
+      0.0
+    ],
+    "small_body_mae_and_over10_pct": [
+      37.14185,
+      56.275
+    ]
+  },
+  "webgpu": {
+    "light": [
+      858,
+      337,
+      1193,
+      479
+    ],
+    "dark": [
+      858,
+      337,
+      1193,
+      479
+    ],
+    "history_search_mae_and_over10_pct": [
+      14.68158,
+      60.811
+    ],
+    "small_header_mae_and_over10_pct": [
+      0.0,
+      0.0
+    ],
+    "small_body_mae_and_over10_pct": [
+      37.14185,
+      56.275
+    ]
+  },
+  "light_backend_mae_and_over10_pct": [
+    0.0,
+    0.0
+  ],
+  "dark_backend_mae_and_over10_pct": [
+    0.0,
+    0.0
+  ],
+  "first-point_backend_mae_and_over10_pct": [
+    0.0,
+    0.0
+  ],
+  "restored_backend_mae_and_over10_pct": [
+    0.0,
+    0.0
+  ],
+  "aids_backend_mae_and_over10_pct": [
+    0.0,
+    0.0
+  ],
+  "snap_backend_mae_and_over10_pct": [
+    0.0,
+    0.0
+  ],
+  "tools_backend_mae_and_over10_pct": [
+    0.0,
+    0.0
+  ],
+  "found_backend_mae_and_over10_pct": [
+    0.0,
+    0.0
+  ],
+  "no-results_backend_mae_and_over10_pct": [
+    0.0,
+    0.0
+  ]
+}

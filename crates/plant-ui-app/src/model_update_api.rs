@@ -1136,6 +1136,12 @@ fn pending_endpoint_retired(error: &anyhow::Error) -> bool {
 /// 界面都按「服务端没给」整格降级，不重试、不当成故障。
 pub fn endpoint_missing(error: &anyhow::Error) -> bool {
     let failure = failure_of(error);
+    if failure.code == "not_found" && failure.detail.as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .is_some_and(|detail| detail["reason"] == "no_model_mesh")
+    {
+        return false;
+    }
     failure.code == "not_found"
         || failure.message.contains("HTTP 404")
         || failure.message.contains("HTTP 405")
@@ -2218,7 +2224,10 @@ fn error_packet(status: u16, body: &str) -> Failure {
             .message
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| format!("HTTP {status}: {body}")),
-        detail: packet.detail,
+        detail: packet.detail.map(|v| match v {
+            Value::String(s) => s,
+            other => other.to_string(),
+        }),
     }
 }
 
@@ -2226,7 +2235,7 @@ fn error_packet(status: u16, body: &str) -> Failure {
 struct ErrorResponse {
     code: Option<String>,
     message: Option<String>,
-    detail: Option<String>,
+    detail: Option<Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2530,6 +2539,20 @@ mod tests {
     /// 别把它「顺手修」成 `identity_mismatch`：一个说不清来路的拒绝，把原始 message
     /// 摊进详情比替它编一个「范围对不上」诚实（S2-D），后者会让人去查一处并不存在
     /// 的配置错位。真的范围不符时服务端是带着 code 来的，走的是上面第一条。
+    #[test]
+    fn structured_missing_mesh_does_not_masquerade_as_missing_route() {
+        let reply = error_packet(
+            404,
+            r#"{"code":"not_found","message":"no mesh for selected element","detail":{"reason":"no_model_mesh","refno":"7/3"}}"#,
+        );
+        assert_eq!(reply.code, "not_found");
+        assert_eq!(reply.message, "no mesh for selected element");
+        let detail: Value = serde_json::from_str(reply.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["reason"], "no_model_mesh");
+        assert!(!endpoint_missing(&anyhow::Error::new(ApiError(reply))));
+        assert!(endpoint_missing(&anyhow::Error::new(ApiError(error_packet(404, "route absent")))));
+        assert_eq!(error_packet(409, r#"{"code":"conflict","detail":"stale"}"#).detail.as_deref(), Some("stale"));
+    }
     #[test]
     fn error_packets_fall_back_by_status_only_when_the_code_is_missing() {
         let tagged = error_packet(

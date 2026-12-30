@@ -9435,9 +9435,7 @@ impl App {
         self.model_progress_until = None;
         self.pending_room_frame = None;
         self.vm.model_load = None;
-        self.vm.measuring = false;
-        self.vm.measurement=Default::default();
-        self.survey=Default::default();
+        self.retire_survey();
         self.vm.pick_result = None;
         self.vm.selection_summary.clear();
         self.state.end_tree_filter();

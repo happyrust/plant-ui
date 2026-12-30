@@ -108,6 +108,7 @@ pub const SUPPORT: [(&str, &str); 5] = [
 ];
 #[derive(Debug, Clone, Default)]
 pub struct Output {
+    pub failed: Vec<(usize, String)>,
     pub records: Vec<Record>,
     pub support: Option<SupportResult>,
     pub warnings: Vec<String>,
